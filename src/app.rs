@@ -14105,12 +14105,18 @@ for line in sys.stdin:
         app
     }
 
+    /// The temp folder as output paths name it: TEMP can be an 8.3 short name (it is on
+    /// GitHub's Windows runners), and those paths come out with the long one.
+    fn real_temp() -> std::path::PathBuf {
+        crate::sysout::real_path(&std::env::temp_dir())
+    }
+
     fn sysout_dir(tag: &str) -> (String, std::path::PathBuf) {
         let name = format!("{tag}_{}", std::process::id());
         let location = format!("바탕화면/{name}/글.txt");
         let path = crate::sysout::target(&location).unwrap();
         assert!(
-            path.starts_with(std::env::temp_dir()),
+            path.starts_with(real_temp()),
             "a test must not reach a real folder: {}",
             path.display()
         );
@@ -14251,7 +14257,7 @@ for line in sys.stdin:
             paths[1].ends_with(format!("{name}/회의록.xlsx")),
             "{paths:?}"
         );
-        assert!(paths[0].starts_with(std::env::temp_dir()));
+        assert!(paths[0].starts_with(real_temp()));
         app.decide_approval(2, true);
         until_done(&mut app, 2);
         for path in &paths {

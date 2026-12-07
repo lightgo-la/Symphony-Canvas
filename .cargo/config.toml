@@ -1,3 +1,8 @@
+# The C runtime goes into the exe: without this it needs VCRUNTIME140.dll, which a PC
+# without the Visual C++ Redistributable does not have.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
 [alias]
 c = "check --all-targets"
 t = "test --locked --bin prompt_canvas_gui"

@@ -116,7 +116,9 @@ cargo run --release
 ```
 
 ### Option B — Prebuilt Windows Release
-When downloading a prebuilt `SymphonyCanvas.exe` package from **GitHub Releases**, keep `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.txt` alongside the executable (third-party notices are also embedded directly in **About → Third-Party Notices**).
+Download `SymphonyCanvas-v0.2.0-windows-x64.zip` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), unzip it and run `SymphonyCanvas.exe` (Windows 10/11, 64-bit; nothing to install). The exe is not code-signed, so Windows SmartScreen may warn about an unknown publisher on first start; compare the zip's SHA-256 with the one in the release notes before running it.
+
+When passing the package on, keep `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.txt` alongside the executable (third-party notices are also embedded directly in **About → Third-Party Notices**).
 
 > **Note on cloud-synced folders:** if you clone into OneDrive or a similar synced folder, set `CARGO_TARGET_DIR` to a local path outside it to avoid file locking and slow builds.
 

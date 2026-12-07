@@ -197,7 +197,7 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 /// `.` and `..` folded the way Win32 folds them (by name, before any folder is looked at),
 /// then the longest existing part resolved: 8.3 short names, junctions and letter case come
 /// out as Windows stores them.
-fn real_path(path: &Path) -> PathBuf {
+pub(crate) fn real_path(path: &Path) -> PathBuf {
     let mut folded = PathBuf::new();
     for component in path.components() {
         match component {
