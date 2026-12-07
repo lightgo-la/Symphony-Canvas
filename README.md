@@ -1,0 +1,240 @@
+# 🚀 Symphony Canvas — Native Multi-Model AI Workflow & Agent Canvas
+
+[![Rust](https://img.shields.io/badge/Rust-2024_Edition-dca282.svg?logo=rust)](https://www.rust-lang.org/)
+[![GUI](https://img.shields.io/badge/GUI-egui_%2F_eframe_0.37-007ec6.svg)](https://github.com/emilk/egui)
+[![MCP](https://img.shields.io/badge/MCP-2026--07--28_Client_%26_Server-6e56cf.svg)](https://modelcontextprotocol.io/)
+[![Tests](https://img.shields.io/badge/Tests-1%2C071_Passing_%2B_40k_QC-2ea043.svg)](#-8-development--quality-assurance)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+> **A zero-lag, local-first Rust desktop canvas for orchestrating multi-provider LLM pipelines, bidirectional MCP agents, local RAG knowledge bases, dataset evaluation suites, and native Office/HWPX/PDF report generation — engineered to scale smoothly to 5,000+ nodes.**
+
+<details>
+<summary><b>🇰🇷 한국어 요약 (Korean Overview)</b></summary>
+
+<br>
+
+**Symphony Canvas**는 Electron이나 웹 래퍼 없이 순수 **Rust (`egui` / `eframe 0.37`)**로 구현된 로컬 우선(Local-First) 노드형 AI 오케스트레이션 데스크톱 앱입니다.
+
+- **다중 AI 공급자 동시 라우팅:** 노드별로 **Claude, OpenAI, Gemini, DeepSeek, Meta Muse, 로컬 Ollama, 오프라인 Mock**을 혼합 배치하고 실행 전 토큰 비용 예측, 예산 상한 차단, 할인 배치(Batch API), 실패/점수 미달 시 상위 모델 계단식 재시도를 지원합니다.
+- **48가지 노드 실행 모드 & 블루프린트:** 자연어 한 문단으로 대규모 파이프라인을 자동 설계·배치하며, 조건 분기(`Branch`), 반복(`Map`), 심사(`Judge`), 사람 승인(`Approve`), 하위 캔버스(`SubCanvas`), 파이썬 실행, 데이터 통계 프로파일링을 제공합니다.
+- **양방향 MCP & 에이전트 스킬 (`SKILL.md`):** 로컬(`stdio`) 및 원격(`Streamable HTTP`) MCP 서버 호출뿐 아니라 **캔버스 자체를 로컬 MCP 서버 및 웹훅(`/hook`)으로 노출**해 Claude Code 등 외부 에이전트에서 캔버스를 제어할 수 있습니다. SHA-256 매니페스트 승인 기반 `SKILL.md`, 스킬 A/B 벤치마크, 초안 자동 생성을 지원합니다.
+- **로컬 하이브리드 RAG·기억·실시간 팩트체크:** 내 문서 폴더(`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, 코드/텍스트)를 로컬 색인해 의미+키워드 결합 검색으로 답변하고, 결과물에 대해 웹 근거 기반 주장별 팩트체크·교차 검증·오류 진단을 수행합니다.
+- **네이티브 문서 생성 & 보안 신뢰 경계:** 마크다운/표 출력을 실제 **Word(`.docx`), Excel(`.xlsx`), PowerPoint(`.pptx`), 한글(`.hwpx`), PDF, HTML, RTF**로 바로 내보내며, 외부 입력 오염 추적(Taint Tracking) 승인 게이트와 Windows DPAPI 키 암호화·Job Object 프로세스 트리 격리를 기본 탑재했습니다.
+- **라이선스:** `Apache-2.0` ([LICENSE](LICENSE), [NOTICE](NOTICE), 제3자 및 내장 폰트 고지 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) / 앱 내 **정보 → 오픈소스 라이선스 고지** 탑재).
+
+</details>
+
+---
+
+## ✨ 1. Core Highlights
+
+- **🦀 Pure Rust Native Performance (5,000-Node Scale):** Multi-threaded OS workers communicate with an immediate-mode `egui` canvas over non-blocking channels. Viewport culling, asynchronous font/image decoding, off-thread autosaves, and O(1) lookup tables keep the UI responsive even on 5,000-node graphs.
+- **🔀 Multi-Provider Per-Node Routing:** Mix **Anthropic Claude**, **OpenAI (Responses API)**, **Google Gemini**, **DeepSeek**, **Meta Muse API**, **Local Ollama** (zero key, zero cost), and **Offline Mock** within the same canvas. Provider credentials are strictly isolated per endpoint so keys never cross-leak across hosts.
+- **🧩 48 Selectable Node Modes + 3 Batch Engines:** Run graphs in `Parallel`, `Sequential`, or topological `Chain` order across 48 specialized node types — including control flow (`Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`), local data science (`DataProfile`, `DataAnswer`), and deterministic transforms (`Template`, `Merge`, `Regex`, `Extract`).
+- **🔌 Bidirectional MCP (2026-07-28 Stateless & Legacy):**
+  - **MCP Client:** Connects to local `stdio` subprocesses and remote `Streamable HTTP` servers with support for stateless `_meta` requests, `initialize` fallback, server-initiated user elicitation (`askui`), and long-running MCP Tasks.
+  - **Canvas as an MCP Server & Webhook:** Exposes `127.0.0.1` Bearer-authenticated MCP tools and `/hook` triggers (with `Origin` CSRF/DNS-rebinding protection) so external coding agents can inspect and run your canvas workflows.
+- **🛠️ Agent Skills (`agentskills.io` / `SKILL.md`):** Attach folder-based or MCP-served skills to nodes and agents with **SHA-256 full-manifest approval** (any modified file automatically invalidates approval), side-by-side **Skill A/B benchmarking**, automated `SKILL.md` drafting, blueprint expansion ("Spread into canvas"), and Claude code-execution sandbox skills.
+- **📚 Local Hybrid RAG, Canvas Memory & Grounded Live AI:** Index local folders (`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, Markdown, code) for hybrid semantic + lexical retrieval; persist cross-run key-value `Canvas Memory`; run web- and memory-grounded **Fact Checks**, **Dual-AI Cross-Checks**, **Executive Reports**, **Error Diagnoses**, and **Run-to-Run Diffs** on live outputs.
+- **📄 Native Office, Hanword (`.hwpx`) & PDF Generation:** Convert markdown, tables, or JSON directly into styled **Word (`.docx`)**, **Excel (`.xlsx`)**, **PowerPoint (`.pptx`)**, **Korean Hanword (`.hwpx`, KS X 6101)**, **PDF**, **HTML** (CSP-locked), **RTF**, **CSV/TSV**, and **JSON**, complete with a visual **Report Designer**.
+- **🧪 Local Evaluation Suites, Semantic Versioning & FinOps:** Run dataset-driven regression suites (`{{var.column}}` bindings, deterministic assertions + LLM judge grading), compare run-semantic canvas snapshots, estimate batch token costs upfront, enforce hard USD budget caps, submit 50%-off provider Batch API jobs, and configure escalating model fallback chains.
+- **🛡️ Taint-Tracked Security & Accessibility:** Windows **DPAPI** encrypts saved secrets per OS user (or keep keys strictly in volatile RAM); untrusted canvases and external web/file inputs are **taint-tracked** and pause for explicit human approval before any side-effect node (`Http`, `Notify`, `FileWrite`, `SystemWrite`, `Python`); child processes are bound to **Windows Job Objects** (`kill-on-close`); **34 themes**, **KO/EN bilingual UI**, and **AccessKit** screen-reader support come built in.
+
+---
+
+## 🏗️ 2. Architecture & Trust Model
+
+```mermaid
+flowchart LR
+    UI["egui 0.37 Native Canvas<br/>(34 Themes · KO/EN · AccessKit)"]
+    SCHED["Topological Scheduler & Run Control<br/>(Retries · Budget Cap · Cache · Versions)"]
+    TAINT["Taint & Approval Gate<br/>(Untrusted Canvas / External Input Guard)"]
+    WORKERS["Background OS Worker Threads"]
+
+    UI --> SCHED --> TAINT --> WORKERS
+
+    WORKERS -->|HTTPS / Streaming / Batch API| LLM["Claude · OpenAI · Gemini<br/>DeepSeek · Meta · Local Ollama"]
+    WORKERS <-->|stdio & Streamable HTTP| MCP_OUT["External MCP Servers & Agent Skills"]
+    WORKERS -->|SSRF-Guarded + robots.txt| WEB["Web Search & Crawler<br/>(Brave · Tavily · Serper · DeepSeek · DDG)"]
+    WORKERS -->|Hybrid Semantic + Lexical| RAG["Local Knowledge Bases & Memory"]
+    WORKERS -->|Job Object Isolated| LOCAL["Python · Child-Process PDF Reader<br/>DOCX / XLSX / PPTX / HWPX / PDF Export"]
+    WORKERS -->|OTLP/HTTP GenAI Spans| OTEL["OpenTelemetry Collector"]
+    WORKERS -->|Completion Alerts| ALARM["Telegram · Discord · WhatsApp"]
+
+    EXT_AGENT["External Coding Agents / Webhooks"] -->|Bearer Auth · 127.0.0.1| MCP_IN["Built-in Canvas MCP Server & /hook"]
+    MCP_IN --> SCHED
+```
+
+### Security & Reliability Guarantees
+| Layer | Protection Mechanism |
+|---|---|
+| **Credential Storage (`secret.rs`, `store.rs`)** | Session API keys stay in volatile RAM by default. Optional on-disk persistence encrypts keys and tokens with **Windows DPAPI** bound to the signed-in Windows user. Canvas exports (`for_sharing`) strip all credentials and tokens automatically. |
+| **Taint Tracking & Side-Effect Gates (`run.rs`, `sysout.rs`)** | Imported canvases start untrusted, and data fetched from web pages, webhooks, or external files is marked tainted. Tainted data cannot trigger `Http`, `Notify`, `FileWrite`, `SystemWrite`, or `Python` side effects without explicit human approval showing the exact destination/payload. |
+| **Skill Integrity (`skills.rs`)** | `SKILL.md` approvals are cryptographically bound to the SHA-256 digest and byte size of every file in the skill folder. Bundled scripts never execute silently on the host PC. |
+| **Network & SSRF Hardening (`web.rs`, `http.rs`, `mcpserve.rs`)** | Custom DNS resolution blocks loopback, private, link-local, and reserved IPs across redirects (preventing DNS rebinding). Keyed search requests only preserve headers on same-origin redirects. The crawler obeys `robots.txt`. |
+| **Fault & Process Isolation (`pdftext.rs`, `proctree.rs`)** | Damaged PDFs are parsed in a sandboxed `--pdf-text` child process with memory/time limits so parser panics never crash the GUI. Every spawned MCP server or Python process tree is attached to a Windows **Job Object** and terminated cleanly on cancel or exit. |
+
+---
+
+## 🧩 3. All 48 Node Run Modes
+
+| Category | Node Modes | Description |
+|---|---|---|
+| **Core & Multimodal (5)** | `Normal`, `Agent`, `Image`, `Audio`, `Python` | Direct LLM generation (with multimodal image/document attachments), multi-step MCP/Skill tool-calling agents, image generation, offline speech audio (`.wav`) through the voices installed in Windows, and environment-sanitized Python execution (`INPUT` / `INPUTS`). |
+| **Flow Control & Composition (7)** | `Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`, `Extract` | Rule/regex/JSON-threshold conditional routing, list/JSON-array fan-out (`{{item}}`), criteria scoring with automatic feedback retries & model escalation, human-in-the-loop edit/approval checkpoints, timed delays, nested saved-canvas execution, and schema-enforced JSON extraction. |
+| **Deterministic & Local Data (5)** | `DataProfile`, `DataAnswer`, `Template`, `Merge`, `Regex` | Zero-hallucination local statistical profiling of CSV/TSV/XLSX/JSON tables (distributions, outliers, correlations, group totals) with optional LLM interpretation, `{{placeholder}}` templating, titled section merging, and regex match/replace. |
+| **Files, System & Integrations (5)** | `FileRead`, `FileWrite`, `SystemWrite`, `Http`, `Notify` | Scoped workspace file I/O (never silently overwrites), user-approved native shell folder export (`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, `.html`, `.rtf`, `.csv`, `.json`, etc.), templated HTTP requests (`{{env:VAR}}` secrets), and Telegram/Discord/WhatsApp dispatches. |
+| **Web, Local RAG & Memory (8)** | `WebSearch`, `WebAnswer`, `WebCrawl`, `AiSearch`, `Knowledge`, `KnowledgeAnswer`, `MemoryRead`, `MemoryWrite` | Multi-engine web search & cited Q&A, `robots.txt`-compliant web crawling, provider-native grounded search (Claude/Gemini), local hybrid RAG retrieval & cited Q&A over your document folders, and persistent cross-run canvas memory (`key`, `+key`, `*`, `?query`). |
+| **Specialized Prompt Presets (18)** | `Summarize`, `TranslateEn`, `TranslateKo`, `Polish`, `Bullets`, `Table`, `Expand`, `Critique`, `Questions`, `ExplainCode`, `WriteCode`, `Email`, `Sns`, `Title`, `Keywords`, `Plan`, `ProsCons`, `Eli5` | Curated single-click transformation modes combinable with custom user role presets. |
+
+---
+
+## 🤖 4. Supported AI Providers
+
+| Provider | Protocol / Endpoint | Highlights |
+|---|---|---|
+| **Claude (Anthropic)** | `https://api.anthropic.com/v1/messages` | Streaming, native tool use, thinking budget recovery, native PDF vision, built-in web search (`AiSearch`), Message Batches API, and Claude sandbox skills (`pptx`/`xlsx`/`docx`/`pdf` + uploaded skills). |
+| **OpenAI** | `https://api.openai.com/v1/responses` | Responses API, structured outputs, embeddings for Knowledge Bases, vision attachments. |
+| **Gemini (Google)** | `generativelanguage.googleapis.com` (`generateContent`) | Streaming SSE, native tool calling, Google Search grounding (`AiSearch`), batch embeddings (`batchEmbedContents`). |
+| **DeepSeek** | `https://api.deepseek.com/chat/completions` | Chat/reasoning models, native tool calling, and DeepSeek web search API integration. |
+| **Meta Muse API** | `https://api.meta.ai/v1/chat/completions` | OpenAI-compatible chat completions & Llama ecosystem endpoints. |
+| **Local (Ollama)** | `http://127.0.0.1:11434/api/chat` & `/api/embed` | **100% offline, free, keyless** local inference and local RAG embeddings. |
+| **Mock** | Built-in deterministic offline engine | Test graph topology, branching, blueprints, and evaluation suites instantly with zero network calls. |
+
+---
+
+## 🚀 5. Getting Started
+
+### Option A — Build & Run from Source (Recommended)
+1. Install the latest stable **Rust toolchain** (Rust 2024 edition supported): [https://www.rust-lang.org/tools/install](https://www.rust-lang.org/tools/install)
+2. Clone and run in release mode:
+
+```powershell
+git clone https://github.com/lightgo-la/Symphony-Canvas.git
+cd Symphony-Canvas
+cargo run --release
+```
+
+### Option B — Prebuilt Windows Release
+When downloading a prebuilt `SymphonyCanvas.exe` package from **GitHub Releases**, keep `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.txt` alongside the executable (third-party notices are also embedded directly in **About → Third-Party Notices**).
+
+> **Note on cloud-synced folders:** if you clone into OneDrive or a similar synced folder, set `CARGO_TARGET_DIR` to a local path outside it to avoid file locking and slow builds.
+
+### First-Run Provider Setup
+1. Open **Settings (`Ctrl+,`) → AI** and pick your preferred provider:
+   - **Zero-Key Offline Exploration:** Choose **Mock** (instant simulation) or **Local (Ollama)** if Ollama is running locally.
+   - **Cloud Providers:** Select **Claude**, **OpenAI**, **Gemini**, **DeepSeek**, or **Meta**, then enter a **Session Key** (kept in RAM only) or toggle **Remember key on this PC** (DPAPI-encrypted), or set the standard environment variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `MODEL_API_KEY`).
+2. Click **Test connection** to verify your model and endpoint.
+3. *(Optional)* Assign different providers/models to individual nodes from the node card or the right-side **Inspector** panel.
+
+---
+
+## ⌨️ 6. Essential Keyboard Shortcuts
+
+Press **`F1`** anytime in the app to open the complete shortcut reference.
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+Enter` / `Shift+Enter` | Run all enabled (`ON`) nodes / Run selected nodes |
+| `Esc ×2` or `Shift+Esc` | Cancel all active worker runs |
+| `Ctrl+N` / `Ctrl+D` / `Delete ×2` | Add new node / Duplicate selection / Two-step safe delete |
+| `L` / `Ctrl+G` | Chain-link selected nodes in order / Group selected nodes |
+| `F2` / `F8` | Rename selected node / Jump to next failed node |
+| `F` / `Ctrl+0` / `Ctrl+Wheel` | Fit selection (or whole canvas) / Reset zoom to 100% / Smooth cursor-anchored zoom |
+| `Ctrl+F` / `Ctrl+R` / `Ctrl+,` | Search nodes & memos / Toggle Live Results panel / Open Settings |
+| `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+O` | Save / Save As / Open canvas JSON |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo (nodes, links, layout, sticky notes, formatting) |
+
+---
+
+## 📁 7. Project Structure (62 Modules)
+
+```text
+src/
+├── main.rs          App entry point, window icon, child-process `--pdf-text` dispatch
+├── app.rs           Frame update loop (background logic + UI pass), shortcuts, save hooks
+├── state.rs         Application state, undo/redo stack, modal/overlay management
+├── node.rs          Pure graph model, 48 NodeModes, cycle detection, topological sort
+├── cards.rs         Immediate-mode canvas, node cards, ports, links, groups, minimap
+├── inspector.rs     Right-panel selected-node editor & shared option controls
+├── panels.rs        Settings, About, Third-Party Notices viewer, Blueprint & Tool modals
+├── run.rs           Multi-threaded job execution (LLM, Agent, MCP, Python, Web, RAG)
+├── runctl.rs        Retries, fingerprint reuse cache, run history/resume, file watcher
+├── runui.rs         Run variables, run history, budget/policy & interrupted-run dialogs
+├── sched.rs         Pure concurrency-bounded DAG execution state machine
+├── schedule.rs      One-time, daily, and interval batch/per-node schedulers
+├── llm.rs           Unified client for Mock, Claude, OpenAI, Gemini, DeepSeek, Meta, Ollama
+├── pricing.rs       Dated token pricing table (USD / 1M tokens) for transparent estimates
+├── estimate.rs      Pre-run token & cost estimator across linked chains and maps
+├── agent.rs         Autonomous multi-turn tool-calling agent loop (native & JSON modes)
+├── mcp.rs           MCP client (stdio & Streamable HTTP; 2026-07-28 stateless & legacy)
+├── mcpserve.rs      Built-in 127.0.0.1 Bearer-authenticated MCP server & `/hook` trigger
+├── mcpwire.rs       Shared MCP 2026-07-28 stateless `_meta` and header encoding wire rules
+├── askui.rs         Interactive user-elicitation dialogs requested by MCP servers
+├── skills.rs        Agent Skills (`SKILL.md`) parser, SHA-256 manifest verifier & rules
+├── skillapp.rs      Skill discovery, approvals, A/B benchmarking, drafting & Claude upload
+├── blueprint.rs     Natural-language-to-DAG planner, multi-part generator & auto-repair
+├── subcanvas.rs     Nested saved-canvas execution engine
+├── knowledge.rs     Local document chunker, embedder & hybrid semantic+lexical index
+├── kbapp.rs         Background Knowledge Base builder, cost check & node integration
+├── memory.rs        Persistent cross-run key-value Canvas Memory (`remember` / `recall`)
+├── web.rs           Search APIs (Brave, Tavily, Serper, DeepSeek, DDG) & SSRF-safe crawler
+├── liveai.rs        Grounded AI over live outputs (Fact Check, Dual-AI, Report, Diagnosis)
+├── liveground.rs    Source policies, domain caps, claim extraction & deterministic checks
+├── evals.rs         Dataset-driven Evaluation Suites & deterministic/judge grading
+├── versions.rs      Run-semantic canvas snapshots & structural diff engine
+├── suiteapp.rs      UI & runner for Evaluation Suites and Canvas Version History
+├── dataprof.rs      Local tabular statistics profiler (CSV, TSV, XLSX, JSON, Markdown)
+├── exec.rs          Pure text/data flow engines (Extract, Template, Merge, Regex, Judge)
+├── attach.rs        Node file attachments (Office, HWPX, code, vision images, PDFs)
+├── pdftext.rs       Fault-isolated child-process PDF text extractor
+├── filegen.rs       Native DOCX, XLSX, PPTX, HWPX, PDF, HTML, RTF, CSV/TSV/JSON generator
+├── reportdesign.rs  Customizable visual themes & typography for exported AI reports
+├── reportview.rs    Structured table renderer & document exporter for Live AI reports
+├── sysout.rs        User-approved system folder writer (OneDrive/KnownFolder aware)
+├── media.rs         Image generation & offline Windows speech synthesis
+├── nodeimage.rs     Off-thread image decoding & GPU texture upload cache
+├── alarm.rs         Non-blocking Telegram, Discord & WhatsApp completion notifications
+├── share.rs         Email, social & clipboard sharing helpers
+├── otel.rs          OpenTelemetry GenAI semantic-convention OTLP/HTTP span exporter
+├── secret.rs        Windows DPAPI per-user credential encryption
+├── store.rs         JSON autosave/restore & credential-stripped sharing export
+├── proctree.rs      Windows Job Object child-process tree lifecycle manager
+├── filedialog.rs    Non-blocking threaded native file/folder dialogs
+├── fonts.rs         OS Korean system font registration & full UI glyph coverage test
+├── memofont.rs      Async installed-font catalog & rich per-note/memo text styling
+├── copytext.rs      Universal right-click copy & text-field context menus
+├── theme.rs         34 built-in color themes & WCAG contrast helpers
+├── i18n.rs          Complete Korean/English bilingual dictionary & key-coverage verifier
+├── zoom.rs          Cursor-anchored wheel-zoom & marquee selection math
+├── usability.rs     10,000-scenario randomized graph & state invariant test suite
+├── qc.rs            30,000-case randomized QC suites (blueprints, placements, UI frames)
+└── teststubs.rs     Headless stand-ins for file dialogs & browser launches during tests
+```
+
+---
+
+## 🛠️ 8. Development & Quality Assurance
+
+Symphony Canvas enforces strict zero-warning static analysis, complete KO/EN translation key coverage, Windows font glyph coverage, and **1,071 automated tests** (including **40,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+
+```powershell
+cargo c                                  # Fast typecheck across all targets (alias)
+cargo t                                  # Full test suite (1,071 unit + usability + QC tests)
+cargo t -- qc_                           # Run 30k randomized QC suites only
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+cargo run --profile fast                 # Release-optimized build without LTO for profiling
+```
+
+---
+
+## 📄 9. License & Notices
+
+Copyright © 2026 yhlee.
+
+Distributed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full terms.
+
+Third-party open-source Rust crate notices, dual-license elections, `MPL-2.0` source pointers, and embedded font licenses (`SIL Open Font License 1.1`, `Ubuntu Font Licence 1.0`, `MIT / Bitstream Vera`) are provided in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) and built directly into the application under **About → Third-Party Notices** (`정보 → 오픈소스 라이선스 고지`).
+
+*Trademark Notice: All third-party product names, logos, and brands (including Claude, Anthropic, OpenAI, Gemini, Google, DeepSeek, Meta, Llama, Ollama, Microsoft, Hancom, Telegram, Discord, and WhatsApp) are property of their respective owners and are used solely to indicate interoperability. Symphony Canvas is an independent project and is not affiliated with, endorsed by, or sponsored by any of these organizations.*

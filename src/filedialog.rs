@@ -1,0 +1,568 @@
+//! Native file dialogs, each on a thread of its own.
+//!
+//! A dialog can sit open for minutes. On the UI thread that stopped everything polled there:
+//! running jobs, schedules and autosave. The picked paths come back through a channel and are
+//! used in the frame they arrive.
+
+#[cfg(test)]
+use crate::teststubs::rfd;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
+
+use eframe::egui;
+
+use crate::i18n::{Lang, t};
+use crate::state::App;
+use crate::store::save_to;
+
+/// What the picked paths are for. Also says which dialog to show.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FileFor {
+    OpenCanvas,
+    ExportCanvas,
+    /// "Save as": the picked file becomes the document's file. Holds the suggested name.
+    SaveAs(String),
+    /// The confirm window's "save and start new".
+    SaveThenNew,
+    SaveResults,
+    /// An AI answer of the live results (its id), as any kind of file or only one.
+    SaveAiAnswer(u64, crate::liveai::SaveAs),
+    CardImage(usize),
+    AttachFiles(usize),
+    SkillDir,
+    FileNodeDir,
+    /// A folder for the knowledge base of this name. By name, not by place in the list:
+    /// the window stays usable while the dialog is open, and a base removed meanwhile
+    /// sent the folder to the one after it.
+    KnowledgeDir(String),
+    /// The dataset of the evaluation suite of this name (by name, as above).
+    SuiteData(String),
+    ImportBlueprint,
+    /// Holds the suggested file name.
+    ExportBlueprint(String),
+}
+
+/// The main window's handle, as a number a dialog thread can take.
+pub(crate) fn parent_of(frame: &eframe::Frame) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match frame.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// A window by its handle, for `set_parent` on the dialog's own thread.
+struct Parent(std::num::NonZeroIsize);
+
+impl raw_window_handle::HasWindowHandle for Parent {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        let raw = raw_window_handle::Win32WindowHandle::new(self.0);
+        // SAFETY: the handle is only given to the system dialog as its owner window. An HWND
+        // is a system id, not memory: if the main window is gone first, the system treats
+        // it as an invalid owner, it is never dereferenced here.
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(raw.into()) })
+    }
+}
+
+impl raw_window_handle::HasDisplayHandle for Parent {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        Ok(raw_window_handle::DisplayHandle::windows())
+    }
+}
+
+impl FileFor {
+    fn show(&self, lang: Lang, dir: Option<PathBuf>, parent: Option<isize>) -> Vec<PathBuf> {
+        let parent = parent.and_then(std::num::NonZeroIsize::new).map(Parent);
+        // Opens where the last file was picked, not in the system's default folder, and on
+        // top of the main window.
+        let new = || {
+            let d = match &dir {
+                Some(d) => rfd::FileDialog::new().set_directory(d),
+                None => rfd::FileDialog::new(),
+            };
+            match &parent {
+                Some(p) => d.set_parent(p),
+                None => d,
+            }
+        };
+        let json = || new().add_filter("JSON", &["json"]);
+        let picked = match self {
+            Self::OpenCanvas | Self::ImportBlueprint => json().pick_file(),
+            Self::ExportCanvas | Self::SaveThenNew => {
+                json().set_file_name("symphony-canvas.json").save_file()
+            }
+            Self::ExportBlueprint(name) | Self::SaveAs(name) => {
+                json().set_file_name(name.clone()).save_file()
+            }
+            Self::SaveResults => new()
+                .add_filter("Markdown", &["md"])
+                .add_filter("Text", &["txt"])
+                .add_filter("CSV", &["csv"])
+                .add_filter("JSON", &["json"])
+                .set_file_name("symphony-result.md")
+                .save_file(),
+            Self::SaveAiAnswer(_, crate::liveai::SaveAs::Word) => new()
+                .add_filter("Word", &["docx"])
+                .set_file_name("symphony-ai-report.docx")
+                .save_file(),
+            Self::SaveAiAnswer(_, crate::liveai::SaveAs::Text) => new()
+                .add_filter("Text", &["txt"])
+                .set_file_name("symphony-ai-report.txt")
+                .save_file(),
+            Self::SaveAiAnswer(_, crate::liveai::SaveAs::Any) => new()
+                .add_filter("Markdown", &["md"])
+                .add_filter("Word", &["docx"])
+                .add_filter("PowerPoint", &["pptx"])
+                .add_filter("PDF", &["pdf"])
+                .add_filter("Hanword", &["hwpx"])
+                .add_filter("HTML", &["html"])
+                .add_filter("Text", &["txt"])
+                .set_file_name("symphony-ai-report.md")
+                .save_file(),
+            Self::SuiteData(_) => new()
+                .add_filter("CSV / JSONL", &["csv", "jsonl"])
+                .pick_file(),
+            Self::CardImage(_) => new()
+                .add_filter(
+                    t(lang, "이미지"),
+                    &["png", "jpg", "jpeg", "webp", "bmp", "gif"],
+                )
+                .pick_file(),
+            Self::AttachFiles(_) => {
+                return new()
+                    .add_filter(
+                        t(lang, "분석할 수 있는 파일"),
+                        crate::attach::PICKER_EXTENSIONS,
+                    )
+                    .add_filter(t(lang, "모든 파일"), &["*"])
+                    .pick_files()
+                    .unwrap_or_default();
+            }
+            Self::SkillDir | Self::FileNodeDir | Self::KnowledgeDir(_) => new().pick_folder(),
+        };
+        picked.into_iter().collect()
+    }
+}
+
+/// The one file dialog that can be open at a time.
+#[derive(Default)]
+pub(crate) struct FileDialogs {
+    open: Option<(FileFor, Receiver<Vec<PathBuf>>)>,
+    refused: bool,
+    /// The folder of the last file picked: the next dialog opens there.
+    last_dir: Option<PathBuf>,
+    /// The main window (its handle), the dialogs' owner.
+    parent: Option<isize>,
+}
+
+impl FileDialogs {
+    pub(crate) fn ask(&mut self, purpose: FileFor, lang: Lang) {
+        let shown = purpose.clone();
+        let dir = self.last_dir.clone();
+        let parent = self.parent;
+        self.ask_with(purpose, move || shown.show(lang, dir, parent));
+    }
+
+    pub(crate) fn set_parent(&mut self, parent: Option<isize>) {
+        self.parent = parent;
+    }
+
+    fn ask_with(&mut self, purpose: FileFor, pick: impl FnOnce() -> Vec<PathBuf> + Send + 'static) {
+        if self.open.is_some() {
+            self.refused = true;
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(pick());
+        });
+        self.open = Some((purpose, rx));
+    }
+
+    /// What the open dialog was asked for.
+    #[cfg(test)]
+    pub(crate) fn asked(&self) -> Option<&FileFor> {
+        self.open.as_ref().map(|(f, _)| f)
+    }
+
+    /// The document it was opened for is gone, so its answer must not touch the new one:
+    /// node ids restart with each document.
+    pub(crate) fn forget(&mut self) {
+        self.open = None;
+    }
+
+    fn answer(&mut self) -> Option<(FileFor, Vec<PathBuf>)> {
+        let (_, rx) = self.open.as_ref()?;
+        let paths = match rx.try_recv() {
+            Ok(paths) => paths,
+            Err(TryRecvError::Empty) => return None,
+            // The dialog's thread died: same as cancelling.
+            Err(TryRecvError::Disconnected) => Vec::new(),
+        };
+        if let Some(p) = paths.first() {
+            let dir = if p.is_dir() {
+                Some(p.as_path())
+            } else {
+                p.parent()
+            };
+            self.last_dir = dir.map(Path::to_path_buf);
+        }
+        self.open.take().map(|(purpose, _)| (purpose, paths))
+    }
+}
+
+impl App {
+    /// Called once a frame.
+    pub(crate) fn poll_file_dialog(&mut self, ctx: &egui::Context) {
+        let lang = self.config.lang;
+        if std::mem::take(&mut self.file_dialogs.refused) {
+            // It can sit behind this window (it does not block it): say where to find it.
+            self.status = t(
+                lang,
+                "파일 창이 이미 열려 있습니다. 작업 표시줄이나 Alt+Tab으로 앞으로 가져오세요.",
+            )
+            .to_string();
+        }
+        if self.file_dialogs.open.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        let Some((purpose, paths)) = self.file_dialogs.answer() else {
+            return;
+        };
+        if let Some(path) = paths.first() {
+            let path = path.clone();
+            self.use_picked(purpose, &path, paths);
+        }
+    }
+
+    fn use_picked(&mut self, purpose: FileFor, path: &Path, paths: Vec<PathBuf>) {
+        let lang = self.config.lang;
+        match purpose {
+            FileFor::OpenCanvas => self.request_open(path.to_path_buf()),
+            FileFor::ExportCanvas => {
+                // A file meant for sharing: no saved key or alarm tokens.
+                self.status = match save_to(path, &self.snapshot().for_sharing()) {
+                    Ok(()) => t(lang, "캔버스를 내보냈습니다.").to_string(),
+                    Err(e) => t(lang, "내보내기 실패: {e}").replace("{e}", &e.to_string()),
+                };
+            }
+            FileFor::SaveAs(_) => {
+                self.save_document_to(path);
+            }
+            FileFor::SaveThenNew => {
+                // Cancelled in the confirm window while the file dialog was still up.
+                if self.new_confirm_open && self.save_document_to(path) {
+                    self.new_confirm_open = false;
+                    self.reset_workspace();
+                }
+            }
+            FileFor::SaveResults => {
+                // A table for a spreadsheet or a program, by the name picked.
+                let ext = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let text = match ext.as_str() {
+                    "csv" => crate::share::results_table(&self.nodes, false, false),
+                    "json" => crate::share::results_table(&self.nodes, true, false),
+                    _ => crate::share::to_markdown(
+                        t(lang, "Symphony Canvas 결과"),
+                        &crate::node::combined_results(&self.nodes),
+                    ),
+                };
+                self.status = match std::fs::write(path, text) {
+                    Ok(()) => t(lang, "문서를 저장했습니다.").to_string(),
+                    Err(e) => t(lang, "문서 저장 실패: {e}").replace("{e}", &e.to_string()),
+                };
+            }
+            FileFor::SaveAiAnswer(id, as_) => self.save_live_ai(id, as_, path),
+            FileFor::CardImage(id) => self.set_card_image(id, path),
+            FileFor::AttachFiles(id) => {
+                if self.nodes.iter().any(|n| n.id == id) {
+                    self.push_undo();
+                    self.attach_files(id, paths.iter().map(|p| p.display().to_string()).collect());
+                }
+            }
+            FileFor::SkillDir => {
+                self.config.skill_dirs.push(path.display().to_string());
+                self.mark_dirty();
+                self.rescan_skills();
+            }
+            FileFor::FileNodeDir => {
+                self.config.file_dir = path.display().to_string();
+                self.mark_dirty();
+            }
+            FileFor::SuiteData(name) => {
+                match self.extras.suites.iter_mut().find(|s| s.name == name) {
+                    Some(s) => {
+                        s.dataset = path.display().to_string();
+                        self.mark_dirty();
+                    }
+                    None => self.status = gone_while_picking(self.config.lang, &name),
+                }
+            }
+            FileFor::KnowledgeDir(name) => {
+                match self.config.knowledge.iter_mut().find(|k| k.name == name) {
+                    Some(kb) => {
+                        kb.folders.push(path.display().to_string());
+                        self.mark_dirty();
+                    }
+                    None => self.status = gone_while_picking(self.config.lang, &name),
+                }
+            }
+            FileFor::ImportBlueprint => self.load_blueprint_file(path),
+            FileFor::ExportBlueprint(_) => self.write_blueprint_preview(path),
+        }
+    }
+
+    fn set_card_image(&mut self, id: usize, path: &Path) {
+        // Deleted while the dialog was open.
+        if !self.nodes.iter().any(|n| n.id == id) {
+            return;
+        }
+        self.push_undo();
+        if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
+            n.image_path = Some(path.display().to_string());
+        }
+        self.node_textures.remove(&id);
+        self.touched.insert(id);
+        self.dirty = true;
+        self.status = t(self.config.lang, "대표 이미지를 설정했습니다.").to_string();
+    }
+}
+
+/// The list entry a dialog was for is gone (removed or renamed while it was open).
+fn gone_while_picking(lang: crate::i18n::Lang, name: &str) -> String {
+    crate::i18n::t(
+        lang,
+        "'{name}'이(가) 대화상자가 열린 사이에 지워지거나 이름이 바뀌어 고른 것을 넣지 않았습니다.",
+    )
+    .replace("{name}", name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::headless_app;
+    use std::time::Instant;
+
+    /// U7 (2026-11-25): a folder picked for a base removed while the dialog was open goes
+    /// to no other base; one still there gets it.
+    #[test]
+    fn a_pick_goes_to_the_entry_it_was_for_or_nowhere() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.config.knowledge = ["가", "나", "다"]
+            .map(crate::knowledge::KbConfig::new)
+            .into();
+        let picked = Path::new("C:/docs");
+        // Asked for "나" (second); "가" is removed meanwhile, so "나" is now first.
+        app.config.knowledge.remove(0);
+        app.use_picked(FileFor::KnowledgeDir("나".to_string()), picked, vec![]);
+        assert_eq!(
+            app.config.knowledge[0].folders.last().map(String::as_str),
+            Some("C:/docs")
+        );
+        assert!(
+            app.config.knowledge[1]
+                .folders
+                .iter()
+                .all(|f| f != "C:/docs")
+        );
+        // Asked for a base that is gone: nothing changes, and the status says why.
+        let before = app.config.knowledge.clone();
+        app.use_picked(FileFor::KnowledgeDir("가".to_string()), picked, vec![]);
+        assert_eq!(app.config.knowledge, before);
+        assert!(app.status.contains("'가'"), "{}", app.status);
+    }
+
+    /// Polls until the dialog's answer has been used.
+    fn settle(app: &mut App, ctx: &egui::Context) {
+        let started = Instant::now();
+        while app.file_dialogs.open.is_some() {
+            assert!(started.elapsed() < Duration::from_secs(5), "no answer");
+            app.poll_file_dialog(ctx);
+            std::thread::yield_now();
+        }
+    }
+
+    fn answer_with(path: &str) -> impl FnOnce() -> Vec<PathBuf> + Send + 'static + use<> {
+        let path = PathBuf::from(path);
+        move || vec![path]
+    }
+
+    #[test]
+    fn an_open_dialog_leaves_the_ui_thread_free() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        let (release, wait) = mpsc::channel::<()>();
+        app.file_dialogs.ask_with(FileFor::FileNodeDir, move || {
+            let _ = wait.recv();
+            vec![PathBuf::from("C:/picked")]
+        });
+
+        let started = Instant::now();
+        for _ in 0..20 {
+            app.poll_file_dialog(&ctx);
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(app.file_dialogs.open.is_some(), "still waiting");
+        assert_eq!(app.config.file_dir, "", "nothing used before the answer");
+
+        release.send(()).unwrap();
+        settle(&mut app, &ctx);
+        assert_eq!(
+            app.config.file_dir,
+            Path::new("C:/picked").display().to_string()
+        );
+        assert!(app.dirty);
+    }
+
+    #[test]
+    fn a_second_dialog_waits_its_turn_and_says_so() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        let (release, wait) = mpsc::channel::<()>();
+        app.file_dialogs.ask_with(FileFor::FileNodeDir, move || {
+            let _ = wait.recv();
+            Vec::new()
+        });
+        app.file_dialogs
+            .ask_with(FileFor::SkillDir, answer_with("C:/other"));
+        app.poll_file_dialog(&ctx);
+        assert!(app.status.contains("이미 열려"), "{}", app.status);
+        assert_eq!(
+            app.file_dialogs.open.as_ref().map(|o| o.0.clone()),
+            Some(FileFor::FileNodeDir)
+        );
+        release.send(()).unwrap();
+        settle(&mut app, &ctx);
+        assert!(app.config.skill_dirs.is_empty());
+
+        // Free again once the first has closed.
+        app.file_dialogs.ask_with(FileFor::SkillDir, Vec::new);
+        assert!(app.file_dialogs.open.is_some());
+    }
+
+    #[test]
+    fn cancelling_changes_nothing() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.add_node("n".to_string(), "p".to_string(), true);
+        let undo_before = app.undo.len();
+        app.dirty = false;
+        app.file_dialogs.ask_with(FileFor::CardImage(1), Vec::new);
+        settle(&mut app, &ctx);
+        assert_eq!(app.nodes[0].image_path, None);
+        assert_eq!(app.undo.len(), undo_before);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn a_dialog_whose_thread_dies_counts_as_cancelled() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.file_dialogs
+            .ask_with(FileFor::FileNodeDir, || panic!("dialog failed"));
+        settle(&mut app, &ctx);
+        assert_eq!(app.config.file_dir, "");
+    }
+
+    #[test]
+    fn a_picked_card_image_is_one_undo_step() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.add_node("n".to_string(), "p".to_string(), true);
+        let undo_before = app.undo.len();
+        app.file_dialogs
+            .ask_with(FileFor::CardImage(1), answer_with("C:/a.png"));
+        settle(&mut app, &ctx);
+        assert!(app.nodes[0].image_path.is_some());
+        assert_eq!(app.undo.len(), undo_before + 1);
+        app.undo();
+        assert_eq!(app.nodes[0].image_path, None);
+    }
+
+    #[test]
+    fn attaching_after_a_pick_is_undoable() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.add_node("n".to_string(), "p".to_string(), true);
+        app.file_dialogs.ask_with(FileFor::AttachFiles(1), || {
+            vec![PathBuf::from("C:/a.txt"), PathBuf::from("C:/b.csv")]
+        });
+        settle(&mut app, &ctx);
+        assert_eq!(app.nodes[0].attachments.len(), 2);
+        app.undo();
+        assert!(app.nodes[0].attachments.is_empty());
+    }
+
+    #[test]
+    fn a_card_deleted_during_the_dialog_is_left_alone() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.add_node("n".to_string(), "p".to_string(), true);
+        let (release, wait) = mpsc::channel::<()>();
+        app.file_dialogs.ask_with(FileFor::CardImage(1), move || {
+            let _ = wait.recv();
+            vec![PathBuf::from("C:/a.png")]
+        });
+        app.nodes.clear();
+        let undo_before = app.undo.len();
+        release.send(()).unwrap();
+        settle(&mut app, &ctx);
+        assert_eq!(app.undo.len(), undo_before);
+    }
+
+    #[test]
+    fn another_document_does_not_receive_the_answer() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.add_node("n".to_string(), "p".to_string(), true);
+        let (release, wait) = mpsc::channel::<()>();
+        app.file_dialogs.ask_with(FileFor::CardImage(1), move || {
+            let _ = wait.recv();
+            vec![PathBuf::from("C:/a.png")]
+        });
+        app.forget_document_state();
+        assert!(app.file_dialogs.open.is_none());
+        let _ = release.send(());
+        for _ in 0..50 {
+            app.poll_file_dialog(&ctx);
+        }
+        assert_eq!(app.nodes[0].image_path, None);
+    }
+
+    #[test]
+    fn save_then_new_stops_if_the_confirm_was_closed_meanwhile() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.add_node("n".to_string(), "p".to_string(), true);
+        let dir = std::env::temp_dir().join(format!("pc_dlg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("kept.json");
+
+        let picked = file.clone();
+        app.new_confirm_open = false;
+        app.file_dialogs
+            .ask_with(FileFor::SaveThenNew, move || vec![picked]);
+        settle(&mut app, &ctx);
+        assert_eq!(app.nodes.len(), 1, "closed confirm: no reset");
+        assert!(!file.exists());
+
+        let picked = file.clone();
+        app.new_confirm_open = true;
+        app.file_dialogs
+            .ask_with(FileFor::SaveThenNew, move || vec![picked]);
+        settle(&mut app, &ctx);
+        assert!(file.exists(), "saved before the reset");
+        assert!(!app.new_confirm_open);
+        assert!(!app.nodes.iter().any(|n| n.title == "n"), "reset ran");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

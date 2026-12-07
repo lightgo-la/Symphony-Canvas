@@ -1,0 +1,3815 @@
+//! Prompt node data. Pure logic only, with no egui dependency.
+
+use crate::llm::ContextBlock;
+use crate::schedule::NodeSched;
+use std::collections::HashMap;
+
+/// One prompt node on the canvas. `pos` is in canvas coordinates (persisted).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PromptNode {
+    pub id: usize,
+    pub title: String,
+    pub prompt: String,
+    pub output: String,
+    pub enabled: bool,
+    pub run_count: u32,
+    pub pos: [f32; 2],
+    #[serde(default)]
+    pub context: Vec<ContextBlock>,
+    /// Source node ids feeding this node's input. Used for multi-link connections.
+    #[serde(default)]
+    pub inputs: Vec<usize>,
+    /// Legacy single input from old saves. Migrated into `inputs` on load, never saved.
+    #[serde(default, rename = "input", skip_serializing)]
+    pub input_legacy: Option<usize>,
+    /// Per-node model override. Falls back to the global model when None or empty.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Skills attached to this node (names; each must be approved).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// Claude-hosted skills run in a code-execution container (`anthropic:pptx`, `custom:skill_01…`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosted_skills: Vec<String>,
+    /// Skills the last run used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_skills: Vec<crate::skillapp::SkillUse>,
+    /// Sends the card's image and the input nodes' images with the prompt (vision).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub see_images: bool,
+    /// Files on this PC sent with the prompt for the model to analyze.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
+    /// How hard the model thinks (Claude `effort`, Gemini `thinkingLevel`). None = default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    /// Per-node provider. None follows the provider chosen in settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::store::Provider>,
+    /// Detail options: uses defaults when None.
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub system: String,
+    /// A note for people, shown on the card. Never sent to the model.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub memo: String,
+    #[serde(default, skip_serializing_if = "MemoStyle::is_default")]
+    pub memo_style: MemoStyle,
+    /// Appearance settings.
+    #[serde(default)]
+    pub accent: NodeAccent,
+    #[serde(default)]
+    pub radius: NodeRadius,
+    /// Card background color. None follows the theme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_bg: Option<[u8; 3]>,
+    /// Run mode plus agent max steps.
+    #[serde(default)]
+    pub mode: NodeMode,
+    #[serde(default = "default_max_steps")]
+    pub max_steps: u32,
+    /// Judge: a best score below this (0-10) sends the inputs back for another try. 0 = off.
+    #[serde(default)]
+    pub pass_score: f32,
+    /// Judge: most tries it sends back before taking what it has.
+    #[serde(default = "default_retries")]
+    pub retries: u32,
+    /// Judge: an input it sends back also moves one step down that input's fallback chain
+    /// (list the stronger models there), so a low score is answered by a better model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub escalate: bool,
+    /// A memory read that finds nothing goes on with an empty note instead of failing
+    /// (a first run has no memory yet).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub memory_optional: bool,
+    /// Judge feedback for this node's next run. Memory-only, taken by that run.
+    #[serde(skip)]
+    pub feedback: Option<String>,
+    /// Branch an input link carries: input id -> branch name of that (branch-mode) input.
+    /// A link without a name always delivers.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub input_branch: std::collections::BTreeMap<usize, String>,
+    /// Branch mode: the branch its last run picked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_taken: Option<String>,
+    /// Left out of the last batch because no live branch led to it (not a failure).
+    #[serde(skip)]
+    pub branch_skipped: bool,
+    /// Which upstream outputs this node receives.
+    #[serde(default)]
+    pub input_scope: InputScope,
+    /// What it does when one of its inputs failed.
+    #[serde(default, skip_serializing_if = "FailPolicy::is_default")]
+    pub on_input_failed: FailPolicy,
+    /// Inputs linked as error paths: such a link delivers only when that input failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_inputs: Vec<usize>,
+    /// Tries again after a passing failure (rate limit, server error, network, time-out).
+    /// None: the mode's default ([`PromptNode::retry_limit`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_retries: Option<u32>,
+    /// Own time limit in seconds. None: the one in settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u32>,
+    /// What the last successful run was given (mode, prompt, model, inputs …), hashed.
+    /// Equal next time: the answer can be reused instead of calling again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fingerprint: Option<String>,
+    /// The last batch reused the previous answer. Memory-only.
+    #[serde(skip)]
+    pub reused: bool,
+    /// File-read nodes: runs, with the nodes after it, when one of its files changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch_files: bool,
+    /// Runs even when text from the web, HTTP or an agent reached its inputs (a person said
+    /// so for this node). Off again when the canvas comes from a file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_inputs: bool,
+    /// Providers (and models) tried in order when this node's own one cannot answer: no
+    /// balance, no key, a model that is gone, a refusal, or still overloaded after retries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<Fallback>,
+    /// A fallback may leave this PC (a node on Ollama falling back to a paid cloud
+    /// provider). Off: such fallbacks are skipped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback_cloud: bool,
+    /// The last output carries text that came from outside (a memory read that returned
+    /// such an item): the nodes after it treat it like web text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside_output: bool,
+    /// A Claude agent goes on in a message thread (only new turns sent; not ZDR).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_thread: bool,
+    /// An agent gets `remember` and `recall` on the canvas's memory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_memory: bool,
+    /// Knowledge base the node searches (knowledge modes) or offers an agent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub knowledge: String,
+    /// Passages a knowledge search returns.
+    #[serde(default = "default_knowledge_k")]
+    pub knowledge_k: u32,
+    /// Who answered the last run when it was not the node's own provider, e.g.
+    /// "DeepSeek · deepseek-flash".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
+    /// Original name of a mode this version does not know (`mode` is then `Unknown`).
+    /// Filled and written back by `StoredDoc::from_json` / `to_json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_name: Option<String>,
+    /// Show title only (collapsed).
+    #[serde(default)]
+    pub title_only: bool,
+    /// Representative image file path. None when absent.
+    #[serde(default)]
+    pub image_path: Option<String>,
+    /// Generated audio file path. None when absent.
+    #[serde(default)]
+    pub audio_path: Option<String>,
+    /// Last run duration in seconds. None before the first run.
+    #[serde(default)]
+    pub last_secs: Option<f32>,
+    /// Tokens the last run used (None: not a model call, failed, or not reported).
+    #[serde(default)]
+    pub last_usage: Option<crate::llm::Usage>,
+    /// Estimated USD cost of the last run (None: no known price for the model).
+    #[serde(default)]
+    pub last_cost: Option<f64>,
+    /// Keeps one generation of pre-overwrite output.
+    #[serde(default)]
+    pub prev_output: Option<String>,
+    /// Last completion time (unix seconds).
+    #[serde(default)]
+    pub last_done: Option<u64>,
+    /// Card width scale (bottom-handle resize, min 0.05, no max).
+    #[serde(default = "default_width_scale")]
+    pub width_scale: f32,
+    /// Card height scale (bottom-handle vertical drag, min 0.3, no max).
+    #[serde(default = "default_height_scale")]
+    pub height_scale: f32,
+    /// Per-node scheduled runs. Does nothing when disabled.
+    #[serde(default)]
+    pub sched: NodeSched,
+    /// Previous frame's screen rect. Memory-only, for drawing links.
+    #[serde(skip)]
+    pub last_rect: Option<[f32; 4]>,
+    /// Canvas-space size measured the last time the full card was laid out. Lets culled and
+    /// overview-tile cards keep exact rects without laying the card out. Memory-only.
+    #[serde(skip)]
+    pub size: Option<[f32; 2]>,
+}
+
+fn default_max_steps() -> u32 {
+    5
+}
+
+fn default_retries() -> u32 {
+    2
+}
+
+fn default_width_scale() -> f32 {
+    1.0
+}
+
+fn default_height_scale() -> f32 {
+    1.0
+}
+
+impl PromptNode {
+    pub fn new(id: usize, title: String, prompt: String, enabled: bool, pos: [f32; 2]) -> Self {
+        Self {
+            id,
+            title,
+            prompt,
+            output: String::new(),
+            enabled,
+            run_count: 0,
+            pos,
+            context: Vec::new(),
+            inputs: Vec::new(),
+            input_legacy: None,
+            model: None,
+            skills: Vec::new(),
+            hosted_skills: Vec::new(),
+            last_skills: Vec::new(),
+            see_images: false,
+            attachments: Vec::new(),
+            effort: None,
+            provider: None,
+            temperature: None,
+            max_tokens: None,
+            system: String::new(),
+            memo: String::new(),
+            memo_style: MemoStyle::default(),
+            accent: NodeAccent::default(),
+            radius: NodeRadius::default(),
+            card_bg: None,
+            mode: NodeMode::default(),
+            max_steps: default_max_steps(),
+            pass_score: 0.0,
+            retries: default_retries(),
+            escalate: false,
+            memory_optional: false,
+            feedback: None,
+            input_branch: Default::default(),
+            branch_taken: None,
+            branch_skipped: false,
+            mode_name: None,
+            input_scope: InputScope::default(),
+            on_input_failed: FailPolicy::default(),
+            error_inputs: Vec::new(),
+            auto_retries: None,
+            timeout_secs: None,
+            last_fingerprint: None,
+            reused: false,
+            watch_files: false,
+            trust_inputs: false,
+            fallbacks: Vec::new(),
+            fallback_cloud: false,
+            outside_output: false,
+            claude_thread: false,
+            agent_memory: false,
+            knowledge: String::new(),
+            knowledge_k: default_knowledge_k(),
+            answered_by: None,
+            title_only: false,
+            image_path: None,
+            audio_path: None,
+            last_secs: None,
+            last_usage: None,
+            last_cost: None,
+            prev_output: None,
+            last_done: None,
+            width_scale: default_width_scale(),
+            height_scale: default_height_scale(),
+            sched: NodeSched::default(),
+            last_rect: None,
+            size: None,
+        }
+    }
+
+    /// Clone: takes a new id, resets output and run count. Keeps input links.
+    pub fn cloned_with_id(&self, new_id: usize, pos: [f32; 2]) -> Self {
+        Self {
+            id: new_id,
+            title: format!("{} 복사", self.title),
+            prompt: self.prompt.clone(),
+            output: String::new(),
+            enabled: self.enabled,
+            run_count: 0,
+            pos,
+            context: self.context.clone(),
+            inputs: self.inputs.clone(),
+            input_legacy: None,
+            model: self.model.clone(),
+            skills: self.skills.clone(),
+            hosted_skills: self.hosted_skills.clone(),
+            last_skills: Vec::new(),
+            see_images: self.see_images,
+            attachments: self.attachments.clone(),
+            effort: self.effort,
+            provider: self.provider,
+            temperature: self.temperature,
+            max_tokens: self.max_tokens,
+            system: self.system.clone(),
+            memo: self.memo.clone(),
+            memo_style: self.memo_style.clone(),
+            accent: self.accent,
+            radius: self.radius,
+            card_bg: self.card_bg,
+            mode: self.mode,
+            max_steps: self.max_steps,
+            pass_score: self.pass_score,
+            retries: self.retries,
+            escalate: self.escalate,
+            memory_optional: self.memory_optional,
+            feedback: None,
+            input_branch: self.input_branch.clone(),
+            branch_taken: None,
+            branch_skipped: false,
+            mode_name: self.mode_name.clone(),
+            input_scope: self.input_scope,
+            on_input_failed: self.on_input_failed,
+            error_inputs: self.error_inputs.clone(),
+            auto_retries: self.auto_retries,
+            timeout_secs: self.timeout_secs,
+            last_fingerprint: None,
+            reused: false,
+            // Off like the schedule: the copy must not fire on the original's files.
+            watch_files: false,
+            trust_inputs: self.trust_inputs,
+            fallbacks: self.fallbacks.clone(),
+            fallback_cloud: self.fallback_cloud,
+            outside_output: false,
+            claude_thread: self.claude_thread,
+            agent_memory: self.agent_memory,
+            knowledge: self.knowledge.clone(),
+            knowledge_k: self.knowledge_k,
+            answered_by: None,
+            title_only: self.title_only,
+            image_path: self.image_path.clone(),
+            audio_path: self.audio_path.clone(),
+            last_secs: None,
+            last_usage: None,
+            last_cost: None,
+            prev_output: None,
+            last_done: None,
+            width_scale: self.width_scale.max(0.05),
+            height_scale: self.height_scale.max(0.3),
+            // Start with the schedule off so the copy does not fire on the original's schedule.
+            sched: NodeSched::default(),
+            last_rect: None,
+            size: self.size,
+        }
+    }
+
+    /// Canvas-space size: the measured one, else derived from the last screen rect.
+    pub fn canvas_size(&self, zoom: f32) -> [f32; 2] {
+        self.size
+            .unwrap_or_else(|| canvas_size(self.last_rect, zoom))
+    }
+
+    /// Canvas size when drawn without being laid out. A card folded from its tile, or never
+    /// laid out since it was loaded, has no measurement of the folded height.
+    pub fn estimated_size(&self) -> [f32; 2] {
+        let [w, h] = self.size.unwrap_or([320.0, 420.0]);
+        [
+            w,
+            if self.title_only {
+                h.min(FOLDED_CARD_H)
+            } else {
+                h
+            },
+        ]
+    }
+
+    pub fn record_run(&mut self) {
+        self.run_count = self.run_count.saturating_add(1);
+    }
+
+    /// Links one input source. Returns false on self-reference or duplicate.
+    pub fn add_input(&mut self, src: usize) -> bool {
+        if src == self.id || self.inputs.contains(&src) {
+            return false;
+        }
+        self.inputs.push(src);
+        true
+    }
+
+    /// Unlinks an input source. Returns true if it existed.
+    pub fn remove_input(&mut self, src: usize) -> bool {
+        let before = self.inputs.len();
+        self.inputs.retain(|c| *c != src);
+        self.input_branch.remove(&src);
+        self.error_inputs.retain(|c| *c != src);
+        self.inputs.len() != before
+    }
+
+    /// Unlinks all input sources. Returns true if any were removed.
+    pub fn clear_inputs(&mut self) -> bool {
+        if self.inputs.is_empty() {
+            return false;
+        }
+        self.inputs.clear();
+        self.input_branch.clear();
+        self.error_inputs.clear();
+        true
+    }
+
+    /// Drops branch labels and error marks of links that no longer exist.
+    pub fn prune_branches(&mut self) {
+        let inputs = &self.inputs;
+        self.input_branch.retain(|src, _| inputs.contains(src));
+        self.error_inputs.retain(|src| inputs.contains(src));
+    }
+
+    /// Whether `src`'s output reaches this node: the link is live, and a node that runs on
+    /// the inputs that answered does not get a failure notice (unless by an error path).
+    pub fn delivers(&self, src: &PromptNode) -> bool {
+        self.edge_active(src)
+            && !(self.drops_failed() && !self.error_link(src.id) && is_failed_output(&src.output))
+    }
+
+    /// Runs on the inputs that answered: failure notices are left out of what it reads.
+    pub fn drops_failed(&self) -> bool {
+        self.on_input_failed == FailPolicy::Available
+    }
+
+    /// Whether failed inputs keep this node from running (`failed` tells which inputs
+    /// failed in this run). An error path is never a reason; one that fired lets it run.
+    pub fn blocked_by(&self, failed: impl Fn(usize) -> bool) -> bool {
+        let normal: Vec<usize> = self
+            .inputs
+            .iter()
+            .copied()
+            .filter(|src| !self.error_link(*src))
+            .collect();
+        let bad = normal.iter().filter(|src| failed(**src)).count();
+        match self.on_input_failed {
+            FailPolicy::Skip => bad > 0,
+            FailPolicy::Available => {
+                bad > 0 && bad == normal.len() && !self.error_inputs.iter().any(|e| failed(*e))
+            }
+            FailPolicy::Always => false,
+        }
+    }
+
+    /// Whether the link from `src` is an error path (delivers only when `src` failed).
+    pub fn error_link(&self, src: usize) -> bool {
+        self.error_inputs.contains(&src)
+    }
+
+    /// Automatic retries after a passing failure: the node's own number, else 2 for work
+    /// that can safely run twice and 0 for anything that writes, sends or acts.
+    pub fn retry_limit(&self) -> u32 {
+        self.auto_retries
+            .unwrap_or(if self.has_side_effects() { 0 } else { 2 })
+            .min(MAX_AUTO_RETRIES)
+    }
+
+    /// Must see what came before it in every run mode: a flow gate (its decision steers what
+    /// follows), or a node on an error-only link (it runs only if that input failed, which
+    /// the last run's output cannot tell).
+    pub fn waits_for_inputs(&self) -> bool {
+        self.mode.is_gate() || !self.error_inputs.is_empty()
+    }
+
+    /// Acts on this PC or the outside when it runs (writes, sends, runs code or tools), so a
+    /// canvas from elsewhere asks once before it does. An approval node only waits; a
+    /// sub-canvas runs the acting nodes of whatever file it names; an HTTP GET is in too,
+    /// since its address can carry what the canvas read from this PC out.
+    pub fn needs_trust(&self) -> bool {
+        (self.has_side_effects() && self.mode != NodeMode::Approve)
+            || matches!(self.mode, NodeMode::SubCanvas | NodeMode::Http)
+    }
+
+    /// Where text from outside, steered by whoever wrote it, can do harm: send it out
+    /// (HTTP of any method, a GET's address carries data too; a notification) or drive code,
+    /// tools or a system file.
+    pub fn is_taint_sink(&self) -> bool {
+        matches!(
+            self.mode,
+            NodeMode::Http
+                | NodeMode::Notify
+                | NodeMode::Python
+                | NodeMode::Agent
+                | NodeMode::SystemWrite
+        )
+    }
+
+    /// Running it twice could do a thing twice: write a file, send a message, call a
+    /// changing HTTP method, run code, or let an agent use its tools.
+    pub fn has_side_effects(&self) -> bool {
+        match self.mode {
+            NodeMode::FileWrite
+            | NodeMode::SystemWrite
+            | NodeMode::Notify
+            | NodeMode::Python
+            | NodeMode::Agent
+            | NodeMode::Approve => true,
+            // It runs whatever its file holds, notifications and POSTs included: a timeout
+            // that ran it again sent them twice, and a resume after a crash ran it blind.
+            NodeMode::SubCanvas => true,
+            NodeMode::Http => !crate::exec::parse_http(&self.prompt)
+                .is_ok_and(|spec| matches!(spec.method.as_str(), "GET" | "HEAD")),
+            _ => false,
+        }
+    }
+
+    /// Whether the link from `src` delivers: an error path only when `src` failed; otherwise
+    /// always, unless `src` is a branch node and this link is labelled with a branch it did
+    /// not take.
+    pub fn edge_active(&self, src: &PromptNode) -> bool {
+        if self.error_link(src.id) {
+            return is_failed_output(&src.output);
+        }
+        if src.mode != NodeMode::Branch {
+            return true;
+        }
+        match self.input_branch.get(&src.id) {
+            None => true,
+            Some(b) => src.branch_taken.as_deref() == Some(b.as_str()),
+        }
+    }
+
+    /// Has nothing to run: its mode needs a prompt and it is empty.
+    pub fn lacks_prompt(&self) -> bool {
+        self.mode.needs_prompt() && self.prompt.trim().is_empty()
+    }
+
+    /// Model name for the actual call. Falls back to global when the node override is empty.
+    pub fn effective_model(&self, global: &str) -> String {
+        match self.model.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => global.to_string(),
+        }
+    }
+}
+
+fn default_knowledge_k() -> u32 {
+    5
+}
+
+/// One step of a node's fallback chain.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Fallback {
+    pub provider: crate::store::Provider,
+    /// Model to call there. None uses that provider's model from settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// The small settings a card edits with a click (combos, checkboxes, steppers). Compared
+/// before and after drawing the cards, so a click becomes one undo step with the value it
+/// had before (a click's frame has no pre-press snapshot).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeFields {
+    mode: NodeMode,
+    max_steps: u32,
+    // Bits, so a NaN compares equal to itself (no undo step every frame).
+    pass_score: u32,
+    retries: u32,
+    provider: Option<crate::store::Provider>,
+    effort: Option<Effort>,
+    skills: Vec<String>,
+    see_images: bool,
+    input_scope: InputScope,
+    accent: NodeAccent,
+    radius: NodeRadius,
+    card_bg: Option<[u8; 3]>,
+    title_only: bool,
+    model: Option<String>,
+    /// Enabled, hours, minutes, loops, stop on success, stop text. Not the running counters.
+    sched: (bool, u32, u32, u32, bool, String),
+    /// The run settings of the inspector and the run panel. Left out, a click on one made
+    /// no undo step, and undoing an earlier step put the old value back without a word
+    /// ("run even with outside text" came back on).
+    trust_inputs: bool,
+    on_input_failed: FailPolicy,
+    auto_retries: Option<u32>,
+    timeout_secs: Option<u32>,
+    claude_thread: bool,
+    agent_memory: bool,
+    knowledge: String,
+    knowledge_k: u32,
+    memory_optional: bool,
+    with_downstream: bool,
+    /// Also settings a click changes; left out, they made no undo step and an earlier
+    /// step's undo put them back without a word.
+    escalate: bool,
+    fallbacks: Vec<Fallback>,
+    fallback_cloud: bool,
+    watch_files: bool,
+    /// Bits, as the pass score.
+    scale: (u32, u32),
+}
+
+impl NodeFields {
+    pub fn of(n: &PromptNode) -> Self {
+        Self {
+            mode: n.mode,
+            max_steps: n.max_steps,
+            pass_score: n.pass_score.to_bits(),
+            retries: n.retries,
+            provider: n.provider,
+            effort: n.effort,
+            skills: n.skills.clone(),
+            see_images: n.see_images,
+            input_scope: n.input_scope,
+            accent: n.accent,
+            radius: n.radius,
+            card_bg: n.card_bg,
+            title_only: n.title_only,
+            model: n.model.clone(),
+            sched: (
+                n.sched.enabled,
+                n.sched.wait_hours,
+                n.sched.wait_mins,
+                n.sched.loop_count,
+                n.sched.stop_on_success,
+                n.sched.stop_when_contains.clone(),
+            ),
+            trust_inputs: n.trust_inputs,
+            on_input_failed: n.on_input_failed,
+            auto_retries: n.auto_retries,
+            timeout_secs: n.timeout_secs,
+            claude_thread: n.claude_thread,
+            agent_memory: n.agent_memory,
+            knowledge: n.knowledge.clone(),
+            knowledge_k: n.knowledge_k,
+            memory_optional: n.memory_optional,
+            with_downstream: n.sched.with_downstream,
+            escalate: n.escalate,
+            fallbacks: n.fallbacks.clone(),
+            fallback_cloud: n.fallback_cloud,
+            watch_files: n.watch_files,
+            scale: (n.width_scale.to_bits(), n.height_scale.to_bits()),
+        }
+    }
+
+    pub fn apply(&self, n: &mut PromptNode) {
+        n.mode = self.mode;
+        n.max_steps = self.max_steps;
+        n.pass_score = f32::from_bits(self.pass_score);
+        n.retries = self.retries;
+        n.provider = self.provider;
+        n.effort = self.effort;
+        n.skills = self.skills.clone();
+        n.see_images = self.see_images;
+        n.input_scope = self.input_scope;
+        n.accent = self.accent;
+        n.radius = self.radius;
+        n.card_bg = self.card_bg;
+        n.title_only = self.title_only;
+        n.model = self.model.clone();
+        (
+            n.sched.enabled,
+            n.sched.wait_hours,
+            n.sched.wait_mins,
+            n.sched.loop_count,
+            n.sched.stop_on_success,
+            n.sched.stop_when_contains,
+        ) = self.sched.clone();
+        n.sched.next_due = None;
+        n.trust_inputs = self.trust_inputs;
+        n.on_input_failed = self.on_input_failed;
+        n.auto_retries = self.auto_retries;
+        n.timeout_secs = self.timeout_secs;
+        n.claude_thread = self.claude_thread;
+        n.agent_memory = self.agent_memory;
+        n.knowledge = self.knowledge.clone();
+        n.knowledge_k = self.knowledge_k;
+        n.memory_optional = self.memory_optional;
+        n.sched.with_downstream = self.with_downstream;
+        n.escalate = self.escalate;
+        n.fallbacks = self.fallbacks.clone();
+        n.fallback_cloud = self.fallback_cloud;
+        n.watch_files = self.watch_files;
+        n.width_scale = f32::from_bits(self.scale.0);
+        n.height_scale = f32::from_bits(self.scale.1);
+    }
+}
+
+/// Canvas height of a folded card, title bar only.
+const FOLDED_CARD_H: f32 = 48.0;
+
+/// Most upstream outputs a node receives.
+const MAX_ANCESTORS: usize = 16;
+/// Bytes of earlier answers (beyond the direct inputs) a node is sent at most, nearest first.
+pub(crate) const ANCESTOR_CHARS: usize = 48_000;
+/// Most nodes walked to find them (a huge graph stays cheap).
+const MAX_ANCESTOR_VISITS: usize = 400;
+
+/// For click-to-complete: finds the nearest node input port in screen coordinates.
+/// Excludes itself. rect is a screen-space [x0, y0, x1, y1].
+pub fn input_port_target(nodes: &[PromptNode], src_id: usize, p: [f32; 2]) -> Option<usize> {
+    let rad = PORT_HIT + 6.0;
+    nodes
+        .iter()
+        .filter(|n| n.id != src_id)
+        .filter_map(|n| {
+            n.last_rect.map(|r| {
+                let ip = in_port(r);
+                let dx = p[0] - ip[0];
+                let dy = p[1] - ip[1];
+                (n.id, dx * dx + dy * dy)
+            })
+        })
+        .filter(|(_, d2)| *d2 < rad * rad)
+        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(id, _)| id)
+}
+
+/// For L-key batch linking: builds neighbor pairs in ascending id order.
+pub fn chain_pairs(mut ids: Vec<usize>) -> Vec<(usize, usize)> {
+    ids.sort_unstable();
+    ids.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+/// Reasoning depth asked of the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl Effort {
+    pub const ALL: [Effort; 4] = [Effort::Low, Effort::Medium, Effort::High, Effort::Max];
+
+    /// Wire value (Claude `output_config.effort`).
+    pub fn key(&self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Max => "max",
+        }
+    }
+}
+
+/// Which upstream outputs a node receives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InputScope {
+    /// Every node upstream, oldest first (a long chain carries its first text to the end).
+    #[default]
+    All,
+    /// Only the directly linked nodes, in link order.
+    Direct,
+}
+
+impl InputScope {
+    pub fn label(&self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::t;
+        match self {
+            Self::All => t(lang, "모든 앞 노드"),
+            Self::Direct => t(lang, "바로 앞 노드만"),
+        }
+    }
+}
+
+/// Node accent color.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeAccent {
+    #[default]
+    Blue,
+    Green,
+    Orange,
+    Gray,
+    /// User-picked custom color.
+    Custom([u8; 3]),
+}
+
+impl NodeAccent {
+    pub fn rgb(&self) -> (u8, u8, u8) {
+        match self {
+            Self::Blue => (0, 100, 224),
+            Self::Green => (14, 148, 96),
+            Self::Orange => (212, 108, 0),
+            Self::Gray => (110, 118, 128),
+            Self::Custom([r, g, b]) => (*r, *g, *b),
+        }
+    }
+
+    pub fn label(&self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::t;
+        match self {
+            Self::Blue => t(lang, "파랑"),
+            Self::Green => t(lang, "초록"),
+            Self::Orange => t(lang, "주황"),
+            Self::Gray => t(lang, "회색"),
+            Self::Custom(_) => t(lang, "직접"),
+        }
+    }
+}
+
+/// Node corner radius.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeRadius {
+    #[default]
+    Round,
+    Soft,
+    Sharp,
+}
+
+impl NodeRadius {
+    pub fn px(&self) -> u8 {
+        match self {
+            Self::Round => 12,
+            Self::Soft => 6,
+            Self::Sharp => 0,
+        }
+    }
+
+    pub fn label(&self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::t;
+        match self {
+            Self::Round => t(lang, "둥글게"),
+            Self::Soft => t(lang, "약간"),
+            Self::Sharp => t(lang, "각지게"),
+        }
+    }
+}
+
+/// Node run mode. Agent mode hops across MCP tools on its own to build an answer.
+/// Image/audio modes generate media from the prompt and attach it to the result,
+/// and the rest are instruction presets prepended to the prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeMode {
+    #[default]
+    Normal,
+    Agent,
+    Image,
+    Audio,
+    Python,
+    /// Pulls named fields out of the inputs as a JSON object (schema-enforced where offered).
+    Extract,
+    /// Computes statistics of the tables in its files and inputs on this PC (CSV, TSV,
+    /// xlsx, JSON). No model call.
+    DataProfile,
+    /// The same statistics, then the model answers the prompt from them.
+    DataAnswer,
+    /// Fills `{{…}}` placeholders from the inputs. No model call.
+    Template,
+    /// Puts the inputs one after another under their titles. No model call.
+    Merge,
+    /// Lists or replaces regex matches in the inputs. No model call.
+    Regex,
+    /// Waits a while, or until a clock time, then passes its inputs on.
+    Wait,
+    /// Scores its inputs against criteria and picks the best; below the pass score it sends
+    /// the inputs back with feedback, up to `retries` times.
+    Judge,
+    /// Passes its input on and picks one named branch by rules; links labelled with
+    /// another branch do not run.
+    Branch,
+    /// Stops until a person approves (optionally after editing) or rejects the input.
+    Approve,
+    /// Splits the input into items (lines or a JSON array) and runs the prompt per item.
+    Map,
+    /// Reads text files from the allowed folder.
+    FileRead,
+    /// Saves its input to a file in the allowed folder (never overwrites).
+    FileWrite,
+    /// Saves its input anywhere on this PC, once a person has approved the folder (or with
+    /// this PC's auto-approval on).
+    SystemWrite,
+    /// Sends an HTTP request (the inputs can go into it) and outputs the response.
+    Http,
+    /// Sends its input (or the prompt filled with it) through the alarm channels.
+    Notify,
+    /// Runs another saved canvas as one node: input in, its last output out.
+    SubCanvas,
+    Summarize,
+    TranslateEn,
+    TranslateKo,
+    Polish,
+    Bullets,
+    Table,
+    Expand,
+    Critique,
+    Questions,
+    ExplainCode,
+    WriteCode,
+    Email,
+    Sns,
+    Title,
+    Keywords,
+    Plan,
+    ProsCons,
+    Eli5,
+    /// Web search: the prompt is the query; output is the result list.
+    WebSearch,
+    /// Web search, then the model answers the prompt from the results with sources.
+    WebAnswer,
+    /// Fetches the URLs in the prompt (one per line) and keeps their readable text.
+    WebCrawl,
+    /// The model answers using its provider's own web search (Claude, Gemini), with sources.
+    AiSearch,
+    /// Searches a knowledge base (the person's documents) and lists the best passages.
+    Knowledge,
+    /// Searches a knowledge base, then the model answers from the passages with sources.
+    #[serde(rename = "knowledgeanswer")]
+    KnowledgeAnswer,
+    /// Gives back what the canvas remembered under a key (`*` all, `?words` search).
+    #[serde(rename = "memoryread")]
+    MemoryRead,
+    /// Keeps its inputs in the canvas's memory under a key (`+key` adds to it).
+    #[serde(rename = "memorywrite")]
+    MemoryWrite,
+    /// A mode this version does not know (saved by a newer one). Its name is kept in
+    /// `PromptNode::mode_name` and written back on save; the node does not run.
+    #[serde(other)]
+    Unknown,
+}
+
+impl NodeMode {
+    /// Every selectable mode, in combobox order (`Unknown` is not selectable).
+    pub const ALL: [NodeMode; 48] = [
+        NodeMode::Normal,
+        NodeMode::Agent,
+        NodeMode::Image,
+        NodeMode::Audio,
+        NodeMode::Python,
+        NodeMode::Extract,
+        NodeMode::DataProfile,
+        NodeMode::DataAnswer,
+        NodeMode::Template,
+        NodeMode::Merge,
+        NodeMode::Regex,
+        NodeMode::FileRead,
+        NodeMode::FileWrite,
+        NodeMode::SystemWrite,
+        NodeMode::Http,
+        NodeMode::Notify,
+        NodeMode::Wait,
+        NodeMode::Judge,
+        NodeMode::Branch,
+        NodeMode::Approve,
+        NodeMode::Map,
+        NodeMode::SubCanvas,
+        NodeMode::Summarize,
+        NodeMode::TranslateEn,
+        NodeMode::TranslateKo,
+        NodeMode::Polish,
+        NodeMode::Bullets,
+        NodeMode::Table,
+        NodeMode::Expand,
+        NodeMode::Critique,
+        NodeMode::Questions,
+        NodeMode::ExplainCode,
+        NodeMode::WriteCode,
+        NodeMode::Email,
+        NodeMode::Sns,
+        NodeMode::Title,
+        NodeMode::Keywords,
+        NodeMode::Plan,
+        NodeMode::ProsCons,
+        NodeMode::Eli5,
+        NodeMode::WebSearch,
+        NodeMode::WebAnswer,
+        NodeMode::WebCrawl,
+        NodeMode::AiSearch,
+        NodeMode::Knowledge,
+        NodeMode::KnowledgeAnswer,
+        NodeMode::MemoryRead,
+        NodeMode::MemoryWrite,
+    ];
+
+    /// Canonical Korean label. Wrap with t() for display.
+    pub fn label(&self) -> &'static str {
+        match self {
+            NodeMode::Normal => "일반",
+            NodeMode::Agent => "에이전트",
+            NodeMode::Image => "이미지",
+            NodeMode::Audio => "오디오",
+            NodeMode::Python => "파이썬",
+            NodeMode::Extract => "JSON 추출",
+            NodeMode::DataProfile => "데이터 분석",
+            NodeMode::DataAnswer => "데이터 분석 + 답변",
+            NodeMode::Template => "템플릿",
+            NodeMode::Merge => "합치기",
+            NodeMode::Regex => "정규식",
+            NodeMode::Wait => "대기",
+            NodeMode::Judge => "평가",
+            NodeMode::Branch => "조건 분기",
+            NodeMode::Approve => "사람 승인",
+            NodeMode::Map => "반복",
+            NodeMode::FileRead => "파일 읽기",
+            NodeMode::FileWrite => "파일 저장",
+            NodeMode::SystemWrite => "시스템 출력",
+            NodeMode::Http => "HTTP 요청",
+            NodeMode::Notify => "알림 보내기",
+            NodeMode::SubCanvas => "하위 캔버스",
+            NodeMode::Summarize => "요약",
+            NodeMode::TranslateEn => "영어로 번역",
+            NodeMode::TranslateKo => "한국어로 번역",
+            NodeMode::Polish => "문장 다듬기",
+            NodeMode::Bullets => "불릿 정리",
+            NodeMode::Table => "표로 정리",
+            NodeMode::Expand => "아이디어 확장",
+            NodeMode::Critique => "반박·비판",
+            NodeMode::Questions => "질문 만들기",
+            NodeMode::ExplainCode => "코드 설명",
+            NodeMode::WriteCode => "코드 작성",
+            NodeMode::Email => "이메일 작성",
+            NodeMode::Sns => "SNS 문구",
+            NodeMode::Title => "제목 짓기",
+            NodeMode::Keywords => "키워드 추출",
+            NodeMode::Plan => "실행 계획",
+            NodeMode::ProsCons => "장단점 분석",
+            NodeMode::Eli5 => "쉽게 설명",
+            NodeMode::WebSearch => "웹 검색",
+            NodeMode::WebAnswer => "웹 검색 + 답변",
+            NodeMode::WebCrawl => "웹 크롤링",
+            NodeMode::AiSearch => "AI 내장 검색",
+            NodeMode::Knowledge => "지식 검색",
+            NodeMode::KnowledgeAnswer => "지식 검색 + 답변",
+            NodeMode::MemoryRead => "기억 읽기",
+            NodeMode::MemoryWrite => "기억 쓰기",
+            NodeMode::Unknown => "알 수 없는 모드",
+        }
+    }
+
+    /// Prompt input label key. Python mode labels it as code input.
+    pub fn prompt_label_key(&self) -> &'static str {
+        match self {
+            NodeMode::Python => "파이썬 코드:",
+            NodeMode::Extract => "추출할 필드 (한 줄에 하나 — 이름: 설명):",
+            NodeMode::DataProfile => "분석 옵션 (선택 — 묶기: 열 · 열: 열1, 열2):",
+            NodeMode::DataAnswer => "질문 (계산한 통계로 답합니다 · 묶기: 열):",
+            NodeMode::Template => "템플릿 ({{1}}·{{제목}}·{{input}}·{{제목.필드}}):",
+            NodeMode::Merge => "머리말 (선택 — 비우면 입력만 이어 붙임):",
+            NodeMode::Regex => "정규식 (둘째 줄에 => 바꿀 글):",
+            NodeMode::Wait => "대기 (90 · 5m · 2h · 14:30 · 할인):",
+            NodeMode::Judge => "평가 기준 (비우면 정확성·완성도·명료성):",
+            NodeMode::Branch => "가지 규칙 (한 줄에 하나 — 이름: 조건):",
+            NodeMode::Approve => "승인하는 사람에게 보일 안내 (선택):",
+            NodeMode::Map => "항목마다 실행할 프롬프트 ({{item}}·{{index}}):",
+            NodeMode::FileRead => "읽을 파일 (허용 폴더 안, 한 줄에 하나):",
+            NodeMode::FileWrite => "저장할 파일 이름 (허용 폴더 안):",
+            NodeMode::SystemWrite => "저장할 파일 (문장이나 경로, 한 줄에 하나):",
+            NodeMode::Http => "요청 (메서드 주소 · 헤더 · 빈 줄 · 본문):",
+            NodeMode::Notify => "알림 글 (비우면 입력 그대로, {{input}} 사용 가능):",
+            NodeMode::SubCanvas => "캔버스 파일 경로 (.json):",
+            NodeMode::WebSearch => "검색어:",
+            NodeMode::WebAnswer => "질문 (웹에서 찾아 답합니다):",
+            NodeMode::WebCrawl => "URL (한 줄에 하나):",
+            NodeMode::AiSearch => "질문 (AI 공급자의 웹 검색으로 답합니다):",
+            NodeMode::Knowledge => "찾을 내용 (비우면 입력 그대로, {{input}} 사용 가능):",
+            NodeMode::KnowledgeAnswer => "질문 (내 문서에서 찾아 답합니다, {{input}} 사용 가능):",
+            NodeMode::MemoryRead => "읽을 기억 (이름 · * 전부 · ?낱말 찾기):",
+            NodeMode::MemoryWrite => "기억할 이름 (+이름이면 덧붙임, 입력이 내용):",
+            _ => "프롬프트 입력:",
+        }
+    }
+
+    /// Prompt input hint key.
+    pub fn prompt_hint_key(&self) -> &'static str {
+        match self {
+            NodeMode::Python => "파이썬 코드… 앞 노드 출력은 INPUT(합친 글)·INPUTS(목록)",
+            NodeMode::Extract => "예: 회사명: 계약 상대 회사\n금액 (number): 계약 총액",
+            NodeMode::DataProfile => "예: 묶기: 지역\n열: 매출, 수량",
+            NodeMode::DataAnswer => "예: 지역별 매출에서 눈에 띄는 점은?\n묶기: 지역",
+            NodeMode::Template => "예: {{요약}}을 바탕으로 {{1.회사명}}에 보낼 메일",
+            NodeMode::Merge => "예: 세 가지 초안",
+            NodeMode::Regex => "예: [\\w.]+@[\\w.]+",
+            NodeMode::Wait => "예: 5m",
+            NodeMode::Judge => "예: 사실 정확성, 근거 제시, 읽기 쉬움",
+            NodeMode::Branch => "예: 긍정: 좋아\n오류: /error|실패/\n높음: score >= 8\n기타: *",
+            NodeMode::Approve => "예: 고객에게 보내기 전에 금액을 확인하세요",
+            NodeMode::Map => "예: {{item}}을 한 문장으로 소개하세요",
+            NodeMode::FileRead => "예: 보고서/초안.md",
+            NodeMode::FileWrite => "예: 결과/요약.md",
+            NodeMode::SystemWrite => "예: 바탕화면에 회의록을 워드와 PDF로 저장해줘",
+            NodeMode::Http => {
+                "예: POST https://hooks.example.com/x\nAuthorization: Bearer {{env:SYMPHONY_TOKEN}}\n\n{\"text\": \"{{input}}\"}"
+            }
+            NodeMode::Notify => "예: 오늘 요약: {{input}}",
+            NodeMode::SubCanvas => "예: C:\\작업\\요약 파이프라인.json",
+            NodeMode::WebSearch => "예: 2026 생성형 AI 트렌드",
+            NodeMode::WebAnswer => "예: 올해 출시된 오픈소스 LLM 중 한국어가 강한 것은?",
+            NodeMode::WebCrawl => "예: https://example.com",
+            NodeMode::Knowledge => "예: ACME 계약의 납기 조건",
+            NodeMode::KnowledgeAnswer => "예: 지난 분기 회의에서 정한 예산은?",
+            NodeMode::MemoryRead => "예: 보낸 소식",
+            NodeMode::MemoryWrite => "예: +보낸 소식",
+            _ => "여기에 프롬프트를 입력하세요…",
+        }
+    }
+
+    /// Whether the node needs a prompt to run (a merge node works on its inputs alone).
+    pub fn needs_prompt(&self) -> bool {
+        !matches!(
+            self,
+            NodeMode::Merge
+                | NodeMode::Judge
+                | NodeMode::Approve
+                | NodeMode::Notify
+                | NodeMode::Knowledge
+                | NodeMode::KnowledgeAnswer
+                | NodeMode::DataProfile
+                | NodeMode::DataAnswer
+        )
+    }
+
+    /// Modes whose answer comes from a model reading the prompt, so a judge's feedback
+    /// can improve a second try.
+    pub fn takes_feedback(&self) -> bool {
+        !self.is_local()
+            && !matches!(
+                self,
+                NodeMode::Image
+                    | NodeMode::Audio
+                    | NodeMode::Python
+                    | NodeMode::Judge
+                    | NodeMode::Approve
+                    | NodeMode::Map
+                    | NodeMode::SubCanvas
+                    | NodeMode::WebSearch
+                    | NodeMode::WebCrawl
+                    | NodeMode::Knowledge
+                    | NodeMode::Unknown
+            )
+    }
+
+    /// Menu group: the mode picker separates the groups.
+    pub fn group(&self) -> ModeGroup {
+        match self {
+            NodeMode::Normal
+            | NodeMode::Agent
+            | NodeMode::Image
+            | NodeMode::Audio
+            | NodeMode::Python
+            | NodeMode::Unknown => ModeGroup::Run,
+            NodeMode::Extract
+            | NodeMode::DataProfile
+            | NodeMode::DataAnswer
+            | NodeMode::Template
+            | NodeMode::Merge
+            | NodeMode::Regex
+            | NodeMode::FileRead
+            | NodeMode::FileWrite
+            | NodeMode::SystemWrite
+            | NodeMode::Http
+            | NodeMode::Notify
+            | NodeMode::MemoryRead
+            | NodeMode::MemoryWrite => ModeGroup::Data,
+            NodeMode::Wait
+            | NodeMode::Judge
+            | NodeMode::Branch
+            | NodeMode::Approve
+            | NodeMode::Map
+            | NodeMode::SubCanvas => ModeGroup::Flow,
+            NodeMode::WebSearch
+            | NodeMode::WebAnswer
+            | NodeMode::WebCrawl
+            | NodeMode::AiSearch
+            | NodeMode::Knowledge
+            | NodeMode::KnowledgeAnswer => ModeGroup::Web,
+            _ => ModeGroup::Preset,
+        }
+    }
+
+    /// Modes whose model call carries the node's attached files.
+    pub fn reads_attachments(&self) -> bool {
+        !self.is_local()
+            && !matches!(
+                self,
+                NodeMode::Agent
+                    | NodeMode::Image
+                    | NodeMode::Audio
+                    | NodeMode::Python
+                    | NodeMode::WebSearch
+                    | NodeMode::WebAnswer
+                    | NodeMode::WebCrawl
+                    | NodeMode::Knowledge
+                    | NodeMode::KnowledgeAnswer
+                    | NodeMode::Judge
+                    | NodeMode::Approve
+                    | NodeMode::Map
+                    | NodeMode::SubCanvas
+                    | NodeMode::Unknown
+            )
+    }
+
+    /// Modes that take files from the card: the ones whose model reads them, and the data
+    /// analysis that computes on them.
+    pub fn takes_files(&self) -> bool {
+        self.reads_attachments() || *self == NodeMode::DataProfile
+    }
+
+    /// Flow gates: the nodes after one must see what it decided (a person's answer, the
+    /// branch taken, the end of the wait, the verdict), so they wait for it in every run mode.
+    pub fn is_gate(&self) -> bool {
+        matches!(
+            self,
+            NodeMode::Approve | NodeMode::Branch | NodeMode::Wait | NodeMode::Judge
+        )
+    }
+
+    /// Brings in text someone else wrote (a web page, a search result, an HTTP answer, what
+    /// an agent's tools returned, another canvas). Files from the file folder are the
+    /// person's own and do not count.
+    pub fn brings_outside_text(&self) -> bool {
+        matches!(
+            self,
+            NodeMode::WebSearch
+                | NodeMode::WebAnswer
+                | NodeMode::WebCrawl
+                | NodeMode::AiSearch
+                | NodeMode::Http
+                | NodeMode::Agent
+                | NodeMode::SubCanvas
+        )
+    }
+
+    /// Takes a run slot: work that goes out (a model, the web, a process), not a local step
+    /// or a person.
+    pub fn takes_slot(&self) -> bool {
+        // HTTP and notify go out too: 500 of them in parallel were 500 requests (or
+        // messages) at once.
+        (!self.is_local() || matches!(self, NodeMode::Http | NodeMode::Notify))
+            && !matches!(self, NodeMode::Approve | NodeMode::Unknown)
+    }
+
+    /// Calls the node's AI provider, so it counts against that provider's slots.
+    pub fn calls_provider(&self) -> bool {
+        self.takes_slot()
+            && !matches!(
+                self,
+                NodeMode::Python
+                    | NodeMode::WebSearch
+                    | NodeMode::WebCrawl
+                    | NodeMode::Knowledge
+                    | NodeMode::Http
+                    | NodeMode::Notify
+            )
+    }
+
+    /// Output that depends only on what the node is given, so an unchanged run may reuse
+    /// the last answer. Leaves out the web (changes by the hour), files, processes, agents,
+    /// people, clocks, anything that writes or sends, and the judge (its verdict drives
+    /// retries).
+    pub fn reusable(&self) -> bool {
+        // The data modes read their files again each run: a file changes under its name.
+        if matches!(self, NodeMode::DataProfile | NodeMode::DataAnswer) {
+            return false;
+        }
+        matches!(
+            self,
+            NodeMode::Normal
+                | NodeMode::Extract
+                | NodeMode::Template
+                | NodeMode::Merge
+                | NodeMode::Regex
+                | NodeMode::Map
+        ) || self.system_preset().is_some()
+    }
+
+    /// Modes that work on the inputs without calling a model.
+    pub fn is_local(&self) -> bool {
+        matches!(
+            self,
+            NodeMode::MemoryRead
+                | NodeMode::MemoryWrite
+                | NodeMode::DataProfile
+                | NodeMode::Template
+                | NodeMode::Merge
+                | NodeMode::Regex
+                | NodeMode::Wait
+                | NodeMode::Branch
+                | NodeMode::FileRead
+                | NodeMode::FileWrite
+                | NodeMode::SystemWrite
+                | NodeMode::Http
+                | NodeMode::Notify
+        )
+    }
+
+    /// Instruction prepended to the prompt. A handwritten system message wins over it.
+    pub fn system_preset(&self) -> Option<&'static str> {
+        match self {
+            NodeMode::Summarize => Some("다음 글을 핵심만 3줄로 요약하세요."),
+            NodeMode::TranslateEn => {
+                Some("다음 글을 자연스러운 영어로 번역하세요. 번역문만 출력하세요.")
+            }
+            NodeMode::TranslateKo => {
+                Some("다음 글을 자연스러운 한국어로 번역하세요. 번역문만 출력하세요.")
+            }
+            NodeMode::Polish => Some("다음 글의 맞춤법과 문장을 다듬으세요. 의미는 바꾸지 마세요."),
+            NodeMode::Bullets => Some("다음 내용을 불릿 5개로 정리하세요."),
+            NodeMode::Table => Some("다음 내용을 마크다운 표로 정리하세요."),
+            NodeMode::Expand => Some("다음 아이디어를 10가지로 변형·확장하세요."),
+            NodeMode::Critique => Some("다음 주장의 약점 3가지와 개선안을 말하세요."),
+            NodeMode::Questions => Some("다음 내용을 이해했는지 확인할 질문 5개를 만드세요."),
+            NodeMode::ExplainCode => Some("다음 코드를 한 줄씩 쉽게 설명하세요."),
+            NodeMode::WriteCode => {
+                Some("다음 요구사항을 만족하는 코드를 작성하세요. 코드와 짧은 설명만 출력하세요.")
+            }
+            NodeMode::Email => {
+                Some("다음 내용을 정중한 이메일로 작성하세요. 제목과 본문을 출력하세요.")
+            }
+            NodeMode::Sns => Some("다음 내용을 인스타그램·스레드용 짧은 문구 3개로 만드세요."),
+            NodeMode::Title => Some("다음 글의 제목을 5개 지으세요."),
+            NodeMode::Keywords => Some("다음 글의 핵심 키워드 10개를 쉼표로 나열하세요."),
+            NodeMode::Plan => Some("다음 목표의 단계별 실행 계획을 세우세요."),
+            NodeMode::ProsCons => Some("다음 안의 장점과 단점을 각각 3개씩 말하세요."),
+            NodeMode::Eli5 => Some("다음 내용을 중학생도 이해하게 쉽게 설명하세요."),
+            NodeMode::DataAnswer => Some(
+                "함께 온 '데이터 분석' 블록의 숫자는 이 PC가 데이터 전체로 정확히 계산한 값입니다. 숫자는 그 블록에서 가져오고 직접 세거나 어림하지 마세요. 질문에 답하면서 근거가 된 통계를 밝히고, 데이터로 알 수 없는 것은 모른다고 말하세요. 질문이 없으면 데이터의 핵심 특징, 눈에 띄는 점, 더 살펴볼 것을 정리하세요.",
+            ),
+            NodeMode::WebAnswer => Some(
+                "함께 온 웹 검색 결과만 근거로 질문에 답하세요. 문장마다 근거가 된 결과 번호를 [1]처럼                  붙이고, 결과에 없는 내용은 모른다고 말하세요. 마지막에 참고한 링크를 나열하세요.",
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// Groups of the mode picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeGroup {
+    Run,
+    Data,
+    Flow,
+    Preset,
+    Web,
+}
+
+/// The direct inputs' outputs, in link order (empty outputs left out).
+pub fn direct_inputs(node: &PromptNode, nodes: &[PromptNode]) -> Vec<crate::exec::InputDoc> {
+    direct_input_ids(node, nodes)
+        .into_iter()
+        .filter_map(|id| nodes.iter().find(|n| n.id == id))
+        .map(|src| crate::exec::InputDoc {
+            title: src.title.clone(),
+            text: src.output.clone(),
+        })
+        .collect()
+}
+
+/// Ids behind `direct_inputs`, same order: a judge's candidate N is the N-th of these.
+pub fn direct_input_ids(node: &PromptNode, nodes: &[PromptNode]) -> Vec<usize> {
+    node.inputs
+        .iter()
+        .filter(|id| **id != node.id)
+        .filter_map(|id| nodes.iter().find(|n| n.id == *id))
+        // A branch link labelled with a branch that was not taken delivers nothing.
+        .filter(|src| node.delivers(src))
+        .filter(|src| !src.output.trim().is_empty())
+        .map(|src| src.id)
+        .collect()
+}
+
+/// Tests whether two rects overlap. Inflates by margin so gaps count as overlap.
+pub fn rects_overlap(a: [f32; 4], b: [f32; 4], margin: f32) -> bool {
+    let m = margin.max(0.0);
+    a[0] < b[2] + m && b[0] < a[2] + m && a[1] < b[3] + m && b[1] < a[3] + m
+}
+
+/// Pushes `cur` out of `hit` by the minimum shift plus margin.
+fn push_out_rect(cur: [f32; 4], hit: [f32; 4], margin: f32) -> [f32; 4] {
+    let m = margin.max(0.0);
+    let push_left = cur[2] + m - hit[0];
+    let push_right = hit[2] + m - cur[0];
+    let push_up = cur[3] + m - hit[1];
+    let push_down = hit[3] + m - cur[1];
+    let w = cur[2] - cur[0];
+    let h = cur[3] - cur[1];
+    let min = push_left.min(push_right).min(push_up).min(push_down);
+    if min == push_left {
+        [hit[0] - m - w, cur[1], hit[0] - m, cur[3]]
+    } else if min == push_right {
+        [hit[2] + m, cur[1], hit[2] + m + w, cur[3]]
+    } else if min == push_up {
+        [cur[0], hit[1] - m - h, cur[2], hit[1] - m]
+    } else {
+        [cur[0], hit[3] + m, cur[2], hit[3] + m + h]
+    }
+}
+
+/// Among neighbors overlapping the placed card (`fixed`), pushes aside by minimum
+/// shift only those that did not overlap at gesture start. Leaves existing piles
+/// (`pre_overlapped`) untouched. Returns only changed (id, pos); ignores sub-0.5px slivers.
+pub fn declump(
+    rects: &[(usize, [f32; 4])],
+    fixed: &[usize],
+    pre_overlapped: &[usize],
+    margin: f32,
+) -> Vec<(usize, [f32; 2])> {
+    let fixed_rects: Vec<[f32; 4]> = rects
+        .iter()
+        .filter(|(id, _)| fixed.contains(id))
+        .map(|(_, r)| *r)
+        .collect();
+    let mut out = Vec::new();
+    for (id, r) in rects {
+        if fixed.contains(id) || pre_overlapped.contains(id) {
+            continue;
+        }
+        let mut cur = *r;
+        for _ in 0..10 {
+            let Some(hit) = fixed_rects.iter().find(|p| rects_overlap(cur, **p, margin)) else {
+                break;
+            };
+            cur = push_out_rect(cur, *hit, margin);
+        }
+        if (cur[0] - r[0]).abs() > 0.5 || (cur[1] - r[1]).abs() > 0.5 {
+            out.push((*id, [cur[0], cur[1]]));
+        }
+    }
+    out
+}
+
+/// Searches outward in a spiral from `want` for a free spot. Returns `want` if none.
+/// Below this zoom card text and spacing stop shrinking (see `render_cards`), so a card's
+/// screen rect no longer scales with zoom.
+/// Below it the canvas shows tiles: at 0.4 a card's 12.5 px text was 5 px, laid out in full
+/// and unreadable, where a tile shows its title at 10-13 px.
+pub const LAYOUT_ZOOM_FLOOR: f32 = 0.55;
+
+/// A titled frame grouping cards on the canvas. `rect` is canvas-space [x0, y0, x1, y1].
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CanvasGroup {
+    pub id: usize,
+    pub title: String,
+    pub rect: [f32; 4],
+    #[serde(default = "default_group_color")]
+    pub color: [u8; 3],
+}
+
+fn default_group_color() -> [u8; 3] {
+    [0, 100, 224]
+}
+
+/// Frame colors offered in the group menu.
+pub const GROUP_COLORS: [[u8; 3]; 5] = [
+    [0, 100, 224],
+    [22, 163, 74],
+    [217, 119, 6],
+    [190, 24, 93],
+    [100, 116, 139],
+];
+
+/// A sticky note on the canvas: free text for people, never run. `pos` and `size` are in
+/// canvas units.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CanvasNote {
+    pub id: usize,
+    #[serde(default)]
+    pub text: String,
+    pub pos: [f32; 2],
+    #[serde(default = "default_note_size")]
+    pub size: [f32; 2],
+    #[serde(default = "default_note_color")]
+    pub color: [u8; 3],
+    #[serde(default, skip_serializing_if = "MemoStyle::is_default")]
+    pub style: MemoStyle,
+}
+
+/// How a memo's text is drawn, for the whole memo. The default draws it as it always was.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MemoStyle {
+    /// English family name of an installed font; "" is the app's font.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub font: String,
+    /// Canvas units; None is the memo's usual size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
+    /// None is the memo's usual ink.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+}
+
+impl MemoStyle {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The size in range. A file can hold anything, and egui panics on a size it cannot use.
+    pub fn clean_size(&self) -> Option<f32> {
+        self.size
+            .filter(|s| s.is_finite())
+            .map(|s| s.clamp(MEMO_SIZE_MIN, MEMO_SIZE_MAX))
+    }
+}
+
+pub const MEMO_SIZE_MIN: f32 = 8.0;
+pub const MEMO_SIZE_MAX: f32 = 72.0;
+/// A sticky note's text size when none is set (canvas units).
+pub const NOTE_TEXT_SIZE: f32 = 13.0;
+
+fn default_note_size() -> [f32; 2] {
+    [220.0, 150.0]
+}
+
+fn default_note_color() -> [u8; 3] {
+    NOTE_COLORS[0]
+}
+
+/// Note colors offered in a note's menu (soft, so dark text reads on all of them).
+pub const NOTE_COLORS: [[u8; 3]; 5] = [
+    [255, 240, 170],
+    [200, 240, 205],
+    [205, 225, 255],
+    [255, 212, 225],
+    [228, 214, 252],
+];
+
+/// Smallest note (canvas units).
+pub const NOTE_MIN: [f32; 2] = [120.0, 70.0];
+
+impl CanvasGroup {
+    /// Whether a card (canvas pos + size) belongs to the frame: its center lies inside.
+    pub fn contains(&self, pos: [f32; 2], size: [f32; 2]) -> bool {
+        let c = [pos[0] + size[0] / 2.0, pos[1] + size[1] / 2.0];
+        c[0] >= self.rect[0] && c[0] <= self.rect[2] && c[1] >= self.rect[1] && c[1] <= self.rect[3]
+    }
+}
+
+/// Lays blocks of cards out side by side, each block a grid of its own (`blocks`: the ids
+/// of each block in order; `framed`: whether the block has a group frame, which needs room
+/// for its title bar). Blocks wrap to a new shelf past `wrap` canvas units. Returns each
+/// card's position.
+pub fn tile_blocks(
+    blocks: &[(Vec<usize>, bool)],
+    origin: [f32; 2],
+    wrap: f32,
+) -> HashMap<usize, [f32; 2]> {
+    let mut out = HashMap::new();
+    let (mut x, mut y, mut shelf_h) = (origin[0], origin[1], 0.0_f32);
+    for (ids, framed) in blocks {
+        if ids.is_empty() {
+            continue;
+        }
+        let cols = tile_columns(ids.len(), 1.6);
+        let rows = ids.len().div_ceil(cols);
+        let pad = if *framed { [32.0, 56.0] } else { [0.0, 0.0] };
+        let w = cols as f32 * TILE_W + 2.0 * pad[0];
+        let h = rows as f32 * TILE_H + pad[1] + pad[0];
+        if x > origin[0] && x + w > origin[0] + wrap {
+            x = origin[0];
+            y += shelf_h + 48.0;
+            shelf_h = 0.0;
+        }
+        let tiles = tile_positions_in(ids.len(), [x + pad[0], y + pad[1]], cols);
+        for (id, pos) in ids.iter().zip(tiles) {
+            out.insert(*id, pos);
+        }
+        x += w + 48.0;
+        shelf_h = shelf_h.max(h);
+    }
+    out
+}
+
+/// Frame around cards (`(pos, size)`), with room for the title bar.
+pub fn group_bounds(cards: &[([f32; 2], [f32; 2])]) -> Option<[f32; 4]> {
+    if cards.is_empty() {
+        return None;
+    }
+    let x0 = cards.iter().map(|c| c.0[0]).fold(f32::MAX, f32::min);
+    let y0 = cards.iter().map(|c| c.0[1]).fold(f32::MAX, f32::min);
+    let x1 = cards
+        .iter()
+        .map(|c| c.0[0] + c.1[0])
+        .fold(f32::MIN, f32::max);
+    let y1 = cards
+        .iter()
+        .map(|c| c.0[1] + c.1[1])
+        .fold(f32::MIN, f32::max);
+    Some([x0 - 24.0, y0 - 48.0, x1 + 24.0, y1 + 24.0])
+}
+
+/// How to line up selected cards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignOp {
+    Left,
+    Top,
+    Right,
+    Bottom,
+    /// Even horizontal gaps, left to right.
+    SpreadX,
+    /// Even vertical gaps, top to bottom.
+    SpreadY,
+}
+
+/// New positions for `(id, pos, size)` cards. Spreading keeps the first card in place.
+pub fn align_positions(
+    items: &mut [(usize, [f32; 2], [f32; 2])],
+    how: AlignOp,
+) -> Vec<(usize, [f32; 2])> {
+    let left = items.iter().map(|i| i.1[0]).fold(f32::MAX, f32::min);
+    let top = items.iter().map(|i| i.1[1]).fold(f32::MAX, f32::min);
+    let right = items
+        .iter()
+        .map(|i| i.1[0] + i.2[0])
+        .fold(f32::MIN, f32::max);
+    let bottom = items
+        .iter()
+        .map(|i| i.1[1] + i.2[1])
+        .fold(f32::MIN, f32::max);
+    match how {
+        AlignOp::Left => items.iter().map(|i| (i.0, [left, i.1[1]])).collect(),
+        AlignOp::Top => items.iter().map(|i| (i.0, [i.1[0], top])).collect(),
+        AlignOp::Right => items
+            .iter()
+            .map(|i| (i.0, [right - i.2[0], i.1[1]]))
+            .collect(),
+        AlignOp::Bottom => items
+            .iter()
+            .map(|i| (i.0, [i.1[0], bottom - i.2[1]]))
+            .collect(),
+        AlignOp::SpreadX | AlignOp::SpreadY => {
+            let ax = usize::from(how == AlignOp::SpreadY);
+            items.sort_by(|a, b| a.1[ax].total_cmp(&b.1[ax]));
+            let span = if ax == 0 { right - left } else { bottom - top };
+            let used: f32 = items.iter().map(|i| i.2[ax]).sum();
+            // Never closer than 16 units: spreading overlapping cards pulls them apart.
+            let gap = ((span - used) / (items.len() - 1) as f32).max(16.0);
+            let mut at = if ax == 0 { left } else { top };
+            items
+                .iter()
+                .map(|i| {
+                    let mut p = i.1;
+                    p[ax] = at;
+                    at += i.2[ax] + gap;
+                    (i.0, p)
+                })
+                .collect()
+        }
+    }
+}
+
+/// Snaps a canvas position to the `step` grid.
+pub fn snap_to_grid(p: [f32; 2], step: f32) -> [f32; 2] {
+    [(p[0] / step).round() * step, (p[1] / step).round() * step]
+}
+
+/// Canvas grid step that dropped cards snap to (when grid snapping is on).
+pub const SNAP_STEP: f32 = 24.0;
+
+/// Canvas-space size of a card from its last screen rect. Dividing by the real zoom inflated
+/// it up to 10x when zoomed far out (the content had stopped shrinking at 0.4), and declump,
+/// fit-view and new-card placement then pushed cards far apart.
+pub fn canvas_size(last_rect: Option<[f32; 4]>, zoom: f32) -> [f32; 2] {
+    // Below the floor the canvas shows tiles drawn at exactly size x zoom, so the real zoom
+    // gives the size back; a card's content stops shrinking only above it.
+    let z = zoom.max(crate::zoom::MIN_ZOOM);
+    last_rect
+        .map(|r| [(r[2] - r[0]) / z, (r[3] - r[1]) / z])
+        .unwrap_or([320.0, 420.0])
+}
+
+pub fn find_free_spot(want: [f32; 2], size: [f32; 2], taken: &[[f32; 4]], margin: f32) -> [f32; 2] {
+    let at = |p: [f32; 2]| [p[0], p[1], p[0] + size[0], p[1] + size[1]];
+    if taken.iter().all(|t| !rects_overlap(at(want), *t, margin)) {
+        return want;
+    }
+    for ring in 1..=30 {
+        let d = ring as f32 * 40.0;
+        // Right and down first: new cards appear where the eye reads on, not above the view.
+        let pts = [
+            [d, 0.0],
+            [0.0, d],
+            [d, d],
+            [-d, d],
+            [-d, 0.0],
+            [d, -d],
+            [0.0, -d],
+            [-d, -d],
+        ];
+        for [dx, dy] in pts {
+            let p = [want[0] + dx, want[1] + dy];
+            if taken.iter().all(|t| !rects_overlap(at(p), *t, margin)) {
+                return p;
+            }
+        }
+    }
+    want
+}
+
+/// Snaps the dragged card to neighbor card edges like a magnet.
+/// In screen coordinates; picks the nearest alignment within the threshold.
+pub fn magnetic_snap(
+    origin: [f32; 2],
+    size: [f32; 2],
+    others: &[[f32; 4]],
+    threshold: f32,
+) -> [f32; 2] {
+    let (w, h) = (size[0], size[1]);
+    let mut ox = origin[0];
+    let mut oy = origin[1];
+    let mut best_dx = threshold;
+    let mut best_dy = threshold;
+    // Every candidate is measured from where the card is, not from the last one taken:
+    // that chained 0 → 9 → 12 past a threshold of 10.
+    for r in others {
+        // Vertical edges: left-left, left-right, right-left, right-right
+        for cand in [r[0], r[2] - w, r[0] - w, r[2]] {
+            let d = (origin[0] - cand).abs();
+            if d < best_dx {
+                best_dx = d;
+                ox = cand;
+            }
+        }
+        // Horizontal edges: top-top, top-bottom, bottom-top, bottom-bottom
+        for cand in [r[1], r[3] - h, r[1] - h, r[3]] {
+            let d = (origin[1] - cand).abs();
+            if d < best_dy {
+                best_dy = d;
+                oy = cand;
+            }
+        }
+    }
+    [ox, oy]
+}
+
+/// Preserves run artifacts. Undo/redo restores structure only and
+/// matches by id so fresh output, counts, and timestamps survive.
+/// Only results from runs that finished after the snapshot are carried over: undoing
+/// "clear outputs" must bring the cleared outputs back, not keep the empty live ones.
+pub fn restore_results(current: &[PromptNode], restored: &mut [PromptNode]) {
+    for node in restored.iter_mut() {
+        if let Some(live) = current.iter().find(|n| n.id == node.id) {
+            let ran_since = live.last_done != node.last_done || live.run_count != node.run_count;
+            if ran_since {
+                node.output = live.output.clone();
+                node.prev_output = live.prev_output.clone();
+                node.run_count = live.run_count;
+                node.last_secs = live.last_secs;
+                node.last_done = live.last_done;
+                // A media run's file belongs to the result, like its "[saved] path" output.
+                node.image_path = live.image_path.clone();
+                node.audio_path = live.audio_path.clone();
+                // The rest of that run's result (branch, cost, skills) goes with its output.
+                node.branch_taken = live.branch_taken.clone();
+                node.last_usage = live.last_usage;
+                node.last_cost = live.last_cost;
+                node.last_skills = live.last_skills.clone();
+                // What the kept output was made from: with the older fingerprint, "reuse
+                // what did not change" served this answer for the undone prompt.
+                node.last_fingerprint = live.last_fingerprint.clone();
+                node.branch_skipped = live.branch_skipped;
+                node.outside_output = live.outside_output;
+                node.answered_by = live.answered_by.clone();
+                node.reused = live.reused;
+            }
+            // Schedule progress (next due time, run count) is an artifact too, so preserve it.
+            node.sched.next_due = live.sched.next_due;
+            node.sched.runs_done = live.sched.runs_done;
+        }
+    }
+}
+
+/// Port (dot) centers relative to the card screen rect. Output on the right, input on the left.
+pub const PORT_GAP: f32 = 10.0;
+/// Port hit radius (px).
+pub const PORT_HIT: f32 = 17.0;
+/// Side length (px) of the unlink button hit area. Always shown mid-link.
+pub const UNLINK_HIT: f32 = 28.0;
+
+/// How far a port sits from its card: `PORT_GAP` for a card at full size, less for a small
+/// one. Zoomed out, a fixed 10 px was more than the gap between tiles, and an output port
+/// landed inside the next tile.
+pub fn port_gap(rect: [f32; 4]) -> f32 {
+    ((rect[2] - rect[0]) * 0.035).clamp(3.0, PORT_GAP)
+}
+
+pub fn out_port(rect: [f32; 4]) -> [f32; 2] {
+    [rect[2] + port_gap(rect), (rect[1] + rect[3]) / 2.0]
+}
+
+pub fn in_port(rect: [f32; 4]) -> [f32; 2] {
+    [rect[0] - port_gap(rect), (rect[1] + rect[3]) / 2.0]
+}
+
+/// Detects whether output text is an error. Checks both Korean and English prefixes.
+pub fn is_error_output(s: &str) -> bool {
+    s.starts_with("[오류] ") || s.starts_with("[error] ")
+}
+
+/// Output of a node that did not produce an answer in its last run: an error, a skip after
+/// a failed input, a person's rejection, a cancel.
+pub fn is_failed_output(s: &str) -> bool {
+    is_error_output(s)
+        || [
+            "[건너뜀] ",
+            "[skipped] ",
+            "[거절됨] ",
+            "[rejected] ",
+            "[취소됨] ",
+            "[cancelled] ",
+        ]
+        .iter()
+        .any(|p| s.starts_with(p))
+}
+
+/// Output of a node a person rejected at an approval.
+pub fn is_rejected_output(s: &str) -> bool {
+    s.starts_with("[거절됨] ") || s.starts_with("[rejected] ")
+}
+
+/// Output of a node stopped by a person: rejected, or skipped after a rejection.
+pub fn is_stopped_by_person(s: &str) -> bool {
+    is_rejected_output(s)
+        || s.starts_with("[건너뜀] 앞 노드에서 사람이 거절했습니다.")
+        || s.starts_with("[skipped] a person rejected an earlier node.")
+}
+
+/// Most automatic retries a node can ask for.
+pub const MAX_AUTO_RETRIES: u32 = 5;
+
+/// What a node does when one of its inputs failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FailPolicy {
+    /// Skipped, and the nodes after it too.
+    #[default]
+    Skip,
+    /// Runs with the inputs that did answer (nothing at all: skipped).
+    Available,
+    /// Runs anyway, the failure notices included (to report or handle them).
+    Always,
+}
+
+impl FailPolicy {
+    pub const ALL: [FailPolicy; 3] = [FailPolicy::Skip, FailPolicy::Available, FailPolicy::Always];
+
+    pub fn is_default(&self) -> bool {
+        *self == FailPolicy::Skip
+    }
+
+    pub fn label(&self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::t;
+        match self {
+            Self::Skip => t(lang, "건너뜀"),
+            Self::Available => t(lang, "답한 입력만으로 실행"),
+            Self::Always => t(lang, "실패 내용까지 받아 실행"),
+        }
+    }
+}
+
+/// Short title for header display. Truncates over 16 chars to 15 chars + "…".
+pub fn short_title(s: &str) -> String {
+    if s.chars().count() > 16 {
+        format!("{}…", s.chars().take(15).collect::<String>())
+    } else {
+        s.to_string()
+    }
+}
+
+/// Clamps node X so it never slides fully under a panel. Y is unlimited.
+/// `pos` and `canvas` are in canvas coordinates; `central` and `card_w` in screen coordinates.
+/// A card slightly under a panel stays put while its 60px grab area remains visible.
+/// A tight clamp would snap the card to the wall on grab, making it unmovable.
+pub fn clamp_panel_x(
+    pos: [f32; 2],
+    card_w: f32,
+    central: Option<[f32; 4]>,
+    canvas: [f32; 2],
+    zoom: f32,
+) -> [f32; 2] {
+    let Some(r) = central else {
+        return pos;
+    };
+    let zoom = zoom.max(0.001);
+    let w = card_w.max(80.0);
+    let ox = pos[0] * zoom + canvas[0];
+    let (lo, hi) = (r[0] - w + 60.0, r[2] - 60.0);
+    let cx = ox.clamp(lo.min(hi), lo.max(hi));
+    [(cx - canvas[0]) / zoom, pos[1]]
+}
+
+/// Clamps the node top-left inside the map bounds. Canvas coordinates.
+/// When the card exceeds the board, leaves only the 60x40 grab area visible.
+/// The app uses [`clamp_board_step`] (cards parked outside stay free); this is the reference rule its tests pin down.
+#[cfg(test)]
+pub fn clamp_board(pos: [f32; 2], size: [f32; 2], board: [f32; 2]) -> [f32; 2] {
+    let (w, h) = (size[0].max(80.0), size[1].max(80.0));
+    let (bw, bh) = (board[0].max(400.0), board[1].max(400.0));
+    let x = if w <= bw {
+        pos[0].clamp(0.0, bw - w)
+    } else {
+        pos[0].clamp(bw - w, bw - 60.0)
+    };
+    let y = if h <= bh {
+        pos[1].clamp(0.0, bh - h)
+    } else {
+        pos[1].clamp(bh - h, bh - 40.0)
+    };
+    [x, y]
+}
+
+/// One-sided guard: blocks only exits from inside, leaves outside cards alone.
+/// Pulling an outside card inward would look like teleporting.
+pub fn block_exit(old: f32, new: f32, lo: f32, hi: f32) -> f32 {
+    if old < lo || old > hi {
+        new
+    } else {
+        new.clamp(lo, hi)
+    }
+}
+
+/// Board guard for moves. Cards inside cannot cross the boundary,
+/// while cards outside move freely (entering is not blocked either).
+/// `None` is the unlimited map: every move goes through.
+pub fn clamp_board_step(
+    old: [f32; 2],
+    new: [f32; 2],
+    size: [f32; 2],
+    board: Option<[f32; 2]>,
+) -> [f32; 2] {
+    let Some(board) = board else {
+        return new;
+    };
+    let (w, h) = (size[0].max(80.0), size[1].max(80.0));
+    let (bw, bh) = (board[0].max(400.0), board[1].max(400.0));
+    let (xlo, xhi) = if w <= bw {
+        (0.0, bw - w)
+    } else {
+        (bw - w, bw - 60.0)
+    };
+    let (ylo, yhi) = if h <= bh {
+        (0.0, bh - h)
+    } else {
+        (bh - h, bh - 40.0)
+    };
+    [
+        block_exit(old[0], new[0], xlo, xhi),
+        block_exit(old[1], new[1], ylo, yhi),
+    ]
+}
+
+/// Panel guard for moves. `old`, `new`, and `canvas` are in canvas coordinates;
+/// `central` and `card_w` are in screen coordinates. Outside cards stay free.
+pub fn clamp_panel_x_step(
+    old: [f32; 2],
+    new: [f32; 2],
+    card_w: f32,
+    central: Option<[f32; 4]>,
+    canvas: [f32; 2],
+    zoom: f32,
+) -> [f32; 2] {
+    let Some(r) = central else {
+        return new;
+    };
+    let zoom = zoom.max(0.001);
+    let w = card_w.max(80.0);
+    let oox = old[0] * zoom + canvas[0];
+    let onx = new[0] * zoom + canvas[0];
+    let (lo, hi) = (r[0] - w + 60.0, r[2] - 60.0);
+    let cx = block_exit(oox, onx, lo.min(hi), lo.max(hi));
+    [(cx - canvas[0]) / zoom, new[1]]
+}
+
+/// Builds diagonally offset placement coordinates so nodes do not overlap.
+pub fn cascade_pos(seed: usize) -> [f32; 2] {
+    let k = seed as f32;
+    [40.0 + (k * 60.0) % 500.0, 60.0 + (k * 40.0) % 300.0]
+}
+
+/// Builds grid coordinates for `count` nodes starting at `origin`, like a go board.
+/// Pure function, so it is testable.
+pub fn tile_positions(count: usize, origin: [f32; 2]) -> Vec<[f32; 2]> {
+    tile_positions_in(count, origin, 3)
+}
+
+/// Grid cell of one card in [`tile_positions`].
+pub const TILE_W: f32 = 330.0;
+pub const TILE_H: f32 = 470.0;
+
+/// [`tile_positions`] with `cols` columns.
+pub fn tile_positions_in(count: usize, origin: [f32; 2], cols: usize) -> Vec<[f32; 2]> {
+    let cols = cols.max(1);
+    (0..count)
+        .map(|i| {
+            let col = (i % cols) as f32;
+            let row = (i / cols) as f32;
+            [origin[0] + col * TILE_W, origin[1] + row * TILE_H]
+        })
+        .collect()
+}
+
+/// Columns for `count` cards in a view of `aspect` (width / height): three for a few, then
+/// what makes the grid about the view's shape. Three columns made 500 cards a tower 167
+/// rows tall, unreadable at the zoom that shows them all.
+pub fn tile_columns(count: usize, aspect: f32) -> usize {
+    if count <= 9 {
+        return 3;
+    }
+    let aspect = if aspect.is_finite() && aspect > 0.1 {
+        aspect
+    } else {
+        1.6
+    };
+    let cols = (count as f32 * aspect * TILE_H / TILE_W).sqrt().round() as usize;
+    cols.clamp(3, count)
+}
+
+/// How deep each node sits in the flow (0: no inputs on the canvas).
+pub fn flow_depths(nodes: &[PromptNode]) -> HashMap<usize, usize> {
+    // Walked by hand: recursive, a long chain met in the wrong order went one call deeper
+    // per link (up to 10,000) on the window's 1 MB stack.
+    let by_id = index_by_id(nodes);
+    let mut memo: HashMap<usize, usize> = HashMap::new();
+    let mut on_stack: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for n in nodes {
+        if memo.contains_key(&n.id) {
+            continue;
+        }
+        on_stack.insert(n.id);
+        // (node, its next input to look at, deepest input + 1 so far)
+        let mut stack: Vec<(usize, usize, usize)> = vec![(n.id, 0, 0)];
+        while let Some(&(id, k, best)) = stack.last() {
+            let depth_now = stack.len();
+            let Some(top) = stack.last_mut() else {
+                break;
+            };
+            match by_id.get(&id).and_then(|x| x.inputs.get(k)).copied() {
+                Some(i) => {
+                    top.1 += 1;
+                    if !by_id.contains_key(&i) {
+                        continue;
+                    }
+                    if let Some(d) = memo.get(&i) {
+                        top.2 = best.max(d + 1);
+                    } else if on_stack.contains(&i) || depth_now > 10_000 {
+                        // A loop (or past the cap) counts as depth 0 there.
+                        top.2 = best.max(1);
+                    } else {
+                        on_stack.insert(i);
+                        stack.push((i, 0, 0));
+                    }
+                }
+                None => {
+                    stack.pop();
+                    on_stack.remove(&id);
+                    memo.insert(id, best);
+                    if let Some(parent) = stack.last_mut() {
+                        parent.2 = parent.2.max(best + 1);
+                    }
+                }
+            }
+        }
+    }
+    memo
+}
+
+/// Spawn position for a new node in the current view (`center`: canvas-space center).
+/// Shifts by half width so the card lands centered, and offsets by seed to avoid overlap.
+pub fn view_spawn_pos(center: [f32; 2], seed: usize) -> [f32; 2] {
+    let k = seed as f32;
+    let dx = (k * 37.0) % 160.0 - 80.0;
+    let dy = (k * 53.0) % 120.0 - 60.0;
+    [center[0] - 160.0 + dx, center[1] - 200.0 + dy]
+}
+
+/// Selects batch-run target ids only: enabled, not busy, and with a non-empty prompt.
+pub fn runnable_ids(nodes: &[PromptNode], busy: &[usize]) -> Vec<usize> {
+    nodes
+        .iter()
+        .filter(|n| n.enabled && !busy.contains(&n.id) && !n.lacks_prompt())
+        .map(|n| n.id)
+        .collect()
+}
+
+/// For run-selection: picks runnable ids in `wanted`, in canvas order.
+/// Follows screen order rather than selection (HashSet) order for stable results.
+pub fn runnable_subset(nodes: &[PromptNode], wanted: &[usize], busy: &[usize]) -> Vec<usize> {
+    nodes
+        .iter()
+        .filter(|n| {
+            wanted.contains(&n.id) && n.enabled && !busy.contains(&n.id) && !n.lacks_prompt()
+        })
+        .map(|n| n.id)
+        .collect()
+}
+
+/// Builds context blocks from upstream outputs, oldest first: every ancestor, or only the
+/// direct inputs with [`InputScope::Direct`].
+/// Walks multi-inputs in depth-first post-order; cuts cycles and missing sources.
+pub fn ancestor_context(node: &PromptNode, nodes: &[PromptNode]) -> Vec<ContextBlock> {
+    context_sources(node, nodes, &|n: &PromptNode| !n.output.trim().is_empty())
+        .into_iter()
+        .map(|src| ContextBlock::new(format!("chain:{}", src.title), src.output.clone()))
+        .collect()
+}
+
+/// The nodes whose text `node` is sent, oldest first, as [`ancestor_context`] picks them.
+/// `has_text`: whether a node will have text to send (the estimate counts the answers a run
+/// is about to give, not only what is there now).
+pub fn context_sources<'a>(
+    node: &PromptNode,
+    nodes: &'a [PromptNode],
+    has_text: &dyn Fn(&PromptNode) -> bool,
+) -> Vec<&'a PromptNode> {
+    let by_id = index_by_id(nodes);
+    context_sources_in(node, &|id| by_id.get(&id).copied(), has_text)
+}
+
+/// The nodes by id, found the way the caller has at hand (a map, a pass's positions).
+pub type Lookup<'l, 'a> = dyn Fn(usize) -> Option<&'a PromptNode> + 'l;
+
+/// [`ancestor_context`] with the nodes found through `by_id`.
+pub fn ancestor_context_in(node: &PromptNode, by_id: &Lookup<'_, '_>) -> Vec<ContextBlock> {
+    context_sources_in(node, by_id, &|n: &PromptNode| !n.output.trim().is_empty())
+        .into_iter()
+        .map(|src| ContextBlock::new(format!("chain:{}", src.title), src.output.clone()))
+        .collect()
+}
+
+/// [`context_sources`] with the nodes already indexed by id: the estimate asks it for every
+/// node, and each walk scanned the canvas at every step (3.4 s at 5,000).
+pub fn context_sources_in<'a>(
+    node: &PromptNode,
+    by_id: &Lookup<'_, 'a>,
+    has_text: &dyn Fn(&PromptNode) -> bool,
+) -> Vec<&'a PromptNode> {
+    type Index<'l, 'a> = Lookup<'l, 'a>;
+    if node.input_scope == InputScope::Direct {
+        return node
+            .inputs
+            .iter()
+            .filter(|id| **id != node.id)
+            .filter_map(|id| by_id(*id))
+            .filter(|src| node.delivers(src))
+            .filter(|src| has_text(src))
+            .collect();
+    }
+    fn visit<'a>(
+        id: usize,
+        by_id: &Index<'_, 'a>,
+        seen: &mut std::collections::HashSet<usize>,
+        out: &mut Vec<&'a PromptNode>,
+    ) {
+        if seen.contains(&id) || seen.len() > MAX_ANCESTOR_VISITS {
+            return;
+        }
+        seen.insert(id);
+        if let Some(src) = by_id(id) {
+            expand(src, by_id, seen, out);
+        }
+    }
+    // A node's own ancestors, then the node.
+    fn expand<'a>(
+        src: &'a PromptNode,
+        by_id: &Index<'_, 'a>,
+        seen: &mut std::collections::HashSet<usize>,
+        out: &mut Vec<&'a PromptNode>,
+    ) {
+        for inp in &src.inputs {
+            // Through an inactive branch link nothing flows, ancestors included.
+            if by_id(*inp).is_some_and(|i| src.edge_active(i)) {
+                visit(*inp, by_id, seen, out);
+            }
+        }
+        out.push(src);
+    }
+    // The direct inputs are marked first and always kept: walked one by one under the visit
+    // cap, a deep chain behind the first inputs used it up and the later inputs were
+    // dropped without a word (an aggregator of 50 columns got 40).
+    let direct: Vec<&PromptNode> = node
+        .inputs
+        .iter()
+        .filter_map(|id| by_id(*id))
+        .filter(|i| i.id != node.id && node.edge_active(i))
+        .collect();
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::from([node.id]);
+    seen.extend(direct.iter().map(|d| d.id));
+    let mut chain: Vec<&PromptNode> = Vec::new();
+    for src in direct {
+        expand(src, by_id, &mut seen, &mut chain);
+    }
+    let chain: Vec<&PromptNode> = chain
+        .into_iter()
+        .filter(|src| has_text(src))
+        .filter(|src| {
+            !node.drops_failed() || node.error_link(src.id) || !is_failed_output(&src.output)
+        })
+        .collect();
+    // At most MAX_ANCESTORS blocks: the direct inputs always, then the nearest others
+    // (a deep chain on one input must not push out another direct input).
+    let keep: Vec<bool> = if chain.len() <= MAX_ANCESTORS {
+        vec![true; chain.len()]
+    } else {
+        let direct = chain.iter().filter(|s| node.inputs.contains(&s.id)).count();
+        let mut room = MAX_ANCESTORS.saturating_sub(direct);
+        let mut keep = vec![false; chain.len()];
+        for (i, src) in chain.iter().enumerate().rev() {
+            if node.inputs.contains(&src.id) {
+                keep[i] = true;
+            } else if room > 0 {
+                keep[i] = true;
+                room -= 1;
+            }
+        }
+        keep
+    };
+    // And at most ANCESTOR_CHARS of the earlier ones (the direct inputs always): 16 long
+    // answers went to every node of a long chain, past a model's context.
+    let mut keep = keep;
+    let mut chars: usize = chain
+        .iter()
+        .zip(&keep)
+        .filter(|(s, k)| **k && node.inputs.contains(&s.id))
+        .map(|(s, _)| s.output.len())
+        .sum();
+    for (i, src) in chain.iter().enumerate().rev() {
+        if keep[i] && !node.inputs.contains(&src.id) {
+            if chars + src.output.len() > ANCESTOR_CHARS {
+                keep[i] = false;
+            } else {
+                chars += src.output.len();
+            }
+        }
+    }
+    chain
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, k)| *k)
+        .map(|(src, _)| src)
+        .collect()
+}
+
+/// Checks whether adding `src` to `dst` inputs would create a cycle.
+/// Follows all multi-inputs to block it early so chain runs never stall.
+pub fn creates_cycle(nodes: &[PromptNode], dst: usize, src: usize) -> bool {
+    if dst == src {
+        return true;
+    }
+    let mut seen = vec![src];
+    let mut stack = vec![src];
+    while let Some(id) = stack.pop() {
+        if id == dst {
+            return true;
+        }
+        let Some(node) = nodes.iter().find(|n| n.id == id) else {
+            continue;
+        };
+        for inp in &node.inputs {
+            if !seen.contains(inp) {
+                seen.push(*inp);
+                stack.push(*inp);
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether linking src→dst creates only a direct pair (2-cycle).
+/// The reverse edge (dst→src) must exist, and src must be unreachable once it is removed.
+/// Returns false when a longer cycle forms too.
+pub fn is_mutual_only(nodes: &[PromptNode], dst: usize, src: usize) -> bool {
+    if dst == src {
+        return false;
+    }
+    let Some(s) = nodes.iter().find(|n| n.id == src) else {
+        return false;
+    };
+    if !s.inputs.contains(&dst) {
+        return false;
+    }
+    // Ignoring the reverse edge, reaching dst from src ancestors means a long cycle.
+    let mut seen = vec![src];
+    let mut stack: Vec<usize> = s.inputs.iter().filter(|i| **i != dst).copied().collect();
+    while let Some(id) = stack.pop() {
+        if id == dst {
+            return false;
+        }
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        if let Some(node) = nodes.iter().find(|n| n.id == id) {
+            stack.extend(node.inputs.iter().copied());
+        }
+    }
+    true
+}
+
+/// [`blocked_cycle`] for one source and every target: the source's ancestors walked once.
+pub struct LinkFrom {
+    pub src: usize,
+    upstream: std::collections::HashSet<usize>,
+    /// Direct inputs of the source a link back to would only make a two-way pair.
+    mutual: std::collections::HashSet<usize>,
+}
+
+impl LinkFrom {
+    pub fn new(nodes: &[PromptNode], src: usize) -> Self {
+        let by_id = index_by_id(nodes);
+        let mut upstream = std::collections::HashSet::new();
+        let mut stack = vec![src];
+        while let Some(id) = stack.pop() {
+            if let Some(n) = by_id.get(&id) {
+                for i in &n.inputs {
+                    if upstream.insert(*i) {
+                        stack.push(*i);
+                    }
+                }
+            }
+        }
+        let mutual = by_id
+            .get(&src)
+            .map(|s| {
+                s.inputs
+                    .iter()
+                    .copied()
+                    .filter(|d| upstream.contains(d) && is_mutual_only(nodes, *d, src))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            src,
+            upstream,
+            mutual,
+        }
+    }
+
+    /// Whether a link from the source into `dst` is refused as a loop.
+    pub fn blocked(&self, dst: usize) -> bool {
+        dst == self.src || (self.upstream.contains(&dst) && !self.mutual.contains(&dst))
+    }
+}
+
+/// Nodes by id (the first one of an id, as a scan finds it).
+pub fn index_by_id(nodes: &[PromptNode]) -> HashMap<usize, &PromptNode> {
+    let mut by_id = HashMap::with_capacity(nodes.len());
+    for n in nodes {
+        by_id.entry(n.id).or_insert(n);
+    }
+    by_id
+}
+
+/// Checks whether an src→dst link forms a cycle that must be blocked.
+/// Allows direct (bidirectional) pairs; blocks self-links and long cycles.
+pub fn blocked_cycle(nodes: &[PromptNode], dst: usize, src: usize) -> bool {
+    creates_cycle(nodes, dst, src) && !is_mutual_only(nodes, dst, src)
+}
+
+/// Determines run order: topological sort with sources first. Cuts cycles and proceeds.
+pub fn topo_order(nodes: &[PromptNode], targets: &[usize]) -> Vec<usize> {
+    // Depth first by hand, inputs before the node: recursive, a chain of thousands went
+    // one call deeper per link on the window's 1 MB stack, and the lists searched were
+    // nodes² besides.
+    let by_id = index_by_id(nodes);
+    let wanted: std::collections::HashSet<usize> = targets.iter().copied().collect();
+    let mut ordered = Vec::with_capacity(targets.len());
+    let mut placed: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut visiting: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for &root in targets {
+        if placed.contains(&root) || visiting.contains(&root) {
+            continue;
+        }
+        visiting.insert(root);
+        // (node, its next input to look at)
+        let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+        while let Some(top) = stack.last_mut() {
+            let (id, k) = *top;
+            match by_id.get(&id).and_then(|n| n.inputs.get(k)).copied() {
+                Some(src) => {
+                    top.1 += 1;
+                    if wanted.contains(&src) && !placed.contains(&src) && visiting.insert(src) {
+                        stack.push((src, 0));
+                    }
+                }
+                None => {
+                    stack.pop();
+                    visiting.remove(&id);
+                    placed.insert(id);
+                    ordered.push(id);
+                }
+            }
+        }
+    }
+    ordered
+}
+
+/// Combined results text: joins executed nodes' title+output in canvas order.
+/// In node order (by id): the canvas list is also the drawing order, and a click on a card
+/// moves it to the end, which reshuffled every "all results" text.
+/// The results for an AI analysis within `budget` characters, and how many of how many
+/// went in. When all fit, it is `combined_results`. Otherwise the failed ones go first
+/// and every result gets an even share (its start): cutting the joined text at the budget
+/// sent the first 40 of 500 and none of the failures after them.
+pub fn fitted_results(nodes: &[PromptNode], budget: usize) -> (String, usize, usize) {
+    let mut with: Vec<&PromptNode> = nodes
+        .iter()
+        .filter(|n| !n.output.trim().is_empty())
+        .collect();
+    let total = with.len();
+    let full = combined_results(nodes);
+    if full.chars().count() <= budget {
+        return (full, total, total);
+    }
+    with.sort_by_key(|n| (!is_failed_output_or_skip(&n.output), n.id));
+    const MIN_SHARE: usize = 300;
+    let share = (budget / total.max(1)).max(MIN_SHARE);
+    let mut out = String::new();
+    let mut used = 0;
+    let mut left_out: Vec<&str> = Vec::new();
+    for n in &with {
+        let head_len = n.title.chars().count() + 4;
+        if out.chars().count() + head_len + MIN_SHARE > budget {
+            left_out.push(&n.title);
+            continue;
+        }
+        let (text, cut) = head(n.output.trim(), share.saturating_sub(head_len));
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!("## {}\n{text}", n.title));
+        if cut {
+            out.push('…');
+        }
+        used += 1;
+    }
+    if !left_out.is_empty() {
+        let names: Vec<&str> = left_out.iter().copied().take(50).collect();
+        out.push_str(&format!(
+            "\n\n(not included, {} more results: {})",
+            left_out.len(),
+            names.join(", ")
+        ));
+    }
+    (out, used, total)
+}
+
+fn is_failed_output_or_skip(output: &str) -> bool {
+    is_failed_output(output)
+        || [
+            "[건너뜀] ",
+            "[skipped] ",
+            "[거절됨] ",
+            "[rejected] ",
+            "[취소됨] ",
+            "[cancelled] ",
+        ]
+        .iter()
+        .any(|p| output.starts_with(p))
+}
+
+pub fn combined_results(nodes: &[PromptNode]) -> String {
+    let mut out = String::new();
+    let mut ordered: Vec<&PromptNode> = nodes.iter().collect();
+    ordered.sort_by_key(|n| n.id);
+    for node in ordered.into_iter().filter(|n| !n.output.trim().is_empty()) {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!("## {}\n{}", node.title, node.output));
+    }
+    out
+}
+
+/// `combined_results`, or a hint in the UI language when nothing has run yet.
+pub fn combined_or_hint(nodes: &[PromptNode], lang: crate::i18n::Lang) -> String {
+    let out = combined_results(nodes);
+    if out.is_empty() {
+        crate::i18n::t(lang, "아직 출력이 없습니다. 노드를 실행하세요.").to_string()
+    } else {
+        out
+    }
+}
+
+/// The most of the combined text the results panel lays out. Streaming re-lays the whole box
+/// out on every token; 1.2 MB of output cost about 15 ms a frame.
+const COMBINED_PREVIEW_MAX: usize = 64 * 1024;
+
+/// The most of one result a card or the panel's list lays out. A label copies, hashes and
+/// lays out all of its text each frame; 30 results of 300 KB cost 4 ms a frame on the
+/// canvas and 8 ms with the panel open (over a 144 Hz frame).
+pub const PREVIEW_CHARS: usize = 4_000;
+
+/// The first `max` characters of `text`, and whether that cut anything.
+pub fn head(text: &str, max: usize) -> (&str, bool) {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => (&text[..at], true),
+        None => (text, false),
+    }
+}
+
+/// `combined_or_hint` for the panel's small box: the end of the text when it is long.
+/// Only the results at the end are joined: joining them all first cost the whole text
+/// every frame.
+pub fn combined_preview(nodes: &[PromptNode], lang: crate::i18n::Lang) -> String {
+    let total: usize = nodes
+        .iter()
+        .filter(|n| !n.output.trim().is_empty())
+        .map(|n| n.output.len() + n.title.len() + 5)
+        .sum();
+    if total <= COMBINED_PREVIEW_MAX {
+        return combined_or_hint(nodes, lang);
+    }
+    let mut tail: Vec<&PromptNode> = Vec::new();
+    let mut kept = 0;
+    let mut ordered: Vec<&PromptNode> = nodes.iter().collect();
+    ordered.sort_by_key(|n| n.id);
+    for n in ordered
+        .into_iter()
+        .rev()
+        .filter(|n| !n.output.trim().is_empty())
+    {
+        tail.push(n);
+        kept += n.output.len() + n.title.len() + 5;
+        if kept > COMBINED_PREVIEW_MAX {
+            break;
+        }
+    }
+    tail.reverse();
+    // `combined_results`' own form, for the results at the end only.
+    let out = tail
+        .iter()
+        .map(|n| {
+            // A single long result: only its end can show.
+            let mut cut = n.output.len().saturating_sub(COMBINED_PREVIEW_MAX);
+            while !n.output.is_char_boundary(cut) {
+                cut += 1;
+            }
+            format!("## {}\n{}", n.title, &n.output[cut..])
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut start = out.len().saturating_sub(COMBINED_PREVIEW_MAX);
+    while !out.is_char_boundary(start) {
+        start += 1;
+    }
+    // Cut inside an answer: say whose it is. It began mid-sentence with no title.
+    let whose = if out[start..].starts_with("## ") {
+        String::new()
+    } else {
+        let at = out[..start].rfind("## ").map_or(0, |h| h + 3);
+        let title = out[at..].lines().next().unwrap_or("");
+        format!("## {title} {}\n…", crate::i18n::t(lang, "(이어짐)"))
+    };
+    format!(
+        "{}\n\n{whose}{}",
+        crate::i18n::t(lang, "(앞부분 생략 — 전체는 새창으로 보거나 복사하세요)"),
+        &out[start..]
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folded_card_is_estimated_at_its_folded_height() {
+        let mut node = PromptNode::new(1, "n".to_string(), "p".to_string(), true, [0.0, 0.0]);
+        assert_eq!(node.estimated_size(), [320.0, 420.0]);
+        node.size = Some([300.0, 500.0]);
+        assert_eq!(node.estimated_size(), [300.0, 500.0]);
+        node.title_only = true;
+        assert_eq!(node.estimated_size(), [300.0, FOLDED_CARD_H]);
+        node.size = Some([300.0, 40.0]);
+        assert_eq!(node.estimated_size(), [300.0, 40.0], "measured wins");
+    }
+
+    /// All results go in node order, whatever the drawing order (a click moves a card to
+    /// the end of the list).
+    #[test]
+    fn results_follow_node_order_not_drawing_order() {
+        let mut a = PromptNode::new(1, "첫째".to_string(), "p".to_string(), true, [0.0, 0.0]);
+        a.output = "하나".to_string();
+        let mut b = PromptNode::new(2, "둘째".to_string(), "p".to_string(), true, [0.0, 0.0]);
+        b.output = "둘".to_string();
+        let drawn = vec![b, a];
+        assert_eq!(combined_results(&drawn), "## 첫째\n하나\n\n## 둘째\n둘");
+    }
+
+    /// Built from the last results only, the preview still ends like the whole text and
+    /// says the start is left out; a card shows the head of its result.
+    #[test]
+    fn the_preview_joins_only_the_last_results() {
+        use crate::i18n::Lang;
+        let nodes: Vec<PromptNode> = (0..40)
+            .map(|i| {
+                let mut n = PromptNode::new(i, format!("n{i}"), "p".to_string(), true, [0.0, 0.0]);
+                n.output = format!("{i}번 결과 ").repeat(800);
+                n
+            })
+            .collect();
+        let full = combined_results(&nodes);
+        let shown = combined_preview(&nodes, Lang::Ko);
+        assert!(shown.starts_with("(앞부분 생략"), "{}", &shown[..40]);
+        let end: String = full.chars().rev().take(20_000).collect();
+        let got: String = shown.chars().rev().take(20_000).collect();
+        assert_eq!(end, got);
+        assert!(shown.len() < COMBINED_PREVIEW_MAX + 200);
+        let (h, cut) = head("가나다라", 2);
+        assert_eq!((h, cut), ("가나", true));
+        assert_eq!(head("가나", 2), ("가나", false));
+    }
+
+    #[test]
+    fn long_combined_text_keeps_its_end_in_the_preview() {
+        use crate::i18n::Lang;
+        let mut node = PromptNode::new(1, "n".to_string(), "p".to_string(), true, [0.0, 0.0]);
+        node.output = "짧은 글".to_string();
+        let nodes = vec![node];
+        assert_eq!(combined_preview(&nodes, Lang::Ko), combined_results(&nodes));
+
+        let mut nodes = nodes;
+        // Multi-byte text, so a byte cut could land inside a character.
+        nodes[0].output = format!("처음{}끝", "가".repeat(COMBINED_PREVIEW_MAX));
+        let shown = combined_preview(&nodes, Lang::Ko);
+        assert!(shown.ends_with('끝'));
+        assert!(!shown.contains("처음"));
+        assert!(shown.starts_with("(앞부분 생략"), "{}", &shown[..40]);
+        assert!(shown.len() < COMBINED_PREVIEW_MAX + 200);
+        // Cut inside the answer, it is named.
+        let second = shown.lines().nth(2).unwrap_or("");
+        assert!(second.starts_with("## n (이어짐)"), "{second}");
+    }
+
+    fn node(id: usize, enabled: bool, prompt: &str) -> PromptNode {
+        PromptNode::new(
+            id,
+            format!("n{id}"),
+            prompt.to_string(),
+            enabled,
+            [0.0, 0.0],
+        )
+    }
+
+    #[test]
+    fn zoom_scaled_snap_keeps_small_lowzoom_offset() {
+        // Half-zoom scene: node 1 dragged 6px to overlap its neighbor by 6px.
+        // Larger than the 10.0*0.5=5px threshold, so it must not snap back.
+        let others = [[552.0, 100.0, 724.0, 300.0]];
+        let got = magnetic_snap([386.0, 100.0], [172.0, 200.0], &others, 10.0 * 0.5);
+        assert_eq!(got, [386.0, 100.0]);
+        // With the old fixed 10px threshold, the 6px gap would snap back to 380 and look jumpy.
+        let old = magnetic_snap([386.0, 100.0], [172.0, 200.0], &others, 10.0);
+        assert_eq!(old, [380.0, 100.0]);
+    }
+
+    #[test]
+    fn all_modes_have_labels_and_presets() {
+        // Every selectable mode but system output (which only a person places) has a blueprint
+        // key, and Unknown is never selectable.
+        for m in NodeMode::ALL
+            .into_iter()
+            .filter(|m| *m != NodeMode::SystemWrite)
+        {
+            assert!(
+                crate::blueprint::mode_key(m).is_some(),
+                "{m:?} has no blueprint key"
+            );
+        }
+        assert!(!NodeMode::ALL.contains(&NodeMode::Unknown));
+        // Web modes: search/crawl are tools (no preset); search + answer instructs the model.
+        assert!(NodeMode::WebSearch.system_preset().is_none());
+        assert!(NodeMode::WebCrawl.system_preset().is_none());
+        assert!(NodeMode::WebAnswer.system_preset().is_some());
+        let web: NodeMode = serde_json::from_str("\"webcrawl\"").unwrap();
+        assert_eq!(web, NodeMode::WebCrawl);
+        for m in NodeMode::ALL {
+            assert!(!m.label().is_empty());
+        }
+        // Text presets carry an instruction; run modes carry none.
+        assert!(NodeMode::Summarize.system_preset().is_some());
+        assert!(NodeMode::Eli5.system_preset().is_some());
+        assert!(NodeMode::Normal.system_preset().is_none());
+        assert!(NodeMode::Agent.system_preset().is_none());
+        assert!(NodeMode::Image.system_preset().is_none());
+        assert!(NodeMode::Audio.system_preset().is_none());
+        assert!(NodeMode::Python.system_preset().is_none());
+        assert_eq!(NodeMode::Python.label(), "파이썬");
+        // Old saves (lowercase) still load as-is.
+        let old: NodeMode = serde_json::from_str("\"agent\"").unwrap();
+        assert_eq!(old, NodeMode::Agent);
+        let img: NodeMode = serde_json::from_str("\"image\"").unwrap();
+        assert_eq!(img, NodeMode::Image);
+    }
+
+    #[test]
+    fn multi_inputs_add_remove() {
+        let mut n = node(1, true, "p");
+        assert!(n.add_input(2));
+        assert!(n.add_input(3));
+        assert!(!n.add_input(2));
+        assert!(!n.add_input(1));
+        assert_eq!(n.inputs, vec![2, 3]);
+        assert!(n.remove_input(2));
+        assert!(!n.remove_input(2));
+        assert_eq!(n.inputs, vec![3]);
+    }
+
+    #[test]
+    fn effective_model_prefers_node_then_global() {
+        let mut n = node(1, true, "p");
+        assert_eq!(n.effective_model("g"), "g");
+        n.model = Some("   ".to_string());
+        assert_eq!(n.effective_model("g"), "g");
+        n.model = Some("muse-spark-1.3".to_string());
+        assert_eq!(n.effective_model("g"), "muse-spark-1.3");
+    }
+
+    #[test]
+    fn runnable_skips_off_busy_and_empty() {
+        let nodes = vec![
+            node(1, true, "실행"),
+            node(2, false, "꺼짐"),
+            node(3, true, "   "),
+            node(4, true, "바쁨"),
+        ];
+        assert_eq!(runnable_ids(&nodes, &[4]), vec![1]);
+    }
+
+    #[test]
+    fn runnable_subset_keeps_canvas_order_and_filters() {
+        let nodes = vec![
+            node(1, true, "a"),
+            node(2, false, "b"),
+            node(3, true, "   "),
+            node(4, true, "d"),
+            node(5, true, "e"),
+        ];
+        // Shuffled selection order still yields canvas order. Excludes OFF, empty-prompt, and busy nodes.
+        assert_eq!(runnable_subset(&nodes, &[5, 4, 3, 2, 1], &[4]), vec![1, 5]);
+        assert!(runnable_subset(&nodes, &[], &[]).is_empty());
+        assert!(runnable_subset(&nodes, &[99], &[]).is_empty());
+    }
+
+    #[test]
+    fn clear_inputs_reports_change() {
+        let mut n = node(1, true, "p");
+        assert!(!n.clear_inputs());
+        n.add_input(2);
+        n.add_input(3);
+        assert!(n.clear_inputs());
+        assert!(n.inputs.is_empty());
+        assert!(!n.clear_inputs());
+    }
+
+    #[test]
+    fn clone_resets_output_and_count_but_keeps_prompt() {
+        let mut src = node(1, true, "원본");
+        src.output = "이전 출력".to_string();
+        src.run_count = 5;
+        let copy = src.cloned_with_id(2, [10.0, 20.0]);
+        assert_eq!(copy.id, 2);
+        assert_eq!(copy.prompt, "원본");
+        assert!(copy.output.is_empty());
+        assert_eq!(copy.run_count, 0);
+        assert_eq!(copy.pos, [10.0, 20.0]);
+    }
+
+    #[test]
+    fn tiles_do_not_overlap_and_grow_downward() {
+        let tiles = tile_positions(7, [24.0, 24.0]);
+        assert_eq!(tiles.len(), 7);
+        let mut seen = std::collections::HashSet::new();
+        for [x, y] in &tiles {
+            let key = (*x as i32, *y as i32);
+            assert!(seen.insert(key), "겹치는 타일 좌표");
+        }
+        // The 4th tile (second row) sits below the first row.
+        assert!(tiles[3][1] > tiles[0][1]);
+        assert!(tiles[3][0] == tiles[0][0]);
+    }
+
+    /// Deterministic PRNG (no external crates). For stress tests.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x.max(1);
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % (n as u64).max(1)) as usize
+        }
+    }
+
+    fn random_nodes(rng: &mut Rng, n: usize) -> Vec<PromptNode> {
+        let mut nodes = Vec::with_capacity(n);
+        for id in 1..=n {
+            let mut node = PromptNode::new(
+                id,
+                format!("n{id}"),
+                if rng.below(4) == 0 {
+                    String::new()
+                } else {
+                    format!("prompt {id}")
+                },
+                rng.below(3) != 0,
+                [0.0, 0.0],
+            );
+            if rng.below(2) == 0 {
+                node.output = format!("out-{id}");
+            }
+            // Random multi-input links, including self-references and cycles
+            if n > 0 {
+                for _ in 0..rng.below(3) {
+                    node.add_input(rng.below(n) + 1);
+                }
+            }
+            nodes.push(node);
+        }
+        nodes
+    }
+
+    /// QC 10,000 runs: pure functions must never break on random graphs.
+    #[test]
+    fn qc_ten_thousand_random_graphs() {
+        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+        for _ in 0..10_000 {
+            let n = rng.below(6) + 1;
+            let nodes = random_nodes(&mut rng, n);
+            let busy: Vec<usize> = (1..=n).filter(|_| rng.below(5) == 0).collect();
+            let runnable = runnable_ids(&nodes, &busy);
+            // Run targets are enabled, have a prompt, and are not busy.
+            for id in &runnable {
+                let node = nodes.iter().find(|x| x.id == *id).unwrap();
+                assert!(node.enabled && !node.prompt.trim().is_empty());
+                assert!(!busy.contains(id));
+            }
+            // Topo order is a permutation of the targets (terminates even with cycles).
+            let order = topo_order(&nodes, &runnable);
+            let mut a = order.clone();
+            let mut b = runnable.clone();
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(a, b);
+            // Ancestor search always terminates, and the combined result is non-empty.
+            for node in &nodes {
+                let _ = ancestor_context(node, &nodes);
+            }
+            let text = combined_or_hint(&nodes, crate::i18n::Lang::Ko);
+            assert!(!text.is_empty());
+            // Tile coordinates never overlap each other.
+            let tiles = tile_positions(n, [24.0, 24.0]);
+            let mut seen = std::collections::HashSet::new();
+            for [x, y] in &tiles {
+                assert!(seen.insert((*x as i32, *y as i32)));
+            }
+            // serde round-trip
+            let idx = rng.below(n);
+            let json = serde_json::to_string(&nodes[idx]).unwrap();
+            let back: PromptNode = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.id, nodes[idx].id);
+            assert_eq!(back.title, nodes[idx].title);
+            assert_eq!(back.inputs, nodes[idx].inputs);
+        }
+    }
+
+    /// QA 1,000 runs: drives batch scenarios to completion with no deadlock or omission.
+    #[test]
+    fn qa_one_thousand_batch_scenarios() {
+        let mut rng = Rng(0x0BAD_F00D_CAFE_1234);
+        for _ in 0..1_000 {
+            let n = rng.below(5) + 1;
+            let nodes = random_nodes(&mut rng, n);
+            let targets = runnable_ids(&nodes, &[]);
+            let ordered = topo_order(&nodes, &targets);
+            // Cascade simulation: from ready nodes through completion
+            let mut done: Vec<usize> = Vec::new();
+            let mut guard = 0usize;
+            loop {
+                let mut progressed = false;
+                for id in &ordered {
+                    if done.contains(id) {
+                        continue;
+                    }
+                    let node = nodes.iter().find(|x| x.id == *id).unwrap();
+                    let ready = node
+                        .inputs
+                        .iter()
+                        .all(|src| !targets.contains(src) || done.contains(src));
+                    if ready {
+                        done.push(*id);
+                        progressed = true;
+                    }
+                }
+                guard += 1;
+                if !progressed || guard > 10_000 {
+                    break;
+                }
+            }
+            assert!(guard <= 10_000, "cascade stalled");
+            // Only cycle-stuck nodes remain; everything else finishes.
+            for id in &ordered {
+                if !done.contains(id) {
+                    let node = nodes.iter().find(|x| x.id == *id).unwrap();
+                    assert!(!node.inputs.is_empty(), "unfinished node without input");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn magnetic_snap_aligns_to_neighbor_edges() {
+        let others = [[500.0, 100.0, 800.0, 500.0]];
+        // Snaps when the left edge is 6px off the neighbor's left side.
+        let p = magnetic_snap([506.0, 200.0], [300.0, 400.0], &others, 10.0);
+        assert_eq!(p[0], 500.0);
+        assert_eq!(p[1], 200.0);
+        // Aligns the right edge to the neighbor's right side: ox = 800 - 300.
+        let p = magnetic_snap([495.0, 200.0], [300.0, 400.0], &others, 10.0);
+        assert_eq!(p[0], 500.0);
+        // Leaves the position alone outside the threshold.
+        let p = magnetic_snap([100.0, 200.0], [300.0, 400.0], &others, 10.0);
+        assert_eq!(p, [100.0, 200.0]);
+        // Each candidate from where the card is: 9 away wins over 12, which is past the threshold.
+        let chain = [[9.0, 1000.0, 50.0, 1100.0], [12.0, 2000.0, 60.0, 2100.0]];
+        let p = magnetic_snap([0.0, 0.0], [100.0, 50.0], &chain, 10.0);
+        assert_eq!(p, [9.0, 0.0]);
+    }
+
+    #[test]
+    fn declump_pushes_overlap_out_on_min_axis() {
+        // Neighbor overlapping by 100px: pushed right to x=300+margin 16.
+        let rects = vec![
+            (1, [0.0, 0.0, 300.0, 400.0]),
+            (2, [200.0, 0.0, 500.0, 400.0]),
+        ];
+        let moves = declump(&rects, &[1], &[], 16.0);
+        assert_eq!(moves, vec![(2, [316.0, 0.0])]);
+    }
+
+    #[test]
+    fn declump_leaves_fixed_and_clear_alone() {
+        let rects = vec![
+            (1, [0.0, 0.0, 300.0, 400.0]),
+            (2, [500.0, 0.0, 800.0, 400.0]),
+        ];
+        assert!(declump(&rects, &[1], &[], 16.0).is_empty());
+    }
+
+    #[test]
+    fn declump_clears_fixed_only_and_keeps_prepile() {
+        let rects = vec![
+            (1, [0.0, 0.0, 300.0, 400.0]),
+            (2, [0.0, 0.0, 300.0, 400.0]),
+            (3, [0.0, 0.0, 300.0, 400.0]),
+        ];
+        // Leaves piles that already overlapped before the gesture untouched.
+        assert!(declump(&rects, &[1], &[2, 3], 16.0).is_empty());
+        // Pushes only newly overlapped cards off the fixed one (mutual overlap allowed).
+        let moves = declump(&rects, &[1], &[], 16.0);
+        assert_eq!(moves.len(), 2);
+        for (id, pos) in &moves {
+            let r = [pos[0], pos[1], pos[0] + 300.0, pos[1] + 400.0];
+            assert!(
+                !rects_overlap(r, rects[0].1, 16.0),
+                "node {id} must clear fixed: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn free_spot_returns_want_when_clear_steps_out_when_taken() {
+        let taken = [[0.0, 0.0, 300.0, 400.0]];
+        assert_eq!(
+            find_free_spot([500.0, 0.0], [300.0, 400.0], &taken, 16.0),
+            [500.0, 0.0]
+        );
+        // When `want` is blocked, searches from the top of the first ring: y=-40.
+        let p = find_free_spot([0.0, 0.0], [300.0, 400.0], &taken, 16.0);
+        assert!(!rects_overlap(
+            [p[0], p[1], p[0] + 300.0, p[1] + 400.0],
+            taken[0],
+            16.0
+        ));
+    }
+
+    #[test]
+    fn view_spawn_stays_near_center_and_varies_by_seed() {
+        // Spawns near the screen center, offset per seed.
+        let a = view_spawn_pos([1000.0, 800.0], 1);
+        let b = view_spawn_pos([1000.0, 800.0], 2);
+        for p in [a, b] {
+            assert!((p[0] - (1000.0 - 160.0)).abs() <= 80.0);
+            assert!((p[1] - (800.0 - 200.0)).abs() <= 60.0);
+        }
+        assert_ne!(a, b);
+        assert_eq!(view_spawn_pos([0.0, 0.0], 0), [-240.0, -260.0]);
+    }
+
+    #[test]
+    fn clamp_panel_x_keeps_grip_visible() {
+        let central = Some([100.0, 100.0, 900.0, 700.0]);
+        // Under the left panel, stops with only the 60px grip visible. Y untouched.
+        assert_eq!(
+            clamp_panel_x([-500.0, 50.0], 300.0, central, [0.0, 0.0], 1.0),
+            [-140.0, 50.0]
+        );
+        // Inside stays as-is (even when Y is off-screen).
+        assert_eq!(
+            clamp_panel_x([200.0, -9999.0], 300.0, central, [0.0, 0.0], 1.0),
+            [200.0, -9999.0]
+        );
+        // Stays as-is at the right boundary while the grip remains visible.
+        assert_eq!(
+            clamp_panel_x([800.0, 600.0], 300.0, central, [0.0, 0.0], 1.0),
+            [800.0, 600.0]
+        );
+        // Leaves the position alone when rect info is missing.
+        assert_eq!(
+            clamp_panel_x([-500.0, 1.0], 300.0, None, [0.0, 0.0], 1.0),
+            [-500.0, 1.0]
+        );
+        // The 60px grip rule holds even when the card is wider than the window.
+        assert_eq!(
+            clamp_panel_x([-2000.0, 5.0], 1200.0, central, [0.0, 0.0], 1.0),
+            [-1040.0, 5.0]
+        );
+    }
+
+    #[test]
+    fn step_clamps_block_exit_but_never_force_entry() {
+        let board = [2400.0, 1400.0];
+        // Inside: blocks only exits.
+        assert_eq!(
+            clamp_board_step([100.0, 100.0], [-50.0, 100.0], [300.0, 300.0], Some(board)),
+            [0.0, 100.0]
+        );
+        // Outside: never pulls inward.
+        assert_eq!(
+            clamp_board_step(
+                [5000.0, 3000.0],
+                [5030.0, 3000.0],
+                [300.0, 300.0],
+                Some(board)
+            ),
+            [5030.0, 3000.0]
+        );
+        // Does not block outside cards from entering either.
+        assert_eq!(
+            clamp_board_step(
+                [5000.0, 100.0],
+                [2000.0, 100.0],
+                [300.0, 300.0],
+                Some(board)
+            ),
+            [2000.0, 100.0]
+        );
+        let central = Some([100.0, 100.0, 900.0, 700.0]);
+        // Same for panels: a wall inside, free outside.
+        assert_eq!(
+            clamp_panel_x_step([200.0, 0.0], [-500.0, 0.0], 300.0, central, [0.0, 0.0], 1.0),
+            [-140.0, 0.0]
+        );
+        assert_eq!(
+            clamp_panel_x_step(
+                [-500.0, 0.0],
+                [-470.0, 0.0],
+                300.0,
+                central,
+                [0.0, 0.0],
+                1.0
+            ),
+            [-470.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn clamp_board_keeps_nodes_on_board() {
+        let board = [2400.0, 1600.0];
+        // Leaves inside positions alone.
+        assert_eq!(
+            clamp_board([100.0, 100.0], [300.0, 400.0], board),
+            [100.0, 100.0]
+        );
+        // Pulls left/top overflow back to 0.
+        assert_eq!(
+            clamp_board([-50.0, -30.0], [300.0, 400.0], board),
+            [0.0, 0.0]
+        );
+        // Pulls right/bottom overflow in so the card fits.
+        assert_eq!(
+            clamp_board([2300.0, 1500.0], [300.0, 400.0], board),
+            [2100.0, 1200.0]
+        );
+        // For cards larger than the board, leaves only the grab area.
+        assert_eq!(
+            clamp_board([-5000.0, -5000.0], [3000.0, 2000.0], board),
+            [-600.0, -400.0]
+        );
+    }
+
+    #[test]
+    fn tiles_start_at_given_origin() {
+        let tiles = tile_positions(4, [500.0, 300.0]);
+        assert_eq!(tiles[0], [500.0, 300.0]);
+        assert_eq!(tiles[1], [830.0, 300.0]);
+        assert_eq!(tiles[3], [500.0, 770.0]);
+    }
+
+    #[test]
+    fn undo_keeps_fresh_outputs() {
+        // Restores structure while preserving run artifacts.
+        let mut live = PromptNode::new(1, "a".to_string(), "p".to_string(), true, [10.0, 10.0]);
+        live.output = "새 출력".to_string();
+        live.prev_output = Some("옛 출력".to_string());
+        live.run_count = 3;
+        live.last_secs = Some(1.5);
+        live.last_done = Some(99);
+        let current = vec![live];
+        let mut restored = vec![PromptNode::new(
+            1,
+            "a".to_string(),
+            "p".to_string(),
+            true,
+            [500.0, 500.0],
+        )];
+        let mut current = current;
+        current[0].branch_taken = Some("yes".to_string());
+        current[0].last_cost = Some(0.25);
+        restore_results(&current, &mut restored);
+        // The run's branch and cost go with its output.
+        assert_eq!(restored[0].branch_taken.as_deref(), Some("yes"));
+        assert_eq!(restored[0].last_cost, Some(0.25));
+        assert_eq!(restored[0].output, "새 출력");
+        assert_eq!(restored[0].prev_output.as_deref(), Some("옛 출력"));
+        assert_eq!(restored[0].run_count, 3);
+        // Keeps the restored value for structure (position).
+        assert_eq!(restored[0].pos, [500.0, 500.0]);
+    }
+
+    #[test]
+    fn click_completes_link_on_input_port() {
+        // Clicking the output port then the input port completes the link.
+        let mut a = PromptNode::new(1, "a".into(), "p".into(), true, [0.0, 0.0]);
+        let mut b = PromptNode::new(2, "b".into(), "p".into(), true, [400.0, 0.0]);
+        a.last_rect = Some([0.0, 0.0, 300.0, 200.0]);
+        b.last_rect = Some([400.0, 0.0, 700.0, 200.0]);
+        let nodes = vec![a, b];
+        // Input port center of b: [390, 100].
+        assert_eq!(input_port_target(&nodes, 1, [390.0, 100.0]), Some(2));
+        // Excludes itself.
+        assert_eq!(input_port_target(&nodes, 2, [390.0, 100.0]), None);
+        // Far-away points match nothing.
+        assert_eq!(input_port_target(&nodes, 1, [0.0, 600.0]), None);
+        // Within overlapping radii, distance wins over order.
+        let mut c = PromptNode::new(3, "c".into(), "p".into(), true, [400.0, 16.0]);
+        c.last_rect = Some([400.0, 16.0, 700.0, 216.0]);
+        let nodes3 = vec![nodes[0].clone(), nodes[1].clone(), c];
+        // 10 to b port [390,100], 6 to c port [390,116] → c.
+        assert_eq!(input_port_target(&nodes3, 1, [390.0, 110.0]), Some(3));
+    }
+
+    #[test]
+    fn link_key_chains_selection_in_id_order() {
+        assert_eq!(chain_pairs(vec![3, 1, 2]), vec![(1, 2), (2, 3)]);
+        assert_eq!(chain_pairs(vec![5]), vec![]);
+        assert_eq!(chain_pairs(vec![]), vec![]);
+    }
+
+    #[test]
+    fn run_count_saturates_at_max() {
+        let mut n = node(1, true, "x");
+        n.run_count = u32::MAX;
+        n.record_run();
+        assert_eq!(n.run_count, u32::MAX);
+    }
+
+    fn chained() -> Vec<PromptNode> {
+        let mut a = node(1, true, "pA");
+        a.title = "A".to_string();
+        a.output = "out-A".to_string();
+        let mut b = node(2, true, "pB");
+        b.title = "B".to_string();
+        b.output = "out-B".to_string();
+        b.add_input(1);
+        let mut c = node(3, true, "pC");
+        c.title = "C".to_string();
+        c.add_input(2);
+        vec![a, b, c]
+    }
+
+    #[test]
+    fn ancestors_come_oldest_first() {
+        let nodes = chained();
+        let ctx = ancestor_context(&nodes[2], &nodes);
+        assert_eq!(ctx.len(), 2);
+        assert!(ctx[0].source.contains('A'));
+        assert_eq!(ctx[0].text, "out-A");
+        assert!(ctx[1].source.contains('B'));
+    }
+
+    /// Direct scope: only the linked node, not the one before it.
+    #[test]
+    fn direct_scope_takes_only_linked_outputs() {
+        let mut nodes = chained();
+        nodes[2].input_scope = InputScope::Direct;
+        let ctx = ancestor_context(&nodes[2], &nodes);
+        assert_eq!(ctx.len(), 1);
+        assert_eq!(ctx[0].text, "out-B");
+        nodes[1].output.clear();
+        assert!(ancestor_context(&nodes[2], &nodes).is_empty());
+    }
+
+    #[test]
+    fn ancestors_skip_empty_and_missing() {
+        let mut nodes = chained();
+        nodes[0].output.clear();
+        nodes[2].inputs = vec![99];
+        let ctx = ancestor_context(&nodes[2], &nodes);
+        assert!(ctx.is_empty());
+    }
+
+    #[test]
+    fn ancestors_survive_cycles_and_self_loops() {
+        let mut nodes = chained();
+        nodes[0].add_input(3); // A→C→B→A cycle
+        let ctx = ancestor_context(&nodes[2], &nodes);
+        assert!(ctx.len() <= 3);
+        let mut solo = node(7, true, "S");
+        solo.inputs = vec![7];
+        let pool = vec![solo.clone()];
+        assert!(ancestor_context(&solo, &pool).is_empty());
+    }
+
+    /// A deep chain on one input must not push another direct input out of the 16.
+    #[test]
+    fn ancestor_cap_keeps_every_direct_input() {
+        let mut nodes: Vec<PromptNode> = (1..=20)
+            .map(|i| {
+                let mut n = node(i, true, "p");
+                n.output = format!("out-{i}");
+                if i > 1 {
+                    n.add_input(i - 1);
+                }
+                n
+            })
+            .collect();
+        let mut side = node(30, true, "p");
+        side.output = "out-side".to_string();
+        nodes.push(side);
+        let mut sink = node(40, true, "p");
+        sink.add_input(20);
+        sink.add_input(30);
+        let ctx = ancestor_context(&sink, &nodes);
+        assert_eq!(ctx.len(), 16);
+        let texts: Vec<&str> = ctx.iter().map(|c| c.text.as_str()).collect();
+        assert!(texts.contains(&"out-side"), "{texts:?}");
+        assert!(
+            texts.contains(&"out-20") && texts.contains(&"out-19"),
+            "{texts:?}"
+        );
+        // The farthest ancestors are the ones dropped, and order stays oldest first.
+        assert!(!texts.contains(&"out-1"));
+        let pos = |t: &str| texts.iter().position(|x| *x == t).unwrap();
+        assert!(pos("out-19") < pos("out-20"));
+    }
+
+    /// A link labelled with the branch not taken gives nothing, ancestors included.
+    #[test]
+    fn inactive_branch_links_deliver_nothing() {
+        let mut root = node(1, true, "p");
+        root.output = "out-root".to_string();
+        let mut br = node(2, true, "p");
+        br.mode = NodeMode::Branch;
+        br.output = "out-branch".to_string();
+        br.branch_taken = Some("yes".to_string());
+        br.add_input(1);
+        let mut other = node(3, true, "p");
+        other.output = "out-other".to_string();
+        let mut sink = node(4, true, "p");
+        sink.add_input(2);
+        sink.add_input(3);
+        sink.input_branch.insert(2, "no".to_string());
+        let nodes = vec![root, br, other, sink.clone()];
+        assert_eq!(direct_input_ids(&sink, &nodes), vec![3]);
+        let texts: Vec<String> = ancestor_context(&sink, &nodes)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(texts, vec!["out-other".to_string()]);
+        sink.input_scope = InputScope::Direct;
+        assert_eq!(ancestor_context(&sink, &nodes).len(), 1);
+        sink.input_branch.insert(2, "yes".to_string());
+        sink.input_scope = InputScope::default();
+        let nodes = vec![
+            nodes[0].clone(),
+            nodes[1].clone(),
+            nodes[2].clone(),
+            sink.clone(),
+        ];
+        assert_eq!(ancestor_context(&sink, &nodes).len(), 3);
+        // The inactive link one step further up: the middle node's output still comes, the
+        // branch and what is behind it do not.
+        let mut mid = node(5, true, "p");
+        mid.output = "out-mid".to_string();
+        mid.add_input(2);
+        mid.input_branch.insert(2, "no".to_string());
+        let mut far = node(6, true, "p");
+        far.add_input(5);
+        let pool = vec![nodes[0].clone(), nodes[1].clone(), mid, far.clone()];
+        let texts: Vec<String> = ancestor_context(&far, &pool)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(texts, vec!["out-mid".to_string()]);
+    }
+
+    /// The click-edit snapshot puts back exactly what it took, and a NaN score is no change.
+    #[test]
+    fn node_fields_round_trip() {
+        let mut n = node(1, true, "p");
+        let before = NodeFields::of(&n);
+        n.provider = Some(crate::store::Provider::Claude);
+        n.see_images = !n.see_images;
+        n.skills.push("brief".to_string());
+        assert_ne!(NodeFields::of(&n), before);
+        before.apply(&mut n);
+        assert_eq!(NodeFields::of(&n), before);
+        n.pass_score = f32::NAN;
+        assert_eq!(NodeFields::of(&n), NodeFields::of(&n));
+        // The run settings are click edits too: each one is a change, and comes back.
+        let start = NodeFields::of(&n);
+        let edits: [fn(&mut PromptNode); 16] = [
+            // U5 (2026-11-25): these made no undo step.
+            |n| n.escalate = !n.escalate,
+            |n| {
+                n.fallbacks.push(Fallback {
+                    provider: crate::store::Provider::OpenAi,
+                    model: None,
+                })
+            },
+            |n| n.fallback_cloud = !n.fallback_cloud,
+            |n| n.watch_files = !n.watch_files,
+            |n| n.width_scale = 1.7,
+            |n| n.height_scale = 0.6,
+            |n| n.trust_inputs = !n.trust_inputs,
+            |n| n.on_input_failed = FailPolicy::Always,
+            |n| n.auto_retries = Some(4),
+            |n| n.timeout_secs = Some(77),
+            |n| n.claude_thread = !n.claude_thread,
+            |n| n.agent_memory = !n.agent_memory,
+            |n| n.knowledge = "문서".into(),
+            |n| n.knowledge_k = 9,
+            |n| n.memory_optional = !n.memory_optional,
+            |n| n.sched.with_downstream = !n.sched.with_downstream,
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            edit(&mut n);
+            assert_ne!(NodeFields::of(&n), start, "edit {i}");
+            start.apply(&mut n);
+            assert_eq!(NodeFields::of(&n), start, "edit {i} undone");
+        }
+    }
+
+    #[test]
+    fn topo_runs_sources_first() {
+        let nodes = chained();
+        let order = topo_order(&nodes, &[3, 2, 1]);
+        assert_eq!(order, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn topo_ignores_inputs_outside_targets() {
+        let nodes = chained();
+        let order = topo_order(&nodes, &[3]);
+        assert_eq!(order, vec![3]);
+    }
+
+    #[test]
+    fn align_and_spread_line_cards_up() {
+        let mut items = vec![
+            (1, [0.0, 0.0], [100.0, 50.0]),
+            (2, [300.0, 40.0], [100.0, 80.0]),
+            (3, [130.0, 90.0], [100.0, 50.0]),
+        ];
+        let left = align_positions(&mut items.clone(), AlignOp::Left);
+        assert!(left.iter().all(|(_, p)| p[0] == 0.0));
+        let bottom = align_positions(&mut items.clone(), AlignOp::Bottom);
+        // Bottom edges line up at the lowest card's bottom (y 90 + 50 = 140).
+        for ((_, p), it) in bottom.iter().zip(&items) {
+            assert_eq!(p[1] + it.2[1], 140.0);
+        }
+        let spread = align_positions(&mut items, AlignOp::SpreadX);
+        // Span 0..400 holds 300 of card width: two equal 50 gaps.
+        let xs: Vec<f32> = spread.iter().map(|(_, p)| p[0]).collect();
+        assert_eq!(xs, vec![0.0, 150.0, 300.0]);
+        assert_eq!(snap_to_grid([13.0, 35.0], 24.0), [24.0, 24.0]);
+    }
+
+    #[test]
+    fn card_size_is_not_inflated_when_zoomed_far_out() {
+        // At zoom 0.1 a card is a tile drawn at its size x 0.1.
+        let screen = Some([0.0, 0.0, 32.5, 42.5]);
+        let [w, h] = canvas_size(screen, 0.1);
+        assert!(
+            (w - 325.0).abs() < 0.1 && (h - 425.0).abs() < 0.1,
+            "{w}x{h}"
+        );
+        // Unchanged at normal zoom.
+        assert_eq!(
+            canvas_size(Some([0.0, 0.0, 320.0, 400.0]), 1.0),
+            [320.0, 400.0]
+        );
+    }
+
+    #[test]
+    fn free_spot_goes_right_before_up() {
+        // A small card next to a big one: the first ring already has a free spot both above
+        // and lower-left, so the search order decides.
+        let taken = [[0.0, 0.0, 330.0, 470.0]];
+        let p = find_free_spot([0.0, 0.0], [10.0, 10.0], &taken, 16.0);
+        assert!(p[1] >= 0.0, "new card placed above the view: {p:?}");
+    }
+
+    #[test]
+    fn combined_joins_outputs_in_canvas_order() {
+        let nodes = chained();
+        let text = combined_results(&nodes);
+        assert!(text.contains("## A"));
+        assert!(text.contains("out-B"));
+        assert!(text.find("## A").unwrap() < text.find("## B").unwrap());
+    }
+
+    #[test]
+    fn ports_sit_outside_card_edges() {
+        let r = [100.0, 50.0, 300.0, 250.0];
+        let o = out_port(r);
+        let i = in_port(r);
+        assert!(o[0] > r[2]);
+        assert!(i[0] < r[0]);
+        assert!((o[1] - 150.0).abs() < f32::EPSILON);
+        assert!((i[1] - 150.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn error_prefix_detected_in_both_langs() {
+        assert!(is_error_output("[오류] 터짐"));
+        assert!(is_error_output("[error] boom"));
+        assert!(!is_error_output("정상 출력"));
+        assert!(!is_error_output(""));
+    }
+
+    #[test]
+    fn new_node_defaults_fold_image_secs() {
+        let n = PromptNode::new(1, "t".into(), "p".into(), true, [0.0, 0.0]);
+        assert!(!n.title_only);
+        assert!(n.image_path.is_none());
+        assert!(n.last_secs.is_none());
+        assert!((n.width_scale - 1.0).abs() < f32::EPSILON);
+        assert!((n.height_scale - 1.0).abs() < f32::EPSILON);
+        let c = n.cloned_with_id(2, [0.0, 0.0]);
+        assert!(!c.title_only);
+        assert!(c.last_secs.is_none());
+        assert!((c.width_scale - 1.0).abs() < f32::EPSILON);
+        assert!((c.height_scale - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn cycle_links_are_detected() {
+        // 1 <- 2 <- 3 chain: linking 3 as a source of 1 or 2 forms a cycle.
+        let mut ns: Vec<PromptNode> = (1..=3)
+            .map(|i| PromptNode::new(i, format!("N{i}"), "p".into(), true, [0.0, 0.0]))
+            .collect();
+        ns[1].add_input(1);
+        ns[2].add_input(2);
+        assert!(creates_cycle(&ns, 1, 3));
+        assert!(creates_cycle(&ns, 2, 3));
+        assert!(!creates_cycle(&ns, 3, 1));
+        assert!(!creates_cycle(&ns, 3, 2));
+        assert!(creates_cycle(&ns, 1, 1));
+        assert!(!creates_cycle(&ns, 3, 99));
+    }
+
+    #[test]
+    fn mutual_only_allows_direct_pair_and_blocks_longer() {
+        // After A→B, B→A is a direct pair and thus allowed.
+        let mut ns = vec![node(1, true, "a"), node(2, true, "b"), node(3, true, "c")];
+        ns[1].add_input(1);
+        assert!(is_mutual_only(&ns, 1, 2));
+        assert!(!blocked_cycle(&ns, 1, 2));
+        // With X→Y and X→Z→Y present, Y→X is blocked by the long cycle involved.
+        let mut ms = vec![node(1, true, "x"), node(2, true, "y"), node(3, true, "z")];
+        ms[1].add_input(1);
+        ms[1].add_input(3);
+        ms[2].add_input(1);
+        assert!(!is_mutual_only(&ms, 1, 2));
+        assert!(blocked_cycle(&ms, 1, 2));
+        // Cycles without a reverse edge and self-links are blocked.
+        assert!(!is_mutual_only(&ns, 1, 1));
+        assert!(blocked_cycle(&ns, 1, 1));
+        // Blocks nothing when there is no cycle.
+        assert!(!blocked_cycle(&ns, 3, 1));
+    }
+
+    #[test]
+    fn custom_accent_roundtrips() {
+        let a = NodeAccent::Custom([10, 20, 30]);
+        assert_eq!(a.rgb(), (10, 20, 30));
+        let s = serde_json::to_string(&a).unwrap();
+        let back: NodeAccent = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, a);
+        // Old saves (string form) still load as-is.
+        let old: NodeAccent = serde_json::from_str("\"blue\"").unwrap();
+        assert_eq!(old, NodeAccent::Blue);
+    }
+
+    /// Memo: absent from saves until written, survives a save and a clone, and old saves
+    /// (without it) load with an empty one.
+    #[test]
+    fn memo_saves_and_clones() {
+        let mut n = PromptNode::new(1, "a".into(), "p".into(), true, [0.0, 0.0]);
+        assert!(n.memo.is_empty());
+        assert!(!serde_json::to_string(&n).unwrap().contains("memo"));
+        n.memo = "확인할 것:\n- 출처".to_string();
+        let back: PromptNode = serde_json::from_str(&serde_json::to_string(&n).unwrap()).unwrap();
+        assert_eq!(back.memo, n.memo);
+        assert_eq!(n.cloned_with_id(2, [0.0, 0.0]).memo, n.memo);
+        let old: PromptNode = serde_json::from_str(
+            r#"{"id":7,"title":"old","prompt":"p","output":"","enabled":true,"run_count":0,"pos":[0.0,0.0]}"#,
+        )
+        .unwrap();
+        assert!(old.memo.is_empty());
+    }
+
+    /// Card background: absent from saves until set, survives a save and a clone.
+    #[test]
+    fn card_bg_saves_and_clones() {
+        let mut n = PromptNode::new(1, "a".into(), "p".into(), true, [0.0, 0.0]);
+        assert_eq!(n.card_bg, None);
+        assert!(!serde_json::to_string(&n).unwrap().contains("card_bg"));
+        n.card_bg = Some([40, 44, 52]);
+        let back: PromptNode = serde_json::from_str(&serde_json::to_string(&n).unwrap()).unwrap();
+        assert_eq!(back.card_bg, Some([40, 44, 52]));
+        assert_eq!(n.cloned_with_id(2, [0.0, 0.0]).card_bg, Some([40, 44, 52]));
+        // A click that changed it is one undo step back to the old value.
+        let before = NodeFields::of(&n);
+        n.card_bg = None;
+        assert_ne!(NodeFields::of(&n), before);
+        before.apply(&mut n);
+        assert_eq!(n.card_bg, Some([40, 44, 52]));
+    }
+
+    #[test]
+    fn old_save_without_new_fields_loads() {
+        let json = r#"{"id":7,"title":"old","prompt":"p","output":"","enabled":true,"run_count":0,"pos":[0.0,0.0]}"#;
+        let n: PromptNode = serde_json::from_str(json).unwrap();
+        assert!(!n.title_only);
+        assert!(n.image_path.is_none());
+    }
+
+    /// An aggregator of 50 columns 10 deep gets all 50 direct inputs (the visit cap used to
+    /// stop before the later ones).
+    #[test]
+    fn every_direct_input_reaches_an_aggregator() {
+        let mut nodes = Vec::new();
+        let mut id = 0;
+        let mut tops = Vec::new();
+        for _ in 0..50 {
+            let mut prev = None;
+            for _ in 0..10 {
+                id += 1;
+                let mut n =
+                    PromptNode::new(id, format!("n{id}"), "p".to_string(), true, [0.0, 0.0]);
+                n.output = format!("answer {id}");
+                if let Some(p) = prev {
+                    n.inputs.push(p);
+                }
+                prev = Some(id);
+                nodes.push(n);
+            }
+            tops.push(prev.unwrap());
+        }
+        let mut agg = PromptNode::new(
+            10_000,
+            "모음".to_string(),
+            "p".to_string(),
+            true,
+            [0.0, 0.0],
+        );
+        agg.inputs = tops.clone();
+        nodes.push(agg.clone());
+        let got: Vec<usize> = context_sources(&agg, &nodes, &|n| !n.output.is_empty())
+            .iter()
+            .map(|n| n.id)
+            .collect();
+        for t in &tops {
+            assert!(got.contains(t), "direct input {t} dropped");
+        }
+    }
+
+    /// Earlier answers beyond the direct inputs stop at ANCESTOR_CHARS, nearest kept.
+    #[test]
+    fn earlier_answers_are_capped_by_size() {
+        let mut nodes = Vec::new();
+        for id in 1..=20usize {
+            let mut n = PromptNode::new(id, format!("n{id}"), "p".to_string(), true, [0.0, 0.0]);
+            n.output = "x".repeat(10_000);
+            if id > 1 {
+                n.inputs.push(id - 1);
+            }
+            nodes.push(n);
+        }
+        let last = nodes.last().unwrap().clone();
+        let got = context_sources(&last, &nodes, &|n| !n.output.is_empty());
+        let earlier: usize = got
+            .iter()
+            .filter(|n| !last.inputs.contains(&n.id))
+            .map(|n| n.output.len())
+            .sum();
+        assert!(earlier <= ANCESTOR_CHARS, "{earlier}");
+        assert!(got.iter().any(|n| n.id == 19), "direct input kept");
+        assert!(got.iter().any(|n| n.id == 18), "the nearest earlier kept");
+        assert!(!got.iter().any(|n| n.id == 2), "the oldest dropped");
+    }
+
+    /// A big grid follows the view's shape and the flow order.
+    #[test]
+    fn a_big_grid_follows_the_view_and_the_flow() {
+        assert_eq!(tile_columns(5, 1.6), 3);
+        let cols = tile_columns(500, 1.6);
+        assert!((30..=38).contains(&cols), "{cols}");
+        let mut a = PromptNode::new(1, "a".to_string(), "p".to_string(), true, [0.0, 0.0]);
+        let b = PromptNode::new(2, "b".to_string(), "p".to_string(), true, [0.0, 0.0]);
+        a.inputs.push(2);
+        let d = flow_depths(&[a, b]);
+        assert_eq!((d[&2], d[&1]), (0, 1));
+    }
+
+    /// Graphs with forks, joins, missing sources and loops, the same for every run.
+    fn random_graphs() -> Vec<Vec<PromptNode>> {
+        let mut seed: u64 = 0x5eed;
+        let mut next = move |m: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % m
+        };
+        (0..200)
+            .map(|_| {
+                let n = 2 + next(9) as usize;
+                let mut ids: Vec<usize> = (1..=n).collect();
+                // Canvas order is not id order: clicking a card moves it to the end.
+                for i in (1..ids.len()).rev() {
+                    ids.swap(i, next(i as u64 + 1) as usize);
+                }
+                ids.into_iter()
+                    .map(|id| {
+                        let mut node =
+                            PromptNode::new(id, format!("n{id}"), "p".to_string(), true, [0.0; 2]);
+                        for _ in 0..next(4) {
+                            // n + 1 is a source that is not on the canvas.
+                            node.add_input(1 + next(n as u64 + 1) as usize);
+                        }
+                        node
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The recursive walk `topo_order` was before.
+    fn topo_order_recursive(nodes: &[PromptNode], targets: &[usize]) -> Vec<usize> {
+        fn visit(
+            id: usize,
+            nodes: &[PromptNode],
+            targets: &[usize],
+            ordered: &mut Vec<usize>,
+            visiting: &mut Vec<usize>,
+        ) {
+            if ordered.contains(&id) || visiting.contains(&id) {
+                return;
+            }
+            visiting.push(id);
+            if let Some(node) = nodes.iter().find(|n| n.id == id) {
+                for src in node.inputs.clone() {
+                    if targets.contains(&src) {
+                        visit(src, nodes, targets, ordered, visiting);
+                    }
+                }
+            }
+            visiting.retain(|v| *v != id);
+            ordered.push(id);
+        }
+        let mut ordered = Vec::new();
+        for id in targets {
+            visit(*id, nodes, targets, &mut ordered, &mut Vec::new());
+        }
+        ordered
+    }
+
+    /// The recursive walk `flow_depths` was before.
+    fn flow_depths_recursive(nodes: &[PromptNode]) -> HashMap<usize, usize> {
+        fn depth(
+            id: usize,
+            nodes: &HashMap<usize, &PromptNode>,
+            memo: &mut HashMap<usize, usize>,
+            stack: &mut Vec<usize>,
+        ) -> usize {
+            if let Some(d) = memo.get(&id) {
+                return *d;
+            }
+            if stack.contains(&id) {
+                return 0;
+            }
+            stack.push(id);
+            let d = nodes.get(&id).map_or(0, |n| {
+                n.inputs
+                    .iter()
+                    .filter(|i| nodes.contains_key(*i))
+                    .map(|i| depth(*i, nodes, memo, stack) + 1)
+                    .max()
+                    .unwrap_or(0)
+            });
+            stack.pop();
+            memo.insert(id, d);
+            d
+        }
+        let by_id: HashMap<usize, &PromptNode> = nodes.iter().map(|n| (n.id, n)).collect();
+        let mut memo = HashMap::new();
+        for n in nodes {
+            depth(n.id, &by_id, &mut memo, &mut Vec::new());
+        }
+        memo
+    }
+
+    /// Walked by hand now, the order and the depths are what the recursive walks gave.
+    #[test]
+    fn hand_walks_match_the_recursive_ones() {
+        for nodes in random_graphs() {
+            let mut targets: Vec<usize> = nodes.iter().map(|n| n.id).collect();
+            assert_eq!(
+                topo_order(&nodes, &targets),
+                topo_order_recursive(&nodes, &targets)
+            );
+            targets.truncate(targets.len() / 2 + 1);
+            targets.push(targets[0]);
+            assert_eq!(
+                topo_order(&nodes, &targets),
+                topo_order_recursive(&nodes, &targets)
+            );
+            assert_eq!(flow_depths(&nodes), flow_depths_recursive(&nodes));
+        }
+    }
+
+    /// A chain of 20,000 met from its far end, on a stack the size of the window thread's.
+    #[test]
+    fn long_chains_walk_on_a_small_stack() {
+        let h = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                let n = 20_000;
+                let nodes: Vec<PromptNode> = (1..=n)
+                    .rev()
+                    .map(|id| {
+                        let mut node =
+                            PromptNode::new(id, String::new(), "p".to_string(), true, [0.0; 2]);
+                        if id > 1 {
+                            node.add_input(id - 1);
+                        }
+                        node
+                    })
+                    .collect();
+                let ids: Vec<usize> = nodes.iter().map(|n| n.id).collect();
+                let order = topo_order(&nodes, &ids);
+                let depths = flow_depths(&nodes);
+                (order[0], order[n - 1], depths[&n])
+            })
+            .unwrap();
+        assert_eq!(h.join().unwrap(), (1, 20_000, 10_001));
+    }
+
+    /// One walk for a dragged link answers what `blocked_cycle` answers for every target.
+    #[test]
+    fn link_from_matches_blocked_cycle() {
+        for mut nodes in random_graphs() {
+            // Two-way pairs too.
+            if nodes.len() > 2 {
+                let (a, b) = (nodes[0].id, nodes[1].id);
+                nodes[0].add_input(b);
+                nodes[1].add_input(a);
+            }
+            for src in nodes.iter().map(|n| n.id) {
+                let from = LinkFrom::new(&nodes, src);
+                for dst in nodes.iter().map(|n| n.id) {
+                    assert_eq!(
+                        from.blocked(dst),
+                        blocked_cycle(&nodes, dst, src),
+                        "{src} -> {dst}"
+                    );
+                }
+            }
+        }
+    }
+}

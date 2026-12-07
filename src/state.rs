@@ -1,0 +1,3445 @@
+//! App state, persistence, undo, node operations, and view helpers.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+
+use crate::i18n::{Lang, t};
+use crate::mcp::{McpManager, McpServerConfig, McpTool};
+use crate::node::{
+    PORT_HIT, PromptNode, blocked_cycle, cascade_pos, clamp_board_step, clamp_panel_x,
+    find_free_spot, is_error_output, is_mutual_only, out_port, restore_results, short_title,
+    view_spawn_pos,
+};
+use crate::run::PendingJob;
+use crate::store::{AppConfig, StoredDoc, load_from, save_to, store_path};
+use crate::zoom::{clamp_zoom, point_in_rect};
+
+/// How far each paste onto the same spot moves from the one before.
+const PASTE_STEP: f32 = 30.0;
+
+const SIDE_WINDOWS: [&str; 9] = [
+    "shortcuts-window",
+    "notices-window",
+    "modal-history",
+    "modal-vars",
+    "suites-window",
+    "versions-window",
+    "memory-window",
+    "mcp-ask",
+    "modal-resume",
+];
+
+const MODAL_IDS: [&str; 7] = [
+    "modal-settings",
+    "modal-about",
+    "modal-new-confirm",
+    "modal-open-confirm",
+    "modal-blueprint",
+    "modal-tool",
+    "modal-combined-zoom",
+];
+
+/// Clipboard payload for copied nodes. The tag keeps random JSON from being taken for nodes.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CanvasClip {
+    #[serde(default)]
+    symphony_canvas: u32,
+    nodes: Vec<PromptNode>,
+}
+
+pub(crate) use crate::node::AlignOp;
+
+/// The right-click menu of a text field: which field, where, and what it allows.
+/// A value worked out from disk or from the whole canvas, kept for a moment. The windows
+/// that show one (versions, suites, knowledge bases) read and parsed it every frame: up to
+/// a hundred version files, or a whole index, at 30 frames a second while a run went on.
+pub(crate) struct Recent<T> {
+    got: Option<(Instant, String, std::sync::Arc<T>)>,
+}
+
+impl<T> Default for Recent<T> {
+    fn default() -> Self {
+        Self { got: None }
+    }
+}
+
+impl<T> Recent<T> {
+    /// The kept value while it is younger than `ttl` and made for `key`; else made again.
+    pub(crate) fn get(
+        &mut self,
+        key: &str,
+        ttl: Duration,
+        make: impl FnOnce() -> T,
+    ) -> std::sync::Arc<T> {
+        match &self.got {
+            Some((at, k, v)) if k == key && at.elapsed() < ttl => v.clone(),
+            _ => {
+                let v = std::sync::Arc::new(make());
+                self.got = Some((Instant::now(), key.to_string(), v.clone()));
+                v
+            }
+        }
+    }
+
+    /// What is kept now, however old.
+    #[cfg(test)]
+    pub(crate) fn peek(&self) -> Option<&T> {
+        self.got.as_ref().map(|g| &*g.2)
+    }
+
+    /// Made again on the next look (what it came from just changed).
+    pub(crate) fn clear(&mut self) {
+        self.got = None;
+    }
+}
+
+/// The values the side windows keep for a moment (see `Recent`).
+#[derive(Default)]
+pub(crate) struct Seen {
+    pub(crate) versions: Recent<Vec<std::sync::Arc<crate::versions::Version>>>,
+    pub(crate) version_now: Recent<String>,
+    pub(crate) version_diff: Recent<Vec<String>>,
+    pub(crate) suite_runs: Recent<Vec<Vec<crate::evals::SuiteRun>>>,
+    /// Per knowledge base: (files, chunks, model) of its index, if it has one.
+    pub(crate) kb_counts: Recent<Vec<Option<(usize, usize, String)>>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TextMenu {
+    pub(crate) field: egui::Id,
+    pub(crate) at: egui::Pos2,
+    /// The field's whole text (copied when nothing is selected).
+    pub(crate) text: String,
+    /// Password fields allow only paste and select-all.
+    pub(crate) secret: bool,
+    /// The selection to act on (kept from before the right press).
+    pub(crate) sel: Option<egui::text::CCursorRange>,
+    /// Frame it opened in: the press that opened it must not close it.
+    pub(crate) opened: u64,
+}
+
+/// A blueprint request in flight, kept to send it again once when its answer is unusable.
+pub(crate) struct BlueprintRequest {
+    pub(crate) desc: String,
+    pub(crate) prompt: String,
+    pub(crate) system: String,
+    pub(crate) skills: Vec<String>,
+    pub(crate) max_tokens: u32,
+    pub(crate) env: crate::blueprint::PlanEnv,
+    pub(crate) retried: bool,
+}
+
+/// A plan shown before it goes on the canvas: nodes can be left out and edited.
+pub(crate) struct BlueprintPreview {
+    /// The description it was made from (sent again with a revision request).
+    pub(crate) desc: String,
+    pub(crate) plan: crate::blueprint::BlueprintPlan,
+    pub(crate) keep: Vec<bool>,
+    pub(crate) env: crate::blueprint::PlanEnv,
+    /// The instructions and skills it was planned under (a revision asks under the same).
+    pub(crate) system: String,
+    pub(crate) skills: Vec<String>,
+}
+
+/// How often the autosave writes while a batch runs.
+pub(crate) const AUTOSAVE_IN_RUN: Duration = Duration::from_secs(5);
+/// The longest it waits for a canvas whose writes are slow.
+pub(crate) const AUTOSAVE_IN_RUN_MAX: Duration = Duration::from_secs(60);
+
+/// Snapshot for undoing structural changes (excludes text typing).
+#[derive(Clone)]
+pub(crate) struct UndoSnap {
+    pub(crate) nodes: SnapNodes,
+    pub(crate) next_id: usize,
+    pub(crate) groups: Vec<crate::node::CanvasGroup>,
+    pub(crate) notes: Vec<crate::node::CanvasNote>,
+    /// Run variables, put back only when undoing a document swap (editing them is not an
+    /// undo step).
+    pub(crate) vars: Vec<crate::store::RunVar>,
+    /// Whether that canvas was untrusted (put back with the variables).
+    pub(crate) untrusted: bool,
+    /// The document's id and suites (put back with the variables).
+    pub(crate) extras: std::sync::Arc<crate::versions::DocExtras>,
+    /// Taken right before another document replaced this one. Node ids restart per document,
+    /// so nothing live may be matched against this snapshot by id.
+    pub(crate) doc_swap: bool,
+    /// The step changed the run variables too (a version put back): undo and redo put
+    /// them back. Otherwise Ctrl+Z gave back the old cards and left the version's values.
+    pub(crate) with_vars: bool,
+    /// With a document swap: which file the replaced canvas was, so undoing an "open"
+    /// does not leave Ctrl+S writing the old canvas into the newly opened file.
+    pub(crate) doc_file: Option<DocFile>,
+}
+
+/// The document file a canvas belongs to: where Ctrl+S writes, whether the file lags the
+/// canvas, and what opening it took away.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct DocFile {
+    pub(crate) path: String,
+    pub(crate) dirty: bool,
+    pub(crate) held: crate::store::DocHeld,
+}
+
+/// The cards of an undo step. Outputs are kept apart and shared with the step before when
+/// they did not change: with 50 steps, each long answer used to be copied 50 times. A card
+/// that did not change at all is shared with the step before too: copied whole for every
+/// step, 50 steps of 5,000 cards with 2 KB prompts took 760 MB.
+#[derive(Clone)]
+pub(crate) struct SnapNodes {
+    /// The cards with `output` and `prev_output` emptied.
+    nodes: Vec<std::sync::Arc<PromptNode>>,
+    /// Per card, in order: output and earlier output.
+    texts: Vec<(std::sync::Arc<str>, Option<std::sync::Arc<str>>)>,
+}
+
+impl SnapNodes {
+    /// A step of `nodes`, reusing the cards and texts of `prev` (same card id, same
+    /// content). The texts are taken out of the cards while each is compared, and put back.
+    pub(crate) fn of(nodes: &mut [PromptNode], prev: Option<&SnapNodes>) -> SnapNodes {
+        use std::sync::Arc;
+        let share = |text: &str, old: Option<&Arc<str>>| -> Arc<str> {
+            match old {
+                Some(old) if &**old == text => Arc::clone(old),
+                _ => Arc::from(text),
+            }
+        };
+        // Found by id: by scan, every step was cards² (12 million looks at 5,000).
+        let prev_at: std::collections::HashMap<usize, usize> = prev
+            .map(|p| {
+                let mut at = std::collections::HashMap::with_capacity(p.nodes.len());
+                for (i, n) in p.nodes.iter().enumerate() {
+                    at.entry(n.id).or_insert(i);
+                }
+                at
+            })
+            .unwrap_or_default();
+        let mut kept = Vec::with_capacity(nodes.len());
+        let mut texts = Vec::with_capacity(nodes.len());
+        for node in nodes.iter_mut() {
+            let at = prev_at.get(&node.id).copied();
+            let before = at.and_then(|i| prev.map(|p| &p.texts[i]));
+            let output = share(&node.output, before.map(|b| &b.0));
+            // After a run the earlier answer is the step before's answer: shared with it,
+            // not stored a second time.
+            let earlier = node.prev_output.as_deref().map(|t| match before {
+                Some(b) if &*b.0 == t => Arc::clone(&b.0),
+                _ => share(t, before.and_then(|b| b.1.as_ref())),
+            });
+            texts.push((output, earlier));
+            let out = std::mem::take(&mut node.output);
+            let prev_out = node.prev_output.take();
+            let card = match at.and_then(|i| prev.map(|p| &p.nodes[i])) {
+                Some(old) if **old == *node => Arc::clone(old),
+                _ => Arc::new(node.clone()),
+            };
+            node.output = out;
+            node.prev_output = prev_out;
+            kept.push(card);
+        }
+        SnapNodes { nodes: kept, texts }
+    }
+
+    /// The cards as they were, texts back in place.
+    pub(crate) fn into_nodes(self) -> Vec<PromptNode> {
+        self.nodes
+            .into_iter()
+            .zip(self.texts)
+            .map(|(n, (output, earlier))| {
+                let mut n = std::sync::Arc::try_unwrap(n).unwrap_or_else(|a| (*a).clone());
+                n.output = output.to_string();
+                n.prev_output = earlier.map(|t| t.to_string());
+                n
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn text_of(&self, id: usize) -> Option<&std::sync::Arc<str>> {
+        let i = self.nodes.iter().position(|n| n.id == id)?;
+        Some(&self.texts[i].0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn card(&self, id: usize) -> Option<&std::sync::Arc<PromptNode>> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+}
+
+/// Batch run state machine. Tracks the start-progress-finish flow of the whole run
+/// in one place, regardless of individual job success or failure.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum BatchScope {
+    /// All ON nodes.
+    All,
+    /// Only the selected nodes.
+    Selected,
+    /// One prompt on several providers plus the judge that scores them: every node whose
+    /// inputs are done starts at once.
+    Compare,
+}
+
+/// The two views of the results panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResultsTab {
+    /// The selected node's settings and output.
+    Selected,
+    /// Every node's output.
+    All,
+}
+
+/// The tabs of the settings window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsTab {
+    /// Provider, model, API key, presets.
+    Model,
+    /// Batch limits, budget, safety.
+    Run,
+    /// What waits for a person, and what may answer itself.
+    Approvals,
+    /// Web search, crawling, file folders, system output.
+    WebFiles,
+    /// Knowledge bases and skills.
+    Knowledge,
+    /// Result alarms and OpenTelemetry.
+    Alerts,
+    /// MCP servers and the canvas server.
+    Mcp,
+    /// Language, theme, image size.
+    View,
+}
+
+impl SettingsTab {
+    pub(crate) const ALL: [SettingsTab; 8] = [
+        Self::Model,
+        Self::Run,
+        Self::Approvals,
+        Self::WebFiles,
+        Self::Knowledge,
+        Self::Alerts,
+        Self::Mcp,
+        Self::View,
+    ];
+
+    pub(crate) fn label(self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::t;
+        match self {
+            Self::Model => t(lang, "모델·키"),
+            Self::Run => t(lang, "실행·예산"),
+            Self::Approvals => t(lang, "사용자 승인"),
+            Self::WebFiles => t(lang, "웹·파일"),
+            Self::Knowledge => t(lang, "지식·스킬"),
+            Self::Alerts => t(lang, "알림·연동"),
+            Self::Mcp => t(lang, "MCP 연결"),
+            Self::View => t(lang, "화면"),
+        }
+    }
+}
+
+/// One context-menu action on a link. Relative to the src→dst edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkMenuAction {
+    /// Unlinks this edge.
+    Unlink { src: usize, dst: usize },
+    /// Links the reverse direction to make it bidirectional.
+    MakeMutual { src: usize, dst: usize },
+    /// Unlinks the reverse direction to restore one-way.
+    MakeSingle { src: usize, dst: usize },
+    /// Runs the node at one end.
+    Run(usize),
+    /// Labels the link with one of the source branch node's branches (None: always).
+    SetBranch {
+        src: usize,
+        dst: usize,
+        branch: Option<usize>,
+    },
+    /// Makes the link an error path (delivers only when the source failed), or a plain one.
+    SetErrorPath { src: usize, dst: usize, on: bool },
+}
+
+/// One menu item row. The view renders it; `apply_link_menu` executes it.
+#[derive(Clone, Debug)]
+pub(crate) struct LinkMenuItem {
+    pub(crate) label: String,
+    pub(crate) enabled: bool,
+    pub(crate) tip: Option<String>,
+    pub(crate) action: LinkMenuAction,
+}
+
+/// Menu row: item or separator.
+#[derive(Clone, Debug)]
+pub(crate) enum LinkMenuRow {
+    Item(LinkMenuItem),
+    Sep,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) enum BatchState {
+    /// Not running.
+    Idle,
+    /// Running. queue=all targets, done=finished (success+failure), failed=failed ones.
+    Running {
+        queue: Vec<usize>,
+        done: Vec<usize>,
+        failed: Vec<usize>,
+        scope: BatchScope,
+    },
+}
+
+impl BatchState {
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(self, BatchState::Running { .. })
+    }
+    pub(crate) fn queue(&self) -> &[usize] {
+        match self {
+            BatchState::Idle => &[],
+            BatchState::Running { queue, .. } => queue,
+        }
+    }
+    /// Nodes this batch already finished (success or failure).
+    pub(crate) fn done(&self) -> &[usize] {
+        match self {
+            BatchState::Idle => &[],
+            BatchState::Running { done, .. } => done,
+        }
+    }
+    pub(crate) fn done_count(&self) -> usize {
+        match self {
+            BatchState::Idle => 0,
+            BatchState::Running { done, .. } => done.len(),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn failed_count(&self) -> usize {
+        match self {
+            BatchState::Idle => 0,
+            BatchState::Running { failed, .. } => failed.len(),
+        }
+    }
+    pub(crate) fn scope(&self) -> BatchScope {
+        match self {
+            BatchState::Idle => BatchScope::All,
+            BatchState::Running { scope, .. } => *scope,
+        }
+    }
+}
+
+/// `want` (or `want (2)`, `want (3)`, …) not yet used by a preset.
+pub(crate) fn unique_preset_name(presets: &[crate::store::UserPreset], want: &str) -> String {
+    let base = if want.trim().is_empty() {
+        "프리셋"
+    } else {
+        want.trim()
+    };
+    let mut name = base.to_string();
+    let mut n = 2;
+    while presets.iter().any(|p| p.name == name) {
+        name = format!("{base} ({n})");
+        n += 1;
+    }
+    name
+}
+
+/// Current unix time in seconds. For timestamp records.
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// View mode of the standalone live-results window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum ResultsWinMode {
+    /// Per-node output list.
+    #[default]
+    PerNode,
+    /// Combined full output.
+    Combined,
+}
+
+/// Per-node filter of the standalone live-results window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum ResultsWinFilter {
+    /// All.
+    #[default]
+    All,
+    /// Only running ones.
+    Running,
+    /// Only errors.
+    Errors,
+}
+
+/// An MCP skill's SKILL.md read after approval: ((name, server), text or error).
+pub(crate) type SkillFetch = ((String, String), Result<String, String>);
+
+pub struct App {
+    pub(crate) nodes: Vec<PromptNode>,
+    pub(crate) next_id: usize,
+    pub(crate) status: String,
+    pub(crate) canvas: [f32; 2],
+    pub(crate) config: AppConfig,
+    /// Session key. Kept in memory only. Never save or serialize it.
+    pub(crate) session_key: String,
+    /// Session keys of the providers that are not active (memory only, like `session_key`).
+    pub(crate) session_keys: HashMap<crate::store::Provider, String>,
+    /// Providers the last refused start had no key for: the key tab offers a box for each.
+    pub(crate) key_missing: Vec<crate::store::Provider>,
+    pub(crate) show_settings: bool,
+    pub(crate) settings_tab: SettingsTab,
+    /// The next settings frame puts the cursor in the API key box.
+    pub(crate) focus_key_field: bool,
+    pub(crate) pending: HashMap<usize, PendingJob>,
+    pub(crate) linking: Option<usize>,
+    pub(crate) was_down: bool,
+    /// The main window had the keyboard last frame (see the canvas clipboard).
+    pub(crate) window_focused: bool,
+    /// Point pressed on a port (for drag detection).
+    pub(crate) press_pos: Option<egui::Pos2>,
+    /// Two-step delete confirm: (node id, first-click time).
+    pub(crate) confirm_delete: Option<(usize, Instant)>,
+    /// Id of the node whose title is being edited.
+    pub(crate) editing_title: Option<usize>,
+    /// Requests focus once right after entering title edit.
+    pub(crate) title_focus_pending: bool,
+    /// Set of node ids with unsaved changes.
+    pub(crate) touched: std::collections::HashSet<usize>,
+    /// The cards the last autosave wrote, while a batch runs (see `autosave`).
+    pub(crate) autosave_cards: Option<SnapNodes>,
+    /// Autosaves started: what was kept changed since a number was seen.
+    pub(crate) save_gen: u64,
+    /// Node thumbnail texture cache: id -> (path, handle).
+    pub(crate) node_textures: crate::nodeimage::NodeImages,
+    /// Expanded context blocks: (node id, block idx).
+    pub(crate) open_ctx: std::collections::HashSet<(usize, usize)>,
+    /// Set of node ids showing their previous output.
+    pub(crate) prev_open: std::collections::HashSet<usize>,
+    /// Two-step output-clear confirm time.
+    pub(crate) confirm_clear: Option<Instant>,
+    /// Two-step API-reset confirm time.
+    pub(crate) confirm_api_reset: Option<Instant>,
+    /// Structural-change undo/redo stacks.
+    pub(crate) undo: Vec<UndoSnap>,
+    pub(crate) redo: Vec<UndoSnap>,
+    /// Node search query.
+    pub(crate) search: String,
+    /// Shows the about window.
+    pub(crate) show_about: bool,
+    /// Shows the minimap.
+    pub(crate) show_minimap: bool,
+    /// Last error per MCP server.
+    pub(crate) mcp_errors: HashMap<String, String>,
+    /// Screen rect of the central canvas. Refreshed every frame to keep nodes inside.
+    pub(crate) central_rect: Option<[f32; 4]>,
+    /// Canvas zoom factor + pan offset (screen px).
+    pub(crate) zoom: f32,
+    /// Screen rects of in-card scroll areas (prompt input/output fields): node id -> rect list.
+    /// Based on the previous frame, so it lags one frame like `last_rect`.
+    /// Used for wheel-zoom hit testing; excluded from save/undo.
+    pub(crate) scroll_zones: HashMap<usize, Vec<[f32; 4]>>,
+    /// Screen rects of per-node output rows in the results window: node id -> rect. For click-to-jump.
+    /// Based on the previous frame, so it lags one frame like `last_rect`.
+    pub(crate) result_row_rects: HashMap<usize, [f32; 4]>,
+    /// Batch run state machine (Idle=waiting, Running=running).
+    pub(crate) batch: BatchState,
+    pub(crate) results_open: bool,
+    /// Fresh-start confirm modal.
+    pub(crate) new_confirm_open: bool,
+    /// A picked file waiting for "replace this canvas?".
+    pub(crate) pending_open: Option<std::path::PathBuf>,
+    /// The canvas changed since it was last opened from or saved to `config.doc_path`.
+    pub(crate) doc_dirty: bool,
+    /// When a plain Esc during a run asked for a second one to cancel it.
+    pub(crate) esc_armed: Option<Instant>,
+    /// The shortcut list (F1).
+    pub(crate) shortcuts_open: bool,
+    /// Third-party open-source and embedded font notices window.
+    pub(crate) notices_open: bool,
+    pub(crate) notices_filter: String,
+    /// The status message as last drawn, and since when: it fades once old.
+    pub(crate) status_seen: String,
+    pub(crate) status_at: Instant,
+    /// What the results panel shows: the selected node, or all results.
+    pub(crate) results_tab: ResultsTab,
+    /// The node the tab was last switched for, so a new pick opens its own tab once.
+    pub(crate) results_tab_for: Option<usize>,
+    /// The node row the results list scrolls to on its next frame.
+    pub(crate) scroll_results_to: Option<usize>,
+    /// Which rows the results list shows (all, failed, running).
+    pub(crate) results_filter: crate::cards::ResultsFilter,
+    /// Each result row's height last drawn: a row out of sight takes its space without
+    /// being laid out (500 rows of answers were laid out every frame).
+    pub(crate) result_heights: HashMap<usize, f32>,
+    /// Heights of the blueprint preview's rows last drawn, by row (see
+    /// `blueprint_preview_ui`).
+    pub(crate) blueprint_row_heights: HashMap<usize, f32>,
+    /// The next menu frame opens the node section and puts the cursor in its search box.
+    pub(crate) focus_search: bool,
+    /// The link under the pointer (source, target, input index): where the unlink mark goes.
+    pub(crate) hot_link: Option<(usize, usize, usize)>,
+    /// The canvas background's layer and clip, for drawing links and ports after the cards.
+    pub(crate) canvas_layer: Option<(eframe::egui::LayerId, eframe::egui::Rect)>,
+    /// Group title bars of this frame, painted over the links (fill, lines, then names).
+    pub(crate) group_bars: Vec<crate::cards::GroupBar>,
+    /// Overview tiles painted this frame on the canvas layer: (layer, first shape, end).
+    pub(crate) tiles_painted: Option<(eframe::egui::LayerId, usize, usize)>,
+    /// The window title last sent, so it is sent again only when it changes.
+    pub(crate) shown_title: String,
+    pub(crate) file_dialogs: crate::filedialog::FileDialogs,
+    pub(crate) autosaver: crate::store::AutosaveWorker,
+    /// Click-edited settings as they were when the pointer went down.
+    pub(crate) press_fields: Vec<(usize, crate::node::NodeFields)>,
+    pub(crate) raise_output_window: bool,
+    pub(crate) raise_results_window: bool,
+    /// State from when a text field got focus; becomes an undo step on the first change.
+    pub(crate) focus_snap: Option<UndoSnap>,
+    /// Card to center again after this many more frames (its size changes with the zoom).
+    pub(crate) refocus: Option<(usize, u8)>,
+    /// A knowledge base or suite name being typed ("kb"/"suite", its place, the name it
+    /// had): the rename is carried out once, when the field is left.
+    pub(crate) name_edit: Option<(&'static str, usize, String)>,
+    /// A remove button pressed once ("kb"/"suite", its place): the next press removes.
+    pub(crate) confirm_remove: Option<(&'static str, usize)>,
+    /// Overflowing sticky notes this frame, for wheel handling.
+    pub(crate) note_zones: Vec<[f32; 4]>,
+    /// Cards laid out last frame, to tell which ones just came back on screen.
+    pub(crate) shown_cards: HashSet<usize>,
+    /// Full-text window for the combined results.
+    pub(crate) show_combined_zoom: bool,
+    /// Standalone live-results window (OS window).
+    pub(crate) show_results_window: bool,
+    /// View mode of the standalone window.
+    pub(crate) results_win_mode: ResultsWinMode,
+    /// Per-node filter of the standalone window.
+    pub(crate) results_win_filter: ResultsWinFilter,
+    /// Auto-scroll of the standalone window.
+    pub(crate) results_win_follow: bool,
+    /// Word wrap of the standalone window.
+    pub(crate) results_win_wrap: bool,
+    /// Node id shown in the node-output standalone window (OS window).
+    pub(crate) output_window: Option<usize>,
+    /// Drag/resize gesture start: (pinned ids, already-overlapping neighbor ids).
+    /// Kept in memory only so drop resolves just the newly created overlaps.
+    pub(crate) drop_baseline: Option<(Vec<usize>, Vec<usize>)>,
+    /// Selected nodes shown in the right detail panel. View state, excluded from save/undo.
+    pub(crate) selected: HashSet<usize>,
+    /// Screen rects of overlays (modals, minimap) that block wheel zoom. Previous-frame basis.
+    pub(crate) overlay_rects: Vec<[f32; 4]>,
+    /// Overlay rects collected this frame. Moved to overlay_rects at frame end.
+    pub(crate) overlay_staging: Vec<[f32; 4]>,
+    /// The minimap's rect among the overlays (last frame, and this frame's so far): it
+    /// keeps the wheel from the canvas, but it is no window, and keys over it are the
+    /// canvas's.
+    pub(crate) minimap_rect: Option<[f32; 4]>,
+    pub(crate) minimap_staging: Option<[f32; 4]>,
+    /// The zoom bar's rect, staged like the minimap's: it takes the wheel, not the keys.
+    pub(crate) zoom_bar_rect: Option<[f32; 4]>,
+    pub(crate) zoom_bar_staging: Option<[f32; 4]>,
+    /// Box-selection start point (screen coords). Some only during Shift+drag.
+    pub(crate) band_start: Option<[f32; 2]>,
+    /// Whether Shift was held when box selection started. Used for additivity on release.
+    pub(crate) band_additive: bool,
+    /// Two-step multi-delete confirm: (selected id list, first Delete time).
+    pub(crate) confirm_multi_delete: Option<(Vec<usize>, Instant)>,
+    pub(crate) test_job: Option<PendingJob>,
+    pub(crate) test_status: String,
+    /// Blueprint (prompt-to-nodes) input + job status. Not saved.
+    pub(crate) blueprint_open: bool,
+    pub(crate) blueprint_text: String,
+    pub(crate) blueprint_job: Option<PendingJob>,
+    pub(crate) blueprint_status: String,
+    /// Nodes to make: None lets the model decide, Some(n) asks for exactly n (no upper limit).
+    pub(crate) blueprint_count: Option<usize>,
+    /// A plan of more than `blueprint::BATCH_NODES` nodes, built over several requests.
+    pub(crate) blueprint_batch: Option<crate::blueprint::BlueprintBatch>,
+    /// The single request in flight: sent again once, with the reason, if its answer fails.
+    pub(crate) blueprint_last: Option<BlueprintRequest>,
+    /// A finished plan waiting to be checked, edited and added to the canvas.
+    pub(crate) blueprint_preview: Option<BlueprintPreview>,
+    /// What to change in the plan (revision request).
+    pub(crate) blueprint_feedback: String,
+    /// Wrap the created nodes in a group frame.
+    pub(crate) blueprint_group: bool,
+    /// Run the created nodes right after adding them.
+    pub(crate) blueprint_run_after: bool,
+    /// Plan around the selected canvas nodes (read from them, feed into them).
+    pub(crate) blueprint_extend: bool,
+    /// Saved plans (loaded when the window opens) and the name for the next save.
+    pub(crate) blueprint_lib: Option<Vec<crate::blueprint::SavedBlueprint>>,
+    pub(crate) blueprint_save_name: String,
+    /// Alarm delivery job + last result. View state, not saved.
+    pub(crate) alarm_job: Option<PendingJob>,
+    pub(crate) alarm_status: String,
+    /// Alarms raised while one was still sending; sent in order afterwards.
+    pub(crate) alarm_queue: std::collections::VecDeque<String>,
+    pub(crate) mcp: McpManager,
+    pub(crate) servers: Vec<McpServerConfig>,
+    pub(crate) mcp_tools: Vec<McpTool>,
+    pub(crate) mcp_status: String,
+    /// Connects in flight, by server name. Spawning and the handshake can take up to the
+    /// MCP timeout, so they run on a worker instead of freezing the window.
+    pub(crate) mcp_connecting: HashMap<String, mpsc::Receiver<crate::run::McpConnectResult>>,
+    /// Tool-list refresh in flight: (servers asked, tools, failures).
+    pub(crate) tools_job: Option<mpsc::Receiver<crate::run::ToolsRefresh>>,
+    pub(crate) new_srv_name: String,
+    pub(crate) new_srv_cmd: String,
+    pub(crate) new_srv_args: String,
+    /// Bearer token typed for a new remote MCP server.
+    pub(crate) new_srv_auth: String,
+    pub(crate) tool_menu_for: Option<usize>,
+    pub(crate) tool_server: String,
+    pub(crate) tool_name: String,
+    pub(crate) tool_args: String,
+    /// Set of node ids with the input-link "＋ 추가" list expanded. View state, not saved.
+    pub(crate) link_add_open: HashSet<usize>,
+    /// What the open "＋" lists are narrowed to (by title), per card. View state.
+    pub(crate) link_add_query: HashMap<usize, String>,
+    /// Model names used for runs (latest 10). Session-only.
+    pub(crate) model_history: Vec<String>,
+    pub(crate) dirty: bool,
+    pub(crate) last_save: Instant,
+    /// Theme last pushed into egui's style. `update` re-applies when the config differs
+    /// (after restore, import, or a settings change).
+    pub(crate) applied_theme: Option<crate::theme::Theme>,
+    /// Whether a text field had keyboard focus at the end of the previous frame.
+    /// egui drops focus on Esc before `update` runs, so this frame alone can't tell.
+    pub(crate) typing_prev: bool,
+    /// Whether a widget was being dragged at the end of the previous frame.
+    pub(crate) dragging_prev: bool,
+    /// A right click waiting to copy the text under it (see `copytext`).
+    pub(crate) copy_probe: Option<crate::copytext::CopyProbe>,
+    /// Set when the document is replaced; `update` clears egui's per-widget memory once.
+    pub(crate) reset_ui_memory: bool,
+    /// After seeding samples: put the canvas origin at the visible canvas corner once the
+    /// canvas rect is known.
+    pub(crate) frame_view_pending: bool,
+    /// "Run all" schedule editor expanded under the button. View state, not saved.
+    pub(crate) sched_open: bool,
+    /// Last copied nodes (JSON), for the canvas menu's "paste" (the OS clipboard is read
+    /// only through Ctrl+V).
+    pub(crate) clip: Option<String>,
+    /// The copied cards came from an untrusted canvas: pasting them is not "my own copy".
+    pub(crate) clip_untrusted: bool,
+    /// Canvas point where the canvas context menu was opened.
+    pub(crate) menu_at: Option<[f32; 2]>,
+    /// Group frames (saved with the document, part of undo).
+    pub(crate) groups: Vec<crate::node::CanvasGroup>,
+    /// Group whose title is being edited.
+    pub(crate) group_edit: Option<usize>,
+    /// This frame's right click already did its job (ended link mode, or closed a menu):
+    /// it opens no menu and changes no selection.
+    pub(crate) right_click_spent: bool,
+    /// Node whose memo box opens and takes the keyboard (node menu "edit memo"), and how
+    /// many frames it has waited (a box that never appears does not keep the request).
+    pub(crate) memo_focus: Option<usize>,
+    pub(crate) memo_focus_wait: u8,
+    pub(crate) note_focus_wait: u8,
+    /// Sticky notes on the canvas (saved with the document, part of undo).
+    pub(crate) notes: Vec<crate::node::CanvasNote>,
+    /// Run variables of this canvas (`{{var.name}}`).
+    pub(crate) vars: Vec<crate::store::RunVar>,
+    /// This canvas came from elsewhere and nobody here trusted it yet: acting nodes ask
+    /// once before they run (saved with the document).
+    pub(crate) untrusted: bool,
+    /// The document's id (whose versions are whose) and evaluation suites.
+    pub(crate) extras: crate::versions::DocExtras,
+    /// A suite running row by row, and the windows of suites and versions.
+    pub(crate) suite_drive: Option<crate::suiteapp::SuiteDrive>,
+    pub(crate) suites_open: bool,
+    pub(crate) versions_open: bool,
+    pub(crate) version_pick: Option<String>,
+    pub(crate) seen: Seen,
+    /// Retries, reuse, run records, resume and file watching around the batch.
+    pub(crate) runctl: crate::runctl::RunCtl,
+    /// A just-added note whose text takes the keyboard.
+    pub(crate) note_focus: Option<usize>,
+    /// The note whose font and size bar is showing (it was being typed in).
+    pub(crate) note_bar: Option<usize>,
+    /// The memo the "text format" window edits, when it is open.
+    pub(crate) memo_format: Option<crate::memofont::MemoTarget>,
+    pub(crate) memo_fonts: crate::memofont::MemoFonts,
+    /// Open right-click menu of a text field, and the field's selection before the click
+    /// (a right press moves the cursor, so it is kept from the frame before).
+    pub(crate) text_menu: Option<TextMenu>,
+    pub(crate) text_sel: Option<(egui::Id, egui::text::CCursorRange)>,
+    /// Pre-frame undo snapshot (see `capture_frame_snap`). Cleared every frame.
+    pub(crate) frame_snap: Option<UndoSnap>,
+    /// Judges waiting for the inputs they sent back: judge id -> inputs still running.
+    pub(crate) judge_wait: HashMap<usize, Vec<usize>>,
+    /// Tries a judge has sent back so far in its current run.
+    pub(crate) judge_rounds: HashMap<usize, u32>,
+    /// The input ids a running judge numbered as its candidates.
+    pub(crate) judge_candidates: HashMap<usize, Vec<usize>>,
+    /// Skills found in the skill folders, and notes from the last scan.
+    pub(crate) skills: Vec<crate::skills::Skill>,
+    pub(crate) skill_notes: Vec<String>,
+    pub(crate) skills_loaded: bool,
+    /// Extra blueprint instructions for the next plan (spreading a skill into nodes).
+    pub(crate) blueprint_extra: String,
+    /// Skill A/B comparisons running: (judge, without-skill node, with-skill node, skill).
+    pub(crate) skill_ab: Vec<(usize, usize, usize, String)>,
+    /// A background skill job (draft, trigger evaluation, upload) and what it is.
+    pub(crate) skill_job: Option<(crate::run::PendingJob, crate::skillapp::SkillJob)>,
+    /// AI summary / insight / remark / report on the live results (web-grounded).
+    pub(crate) live_ai: crate::liveai::LiveAi,
+    /// MCP server skills whose SKILL.md is being read after approval.
+    pub(crate) mcp_skill_fetch: Vec<std::sync::mpsc::Receiver<SkillFetch>>,
+    /// Skill upload waiting for its second click (name, when armed).
+    pub(crate) upload_armed: Option<(String, std::time::Instant)>,
+    /// Title typed for "save as skill".
+    pub(crate) skill_export_title: String,
+    /// Result of the last skill evaluation, shown in the skill settings.
+    pub(crate) skill_report: String,
+    /// Skills offered by connected MCP servers (Skills extension).
+    pub(crate) mcp_skills: Vec<crate::skills::Skill>,
+    /// Trace the running batch's spans share (OpenTelemetry).
+    pub(crate) trace_id: Option<String>,
+    /// A knowledge base being counted or built.
+    pub(crate) kb_job: Option<crate::kbapp::KbJob>,
+    /// Questions MCP servers ask the person mid-call.
+    pub(crate) asks: crate::askui::Asks,
+    /// What running agents asked to remember, kept when they succeed.
+    pub(crate) agent_memory: std::collections::HashMap<usize, crate::memory::Written>,
+    pub(crate) memory_open: bool,
+    /// Idempotency keys of webhook and MCP runs, with the run each started.
+    pub(crate) hook_keys: std::collections::VecDeque<(String, String)>,
+    /// Approval nodes an MCP caller was asked about, with the one-time code its answer must
+    /// carry back (only plain approval nodes, only when the settings allow it).
+    pub(crate) mcp_asks: std::collections::HashMap<usize, String>,
+    /// A paid build's count, waiting for the person to start it.
+    pub(crate) kb_plan_shown: Option<(String, crate::knowledge::Plan)>,
+    /// The running batch's run span: its id and start (Unix ns).
+    pub(crate) trace_root: Option<(String, u128)>,
+    /// Trace and span ids given to agent jobs at start, so their tool calls can name
+    /// their parent.
+    pub(crate) span_ids: std::collections::HashMap<usize, (String, String)>,
+    /// The canvas MCP server while it is on.
+    pub(crate) canvas_server: Option<crate::mcpserve::CanvasServer>,
+    /// Why the canvas server could not start (port taken, ...).
+    pub(crate) canvas_server_error: String,
+    /// Text a running node has streamed so far (shown on its card until it finishes).
+    pub(crate) streams: HashMap<usize, std::sync::Arc<std::sync::Mutex<String>>>,
+    /// Approval nodes waiting for a person: node id -> (answer channel, editable text).
+    pub(crate) approvals: HashMap<usize, crate::run::PendingApproval>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let lang = Lang::default();
+        let mut app = Self {
+            nodes: Vec::new(),
+            next_id: 1,
+            status: String::from(t(lang, "노드를 추가하고 실행을 눌러보세요.")),
+            canvas: [0.0, 0.0],
+            config: AppConfig::default(),
+            session_key: String::new(),
+            session_keys: HashMap::new(),
+            key_missing: Vec::new(),
+            show_settings: false,
+            settings_tab: SettingsTab::Model,
+            focus_key_field: false,
+            pending: HashMap::new(),
+            linking: None,
+            was_down: false,
+            window_focused: true,
+            press_pos: None,
+            confirm_delete: None,
+            editing_title: None,
+            title_focus_pending: false,
+            touched: std::collections::HashSet::new(),
+            autosave_cards: None,
+            save_gen: 0,
+            node_textures: Default::default(),
+            open_ctx: std::collections::HashSet::new(),
+            prev_open: std::collections::HashSet::new(),
+            confirm_clear: None,
+            confirm_api_reset: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            search: String::new(),
+            show_about: false,
+            show_minimap: true,
+            mcp_errors: HashMap::new(),
+            central_rect: None,
+            zoom: 1.0,
+            scroll_zones: HashMap::new(),
+            result_row_rects: HashMap::new(),
+            batch: BatchState::Idle,
+            results_open: true,
+            new_confirm_open: false,
+            pending_open: None,
+            doc_dirty: false,
+            esc_armed: None,
+            hot_link: None,
+            shortcuts_open: false,
+            notices_open: false,
+            notices_filter: String::new(),
+            status_seen: String::new(),
+            status_at: Instant::now(),
+            results_tab: ResultsTab::All,
+            results_tab_for: None,
+            scroll_results_to: None,
+            results_filter: crate::cards::ResultsFilter::All,
+            result_heights: HashMap::new(),
+            blueprint_row_heights: HashMap::new(),
+            focus_search: false,
+            canvas_layer: None,
+            group_bars: Vec::new(),
+            tiles_painted: None,
+            shown_title: String::new(),
+            file_dialogs: Default::default(),
+            autosaver: Default::default(),
+            press_fields: Vec::new(),
+            raise_output_window: false,
+            raise_results_window: false,
+            focus_snap: None,
+            refocus: None,
+            name_edit: None,
+            confirm_remove: None,
+            note_zones: Vec::new(),
+            shown_cards: HashSet::new(),
+            show_combined_zoom: false,
+            show_results_window: false,
+            results_win_mode: ResultsWinMode::default(),
+            results_win_filter: ResultsWinFilter::default(),
+            results_win_follow: true,
+            results_win_wrap: true,
+            output_window: None,
+            drop_baseline: None,
+            selected: HashSet::new(),
+            overlay_rects: Vec::new(),
+            overlay_staging: Vec::new(),
+            minimap_rect: None,
+            minimap_staging: None,
+            zoom_bar_rect: None,
+            zoom_bar_staging: None,
+            band_start: None,
+            band_additive: false,
+            confirm_multi_delete: None,
+            test_job: None,
+            test_status: String::new(),
+            blueprint_open: false,
+            blueprint_text: String::new(),
+            blueprint_job: None,
+            blueprint_status: String::new(),
+            blueprint_count: None,
+            blueprint_batch: None,
+            blueprint_last: None,
+            blueprint_preview: None,
+            blueprint_feedback: String::new(),
+            blueprint_group: true,
+            blueprint_run_after: false,
+            blueprint_extend: false,
+            blueprint_lib: None,
+            blueprint_save_name: String::new(),
+            alarm_job: None,
+            alarm_status: String::new(),
+            alarm_queue: std::collections::VecDeque::new(),
+            mcp: McpManager::default(),
+            servers: Vec::new(),
+            mcp_tools: Vec::new(),
+            mcp_status: String::new(),
+            mcp_connecting: HashMap::new(),
+            tools_job: None,
+            new_srv_name: String::new(),
+            new_srv_cmd: String::new(),
+            new_srv_args: String::new(),
+            new_srv_auth: String::new(),
+            tool_menu_for: None,
+            tool_server: String::new(),
+            tool_name: String::new(),
+            tool_args: String::from("{}"),
+            link_add_open: HashSet::new(),
+            link_add_query: HashMap::new(),
+            model_history: Vec::new(),
+            dirty: false,
+            last_save: Instant::now(),
+            applied_theme: None,
+            typing_prev: false,
+            dragging_prev: false,
+            copy_probe: None,
+            reset_ui_memory: false,
+            frame_view_pending: false,
+            sched_open: false,
+            clip: None,
+            clip_untrusted: false,
+            menu_at: None,
+            groups: Vec::new(),
+            group_edit: None,
+            right_click_spent: false,
+            memo_focus: None,
+            memo_focus_wait: 0,
+            note_focus_wait: 0,
+            notes: Vec::new(),
+            vars: Vec::new(),
+            untrusted: false,
+            extras: crate::versions::DocExtras {
+                doc_id: crate::versions::new_doc_id(),
+                ..Default::default()
+            },
+            suite_drive: None,
+            suites_open: false,
+            versions_open: false,
+            version_pick: None,
+            seen: Seen::default(),
+            runctl: Default::default(),
+            note_focus: None,
+            note_bar: None,
+            memo_format: None,
+            memo_fonts: Default::default(),
+            text_menu: None,
+            text_sel: None,
+            frame_snap: None,
+            judge_wait: HashMap::new(),
+            judge_rounds: HashMap::new(),
+            judge_candidates: HashMap::new(),
+            approvals: HashMap::new(),
+            streams: HashMap::new(),
+            canvas_server: None,
+            trace_id: None,
+            trace_root: None,
+            kb_job: None,
+            asks: Default::default(),
+            agent_memory: Default::default(),
+            memory_open: false,
+            hook_keys: Default::default(),
+            mcp_asks: Default::default(),
+            kb_plan_shown: None,
+            span_ids: Default::default(),
+            skills: Vec::new(),
+            skill_notes: Vec::new(),
+            skills_loaded: false,
+            mcp_skills: Vec::new(),
+            blueprint_extra: String::new(),
+            skill_ab: Vec::new(),
+            skill_job: None,
+            live_ai: Default::default(),
+            skill_report: String::new(),
+            mcp_skill_fetch: Vec::new(),
+            upload_armed: None,
+            skill_export_title: String::new(),
+            canvas_server_error: String::new(),
+        };
+        if !app.restore() {
+            app.seed_sample_nodes();
+            app.dirty = true;
+        }
+        // A run the app went away during (closed or crashed) is offered again.
+        if app.config.keep_runs > 0 {
+            app.runctl.resume = crate::runctl::runs_dir()
+                .and_then(|dir| crate::runctl::interrupted_run(&dir, &app.nodes));
+        }
+        // egui keeps a separate style per OS theme and switches to the light one when Windows is
+        // in light mode, dropping every visual and font size set here. The app themes itself
+        // (light and dark palettes alike), so pin egui to one style.
+        cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+        // After restore: the saved theme must style egui's widgets too, not only the custom-painted parts.
+        crate::theme::apply_meta_theme(&cc.egui_ctx, app.config.theme);
+        app.applied_theme = Some(app.config.theme);
+        app
+    }
+    // ── Persistence ──────────────────────────────────────────────
+
+    pub(crate) fn snapshot(&self) -> StoredDoc {
+        StoredDoc {
+            nodes: self.nodes.clone(),
+            ..self.snapshot_without_nodes()
+        }
+    }
+
+    /// `snapshot` with its cards left out (see `autosave`).
+    pub(crate) fn snapshot_without_nodes(&self) -> StoredDoc {
+        StoredDoc {
+            version: 1,
+            nodes: Vec::new(),
+            next_id: self.next_id,
+            config: crate::store::AppConfig {
+                doc_dirty: self.doc_dirty,
+                ..self.config.clone()
+            },
+            canvas: self.canvas,
+            zoom: self.zoom,
+            mcp_servers: self.servers.clone(),
+            groups: self.groups.clone(),
+            notes: self.notes.clone(),
+            vars: self.vars.clone(),
+            untrusted: self.untrusted,
+            extras: crate::versions::DocExtras {
+                ai_answers: self.live_ai.saved(),
+                ..self.extras.clone()
+            },
+        }
+    }
+
+    pub(crate) fn restore(&mut self) -> bool {
+        let Some(path) = store_path() else {
+            return false;
+        };
+        let doc = match load_from(&path) {
+            Ok(doc) => doc,
+            Err(e) => {
+                // Unreadable (not just missing): set it aside before the samples' autosave replaces it.
+                if let Some(aside) = crate::store::quarantine(&path) {
+                    self.status = t(
+                        self.config.lang,
+                        "저장 파일을 읽지 못해 따로 보관했습니다: {path} ({e})",
+                    )
+                    .replace("{path}", &aside.display().to_string())
+                    .replace("{e}", &e);
+                }
+                return false;
+            }
+        };
+        if doc.nodes.is_empty() && doc.next_id == 0 {
+            return false;
+        }
+        self.nodes = doc.nodes;
+        self.zoom = doc.zoom.max(0.001);
+        self.next_id = doc.next_id.max(1);
+        self.groups = doc.groups.clone();
+        self.notes = doc.notes.clone();
+        self.vars = doc.vars.clone();
+        self.untrusted = doc.untrusted;
+        self.extras = doc.extras;
+        let answers = std::mem::take(&mut self.extras.ai_answers);
+        self.live_ai.load(answers, self.untrusted);
+        if self.extras.doc_id.is_empty() {
+            self.extras.doc_id = crate::versions::new_doc_id();
+        }
+        self.config = doc.config;
+        self.doc_dirty = self.config.doc_dirty;
+        let names: Vec<&str> = self
+            .config
+            .knowledge
+            .iter()
+            .map(|k| k.name.as_str())
+            .collect();
+        crate::knowledge::adopt_legacy(&names);
+        self.canvas = doc.canvas;
+        self.servers = doc.mcp_servers;
+        self.prune_stale_refs();
+        // Language comes from the file just loaded, not the pre-restore default.
+        self.status = t(self.config.lang, "이전 작업을 불러왔습니다.").to_string();
+        true
+    }
+
+    pub(crate) fn autosave(&mut self, pointer_down: bool) {
+        let lang = self.config.lang;
+        // Saves with a 0.5s debounce only when there are changes.
+        // Never touches the disk when clean.
+        if let Some(Err(e)) = self.autosaver.finished() {
+            self.status = t(lang, "자동 저장 실패: {e}").replace("{e}", &e);
+            self.dirty = true;
+        }
+        if self.dirty {
+            self.doc_dirty = true;
+        }
+        if !self.dirty || self.autosaver.busy() {
+            return;
+        }
+        // During a batch every finished node changes the canvas: saving the whole file at
+        // each (0.5 s apart) wrote gigabytes over a 500-node run. Every few seconds then; at
+        // the end the usual half second. A big canvas waits longer, eight times what its
+        // last write took: 5,000 long answers made a 200 MB file that took 2.4 s to write,
+        // every 5 s for the whole run.
+        let every = if self.batch.is_active() {
+            (self.autosaver.last_took() * 8).clamp(AUTOSAVE_IN_RUN, AUTOSAVE_IN_RUN_MAX)
+        } else {
+            Duration::from_millis(500)
+        };
+        if self.last_save.elapsed() < every {
+            return;
+        }
+        // Writing the whole document stutters a pan or drag; wait for it to end (not forever).
+        if pointer_down && self.last_save.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        if let Some(path) = store_path() {
+            // The cards go to the writing thread shared with the newest undo step where they
+            // did not change; only that thread copies them out. Copied here, 5,000 cards
+            // with long answers held the window 70 ms at every save.
+            // During a run the answers change after every undo step: shared with the last
+            // save's cards instead, kept while the run goes on (they hold one copy of the
+            // texts until it ends).
+            let prev = match &self.autosave_cards {
+                Some(c) if self.batch.is_active() => Some(c),
+                _ => self.undo.last().map(|s| &s.nodes),
+            };
+            let cards = SnapNodes::of(&mut self.nodes, prev);
+            self.autosave_cards = self.batch.is_active().then(|| cards.clone());
+            self.save_gen = self.save_gen.wrapping_add(1);
+            let doc = self.snapshot_without_nodes();
+            self.autosaver.start_with(path, move || StoredDoc {
+                nodes: cards.into_nodes(),
+                ..doc
+            });
+            self.dirty = false;
+            self.touched.clear();
+            // Updates the timestamp even on failure so retries never hammer the disk every frame.
+            self.last_save = Instant::now();
+        }
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        let _lang = self.config.lang;
+        self.dirty = true;
+    }
+
+    /// Resets API settings to the first-run state. Clears connection values, saved key, and session key,
+    /// and marks for autosave. Not an undo target.
+    pub(crate) fn reset_api_settings(&mut self) {
+        let _lang = self.config.lang;
+        self.config.reset_api();
+        self.session_key.clear();
+        self.session_keys.clear();
+        self.test_status.clear();
+        self.mark_dirty();
+    }
+
+    /// Switches the active provider. Endpoint, model and keys move with their provider: the
+    /// outgoing ones are kept aside and the incoming provider's come back (or its defaults),
+    /// so a key typed for one company is never sent to another.
+    pub(crate) fn switch_provider(&mut self, to: crate::store::Provider) {
+        use crate::store::{Provider, ProviderProfile};
+        let from = self.config.provider;
+        if from == to {
+            return;
+        }
+        let endpoint = std::mem::take(&mut self.config.endpoint);
+        let model = std::mem::take(&mut self.config.model);
+        let saved_key = std::mem::take(&mut self.config.saved_key);
+        let session_key = std::mem::take(&mut self.session_key);
+        // Mock has no connection of its own; a config saved before profiles existed can still
+        // hold another provider's values under Mock.
+        let owner = if from == Provider::Mock {
+            Provider::owning_endpoint(&endpoint)
+        } else {
+            from
+        };
+        let has_values = from != Provider::Mock
+            || !endpoint.is_empty()
+            || !saved_key.is_empty()
+            || !session_key.is_empty();
+        if has_values && from == Provider::Mock && owner == to {
+            // Legacy Mock values belong to the provider being chosen: hand them straight back.
+            self.config.endpoint = endpoint;
+            self.config.model = model;
+            self.config.saved_key = saved_key;
+            self.session_key = session_key;
+        } else {
+            if has_values
+                && (from != Provider::Mock
+                    || !self.config.profiles.iter().any(|p| p.provider == owner))
+            {
+                self.config.profiles.retain(|p| p.provider != owner);
+                self.config.profiles.push(ProviderProfile {
+                    provider: owner,
+                    endpoint,
+                    model,
+                    saved_key,
+                });
+                if !session_key.is_empty() {
+                    self.session_keys.insert(owner, session_key);
+                }
+            }
+            match self.config.profiles.iter().position(|p| p.provider == to) {
+                Some(i) => {
+                    let profile = self.config.profiles.remove(i);
+                    self.config.endpoint = profile.endpoint;
+                    self.config.model = profile.model;
+                    self.config.saved_key = profile.saved_key;
+                }
+                None => {
+                    self.config.endpoint = to.default_endpoint().to_string();
+                    self.config.model = to.default_model().to_string();
+                }
+            }
+            self.session_key = self.session_keys.remove(&to).unwrap_or_default();
+        }
+        self.config.provider = to;
+        self.test_status.clear();
+        self.mark_dirty();
+    }
+
+    /// Whether a dialog window is open (settings, about, blueprint, tool call, ...).
+    pub(crate) fn modal_open(&self) -> bool {
+        self.show_settings
+            || self.show_about
+            || self.new_confirm_open
+            || self.pending_open.is_some()
+            || self.blueprint_open
+            || self.tool_menu_for.is_some()
+            || self.show_combined_zoom
+    }
+
+    pub(crate) fn close_modals(&mut self) {
+        self.pending_open = None;
+        self.show_settings = false;
+        self.show_about = false;
+        self.new_confirm_open = false;
+        self.blueprint_open = false;
+        self.tool_menu_for = None;
+        self.show_combined_zoom = false;
+    }
+
+    /// Esc: closes the dialog drawn in front, not every open one.
+    pub(crate) fn close_front_modal(&mut self, ctx: &egui::Context) {
+        let front = ctx.memory(|m| {
+            let layers: Vec<egui::LayerId> = m.layer_ids().collect();
+            layers.iter().rev().find_map(|l| {
+                MODAL_IDS
+                    .iter()
+                    .copied()
+                    .find(|name| l.id == egui::Id::unique(*name) && self.modal_is_open(name))
+            })
+        });
+        match front {
+            Some("modal-settings") => self.show_settings = false,
+            Some("modal-about") => self.show_about = false,
+            Some("modal-new-confirm") => self.new_confirm_open = false,
+            Some("modal-open-confirm") => self.pending_open = None,
+            Some("modal-blueprint") => self.blueprint_open = false,
+            Some("modal-tool") => self.tool_menu_for = None,
+            Some("modal-combined-zoom") => self.show_combined_zoom = false,
+            _ => self.close_modals(),
+        }
+    }
+
+    /// Windows that float beside the canvas (not modal: the canvas still works). Esc closes
+    /// the one in front instead of reaching the canvas, where it cancelled the whole run.
+    /// A side window Esc closes is open. A question from an MCP server and the offer to
+    /// resume a run are answered with their own buttons: with one of them open, Esc did
+    /// nothing at all, and could not cancel the run the question was holding up.
+    pub(crate) fn closable_side_window_open(&self) -> bool {
+        SIDE_WINDOWS
+            .iter()
+            .any(|name| Self::esc_closes(name) && self.side_window_is_open(name))
+    }
+
+    fn esc_closes(name: &str) -> bool {
+        !matches!(name, "mcp-ask" | "modal-resume")
+    }
+
+    fn side_window_is_open(&self, name: &str) -> bool {
+        match name {
+            "shortcuts-window" => self.shortcuts_open,
+            "notices-window" => self.notices_open,
+            "modal-history" => self.runctl.history_open,
+            "modal-vars" => self.runctl.vars_open,
+            "suites-window" => self.suites_open,
+            "versions-window" => self.versions_open,
+            "memory-window" => self.memory_open,
+            "mcp-ask" => !self.asks.queue.is_empty(),
+            "modal-resume" => self.runctl.resume.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Esc on the side windows: closes the one in front of those it closes (see
+    /// `closable_side_window_open`).
+    pub(crate) fn close_front_side_window(&mut self, ctx: &egui::Context) {
+        let front = ctx.memory(|m| {
+            let layers: Vec<egui::LayerId> = m.layer_ids().collect();
+            layers.iter().rev().find_map(|l| {
+                SIDE_WINDOWS.iter().copied().find(|name| {
+                    l.id == egui::Id::unique(*name)
+                        && Self::esc_closes(name)
+                        && self.side_window_is_open(name)
+                })
+            })
+        });
+        let front = front.or_else(|| {
+            SIDE_WINDOWS
+                .iter()
+                .copied()
+                .find(|name| Self::esc_closes(name) && self.side_window_is_open(name))
+        });
+        match front {
+            Some("shortcuts-window") => self.shortcuts_open = false,
+            Some("notices-window") => self.notices_open = false,
+            Some("modal-history") => self.runctl.history_open = false,
+            Some("modal-vars") => self.runctl.vars_open = false,
+            Some("suites-window") => self.suites_open = false,
+            Some("versions-window") => self.versions_open = false,
+            Some("memory-window") => self.memory_open = false,
+            _ => {}
+        }
+    }
+
+    /// The pointer is over a window drawn above the canvas: keys belong to the window.
+    pub(crate) fn pointer_over_window(&self, ctx: &egui::Context) -> bool {
+        ctx.pointer_hover_pos().is_some_and(|p| {
+            self.overlay_rects
+                .iter()
+                .filter(|&&r| Some(r) != self.minimap_rect && Some(r) != self.zoom_bar_rect)
+                .any(|&r| point_in_rect([p.x, p.y], r))
+        })
+    }
+
+    fn modal_is_open(&self, name: &str) -> bool {
+        match name {
+            "modal-settings" => self.show_settings,
+            "modal-about" => self.show_about,
+            "modal-new-confirm" => self.new_confirm_open,
+            "modal-open-confirm" => self.pending_open.is_some(),
+            "modal-blueprint" => self.blueprint_open,
+            "modal-tool" => self.tool_menu_for.is_some(),
+            "modal-combined-zoom" => self.show_combined_zoom,
+            _ => false,
+        }
+    }
+
+    /// Saves right now (Ctrl+S).
+    /// Syncs the saved key with the remember setting. The settings view calls this every frame.
+    pub(crate) fn sync_saved_key(&mut self) {
+        if self.config.remember_key {
+            let session = self.session_key.trim().to_string();
+            if !session.is_empty() && self.config.saved_key != session {
+                self.config.saved_key = session;
+            }
+        } else if !self.config.saved_key.is_empty()
+            || self.config.profiles.iter().any(|p| !p.saved_key.is_empty())
+        {
+            // "Save key on this PC" off means no provider's key stays on disk.
+            self.config.saved_key.clear();
+            for profile in &mut self.config.profiles {
+                profile.saved_key.clear();
+            }
+        }
+    }
+
+    /// Returns node ids matching the standalone results-window filter, in canvas order.
+    /// By node order (id), not the drawing order a click changes.
+    pub(crate) fn filter_result_nodes(&self, filter: ResultsWinFilter) -> Vec<usize> {
+        let mut ids: Vec<usize> = self
+            .nodes
+            .iter()
+            .filter(|n| match filter {
+                ResultsWinFilter::All => true,
+                ResultsWinFilter::Running => self.pending.contains_key(&n.id),
+                ResultsWinFilter::Errors => is_error_output(&n.output),
+            })
+            .map(|n| n.id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub(crate) fn save_now(&mut self) -> bool {
+        match store_path() {
+            Some(path) => self.save_now_to(&path),
+            None => true,
+        }
+    }
+
+    /// The canvas as its document file gets it: no keys or tokens, and what opening the
+    /// file switched off put back where it was not changed since.
+    pub(crate) fn document_for_file(&self) -> StoredDoc {
+        let mut doc = self.snapshot().without_secrets();
+        self.config.doc_held.restore_into(&mut doc);
+        doc
+    }
+
+    pub(crate) fn doc_file(&self) -> DocFile {
+        DocFile {
+            path: self.config.doc_path.clone(),
+            dirty: self.doc_dirty,
+            held: self.config.doc_held.clone(),
+        }
+    }
+
+    pub(crate) fn set_doc_file(&mut self, file: DocFile) {
+        self.config.doc_path = file.path;
+        self.doc_dirty = file.dirty;
+        self.config.doc_held = file.held;
+    }
+
+    /// Saves to the given path. Returns true on success. Modals/tests pick the path.
+    pub(crate) fn save_now_to(&mut self, path: &std::path::Path) -> bool {
+        let lang = self.config.lang;
+        // An autosave still writing could land after this and put older content back.
+        self.autosaver.wait();
+        match save_to(path, &self.snapshot()) {
+            Ok(()) => {
+                self.last_save = Instant::now();
+                self.dirty = false;
+                self.touched.clear();
+                self.status = t(lang, "저장했습니다.").to_string();
+                true
+            }
+            Err(e) => {
+                self.status = t(lang, "자동 저장 실패: {e}").replace("{e}", &e.to_string());
+                false
+            }
+        }
+    }
+
+    /// Ctrl+S and the menu's "save": into the document file it came from, or asks where
+    /// the first time.
+    pub(crate) fn save_document(&mut self) {
+        if self.config.doc_path.is_empty() {
+            self.ask_save_as();
+        } else {
+            let path = std::path::PathBuf::from(&self.config.doc_path);
+            self.save_document_to(&path);
+        }
+    }
+
+    /// Settings at the model and key tab, the cursor in the key box: where "no key" leads.
+    pub(crate) fn open_key_settings(&mut self) {
+        self.show_settings = true;
+        self.settings_tab = SettingsTab::Model;
+        self.focus_key_field = true;
+    }
+
+    /// "Save as": always asks.
+    pub(crate) fn ask_save_as(&mut self) {
+        let name = if self.config.doc_path.is_empty() {
+            "symphony-canvas.json".to_string()
+        } else {
+            doc_name(std::path::Path::new(&self.config.doc_path))
+        };
+        self.file_dialogs
+            .ask(crate::filedialog::FileFor::SaveAs(name), self.config.lang);
+    }
+
+    /// Writes the document (no keys or tokens) to `path`, which becomes the document's
+    /// file. The app's own copy is saved too, so a restart comes back to the same file.
+    pub(crate) fn save_document_to(&mut self, path: &std::path::Path) -> bool {
+        let lang = self.config.lang;
+        let before = std::mem::replace(&mut self.config.doc_path, path.display().to_string());
+        match save_to(path, &self.document_for_file()) {
+            Ok(()) => {
+                self.doc_dirty = false;
+                let saved = t(lang, "저장했습니다: {name}").replace("{name}", &doc_name(path));
+                if self.save_now() {
+                    self.status = saved;
+                } else {
+                    // The document is written; the app's own copy is not (it keeps the file
+                    // to come back to): say both, and let the autosave try again.
+                    self.status = format!("{saved} · {}", self.status);
+                    self.mark_dirty();
+                }
+                true
+            }
+            Err(e) => {
+                self.config.doc_path = before;
+                self.status = t(lang, "저장 실패: {e}").replace("{e}", &e);
+                false
+            }
+        }
+    }
+
+    /// What the title bar says: the document's file name, marked while it has changes.
+    pub(crate) fn window_title(&self) -> String {
+        if self.config.doc_path.is_empty() {
+            return "Symphony Canvas".to_string();
+        }
+        let name = doc_name(std::path::Path::new(&self.config.doc_path));
+        let mark = if self.doc_dirty { "• " } else { "" };
+        format!("{mark}{name} — Symphony Canvas")
+    }
+
+    /// Opens the save file at the given path into the canvas. Returns true on success.
+    /// The file-menu button, Ctrl+O, and tests pick the path.
+    pub(crate) fn open_from_path(&mut self, path: &std::path::Path) -> bool {
+        match load_from(path) {
+            Ok(doc) => {
+                let held = crate::store::DocHeld::of(&doc, crate::media::is_own_media, |p| {
+                    !crate::media::is_network_path(p)
+                });
+                self.apply_doc(doc);
+                // Ctrl+S now writes back to this file. The app's copy is saved right away so
+                // the change mark starts clean.
+                self.set_doc_file(DocFile {
+                    path: path.display().to_string(),
+                    dirty: false,
+                    held,
+                });
+                self.save_now();
+                let lang = self.config.lang;
+                self.status = t(lang, "저장된 파일을 열었습니다.").to_string();
+                true
+            }
+            Err(e) => {
+                let lang = self.config.lang;
+                self.status = t(lang, "가져오기 실패: {e}").replace("{e}", &e);
+                false
+            }
+        }
+    }
+
+    /// Opens a JSON file picked from the file dialog. Cancel does nothing.
+    pub(crate) fn open_file_dialog(&mut self) {
+        self.file_dialogs
+            .ask(crate::filedialog::FileFor::OpenCanvas, self.config.lang);
+    }
+
+    /// Opens a picked file, asking first when that would replace cards on the canvas.
+    pub(crate) fn request_open(&mut self, path: std::path::PathBuf) {
+        if self.nodes.is_empty() && self.notes.is_empty() {
+            self.open_from_path(&path);
+        } else {
+            self.pending_open = Some(path);
+        }
+    }
+
+    /// Reports the font installed at startup in the status bar, only when it is the
+    /// fallback (Korean may not show): the usual font every start was noise that stayed.
+    pub fn note_font(&mut self, name: &str) {
+        if name != "기본" {
+            return;
+        }
+        let lang = self.config.lang;
+        let label = match name {
+            "기본" => t(lang, "기본"),
+            "맑은고딕" => t(lang, "맑은고딕"),
+            other => other,
+        };
+        self.status = t(lang, "{} · 폰트: {name}")
+            .replace("{}", &self.status)
+            .replace("{name}", label);
+    }
+
+    // ── Node operations ───────────────────────────────────────────
+
+    /// Three sample nodes for the first screen. Shared by first run and fresh start.
+    pub(crate) fn seed_sample_nodes(&mut self) {
+        let lang = self.config.lang;
+        self.add_node(
+            t(lang, "아이디어 1").to_string(),
+            t(lang, "신상품 네이밍 아이디어 5개를 짧게 제안해줘.").to_string(),
+            true,
+        );
+        self.add_node(
+            t(lang, "아이디어 2").to_string(),
+            t(lang, "출근길 10분 운동 루틴을 요일별로 짜줘.").to_string(),
+            true,
+        );
+        self.add_node(
+            t(lang, "끄기 예시").to_string(),
+            t(lang, "이 노드는 OFF라서 전체 실행에서 제외됩니다.").to_string(),
+            false,
+        );
+        // A tidy row from the canvas origin (free-spot search scattered them, one at x=-140),
+        // and the first frame pans the origin to the visible corner (it sat under the menu).
+        let n = self.nodes.len();
+        for (node, pos) in self.nodes[n - 3..]
+            .iter_mut()
+            .zip(crate::node::tile_positions(3, [24.0, 24.0]))
+        {
+            node.pos = pos;
+        }
+        self.frame_view_pending = true;
+    }
+
+    /// Resets the board to the first screen. Keeps settings, connections, and the session key.
+    /// Keeps one pre-reset snapshot so undo can restore it.
+    pub(crate) fn reset_workspace(&mut self) {
+        let lang = self.config.lang;
+        self.reset_ui_memory = true;
+        self.push_undo();
+        let file = self.doc_file();
+        let safety = self.undo.pop().map(|snap| UndoSnap {
+            doc_swap: true,
+            with_vars: false,
+            doc_file: Some(file),
+            ..snap
+        });
+        self.forget_document_state();
+        self.set_doc_file(DocFile::default());
+        self.nodes.clear();
+        self.groups.clear();
+        self.notes.clear();
+        self.vars.clear();
+        self.untrusted = false;
+        self.extras = crate::versions::DocExtras {
+            doc_id: crate::versions::new_doc_id(),
+            ..Default::default()
+        };
+        self.note_bar = None;
+        self.memo_format = None;
+        self.next_id = 1;
+        self.selected.clear();
+        self.touched.clear();
+        self.pending.clear();
+        self.batch = BatchState::Idle;
+        self.clear_runtime_maps();
+        self.test_job = None;
+        self.test_status.clear();
+        self.alarm_job = None;
+        self.alarm_status.clear();
+        self.canvas = [0.0, 0.0];
+        self.zoom = 1.0;
+        self.scroll_zones.clear();
+        self.result_row_rects.clear();
+        self.overlay_rects.clear();
+        self.overlay_staging.clear();
+        self.drop_baseline = None;
+        self.band_start = None;
+        self.band_additive = false;
+        self.linking = None;
+        self.press_pos = None;
+        self.was_down = false;
+        self.confirm_delete = None;
+        self.confirm_multi_delete = None;
+        self.confirm_clear = None;
+        self.editing_title = None;
+        self.title_focus_pending = false;
+        self.open_ctx.clear();
+        self.prev_open.clear();
+        self.node_textures.clear();
+        self.search.clear();
+        self.link_add_open.clear();
+        self.tool_menu_for = None;
+        self.tool_server.clear();
+        self.tool_name.clear();
+        self.tool_args = String::from("{}");
+        self.mcp_errors.clear();
+        self.show_settings = false;
+        self.settings_tab = SettingsTab::Model;
+        self.show_about = false;
+        self.show_minimap = true;
+        self.results_open = true;
+        self.new_confirm_open = false;
+        self.show_combined_zoom = false;
+        self.show_results_window = false;
+        self.results_win_mode = ResultsWinMode::default();
+        self.results_win_filter = ResultsWinFilter::default();
+        self.results_win_follow = true;
+        self.results_win_wrap = true;
+        self.output_window = None;
+        self.seed_sample_nodes();
+        self.undo.clear();
+        if let Some(s) = safety {
+            self.undo.push(s);
+        }
+        self.redo.clear();
+        self.dirty = true;
+        self.last_save = Instant::now();
+        self.status = t(lang, "새로 시작했습니다.").to_string();
+    }
+
+    pub(crate) fn add_node(&mut self, title: String, prompt: String, enabled: bool) {
+        let _lang = self.config.lang;
+        self.push_undo();
+        // Infinite map: spawns at the current view center even after panning far away.
+        // Falls back to a near-origin cascade when no view info exists yet (first run).
+        let pos = match self.central_rect {
+            Some(r) => {
+                let z = self.zoom.max(0.001);
+                let center = [
+                    ((r[0] + r[2]) / 2.0 - self.canvas[0]) / z,
+                    ((r[1] + r[3]) / 2.0 - self.canvas[1]) / z,
+                ];
+                view_spawn_pos(center, self.next_id)
+            }
+            None => cascade_pos(self.next_id),
+        };
+        // Moves the new card to a free spot so it never lands on an existing stack.
+        let taken: Vec<[f32; 4]> = self
+            .nodes
+            .iter()
+            .map(|n| {
+                let [w, h] = n.canvas_size(self.zoom);
+                [n.pos[0], n.pos[1], n.pos[0] + w, n.pos[1] + h]
+            })
+            .collect();
+        // Skips the board clamp: spawning at a far-panned spot is normal,
+        // and the board is a soft boundary at drag time.
+        let pos = find_free_spot(pos, [330.0, 470.0], &taken, 16.0);
+        // Skips the panel clamp: pulling inward would stack onto existing cards.
+        // Card-area clipping prevents menu overlap.
+        self.nodes
+            .push(PromptNode::new(self.next_id, title, prompt, enabled, pos));
+        self.next_id += 1;
+        self.mark_dirty();
+    }
+
+    /// "Add node" from the UI: adds and brings the new card into view.
+    pub(crate) fn add_node_in_view(&mut self, title: String, prompt: String) {
+        self.add_node(title, prompt, true);
+        if let Some(pos) = self.nodes.last().map(|n| n.pos) {
+            self.reveal(pos);
+        }
+    }
+
+    /// Pans so a card at canvas `pos` is on screen. The free-spot search can place a new card
+    /// beyond the visible canvas, and "added a node" with nothing new in view read as broken.
+    pub(crate) fn reveal(&mut self, pos: [f32; 2]) {
+        let Some(c) = self.central_rect else {
+            return;
+        };
+        let z = self.zoom.max(crate::zoom::MIN_ZOOM);
+        let (sx, sy) = (self.canvas[0] + pos[0] * z, self.canvas[1] + pos[1] * z);
+        let w = (330.0 * z).min(c[2] - c[0]);
+        let title_h = 120.0 * z.max(crate::node::LAYOUT_ZOOM_FLOOR);
+        if sx < c[0] || sy < c[1] || sx + w > c[2] || sy + title_h > c[3] {
+            self.canvas = [
+                (c[0] + c[2]) / 2.0 - (pos[0] + 165.0) * z,
+                c[1] + 24.0 - pos[1] * z,
+            ];
+        }
+    }
+
+    /// The cards for an undo step, sharing unchanged texts with the step before.
+    /// The document extras for an undo step, shared with the step before when unchanged:
+    /// every step copied the memory items (up to megabytes) that only a document swap uses.
+    fn snap_extras(&self) -> std::sync::Arc<crate::versions::DocExtras> {
+        match self.undo.last() {
+            Some(s) if *s.extras == self.extras => std::sync::Arc::clone(&s.extras),
+            _ => std::sync::Arc::new(self.extras.clone()),
+        }
+    }
+
+    fn snap_nodes(&mut self) -> SnapNodes {
+        SnapNodes::of(&mut self.nodes, self.undo.last().map(|s| &s.nodes))
+    }
+
+    /// Snapshots before a structural change (max 50).
+    pub(crate) fn push_undo(&mut self) {
+        let snap = UndoSnap {
+            nodes: self.snap_nodes(),
+            next_id: self.next_id,
+            groups: self.groups.clone(),
+            notes: self.notes.clone(),
+            vars: self.vars.clone(),
+            untrusted: self.untrusted,
+            extras: self.snap_extras(),
+            doc_swap: false,
+            with_vars: false,
+            doc_file: None,
+        };
+        self.push_snap(snap);
+    }
+
+    /// Undo for a text field: focusing it only remembers the state, and the first real change
+    /// makes the step. Stepping on focus left empty undo steps and wiped redo on a mere click.
+    pub(crate) fn settle_text_undo(&mut self, armed: bool, typed: bool) {
+        if armed {
+            self.focus_snap = Some(UndoSnap {
+                nodes: self.snap_nodes(),
+                next_id: self.next_id,
+                groups: self.groups.clone(),
+                notes: self.notes.clone(),
+                vars: self.vars.clone(),
+                untrusted: self.untrusted,
+                extras: self.snap_extras(),
+                doc_swap: false,
+                with_vars: false,
+                doc_file: None,
+            });
+        } else if typed && let Some(snap) = self.focus_snap.take() {
+            self.push_snap(snap);
+        }
+    }
+
+    fn push_snap(&mut self, snap: UndoSnap) {
+        // This step already covers the gesture: the release must not make another.
+        self.press_fields.clear();
+        self.focus_snap = None;
+        self.undo.push(snap);
+        if self.undo.len() > 50 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// Keeps the state from before the press while a gesture may start (button held, nothing
+    /// dragged yet). A slider or a resize corner changes its value in the very frame its drag
+    /// starts, so a snapshot taken after the widgets already holds the new value. Taken once,
+    /// on the press: taken every held frame, it copied the whole canvas 30 times a second.
+    pub(crate) fn capture_frame_snap(&mut self, pressed: bool, pointer_down: bool) {
+        if !pointer_down || self.dragging_prev {
+            self.frame_snap = None;
+            return;
+        }
+        if !pressed {
+            // Held since the press: the press's snapshot (or none, once a gesture used it).
+            return;
+        }
+        self.frame_snap = Some(UndoSnap {
+            nodes: self.snap_nodes(),
+            next_id: self.next_id,
+            groups: self.groups.clone(),
+            notes: self.notes.clone(),
+            vars: self.vars.clone(),
+            untrusted: self.untrusted,
+            extras: self.snap_extras(),
+            doc_swap: false,
+            with_vars: false,
+            doc_file: None,
+        });
+    }
+
+    /// Cards whose click-edited settings differ from when the pointer went down, on the frame
+    /// it comes back up. Taken, so the side panel and the cards don't both make the step.
+    pub(crate) fn take_press_changes(
+        &mut self,
+        released: bool,
+    ) -> Vec<(usize, crate::node::NodeFields)> {
+        if !released {
+            return Vec::new();
+        }
+        let changed: Vec<_> = self
+            .press_fields
+            .iter()
+            .filter(|(id, f)| {
+                self.nodes
+                    .iter()
+                    .find(|n| n.id == *id)
+                    .is_some_and(|n| crate::node::NodeFields::of(n) != *f)
+            })
+            .cloned()
+            .collect();
+        if !changed.is_empty() {
+            self.press_fields.clear();
+        }
+        changed
+    }
+
+    /// Undo point for a gesture detected this frame: the pre-frame state when there is one.
+    pub(crate) fn push_undo_gesture(&mut self) {
+        self.push_undo_clicked(&[]);
+    }
+
+    /// Like `push_undo_gesture`, for a frame where clicks already changed some cards'
+    /// settings: without a pre-press snapshot, the step gets those settings as they were.
+    pub(crate) fn push_undo_clicked(&mut self, before: &[(usize, crate::node::NodeFields)]) {
+        match self.frame_snap.take() {
+            Some(snap) => self.push_snap(snap),
+            None if before.is_empty() => self.push_undo(),
+            None => {
+                let mut nodes = self.nodes.clone();
+                for (id, fields) in before {
+                    if let Some(n) = nodes.iter_mut().find(|n| n.id == *id) {
+                        fields.apply(n);
+                    }
+                }
+                self.push_snap(UndoSnap {
+                    nodes: SnapNodes::of(&mut nodes, self.undo.last().map(|s| &s.nodes)),
+                    next_id: self.next_id,
+                    groups: self.groups.clone(),
+                    notes: self.notes.clone(),
+                    vars: self.vars.clone(),
+                    untrusted: self.untrusted,
+                    extras: self.snap_extras(),
+                    doc_swap: false,
+                    with_vars: false,
+                    doc_file: None,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn undo(&mut self) {
+        let lang = self.config.lang;
+        self.focus_snap = None;
+        if let Some(snap) = self.undo.pop() {
+            self.redo.push(UndoSnap {
+                nodes: SnapNodes::of(&mut self.nodes, self.redo.last().map(|s| &s.nodes)),
+                next_id: self.next_id,
+                groups: self.groups.clone(),
+                notes: self.notes.clone(),
+                vars: self.vars.clone(),
+                untrusted: self.untrusted,
+                extras: self.snap_extras(),
+                doc_swap: snap.doc_swap,
+                with_vars: snap.with_vars,
+                doc_file: snap.doc_swap.then(|| self.doc_file()),
+            });
+            let live = std::mem::replace(&mut self.nodes, snap.nodes.into_nodes());
+            if snap.doc_swap {
+                // Same ids, unrelated cards: nothing carries over between documents.
+                self.forget_document_state();
+            } else {
+                // Restores only the structure, keeping just-received outputs.
+                restore_results(&live, &mut self.nodes);
+            }
+            self.prune_stale_refs();
+            // Never back within a document: a new card would inherit a removed card's id,
+            // and with it that card's widget state.
+            self.next_id = if snap.doc_swap {
+                snap.next_id
+            } else {
+                self.next_id.max(snap.next_id)
+            };
+            self.groups = snap.groups;
+            self.notes = snap.notes;
+            if snap.doc_swap {
+                self.vars = snap.vars;
+                self.extras = std::sync::Arc::unwrap_or_clone(snap.extras);
+                if let Some(file) = snap.doc_file {
+                    self.set_doc_file(file);
+                }
+            } else if snap.with_vars {
+                self.vars = snap.vars;
+            }
+            // Undoing a foreign paste takes its distrust away too (trusting clears every step).
+            self.untrusted = snap.untrusted;
+            self.keep_live_jobs();
+            self.status = t(lang, "되돌렸습니다.").to_string();
+            self.mark_dirty();
+        }
+    }
+
+    pub(crate) fn redo(&mut self) {
+        let lang = self.config.lang;
+        self.focus_snap = None;
+        if let Some(snap) = self.redo.pop() {
+            let nodes = self.snap_nodes();
+            self.undo.push(UndoSnap {
+                nodes,
+                next_id: self.next_id,
+                groups: self.groups.clone(),
+                notes: self.notes.clone(),
+                vars: self.vars.clone(),
+                untrusted: self.untrusted,
+                extras: self.snap_extras(),
+                doc_swap: snap.doc_swap,
+                with_vars: snap.with_vars,
+                doc_file: snap.doc_swap.then(|| self.doc_file()),
+            });
+            let live = std::mem::replace(&mut self.nodes, snap.nodes.into_nodes());
+            if snap.doc_swap {
+                self.forget_document_state();
+            } else {
+                restore_results(&live, &mut self.nodes);
+            }
+            self.prune_stale_refs();
+            // Never back within a document: a new card would inherit a removed card's id,
+            // and with it that card's widget state.
+            self.next_id = if snap.doc_swap {
+                snap.next_id
+            } else {
+                self.next_id.max(snap.next_id)
+            };
+            self.groups = snap.groups;
+            self.notes = snap.notes;
+            if snap.doc_swap {
+                self.vars = snap.vars;
+                self.extras = std::sync::Arc::unwrap_or_clone(snap.extras);
+                if let Some(file) = snap.doc_file {
+                    self.set_doc_file(file);
+                }
+            } else if snap.with_vars {
+                self.vars = snap.vars;
+            }
+            // Undoing a foreign paste takes its distrust away too (trusting clears every step).
+            self.untrusted = snap.untrusted;
+            self.keep_live_jobs();
+            self.status = t(lang, "다시 적용했습니다.").to_string();
+            self.mark_dirty();
+        }
+    }
+
+    /// After undo/redo: keeps running jobs (and their batch) for nodes that still exist,
+    /// so undoing a card move no longer silently abandons a batch.
+    fn keep_live_jobs(&mut self) {
+        let live: HashSet<usize> = self.nodes.iter().map(|n| n.id).collect();
+        self.pending.retain(|id, _| live.contains(id));
+        let gone: Vec<usize> = self
+            .batch
+            .queue()
+            .iter()
+            .copied()
+            .filter(|id| !live.contains(id))
+            .collect();
+        for id in gone.iter().copied() {
+            self.batch_drop(id);
+        }
+        let dead: Vec<usize> = self
+            .judge_wait
+            .iter()
+            .filter(|(j, waits)| !live.contains(j) || waits.iter().any(|w| !live.contains(w)))
+            .map(|(j, _)| *j)
+            .collect();
+        for id in dead {
+            self.abandon_judge_waits(id);
+        }
+        self.approvals.retain(|id, _| live.contains(id));
+        self.runctl.held.retain(|id, _| live.contains(id));
+        self.runctl.cleared.retain(|id| live.contains(id));
+        self.runctl.held_text.retain(|id, _| live.contains(id));
+        self.streams.retain(|id, _| live.contains(id));
+        if self.batch.queue().is_empty() {
+            self.end_emptied_batch();
+        } else if !gone.is_empty() {
+            // Nodes that waited for a removed one go on.
+            self.launch_ready(None);
+            self.finish_batch_if_idle();
+        }
+    }
+
+    /// Per-node run state that only makes sense while its jobs run (node ids restart at 1
+    /// in a new document, so none of it may outlive one).
+    pub(crate) fn clear_runtime_maps(&mut self) {
+        self.judge_wait.clear();
+        self.judge_rounds.clear();
+        self.judge_candidates.clear();
+        self.approvals.clear();
+        self.mcp_asks.clear();
+        self.streams.clear();
+        self.skill_ab.clear();
+        self.runctl.clear_jobs();
+    }
+
+    /// Everything keyed by a node id or tied to the outgoing document. Ids restart per
+    /// document, so selection, link mode, jobs or an open output window would otherwise
+    /// land on an unrelated card that happens to share the number.
+    pub(crate) fn forget_document_state(&mut self) {
+        if self.batch.is_active() {
+            self.end_run_record(crate::runctl::RunState::Cancelled);
+        }
+        self.reset_ui_memory = true;
+        self.file_dialogs.forget();
+        self.pending.clear();
+        self.batch = BatchState::Idle;
+        self.clear_runtime_maps();
+        self.runctl.forget_document();
+        self.blueprint_job = None;
+        // A "really remove" or a name edit was armed by index on the outgoing document's
+        // list: kept, one click removed the next document's entry at that place.
+        self.confirm_remove = None;
+        self.name_edit = None;
+        // The answers speak of the outgoing document's results.
+        self.live_ai.clear();
+        // An evaluation suite grades a node id of the outgoing document and runs its rows
+        // there: on the new canvas it graded an unrelated card and ran paid rows on it.
+        self.suite_drive = None;
+        self.seen = Seen::default();
+        self.blueprint_batch = None;
+        self.blueprint_count = None;
+        self.blueprint_preview = None;
+        self.blueprint_extra.clear();
+        self.focus_snap = None;
+        self.selected.clear();
+        self.touched.clear();
+        self.linking = None;
+        self.press_pos = None;
+        self.band_start = None;
+        self.confirm_delete = None;
+        self.confirm_multi_delete = None;
+        self.editing_title = None;
+        self.title_focus_pending = false;
+        self.tool_menu_for = None;
+        self.output_window = None;
+        self.open_ctx.clear();
+        self.prev_open.clear();
+        self.link_add_open.clear();
+        self.note_bar = None;
+        self.memo_format = None;
+        self.node_textures.clear();
+    }
+
+    /// The card whose output port a press at `p` grabs. Ports are drawn under cards and notes,
+    /// so a press on any of those belongs to what is visible there, not to the port beneath.
+    pub(crate) fn port_press_target(&self, p: egui::Pos2) -> Option<usize> {
+        let at = [p.x, p.y];
+        let z = self.zoom;
+        let covered = self
+            .nodes
+            .iter()
+            .filter_map(|n| n.last_rect)
+            .any(|r| point_in_rect(at, r))
+            || self.notes.iter().any(|n| {
+                let x = self.canvas[0] + n.pos[0] * z;
+                let y = self.canvas[1] + n.pos[1] * z;
+                point_in_rect(at, [x, y, x + n.size[0] * z, y + n.size[1] * z])
+            });
+        if covered {
+            return None;
+        }
+        self.nodes.iter().rev().find_map(|n| {
+            let port = out_port(n.last_rect?);
+            (p.distance(egui::pos2(port[0], port[1])) < PORT_HIT).then_some(n.id)
+        })
+    }
+
+    /// Stops all running jobs.
+    pub(crate) fn cancel_all(&mut self) {
+        let lang = self.config.lang;
+        let n = self.pending.len() + self.runctl.retry.len();
+        if let BatchState::Running {
+            queue,
+            done,
+            failed,
+            ..
+        } = &self.batch
+        {
+            // "Run the failed ones again" also takes what never finished.
+            let mut again = failed.clone();
+            again.extend(queue.iter().filter(|id| !done.contains(id)));
+            self.runctl.last_batch = Some(crate::runctl::LastBatch::ended(
+                queue.clone(),
+                again,
+                &self.nodes,
+                self.runctl.last_batch.as_ref(),
+            ));
+        }
+        self.end_run_record(crate::runctl::RunState::Cancelled);
+        // What was running says it was stopped, as a single cancel does: it kept the last
+        // run's answer and the green "done" of a run that never ended.
+        let stopped: Vec<usize> = self
+            .pending
+            .keys()
+            .chain(self.runctl.retry.keys())
+            .copied()
+            .collect();
+        for id in stopped {
+            let spent = self.runctl.carried.remove(&id);
+            if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+                Self::stash_output(node);
+                node.output = t(lang, "[취소됨] {e}")
+                    .replace("{e}", &crate::run::JobError::Cancelled.display(lang));
+                if let Some((u, cost)) = spent {
+                    node.last_usage = Some(u);
+                    node.last_cost = cost;
+                }
+            }
+        }
+        if n > 0 {
+            self.mark_dirty();
+        }
+        self.pending.clear();
+        self.batch = BatchState::Idle;
+        self.clear_runtime_maps();
+        // "Stop everything" stops a running suite too, not just its current row.
+        if let Some(drive) = self.suite_drive.as_mut() {
+            drive.stop = true;
+        }
+        // Judge feedback belongs to rounds that will not run now.
+        for n in self.nodes.iter_mut() {
+            n.feedback = None;
+        }
+        self.status = if n > 0 {
+            t(lang, "전체 {n}개 작업을 멈췄습니다.").replace("{n}", &n.to_string())
+        } else {
+            t(lang, "진행 중인 작업이 없습니다.").to_string()
+        };
+    }
+
+    /// Drops one node from the batch queue (for individual cancel).
+    pub(crate) fn batch_drop(&mut self, id: usize) {
+        if let BatchState::Running {
+            queue,
+            done,
+            failed,
+            ..
+        } = &mut self.batch
+        {
+            queue.retain(|c| *c != id);
+            done.retain(|c| *c != id);
+            failed.retain(|c| *c != id);
+        }
+    }
+
+    /// Cleans up residue after a document swap: dangling id refs, selection, open states.
+    pub(crate) fn prune_stale_refs(&mut self) {
+        let live: std::collections::HashSet<usize> = self.nodes.iter().map(|n| n.id).collect();
+        for n in self.nodes.iter_mut() {
+            n.inputs.retain(|c| *c != n.id && live.contains(c));
+            n.prune_branches();
+        }
+        self.selected.retain(|id| live.contains(id));
+        self.open_ctx.retain(|(nid, _)| live.contains(nid));
+        self.prev_open.retain(|id| live.contains(id));
+        if let Some(id) = self.tool_menu_for
+            && !live.contains(&id)
+        {
+            self.tool_menu_for = None;
+        }
+        if let Some(id) = self.editing_title
+            && !live.contains(&id)
+        {
+            self.editing_title = None;
+        }
+        if let Some(id) = self.linking
+            && !live.contains(&id)
+        {
+            self.linking = None;
+        }
+        self.confirm_delete = self.confirm_delete.filter(|(cid, _)| live.contains(cid));
+        self.confirm_multi_delete = None;
+        self.band_start = None;
+        self.link_add_open.retain(|id| live.contains(id));
+        // Runtime maps keyed by a node that is gone (an undo can remove a running node).
+        self.judge_wait.retain(|id, _| live.contains(id));
+        self.judge_rounds.retain(|id, _| live.contains(id));
+        self.judge_candidates.retain(|id, _| live.contains(id));
+        self.streams.retain(|id, _| live.contains(id));
+        self.approvals.retain(|id, _| live.contains(id));
+        self.runctl.held.retain(|id, _| live.contains(id));
+        self.runctl.cleared.retain(|id| live.contains(id));
+        self.runctl.held_text.retain(|id, _| live.contains(id));
+        self.skill_ab
+            .retain(|(a, b, ..)| live.contains(a) && live.contains(b));
+        if self.output_window.is_some_and(|id| !live.contains(&id)) {
+            self.output_window = None;
+        }
+        self.purge_stale_textures();
+    }
+
+    /// Replaces the canvas with an opened/imported document.
+    /// A file may come from someone else, so only the canvas and display settings are taken.
+    /// Everything that can send data or run code stays local: provider, endpoint, model, keys,
+    /// alarm webhooks, the start schedule, and MCP server commands. Imported node schedules
+    /// are switched off and media paths outside this app's media folder are dropped,
+    /// so nothing in the file runs or opens without a click.
+    pub(crate) fn apply_doc(&mut self, doc: StoredDoc) {
+        self.push_undo();
+        let file = self.doc_file();
+        if let Some(snap) = self.undo.last_mut() {
+            snap.doc_swap = true;
+            snap.doc_file = Some(file);
+        }
+        let mut nodes = doc.nodes;
+        for node in nodes.iter_mut() {
+            node.sched.enabled = false;
+            node.sched.next_due = None;
+            node.sched.runs_done = 0;
+            node.watch_files = false;
+            // The file cannot vouch for itself.
+            node.trust_inputs = false;
+            // A file from elsewhere must not name what gets sent to the model from this PC.
+            node.attachments.clear();
+            if node
+                .audio_path
+                .as_deref()
+                .is_some_and(|p| !crate::media::is_own_media(p))
+            {
+                node.audio_path = None;
+            }
+            if node
+                .image_path
+                .as_deref()
+                .is_some_and(crate::media::is_network_path)
+            {
+                node.image_path = None;
+            }
+        }
+        self.nodes = nodes;
+        self.next_id = doc.next_id.max(1);
+        self.groups = doc.groups.clone();
+        self.notes = doc.notes.clone();
+        self.vars = doc.vars.clone();
+        // The file's lineage: its versions and suites go on under the same id.
+        self.extras = doc.extras.clone();
+        let answers = std::mem::take(&mut self.extras.ai_answers);
+        // Its memory cannot vouch for itself either.
+        for item in self.extras.memory.iter_mut() {
+            item.outside = true;
+        }
+        if self.extras.doc_id.is_empty() {
+            self.extras.doc_id = crate::versions::new_doc_id();
+        }
+        // Listed by what the file may set, so a setting added later stays local by default.
+        // Trust is not among them: whoever wrote the file, nobody here has looked at it.
+        let file = doc.config;
+        self.config.mode = file.mode;
+        self.config.lang = file.lang;
+        self.config.theme = file.theme;
+        self.config.canvas_bg = file.canvas_bg;
+        self.config.grid = file.grid;
+        self.config.board_w = file.board_w;
+        self.config.board_h = file.board_h;
+        self.config.board_unlimited = file.board_unlimited;
+        self.config.image_h = file.image_h;
+        self.config.text_size = file.text_size;
+        self.config.text_mono = file.text_mono;
+        self.config.snap_grid = file.snap_grid;
+        self.canvas = doc.canvas;
+        self.zoom = clamp_zoom(doc.zoom);
+        // A wholesale document swap invalidates previous selection, open, link and job states.
+        self.forget_document_state();
+        // Its answers came from elsewhere too: they count as outside text.
+        self.live_ai.load(answers, true);
+        self.untrusted = self.nodes.iter().any(|n| n.needs_trust());
+        self.prune_stale_refs();
+        self.status = t(self.config.lang, "캔버스를 가져왔습니다.").to_string();
+        self.mark_dirty();
+    }
+
+    /// Drops thumbnail caches for missing nodes. Handles are held by egui,
+    /// so removing them from the map releases them from the GPU next frame.
+    pub(crate) fn purge_stale_textures(&mut self) {
+        let live: std::collections::HashSet<usize> = self.nodes.iter().map(|n| n.id).collect();
+        self.node_textures.retain_ids(|id| live.contains(id));
+    }
+
+    /// Converts unix seconds into a relative time like "N minutes ago".
+    pub(crate) fn ago_text(lang: Lang, done: u64) -> String {
+        let d = unix_now().saturating_sub(done);
+        if d < 60 {
+            t(lang, "{}초 전").replace("{}", &d.to_string())
+        } else if d < 3600 {
+            t(lang, "{}분 전").replace("{}", &(d / 60).to_string())
+        } else if d < 86400 {
+            t(lang, "{}시간 전").replace("{}", &(d / 3600).to_string())
+        } else {
+            t(lang, "{}일 전").replace("{}", &(d / 86400).to_string())
+        }
+    }
+
+    /// Viewport center. Used as the anchor for button/shortcut zoom.
+    pub(crate) fn zoom_center(&self) -> [f32; 2] {
+        match self.central_rect {
+            Some(r) => [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0],
+            None => [550.0, 350.0],
+        }
+    }
+
+    /// Brings a node to the view center (for search jump).
+    /// Every node of the running batch was removed: the run ends as cancelled, with its
+    /// record closed and its run-only settings dropped. Set idle directly, `canvas_get_run`
+    /// kept saying "running" and the next run inherited its values and discount.
+    pub(crate) fn end_emptied_batch(&mut self) {
+        if self.batch.is_active() {
+            self.end_run_record(crate::runctl::RunState::Cancelled);
+        }
+        self.runctl.vars_override = None;
+        self.runctl.vars_from_suite = false;
+        self.runctl.discount = false;
+        self.runctl.force_chain = false;
+        // A replay's recording and a resume's leftovers were this run's too: kept, the
+        // next normal run replayed and every node failed with "no answer recorded".
+        self.runctl.replay = None;
+        self.runctl.reattach.clear();
+        self.runctl.unknown.clear();
+        self.trace_id = None;
+        self.batch = BatchState::Idle;
+    }
+
+    /// Nodes waiting for a person (an approval, a check before running), in canvas order.
+    pub(crate) fn waiting_for_person(&self) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .map(|n| n.id)
+            .filter(|id| self.approvals.contains_key(id))
+            .collect()
+    }
+
+    /// Brings a waiting node into view at a zoom where its card shows its buttons, and
+    /// selects it.
+    pub(crate) fn show_waiting_node(&mut self, id: usize) {
+        if !self.nodes.iter().any(|n| n.id == id) {
+            return;
+        }
+        if self.zoom < crate::node::LAYOUT_ZOOM_FLOOR {
+            self.zoom = 1.0;
+        }
+        if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
+            // A size measured at the old zoom would center it wrong.
+            n.last_rect = None;
+        }
+        self.selected.clear();
+        self.selected.insert(id);
+        self.focus_node(id);
+        // Again once the card is laid out at this zoom.
+        self.refocus = Some((id, 1));
+    }
+
+    /// Selects and shows the next failed (or skipped) node after the selected one, round
+    /// the canvas in id order. Says so when there is none.
+    pub(crate) fn focus_next_failed(&mut self) {
+        let lang = self.config.lang;
+        let mut failed: Vec<usize> = self
+            .nodes
+            .iter()
+            .filter(|n| {
+                matches!(
+                    crate::cards::outcome(lang, &n.output),
+                    crate::cards::Outcome::Error | crate::cards::Outcome::NotRun(_)
+                )
+            })
+            .map(|n| n.id)
+            .collect();
+        failed.sort_unstable();
+        let after = self.selected.iter().copied().max().unwrap_or(0);
+        let Some(next) = failed
+            .iter()
+            .copied()
+            .find(|id| *id > after)
+            .or_else(|| failed.first().copied())
+        else {
+            self.status = t(lang, "실패한 노드가 없습니다.").to_string();
+            return;
+        };
+        let place = failed.iter().position(|id| *id == next).unwrap_or(0) + 1;
+        self.selected.clear();
+        self.selected.insert(next);
+        self.focus_node(next);
+        self.scroll_results_to = Some(next);
+        self.status = t(lang, "실패 {i}/{n}")
+            .replace("{i}", &place.to_string())
+            .replace("{n}", &failed.len().to_string());
+    }
+
+    pub(crate) fn focus_node(&mut self, id: usize) {
+        let lang = self.config.lang;
+        let Some(node) = self.nodes.iter().find(|n| n.id == id) else {
+            return;
+        };
+        let (cx, cy) = match self.central_rect {
+            Some(r) => ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0),
+            None => (550.0, 350.0),
+        };
+        // Centers on the real card size when known, otherwise uses the existing estimate.
+        let (hw, hh) = match node.last_rect {
+            Some(r) => ((r[2] - r[0]) / 2.0, (r[3] - r[1]) / 2.0),
+            None => (150.0 * self.zoom, 60.0 * self.zoom),
+        };
+        self.canvas = [
+            cx - node.pos[0] * self.zoom - hw,
+            cy - node.pos[1] * self.zoom - hh,
+        ];
+        self.status = t(lang, "'{}'로 이동했습니다.").replace("{}", &node.title);
+        self.mark_dirty();
+    }
+
+    /// Fits zoom and position so all nodes are visible.
+    pub(crate) fn fit_view(&mut self) {
+        let lang = self.config.lang;
+        let ids: Vec<usize> = self.nodes.iter().map(|n| n.id).collect();
+        // Notes and group frames are part of the work too.
+        let around: Vec<[f32; 4]> = self
+            .notes
+            .iter()
+            .map(|n| {
+                [
+                    n.pos[0],
+                    n.pos[1],
+                    n.pos[0] + n.size[0],
+                    n.pos[1] + n.size[1],
+                ]
+            })
+            .chain(self.groups.iter().map(|g| g.rect))
+            .collect();
+        if self.fit_area(&ids, &around) {
+            self.status = t(lang, "전체 보기로 맞췄습니다.").to_string();
+        }
+    }
+
+    /// Fits zoom and position so the given nodes fill the visible canvas. False when none.
+    pub(crate) fn fit_nodes(&mut self, ids: &[usize]) -> bool {
+        self.fit_area(ids, &[])
+    }
+
+    fn fit_area(&mut self, ids: &[usize], around: &[[f32; 4]]) -> bool {
+        let (ox, oy, w, h) = match self.central_rect {
+            Some(r) => (r[0], r[1], r[2] - r[0], r[3] - r[1]),
+            None => (0.0, 0.0, 1100.0, 700.0),
+        };
+        if self.nodes.is_empty() && around.is_empty() {
+            self.zoom = 1.0;
+            self.canvas = [0.0, 0.0];
+            return false;
+        }
+        // Normalizes per-node bounds to canvas coords (last_rect is in screen coords).
+        let (mut bx0, mut by0, mut bx1, mut by1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let mut any = false;
+        for n in self.nodes.iter().filter(|n| ids.contains(&n.id)) {
+            any = true;
+            // pos is the canvas truth; the size comes from the last frame (zoom-floored).
+            let [w, h] = n.canvas_size(self.zoom);
+            let (nx0, ny0, nx1, ny1) = (n.pos[0], n.pos[1], n.pos[0] + w, n.pos[1] + h);
+            bx0 = bx0.min(nx0);
+            by0 = by0.min(ny0);
+            bx1 = bx1.max(nx1);
+            by1 = by1.max(ny1);
+        }
+        for r in around {
+            any = true;
+            bx0 = bx0.min(r[0]);
+            by0 = by0.min(r[1]);
+            bx1 = bx1.max(r[2]);
+            by1 = by1.max(r[3]);
+        }
+        if !any {
+            return false;
+        }
+        let bw = (bx1 - bx0).max(1.0);
+        let bh = (by1 - by0).max(1.0);
+        // The minimap covers the bottom-right corner: leave its width or its height free,
+        // whichever costs less zoom, so the fitted cards are not under it.
+        let fit = |w: f32, h: f32| ((w - 80.0) / bw).min((h - 80.0) / bh);
+        let (w, h) = if self.show_minimap {
+            let beside = fit(w - MINIMAP_ROOM[0], h);
+            let above = fit(w, h - MINIMAP_ROOM[1]);
+            if beside >= above {
+                (w - MINIMAP_ROOM[0], h)
+            } else {
+                (w, h - MINIMAP_ROOM[1])
+            }
+        } else {
+            (w, h)
+        };
+        // Never zoom in past 100% just because the selection is small.
+        let zoom = clamp_zoom(fit(w, h).min(1.0));
+        self.zoom = zoom;
+        // Centered in the visible canvas. It was placed at screen x=40, under the left menu.
+        self.canvas = [
+            ox + (w - bw * zoom) / 2.0 - bx0 * zoom,
+            oy + (h - bh * zoom) / 2.0 - by0 * zoom,
+        ];
+        self.mark_dirty();
+        true
+    }
+
+    /// One zoom step around the middle of the view (`factor` > 1 zooms in).
+    pub(crate) fn zoom_step(&mut self, factor: f32) {
+        let center = self.zoom_center();
+        let target = (self.zoom * factor).max(self.zoom_floor().min(self.zoom));
+        let (canvas, zoom) = crate::zoom::step_zoom_at_point(
+            self.canvas,
+            self.zoom,
+            target / self.zoom.max(crate::zoom::MIN_ZOOM),
+            center,
+        );
+        self.canvas = canvas;
+        self.zoom = zoom;
+        self.mark_dirty();
+    }
+
+    /// How far zooming out goes: half the zoom that fits everything, and never past 5%
+    /// unless the canvas is that big. At 0.1% the canvas was a dot and lost.
+    pub(crate) fn zoom_floor(&self) -> f32 {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let mut grow = |r: [f32; 4]| {
+            x0 = x0.min(r[0]);
+            y0 = y0.min(r[1]);
+            x1 = x1.max(r[2]);
+            y1 = y1.max(r[3]);
+        };
+        for n in &self.nodes {
+            let [w, h] = n.canvas_size(self.zoom);
+            grow([n.pos[0], n.pos[1], n.pos[0] + w, n.pos[1] + h]);
+        }
+        for g in &self.groups {
+            grow(g.rect);
+        }
+        for n in &self.notes {
+            grow([
+                n.pos[0],
+                n.pos[1],
+                n.pos[0] + n.size[0],
+                n.pos[1] + n.size[1],
+            ]);
+        }
+        let (vw, vh) = self
+            .central_rect
+            .map_or((1100.0, 700.0), |r| (r[2] - r[0], r[3] - r[1]));
+        if x1 <= x0 || y1 <= y0 {
+            return 0.05;
+        }
+        let fit = (vw / (x1 - x0)).min(vh / (y1 - y0));
+        (fit * 0.5).clamp(crate::zoom::MIN_ZOOM, 0.05)
+    }
+
+    /// 100%, keeping the middle of the view where it is.
+    pub(crate) fn zoom_reset(&mut self) {
+        let center = self.zoom_center();
+        self.canvas = crate::zoom::anchored_canvas(self.canvas, center, self.zoom, 1.0);
+        self.zoom = 1.0;
+        self.mark_dirty();
+    }
+
+    /// Screen point to canvas coordinates.
+    pub(crate) fn to_canvas(&self, p: [f32; 2]) -> [f32; 2] {
+        let z = self.zoom.max(crate::zoom::MIN_ZOOM);
+        [(p[0] - self.canvas[0]) / z, (p[1] - self.canvas[1]) / z]
+    }
+
+    pub(crate) fn select_all(&mut self) {
+        let lang = self.config.lang;
+        self.selected = self.nodes.iter().map(|n| n.id).collect();
+        self.status = t(lang, "노드 {n}개를 모두 선택했습니다.")
+            .replace("{n}", &self.selected.len().to_string());
+    }
+
+    /// The selected nodes as clipboard text (JSON), links between them kept.
+    pub(crate) fn copy_selection(&mut self) -> Option<String> {
+        let lang = self.config.lang;
+        let picked: Vec<PromptNode> = self
+            .nodes
+            .iter()
+            .filter(|n| self.selected.contains(&n.id))
+            .cloned()
+            .map(|mut n| {
+                n.inputs.retain(|src| self.selected.contains(src));
+                n.prune_branches();
+                n.last_rect = None;
+                n
+            })
+            .collect();
+        if picked.is_empty() {
+            return None;
+        }
+        let clip = CanvasClip {
+            symphony_canvas: 1,
+            nodes: picked,
+        };
+        let text = serde_json::to_string(&clip).ok()?;
+        self.clip = Some(text.clone());
+        self.clip_untrusted = self.untrusted;
+        self.status =
+            t(lang, "노드 {n}개를 복사했습니다.").replace("{n}", &clip.nodes.len().to_string());
+        Some(text)
+    }
+
+    /// Pastes clipboard text at canvas `at` (top-left of the pasted group). Copied nodes come
+    /// back with new ids and their links; any other text becomes a new node's prompt.
+    /// The first step down and right from `spot` where no card sits yet. Counted from the
+    /// cards there now, not from the pastes before: those may have been deleted, and the
+    /// next copy then went ever further away from the pointer.
+    fn free_paste_step(&self, spot: [f32; 2]) -> u32 {
+        (0..)
+            .find(|&k| {
+                let shift = PASTE_STEP * k as f32;
+                let at = [spot[0] + shift, spot[1] + shift];
+                !self.nodes.iter().any(|n| n.pos == at)
+            })
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn paste_text(&mut self, text: &str, at: Option<[f32; 2]>) -> bool {
+        let lang = self.config.lang;
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        let clip = serde_json::from_str::<CanvasClip>(text);
+        let tagged = clip.is_ok()
+            || serde_json::from_str::<serde_json::Value>(text)
+                .is_ok_and(|v| v.get("symphony_canvas").is_some());
+        if tagged {
+            // Copied cards that do not load (another version, cut short, too many) are not
+            // pasted as one huge prompt made of their JSON.
+            let Some(clip) = clip
+                .ok()
+                .filter(|c| c.symphony_canvas != 0 && !c.nodes.is_empty() && c.nodes.len() <= 500)
+            else {
+                self.status = t(lang, "복사한 노드를 읽지 못했습니다.").to_string();
+                return false;
+            };
+            self.push_undo();
+            // Cards this app copied come back as they were; anything else was written by
+            // someone else.
+            let foreign = self.clip.as_deref() != Some(text) || self.clip_untrusted;
+            let x0 = clip.nodes.iter().map(|n| n.pos[0]).fold(f32::MAX, f32::min);
+            let y0 = clip.nodes.iter().map(|n| n.pos[1]).fold(f32::MAX, f32::min);
+            // Pasting again on the same spot (twice, or Ctrl+V held: every repeat is a
+            // paste) steps each copy down and right, not hidden under the one before.
+            let base = at.unwrap_or([x0 + 40.0, y0 + 40.0]);
+            let first = clip.nodes[0].pos;
+            let step = self.free_paste_step([base[0] + first[0] - x0, base[1] + first[1] - y0]);
+            let shift = PASTE_STEP * step as f32;
+            let origin = [base[0] + shift, base[1] + shift];
+            let mut map = HashMap::new();
+            for n in &clip.nodes {
+                map.insert(n.id, self.next_id);
+                self.next_id += 1;
+            }
+            let mut added = Vec::new();
+            for n in &clip.nodes {
+                let pos = [origin[0] + n.pos[0] - x0, origin[1] + n.pos[1] - y0];
+                let mut copy = n.cloned_with_id(map[&n.id], pos);
+                copy.title = n.title.clone();
+                copy.inputs = n
+                    .inputs
+                    .iter()
+                    .filter_map(|s| map.get(s).copied())
+                    .collect();
+                copy.input_branch = n
+                    .input_branch
+                    .iter()
+                    .filter_map(|(s, b)| map.get(s).map(|id| (*id, b.clone())))
+                    .collect();
+                copy.prune_branches();
+                // Clipboard text is outside data, like an imported file.
+                copy.attachments.clear();
+                if foreign {
+                    copy.trust_inputs = false;
+                    if copy.needs_trust() {
+                        self.untrusted = true;
+                    }
+                }
+                if copy
+                    .audio_path
+                    .as_deref()
+                    .is_some_and(|p| !crate::media::is_own_media(p))
+                {
+                    copy.audio_path = None;
+                }
+                if copy
+                    .image_path
+                    .as_deref()
+                    .is_some_and(crate::media::is_network_path)
+                {
+                    copy.image_path = None;
+                }
+                added.push(copy.id);
+                self.nodes.push(copy);
+            }
+            self.selected = added.iter().copied().collect();
+            self.status =
+                t(lang, "노드 {n}개를 붙여 넣었습니다.").replace("{n}", &added.len().to_string());
+            self.mark_dirty();
+            return true;
+        }
+        // Plain text: a new node with it as the prompt, titled by its first line.
+        let first: String = text.lines().next().unwrap_or("").chars().take(24).collect();
+        let id = self.next_id;
+        self.add_node(first, text.to_string(), true);
+        if let Some(pos) = at {
+            let step = self.free_paste_step(pos);
+            let shift = PASTE_STEP * step as f32;
+            if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
+                n.pos = [pos[0] + shift, pos[1] + shift];
+            }
+        }
+        self.selected = [id].into_iter().collect();
+        self.status = t(lang, "붙여 넣은 글로 노드를 만들었습니다.").to_string();
+        true
+    }
+
+    /// Wraps the selected cards in a new group frame.
+    pub(crate) fn group_selected(&mut self) -> bool {
+        let lang = self.config.lang;
+        let zoom = self.zoom;
+        let cards: Vec<([f32; 2], [f32; 2])> = self
+            .nodes
+            .iter()
+            .filter(|n| self.selected.contains(&n.id))
+            .map(|n| (n.pos, n.canvas_size(zoom)))
+            .collect();
+        let Some(rect) = crate::node::group_bounds(&cards) else {
+            return false;
+        };
+        self.push_undo();
+        let id = self.groups.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+        self.groups.push(crate::node::CanvasGroup {
+            id,
+            title: t(lang, "그룹 {n}").replace("{n}", &id.to_string()),
+            rect,
+            color: crate::node::GROUP_COLORS[(id - 1) % crate::node::GROUP_COLORS.len()],
+        });
+        self.status = t(lang, "그룹을 만들었습니다. 제목을 끌면 함께 움직입니다.").to_string();
+        self.mark_dirty();
+        true
+    }
+
+    /// Adds a sticky note at canvas point `at` (else the view center), ready for typing.
+    pub(crate) fn add_note(&mut self, at: Option<[f32; 2]>) -> usize {
+        let lang = self.config.lang;
+        self.push_undo();
+        let id = self.notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        let pos = at.unwrap_or_else(|| self.to_canvas(self.zoom_center()));
+        let colors = crate::node::NOTE_COLORS;
+        self.notes.push(crate::node::CanvasNote {
+            id,
+            text: String::new(),
+            pos,
+            size: [220.0, 150.0],
+            color: colors[(id - 1) % colors.len()],
+            style: Default::default(),
+        });
+        self.status = if self.zoom < crate::node::LAYOUT_ZOOM_FLOOR {
+            // Zoomed far out a note shows no text box: nothing to type into yet.
+            t(lang, "메모지를 추가했습니다. 확대하면 입력할 수 있습니다.").to_string()
+        } else {
+            self.note_focus = Some(id);
+            self.note_focus_wait = 0;
+            t(lang, "메모지를 추가했습니다. 바로 입력하세요.").to_string()
+        };
+        self.mark_dirty();
+        id
+    }
+
+    /// Node ids whose card sits inside the group frame.
+    pub(crate) fn group_members(&self, gid: usize) -> Vec<usize> {
+        let Some(g) = self.groups.iter().find(|g| g.id == gid) else {
+            return Vec::new();
+        };
+        self.nodes
+            .iter()
+            .filter(|n| g.contains(n.pos, n.canvas_size(self.zoom)))
+            .map(|n| n.id)
+            .collect()
+    }
+
+    /// Aligns / distributes the selected cards (two or more).
+    pub(crate) fn align_selected(&mut self, how: AlignOp) {
+        let lang = self.config.lang;
+        let zoom = self.zoom;
+        let mut items: Vec<(usize, [f32; 2], [f32; 2])> = self
+            .nodes
+            .iter()
+            .filter(|n| self.selected.contains(&n.id))
+            .map(|n| (n.id, n.pos, n.canvas_size(zoom)))
+            .collect();
+        if items.len() < 2 {
+            return;
+        }
+        self.push_undo();
+        let new_pos = crate::node::align_positions(&mut items, how);
+        for (id, pos) in new_pos {
+            if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
+                n.pos = pos;
+            }
+        }
+        self.status = t(lang, "선택한 노드를 정렬했습니다.").to_string();
+        self.mark_dirty();
+    }
+
+    pub(crate) fn clone_node(&mut self, id: usize) {
+        self.push_undo();
+        self.clone_node_quiet(id);
+    }
+
+    /// Ctrl+D on a selection: one undo step, however many cards.
+    pub(crate) fn clone_nodes(&mut self, ids: &[usize]) {
+        self.push_undo();
+        for id in ids {
+            self.clone_node_quiet(*id);
+        }
+    }
+
+    fn clone_node_quiet(&mut self, id: usize) {
+        let lang = self.config.lang;
+        let Some(src) = self.nodes.iter().find(|n| n.id == id).cloned() else {
+            return;
+        };
+        // Spawns below-right of the original. Not a trailing cascade.
+        // Clamps inside the map bounds, then also avoids going under the panel.
+        let pos = [src.pos[0] + 40.0, src.pos[1] + 40.0];
+        let size = src.canvas_size(self.zoom);
+        // Same rule as dragging: a copy of a card inside the board stays inside, a copy of a
+        // card parked outside it stays next to the original instead of jumping onto the board.
+        let pos = clamp_board_step(src.pos, pos, size, self.config.board_limit());
+        let pos = clamp_panel_x(
+            pos,
+            size[0] * self.zoom.max(crate::node::LAYOUT_ZOOM_FLOOR),
+            self.central_rect,
+            self.canvas,
+            self.zoom,
+        );
+        let mut copy = src.cloned_with_id(self.next_id, pos);
+        // The suffix was Korean in every UI language.
+        copy.title = t(lang, "{} 복사").replace("{}", &src.title);
+        self.next_id += 1;
+        self.nodes.push(copy);
+        self.status = t(lang, "노드를 복제했습니다.").to_string();
+        self.mark_dirty();
+    }
+
+    pub(crate) fn delete_node(&mut self, id: usize) {
+        self.delete_nodes(&[id]);
+    }
+
+    /// Deletes several nodes in a single undo step.
+    pub(crate) fn delete_nodes(&mut self, ids: &[usize]) {
+        let lang = self.config.lang;
+        let gone: HashSet<usize> = ids.iter().copied().collect();
+        if gone
+            .iter()
+            .all(|id| !self.nodes.iter().any(|n| n.id == *id))
+        {
+            return;
+        }
+        self.push_undo();
+        let mut removed_count = 0usize;
+        let mut removed_title = String::new();
+        for id in &gone {
+            let Some(i) = self.nodes.iter().position(|n| n.id == *id) else {
+                continue;
+            };
+            let removed = self.nodes.remove(i);
+            removed_title = removed.title;
+            removed_count += 1;
+            self.pending.remove(id);
+            self.approvals.remove(id);
+            self.runctl.held.remove(id);
+            self.runctl.cleared.remove(id);
+            self.runctl.held_text.remove(id);
+            self.streams.remove(id);
+            // Drops it from the batch queue so nothing lingers after finishing.
+            if let BatchState::Running {
+                queue,
+                done,
+                failed,
+                ..
+            } = &mut self.batch
+            {
+                queue.retain(|c| c != id);
+                done.retain(|c| c != id);
+                failed.retain(|c| c != id);
+            }
+            self.node_textures.remove(id);
+            self.touched.remove(id);
+            self.open_ctx.retain(|(nid, _)| nid != id);
+            if self.tool_menu_for == Some(*id) {
+                self.tool_menu_for = None;
+            }
+            if self.editing_title == Some(*id) {
+                self.editing_title = None;
+            }
+            self.selected.remove(id);
+            if self.confirm_delete.is_some_and(|(cid, _)| cid == *id) {
+                self.confirm_delete = None;
+            }
+            if self.linking == Some(*id) {
+                self.linking = None;
+            }
+        }
+        // Cleans up all severed input links.
+        for n in self.nodes.iter_mut() {
+            n.inputs.retain(|c| !gone.contains(c));
+            n.prune_branches();
+        }
+        self.prev_open.retain(|id| !gone.contains(id));
+        for id in &gone {
+            self.abandon_judge_waits(*id);
+        }
+        // A batch that waited for a deleted node goes on with the rest.
+        if self.batch.is_active() {
+            if self.batch.queue().is_empty() {
+                self.end_emptied_batch();
+            } else {
+                self.launch_ready(None);
+                self.finish_batch_if_idle();
+            }
+        }
+        self.link_add_open.retain(|id| !gone.contains(id));
+        if self.output_window.is_some_and(|id| gone.contains(&id)) {
+            self.output_window = None;
+        }
+        self.confirm_multi_delete = None;
+        self.band_start = None;
+        self.status = if removed_count == 1 {
+            t(lang, "노드 '{}' 삭제됨.").replace("{}", &removed_title)
+        } else {
+            t(lang, "{n}개 노드 삭제됨.").replace("{n}", &removed_count.to_string())
+        };
+        self.mark_dirty();
+    }
+
+    /// One context-menu action on a link. Opened over the src→dst edge.
+    /// The view only renders the `link_menu_items` list; execution happens here.
+    pub(crate) fn apply_link_menu(&mut self, action: LinkMenuAction, lang: Lang) {
+        match action {
+            LinkMenuAction::Unlink { src, dst } => {
+                self.push_undo();
+                if let Some(n) = self.nodes.iter_mut().find(|n| n.id == dst) {
+                    n.remove_input(src);
+                }
+                self.mark_dirty();
+                self.status = t(lang, "연결을 끊었습니다.").to_string();
+            }
+            LinkMenuAction::MakeMutual { src, dst } => {
+                self.complete_link(dst, src, lang);
+            }
+            LinkMenuAction::MakeSingle { src, dst } => {
+                self.push_undo();
+                if let Some(n) = self.nodes.iter_mut().find(|n| n.id == src) {
+                    n.remove_input(dst);
+                }
+                self.mark_dirty();
+                self.status = t(lang, "단방향으로 되돌렸습니다.").to_string();
+            }
+            LinkMenuAction::Run(id) => {
+                self.spawn_generate(id);
+            }
+            LinkMenuAction::SetBranch { src, dst, branch } => {
+                let names = self
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == src)
+                    .map(|n| crate::exec::branch_names(&n.prompt))
+                    .unwrap_or_default();
+                let name = branch.and_then(|i| names.get(i).cloned());
+                self.push_undo();
+                if let Some(n) = self.nodes.iter_mut().find(|n| n.id == dst) {
+                    match &name {
+                        Some(b) => {
+                            n.input_branch.insert(src, b.clone());
+                        }
+                        None => {
+                            n.input_branch.remove(&src);
+                        }
+                    }
+                }
+                self.mark_dirty();
+                self.status = match name {
+                    Some(b) => {
+                        t(lang, "이 연결은 '{b}' 가지일 때만 전달합니다.").replace("{b}", &b)
+                    }
+                    None => t(lang, "이 연결은 가지와 상관없이 전달합니다.").to_string(),
+                };
+            }
+            LinkMenuAction::SetErrorPath { src, dst, on } => {
+                self.push_undo();
+                if let Some(n) = self.nodes.iter_mut().find(|n| n.id == dst) {
+                    n.error_inputs.retain(|e| *e != src);
+                    if on && n.inputs.contains(&src) {
+                        n.error_inputs.push(src);
+                    }
+                }
+                self.mark_dirty();
+                self.status = if on {
+                    t(
+                        lang,
+                        "이 연결은 앞 노드가 실패했을 때만 전달합니다 (오류 처리 경로).",
+                    )
+                } else {
+                    t(lang, "이 연결은 다시 보통 연결입니다.")
+                }
+                .to_string();
+            }
+        }
+    }
+
+    /// Context-menu items for the src→dst link. Unlink, mutual toggle, run either end.
+    /// Disables the mutual item when the reverse direction would close a long cycle.
+    pub(crate) fn link_menu_items(&self, src: usize, dst: usize, lang: Lang) -> Vec<LinkMenuRow> {
+        let mut rows = vec![LinkMenuRow::Item(LinkMenuItem {
+            label: t(lang, "연결 끊기").to_string(),
+            enabled: true,
+            tip: None,
+            action: LinkMenuAction::Unlink { src, dst },
+        })];
+        let mutual = self
+            .nodes
+            .iter()
+            .any(|n| n.id == src && n.inputs.contains(&dst));
+        if mutual {
+            rows.push(LinkMenuRow::Item(LinkMenuItem {
+                label: t(lang, "단방향으로 되돌리기").to_string(),
+                enabled: true,
+                tip: None,
+                action: LinkMenuAction::MakeSingle { src, dst },
+            }));
+        } else {
+            let blocked = blocked_cycle(&self.nodes, src, dst);
+            rows.push(LinkMenuRow::Item(LinkMenuItem {
+                label: t(lang, "양방향으로 만들기").to_string(),
+                enabled: !blocked,
+                tip: blocked.then(|| t(lang, "순환 연결은 만들 수 없습니다.").to_string()),
+                action: LinkMenuAction::MakeMutual { src, dst },
+            }));
+        }
+        if let Some(branch_node) = self
+            .nodes
+            .iter()
+            .find(|n| n.id == src && n.mode == crate::node::NodeMode::Branch)
+        {
+            let current = self
+                .nodes
+                .iter()
+                .find(|n| n.id == dst)
+                .and_then(|n| n.input_branch.get(&src).cloned());
+            rows.push(LinkMenuRow::Sep);
+            let mark = |on: bool| if on { "● " } else { "○ " };
+            rows.push(LinkMenuRow::Item(LinkMenuItem {
+                label: format!("{}{}", mark(current.is_none()), t(lang, "가지: 항상 전달")),
+                enabled: true,
+                tip: None,
+                action: LinkMenuAction::SetBranch {
+                    src,
+                    dst,
+                    branch: None,
+                },
+            }));
+            for (i, name) in crate::exec::branch_names(&branch_node.prompt)
+                .into_iter()
+                .enumerate()
+            {
+                rows.push(LinkMenuRow::Item(LinkMenuItem {
+                    label: format!(
+                        "{}{}",
+                        mark(current.as_deref() == Some(name.as_str())),
+                        t(lang, "가지: {b}").replace("{b}", &name)
+                    ),
+                    enabled: true,
+                    tip: Some(t(lang, "이 가지가 선택될 때만 대상 노드가 실행됩니다").to_string()),
+                    action: LinkMenuAction::SetBranch {
+                        src,
+                        dst,
+                        branch: Some(i),
+                    },
+                }));
+            }
+        }
+        let error_path = self.nodes.iter().any(|n| n.id == dst && n.error_link(src));
+        rows.push(LinkMenuRow::Sep);
+        rows.push(LinkMenuRow::Item(LinkMenuItem {
+            label: format!(
+                "{}{}",
+                if error_path { "● " } else { "○ " },
+                t(lang, "실패했을 때만 전달 (오류 처리)")
+            ),
+            enabled: true,
+            tip: Some(
+                t(
+                    lang,
+                    "앞 노드가 실패하면 이 연결로 오류 내용을 넘기고 대상 노드를 실행합니다. 성공하면 대상은 건너뜁니다",
+                )
+                .to_string(),
+            ),
+            action: LinkMenuAction::SetErrorPath {
+                src,
+                dst,
+                on: !error_path,
+            },
+        }));
+        rows.push(LinkMenuRow::Sep);
+        for (id, key) in [(src, "원본 실행: {t}"), (dst, "대상 실행: {t}")] {
+            let node = self.nodes.iter().find(|n| n.id == id);
+            let title = node.map(|n| short_title(&n.title)).unwrap_or_default();
+            let on = node.is_some_and(|n| n.enabled);
+            let busy = self.pending.contains_key(&id);
+            let tip = if !on {
+                t(lang, "OFF 상태입니다. 켜야 실행됩니다").to_string()
+            } else if busy {
+                t(lang, "실행 중입니다").to_string()
+            } else {
+                t(lang, "이 노드만 실행합니다").to_string()
+            };
+            rows.push(LinkMenuRow::Item(LinkMenuItem {
+                label: t(lang, key).replace("{t}", &title),
+                enabled: on && !busy,
+                tip: Some(tip),
+                action: LinkMenuAction::Run(id),
+            }));
+        }
+        rows
+    }
+
+    /// Completes a link in one place. Blocks cyclic/duplicate links, connects otherwise.
+    /// Duplicate links change nothing, so no snapshot is taken.
+    pub(crate) fn complete_link(&mut self, src_id: usize, dst: usize, lang: Lang) {
+        let dup = self
+            .nodes
+            .iter()
+            .any(|n| n.id == dst && n.inputs.contains(&src_id));
+        if blocked_cycle(&self.nodes, dst, src_id) {
+            self.status = t(lang, "순환 연결은 만들 수 없습니다.").to_string();
+        } else if dup {
+            self.status = t(lang, "이미 연결되어 있습니다.").to_string();
+        } else {
+            let mutual = is_mutual_only(&self.nodes, dst, src_id);
+            self.push_undo();
+            if let Some(node) = self.nodes.iter_mut().find(|n| n.id == dst) {
+                node.add_input(src_id);
+            }
+            self.status = if mutual {
+                t(lang, "양방향으로 연결했습니다.").to_string()
+            } else {
+                t(lang, "노드를 연결했습니다.").to_string()
+            };
+            self.mark_dirty();
+        }
+        self.linking = None;
+    }
+
+    /// Delete key: deletes the selection (two-step confirm).
+    pub(crate) fn delete_selected(&mut self, lang: Lang) {
+        if self.selected.len() == 1 {
+            let id = *self.selected.iter().next().unwrap();
+            let armed = matches!(self.confirm_delete,
+                Some((cid, at)) if cid == id && at.elapsed() <= Duration::from_secs(4));
+            if armed {
+                self.delete_node(id);
+                self.confirm_delete = None;
+            } else {
+                self.confirm_delete = Some((id, Instant::now()));
+                self.status = t(lang, "한 번 더 누르면 삭제됩니다.").to_string();
+            }
+        } else if !self.selected.is_empty() {
+            let mut ids: Vec<usize> = self.selected.iter().copied().collect();
+            ids.sort_unstable();
+            let armed = matches!(&self.confirm_multi_delete,
+                Some((v, at)) if *v == ids && at.elapsed() <= Duration::from_secs(4));
+            if armed {
+                self.delete_nodes(&ids);
+                self.confirm_multi_delete = None;
+            } else {
+                self.confirm_multi_delete = Some((ids, Instant::now()));
+                self.status = t(lang, "선택 {n}개를 지우려면 Delete를 한 번 더 누르세요.")
+                    .replace("{n}", &self.selected.len().to_string());
+            }
+        }
+    }
+
+    pub(crate) fn tile_nodes(&mut self) {
+        let lang = self.config.lang;
+        if self.nodes.is_empty() {
+            return;
+        }
+        self.push_undo();
+        // Tiles starting from the top-left of the current view.
+        let origin = match self.central_rect {
+            Some(r) => {
+                let z = self.zoom.max(0.001);
+                [
+                    (r[0] - self.canvas[0]) / z + 24.0,
+                    (r[1] - self.canvas[1]) / z + 24.0,
+                ]
+            }
+            None => [24.0, 24.0],
+        };
+        // In flow order (where a chain starts comes first), not the drawing order a click
+        // changes, and about the shape of the view.
+        let aspect = self
+            .central_rect
+            .map_or(1.6, |r| (r[2] - r[0]) / (r[3] - r[1]).max(1.0));
+        let cols = crate::node::tile_columns(self.nodes.len(), aspect);
+        let depths = crate::node::flow_depths(&self.nodes);
+        let mut order: Vec<usize> = (0..self.nodes.len()).collect();
+        order.sort_by_key(|&i| {
+            let id = self.nodes[i].id;
+            (depths.get(&id).copied().unwrap_or(0), id)
+        });
+        // Cards in a group stay in it: each group is tiled on its own and its frame fitted
+        // around them, the cards in none after them. Tiled as one grid, a group's cards
+        // went all over the canvas and the frames stayed where they were.
+        let zoom = self.zoom;
+        let group_of: Vec<Option<usize>> = self
+            .nodes
+            .iter()
+            .map(|n| {
+                self.groups
+                    .iter()
+                    .position(|g| g.contains(n.pos, n.canvas_size(zoom)))
+            })
+            .collect();
+        if group_of.iter().any(Option::is_some) {
+            let mut blocks: Vec<(Vec<usize>, bool)> = vec![(Vec::new(), true); self.groups.len()];
+            let mut loose = Vec::new();
+            for &i in &order {
+                match group_of[i] {
+                    Some(g) => blocks[g].0.push(self.nodes[i].id),
+                    None => loose.push(self.nodes[i].id),
+                }
+            }
+            blocks.push((loose, false));
+            let wrap = self
+                .central_rect
+                .map_or(4000.0, |r| (r[2] - r[0]) / zoom.max(0.001))
+                .max(crate::node::TILE_W * 3.0);
+            let at = crate::node::tile_blocks(&blocks, origin, wrap);
+            for n in self.nodes.iter_mut() {
+                if let Some(p) = at.get(&n.id) {
+                    n.pos = *p;
+                }
+            }
+            for (g, (ids, _)) in self.groups.iter_mut().zip(&blocks) {
+                let ids: HashSet<usize> = ids.iter().copied().collect();
+                let cards: Vec<([f32; 2], [f32; 2])> = self
+                    .nodes
+                    .iter()
+                    .filter(|n| ids.contains(&n.id))
+                    .map(|n| (n.pos, n.canvas_size(zoom)))
+                    .collect();
+                if let Some(r) = crate::node::group_bounds(&cards) {
+                    g.rect = r;
+                }
+            }
+        } else {
+            let tiles = crate::node::tile_positions_in(self.nodes.len(), origin, cols);
+            for (i, pos) in order.into_iter().zip(tiles) {
+                self.nodes[i].pos = pos;
+            }
+        }
+        self.status = t(lang, "노드를 바둑판으로 정렬했습니다.").to_string();
+        self.mark_dirty();
+    }
+}
+
+/// Room the minimap takes in the canvas's bottom-right corner (with its margin).
+pub(crate) const MINIMAP_ROOM: [f32; 2] = [180.0, 150.0];
+
+/// A document file's name as shown in the title bar and status line.
+pub(crate) fn doc_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A kept value is made once while young and for the same key; a new key, its age or
+    /// a clear makes it again.
+    #[test]
+    fn a_recent_value_is_made_once_while_it_is_young() {
+        let mut r: Recent<usize> = Recent::default();
+        let mut made = 0;
+        let ttl = Duration::from_secs(60);
+        for _ in 0..5 {
+            r.get("a", ttl, || {
+                made += 1;
+                made
+            });
+        }
+        assert_eq!(made, 1);
+        assert_eq!(*r.get("b", ttl, || 7), 7, "another key");
+        r.clear();
+        assert_eq!(*r.get("b", ttl, || 8), 8, "cleared");
+        assert_eq!(*r.get("b", Duration::ZERO, || 9), 9, "too old");
+    }
+
+    /// After a run the earlier answer is the step before's answer: one text, not two.
+    #[test]
+    fn an_undo_step_shares_the_earlier_answer_with_the_step_before() {
+        let mut node = PromptNode::new(1, "n".to_string(), "p".to_string(), true, [0.0, 0.0]);
+        node.output = "first answer ".repeat(100);
+        let one = SnapNodes::of(std::slice::from_mut(&mut node), None);
+        node.prev_output = Some(std::mem::take(&mut node.output));
+        node.output = "second answer".to_string();
+        let two = SnapNodes::of(std::slice::from_mut(&mut node), Some(&one));
+        let earlier = two.texts[0].1.as_ref().expect("earlier kept");
+        assert!(
+            std::sync::Arc::ptr_eq(earlier, &one.texts[0].0),
+            "stored twice"
+        );
+    }
+
+    /// A card that did not change between two steps is one card in memory, not two; the
+    /// changed one is its own; both come back whole.
+    #[test]
+    fn an_undo_step_shares_the_cards_that_did_not_change() {
+        let mut nodes: Vec<PromptNode> = (1..=3)
+            .map(|id| {
+                let mut n = PromptNode::new(
+                    id,
+                    format!("n{id}"),
+                    "긴 프롬프트 ".repeat(200),
+                    true,
+                    [0.0; 2],
+                );
+                n.output = format!("answer {id}");
+                n
+            })
+            .collect();
+        let one = SnapNodes::of(&mut nodes, None);
+        nodes[1].prompt.push_str(" changed");
+        nodes[2].output = "a new answer".to_string();
+        let two = SnapNodes::of(&mut nodes, Some(&one));
+        let same = |id| std::sync::Arc::ptr_eq(one.card(id).unwrap(), two.card(id).unwrap());
+        assert!(same(1), "an unchanged card was copied");
+        assert!(!same(2), "a changed prompt was shared");
+        assert!(same(3), "a new answer is not a new card");
+        assert_eq!(
+            nodes[0].output, "answer 1",
+            "the texts went back on the cards"
+        );
+        let back = two.into_nodes();
+        assert!(back[1].prompt.ends_with(" changed"));
+        assert_eq!(back[2].output, "a new answer");
+        assert_eq!(back[0].output, "answer 1");
+    }
+}

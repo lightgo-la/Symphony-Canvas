@@ -1,0 +1,1119 @@
+//! Data analysis computed on this PC: tables from attached files (CSV, TSV, xlsx, JSON,
+//! JSONL) or from the inputs (delimited text or a markdown table), each column profiled
+//! (kind, blanks, distinct values, min/max/mean/median/standard deviation, most common
+//! values, outliers), correlations between number columns, and optional group totals.
+//! The numbers are exact, so a model that explains them does not have to count.
+
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use chrono::NaiveDate;
+use regex::Regex;
+
+use crate::exec::InputDoc;
+
+/// Biggest file read for analysis.
+const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// Most tables (files, sheets, inputs) in one report.
+const MAX_TABLES: usize = 10;
+/// Most groups listed under a group total.
+const MAX_GROUPS: usize = 30;
+/// Most correlations listed.
+const MAX_CORRELATIONS: usize = 10;
+/// Rows and columns of the sample at the end of a table's report.
+const SAMPLE_ROWS: usize = 5;
+const SAMPLE_COLS: usize = 12;
+const SAMPLE_CELL: usize = 40;
+
+/// File types offered for data analysis.
+pub const DATA_EXTENSIONS: &[&str] = &["csv", "tsv", "xlsx", "json", "jsonl"];
+
+/// Whether `path` names a file the data nodes read as a table (a dropped one goes to a data
+/// node, not to an image card).
+pub fn is_data_file(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    DATA_EXTENSIONS
+        .iter()
+        .any(|e| lower.ends_with(&format!(".{e}")))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Table {
+    pub name: String,
+    pub header: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+/// What the prompt of a data node may ask for (one per line, `이름: 값`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Spec {
+    /// Totals per value of these columns (`묶기: 지역`).
+    pub group_by: Vec<String>,
+    /// Only these columns are profiled (`열: 매출, 수량`).
+    pub columns: Vec<String>,
+}
+
+impl Spec {
+    /// Reads the lines it knows; anything else (a question for the model) is left alone.
+    pub fn parse(prompt: &str) -> Spec {
+        let mut spec = Spec::default();
+        for line in prompt.lines() {
+            let line = line.replace('：', ":");
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let names = || -> Vec<String> {
+                value
+                    .split(',')
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .collect()
+            };
+            match key.trim().to_lowercase().as_str() {
+                "묶기" | "그룹" | "group" | "group by" => spec.group_by.extend(names()),
+                "열" | "columns" | "column" => spec.columns.extend(names()),
+                _ => {}
+            }
+        }
+        spec
+    }
+}
+
+/// Reads every table it can find in the node's files and inputs and reports on each.
+/// Files it cannot read are named at the top; with no table at all it fails.
+pub fn analyze(prompt: &str, files: &[String], inputs: &[InputDoc]) -> Result<String, String> {
+    let spec = Spec::parse(prompt);
+    let mut tables: Vec<Table> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    for path in files {
+        let name = crate::attach::file_name(path);
+        match read_file(path) {
+            Ok(text) => {
+                let found = tables_from_text(&name, &text, false);
+                if found.is_empty() {
+                    notes.push(format!("{name}: 표를 찾지 못했습니다"));
+                }
+                tables.extend(found);
+            }
+            Err(e) => notes.push(format!("{name}: {e}")),
+        }
+    }
+    for input in inputs {
+        tables.extend(tables_from_text(&input.title, &input.text, true));
+    }
+    if tables.is_empty() {
+        let mut why =
+            "분석할 표가 없습니다. CSV·TSV·xlsx·JSON 파일을 첨부하거나 표가 담긴 입력을 연결하세요"
+                .to_string();
+        if !notes.is_empty() {
+            why.push_str(&format!(" ({})", notes.join(" · ")));
+        }
+        return Err(why);
+    }
+    let mut out = String::new();
+    if !notes.is_empty() {
+        out.push_str("[읽지 못한 파일]\n");
+        for n in &notes {
+            out.push_str(&format!("- {n}\n"));
+        }
+        out.push('\n');
+    }
+    let total = tables.len();
+    let reports: Vec<String> = tables
+        .iter()
+        .take(MAX_TABLES)
+        .map(|t| report(t, &spec))
+        .collect();
+    out.push_str(&reports.join("\n\n"));
+    if total > MAX_TABLES {
+        out.push_str(&format!(
+            "\n\n[표 {total}개 중 앞 {MAX_TABLES}개만 분석했습니다]"
+        ));
+    }
+    Ok(out)
+}
+
+fn read_file(path: &str) -> Result<String, String> {
+    let size = std::fs::metadata(path)
+        .map_err(|e| format!("파일을 찾지 못했습니다 ({e})"))?
+        .len();
+    if size > MAX_FILE_BYTES {
+        return Err(format!(
+            "파일이 {}MB보다 큽니다",
+            MAX_FILE_BYTES / 1024 / 1024
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("파일을 읽지 못했습니다 ({e})"))?;
+    crate::attach::text_of(path, &bytes)
+}
+
+/// Tables in a text: the sheets of a workbook (as `attach` reads it), a JSON array or
+/// JSON lines, a markdown table, or delimited rows. `strict` (text from another node, not
+/// a file) asks for at least two columns, so prose is not taken for a table.
+pub fn tables_from_text(name: &str, text: &str, strict: bool) -> Vec<Table> {
+    let text = text.trim_start_matches('\u{feff}');
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut found: Vec<Table> = Vec::new();
+    if text.starts_with("[시트 ") {
+        for (sheet, body) in sheets(text) {
+            if let Some(t) = sheet_table(&format!("{name} · {sheet}"), &body) {
+                found.push(t);
+            }
+        }
+    } else if let Some(t) = json_table(name, text) {
+        found.push(t);
+    } else if let Some(t) = markdown_table(name, text) {
+        // Before the JSON look: an answer from "[1] …" to "… [2]" holds its table too.
+        found.push(t);
+    } else if looks_like_json(text) {
+        // JSON that is no table is not comma-separated text either.
+    } else if let Some(t) = delimited(name, text, None) {
+        found.push(t);
+    }
+    found.retain(|t| !t.rows.is_empty() && (!strict || t.header.len() >= 2));
+    found
+}
+
+fn sheets(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        if let Some(sheet) = line
+            .strip_prefix("[시트 ")
+            .and_then(|l| l.strip_suffix(']'))
+        {
+            out.push((sheet.to_string(), String::new()));
+        } else if let Some((_, body)) = out.last_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    out
+}
+
+fn looks_like_json(text: &str) -> bool {
+    let t = text.trim();
+    (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']'))
+}
+
+fn json_table(name: &str, text: &str) -> Option<Table> {
+    let trimmed = text.trim();
+    let rows: Vec<serde_json::Value> = if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<serde_json::Value>>(trimmed).ok()?
+    } else if trimmed.starts_with('{') {
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            // One object (an API dump, often pretty-printed): its longest list of rows
+            // is the table, else the object is one row. Read as JSON lines, line 1 ("{")
+            // failed and the text was split on commas into a table of fragments.
+            // pandas `orient="split"`: the header is its own list, the rows are lists.
+            Ok(serde_json::Value::Object(map))
+                if map.get("columns").and_then(|c| c.as_array()).is_some()
+                    && map
+                        .get("data")
+                        .and_then(|d| d.as_array())
+                        .is_some_and(|d| d.iter().all(|r| r.is_array())) =>
+            {
+                let mut rows = vec![map["columns"].clone()];
+                rows.extend(map["data"].as_array().into_iter().flatten().cloned());
+                rows
+            }
+            Ok(serde_json::Value::Object(map)) => map
+                .values()
+                .filter_map(|v| v.as_array())
+                .filter(|a| !a.is_empty() && a.iter().all(|r| r.is_object() || r.is_array()))
+                .max_by_key(|a| a.len())
+                .cloned()
+                .unwrap_or_else(|| vec![serde_json::Value::Object(map)]),
+            _ => trimmed
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+                .collect::<Option<Vec<_>>>()?,
+        }
+    } else {
+        return None;
+    };
+    let cell = |v: &serde_json::Value| match v {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    // An array of arrays: the first is the header.
+    if rows.iter().all(|r| r.is_array()) {
+        let mut it = rows.iter().filter_map(|r| r.as_array());
+        let header: Vec<String> = it.next()?.iter().map(cell).collect();
+        let body = it.map(|r| r.iter().map(cell).collect()).collect();
+        return Some(shaped(name, header, body));
+    }
+    if !rows.iter().all(|r| r.is_object()) {
+        return None;
+    }
+    let mut header: Vec<String> = Vec::new();
+    for r in &rows {
+        for key in r.as_object()?.keys() {
+            if !header.contains(key) {
+                header.push(key.clone());
+            }
+        }
+    }
+    let body = rows
+        .iter()
+        .filter_map(|r| r.as_object())
+        .map(|o| {
+            header
+                .iter()
+                .map(|k| o.get(k).map(cell).unwrap_or_default())
+                .collect()
+        })
+        .collect();
+    Some(shaped(name, header, body))
+}
+
+/// `| a | b |` rows with a `|---|---|` line under the header.
+fn markdown_table(name: &str, text: &str) -> Option<Table> {
+    static RULE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$").unwrap());
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let at = lines
+        .windows(2)
+        .position(|w| w[0].starts_with('|') && RULE.is_match(w[1]))?;
+    // An escaped bar (`\|`, as this app's own reports write it) stays in its cell.
+    let split = crate::filegen::cells;
+    let header = split(lines[at]);
+    let body = lines[at + 2..]
+        .iter()
+        .take_while(|l| l.starts_with('|'))
+        .map(|l| split(l))
+        .collect();
+    Some(shaped(name, header, body))
+}
+
+/// Rows split by `delim`, or by whichever of tab, comma, semicolon or bar the first line
+/// holds most of. Quotes follow RFC 4180 (`""` inside quotes is one quote).
+fn delimited(name: &str, text: &str, delim: Option<char>) -> Option<Table> {
+    let first = text.lines().find(|l| !l.trim().is_empty())?;
+    let delim = match delim {
+        Some(d) => d,
+        None => {
+            let counts = ['\t', ',', ';', '|'].map(|d| (d, first.matches(d).count()));
+            let best = counts.iter().max_by_key(|(_, n)| *n)?;
+            if best.1 == 0 { ',' } else { best.0 }
+        }
+    };
+    let mut records = parse_records(text, delim);
+    records.retain(|r| r.iter().any(|c| !c.trim().is_empty()));
+    if records.is_empty() {
+        return None;
+    }
+    let header = records.remove(0);
+    let width = header.len();
+    // Rows of another width than the header: more than a fifth and it is no table.
+    let off = records.iter().filter(|r| r.len() != width).count();
+    if width > 1 && off * 5 > records.len() {
+        return None;
+    }
+    Some(shaped(name, header, records))
+}
+
+/// A workbook sheet as `attach` writes it: a row a line, cells by tabs, the empty cells at
+/// a row's end left off. Every row is a row whatever its width (short rows are padded),
+/// and a cell starting with `"` is text: read as delimited text, a mostly empty last
+/// column dropped the whole sheet, and a quote merged rows.
+fn sheet_table(name: &str, body: &str) -> Option<Table> {
+    let mut records: Vec<Vec<String>> = body
+        .lines()
+        .map(|l| l.split('\t').map(str::to_string).collect())
+        .filter(|r: &Vec<String>| r.iter().any(|c| !c.trim().is_empty()))
+        .collect();
+    if records.is_empty() {
+        return None;
+    }
+    let header = records.remove(0);
+    Some(shaped(name, header, records))
+}
+
+fn parse_records(text: &str, delim: char) -> Vec<Vec<String>> {
+    let mut records: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut cell = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    cell.push('"');
+                    chars.next();
+                } else {
+                    quoted = false;
+                }
+            } else {
+                cell.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' if cell.trim().is_empty() => {
+                cell.clear();
+                quoted = true;
+            }
+            c if c == delim => row.push(std::mem::take(&mut cell)),
+            '\r' => {}
+            '\n' => {
+                row.push(std::mem::take(&mut cell));
+                records.push(std::mem::take(&mut row));
+            }
+            c => cell.push(c),
+        }
+    }
+    if !cell.is_empty() || !row.is_empty() {
+        row.push(cell);
+        records.push(row);
+    }
+    records
+}
+
+/// Names every column (blank ones `열N`, repeats `이름 (2)`) and makes every row as wide as
+/// the header.
+fn shaped(name: &str, header: Vec<String>, rows: Vec<Vec<String>>) -> Table {
+    let width = rows
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0)
+        .max(header.len());
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..width {
+        let base = header
+            .get(i)
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| format!("열{}", i + 1));
+        let mut candidate = base.clone();
+        let mut n = 2;
+        while names.contains(&candidate) {
+            candidate = format!("{base} ({n})");
+            n += 1;
+        }
+        names.push(candidate);
+    }
+    let rows = rows
+        .into_iter()
+        .map(|mut r| {
+            r.resize(width, String::new());
+            r.iter_mut().for_each(|c| *c = c.trim().to_string());
+            r
+        })
+        .collect();
+    Table {
+        name: name.to_string(),
+        header: names,
+        rows,
+    }
+}
+
+/// Words that mean "no value" in exported data.
+fn blank(s: &str) -> bool {
+    matches!(
+        s.trim().to_lowercase().as_str(),
+        "" | "na" | "n/a" | "#n/a" | "null" | "none" | "nan" | "-" | "—"
+    )
+}
+
+/// A number as people write it in tables: `1,234.5`, `₩3,000`, `12%`, `5원`.
+pub fn number(s: &str) -> Option<f64> {
+    static THOUSANDS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$").unwrap());
+    let t = s
+        .trim()
+        .trim_start_matches(['₩', '$', '€', '£', '¥'])
+        .trim_end_matches('원')
+        .trim_end_matches('%')
+        .trim();
+    if t.is_empty() || t.chars().any(|c| c.is_alphabetic() && c != 'e' && c != 'E') {
+        return None;
+    }
+    let plain = if THOUSANDS.is_match(t) {
+        t.replace(',', "")
+    } else {
+        t.to_string()
+    };
+    plain.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// A date at the start of a cell (`2026-11-14`, `2026/11/14`, `2026.11.14`, with or
+/// without a time after it).
+pub fn date(s: &str) -> Option<NaiveDate> {
+    let t = s.trim();
+    let day = t
+        .split([' ', 'T'])
+        .next()
+        .unwrap_or(t)
+        .trim_end_matches('.');
+    ["%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"]
+        .iter()
+        .find_map(|f| NaiveDate::parse_from_str(day, f).ok())
+}
+
+fn boolean(s: &str) -> Option<bool> {
+    match s.trim().to_lowercase().as_str() {
+        "true" | "yes" | "y" | "예" | "참" => Some(true),
+        "false" | "no" | "n" | "아니오" | "거짓" => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Number,
+    Date,
+    Bool,
+    Text,
+    Empty,
+}
+
+impl Kind {
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Number => "숫자",
+            Kind::Date => "날짜",
+            Kind::Bool => "참/거짓",
+            Kind::Text => "글",
+            Kind::Empty => "빈 열",
+        }
+    }
+}
+
+/// A column's kind: every value that is not blank parses as it.
+pub fn kind_of(values: &[&str]) -> Kind {
+    let filled: Vec<&str> = values.iter().copied().filter(|v| !blank(v)).collect();
+    if filled.is_empty() {
+        Kind::Empty
+    } else if filled.iter().all(|v| number(v).is_some()) {
+        Kind::Number
+    } else if filled.iter().all(|v| date(v).is_some()) {
+        Kind::Date
+    } else if filled.iter().all(|v| boolean(v).is_some()) {
+        Kind::Bool
+    } else {
+        Kind::Text
+    }
+}
+
+/// Summary of a number column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NumStats {
+    pub n: usize,
+    pub sum: f64,
+    pub mean: f64,
+    pub min: f64,
+    pub max: f64,
+    pub median: f64,
+    /// Sample standard deviation (n − 1); none below two values.
+    pub std: Option<f64>,
+    pub q1: f64,
+    pub q3: f64,
+}
+
+pub fn num_stats(values: &[f64]) -> Option<NumStats> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    let sum: f64 = sorted.iter().sum();
+    let mean = sum / n as f64;
+    let std = (n > 1)
+        .then(|| (sorted.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64).sqrt());
+    Some(NumStats {
+        n,
+        sum,
+        mean,
+        min: sorted[0],
+        max: sorted[n - 1],
+        median: quantile(&sorted, 0.5),
+        std,
+        q1: quantile(&sorted, 0.25),
+        q3: quantile(&sorted, 0.75),
+    })
+}
+
+/// Linear interpolation between the closest ranks (what spreadsheets' PERCENTILE does).
+fn quantile(sorted: &[f64], q: f64) -> f64 {
+    let pos = q * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64)
+}
+
+/// Pearson's r over the rows where both are numbers; none below three such rows or when
+/// either does not vary.
+pub fn pearson(pairs: &[(f64, f64)]) -> Option<f64> {
+    if pairs.len() < 3 {
+        return None;
+    }
+    let n = pairs.len() as f64;
+    let mx = pairs.iter().map(|p| p.0).sum::<f64>() / n;
+    let my = pairs.iter().map(|p| p.1).sum::<f64>() / n;
+    let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+    for (x, y) in pairs {
+        sxy += (x - mx) * (y - my);
+        sxx += (x - mx).powi(2);
+        syy += (y - my).powi(2);
+    }
+    if sxx == 0.0 || syy == 0.0 {
+        return None;
+    }
+    Some(sxy / (sxx * syy).sqrt())
+}
+
+/// A number short enough to read: whole numbers as they are, others to four decimals.
+pub fn fmt_num(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        return format!("{}", v as i64);
+    }
+    if v != 0.0 && v.abs() < 0.001 {
+        return format!("{v:.3e}");
+    }
+    let s = format!("{v:.4}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn cell(s: &str) -> String {
+    s.replace('|', "\\|").replace(['\n', '\r'], " ")
+}
+
+fn short(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max).collect::<String>())
+    }
+}
+
+/// Finds a column by the name a person typed (case and spaces aside).
+fn column(table: &Table, name: &str) -> Option<usize> {
+    let want = name.trim().to_lowercase();
+    table
+        .header
+        .iter()
+        .position(|h| h.trim().to_lowercase() == want)
+}
+
+/// The report on one table, in markdown.
+pub fn report(table: &Table, spec: &Spec) -> String {
+    let rows = table.rows.len();
+    let mut out = format!(
+        "## 데이터 분석: {}\n행 {rows}개 · 열 {}개\n",
+        table.name,
+        table.header.len()
+    );
+    let mut missing: Vec<String> = Vec::new();
+    let picked: Vec<usize> = if spec.columns.is_empty() {
+        (0..table.header.len()).collect()
+    } else {
+        spec.columns
+            .iter()
+            .filter_map(|c| {
+                let at = column(table, c);
+                if at.is_none() {
+                    missing.push(c.clone());
+                }
+                at
+            })
+            .collect()
+    };
+    let values = |c: usize| -> Vec<&str> { table.rows.iter().map(|r| r[c].as_str()).collect() };
+    let kinds: Vec<Kind> = (0..table.header.len())
+        .map(|c| kind_of(&values(c)))
+        .collect();
+    let numbers = |c: usize| -> Vec<Option<f64>> {
+        table
+            .rows
+            .iter()
+            .map(|r| if blank(&r[c]) { None } else { number(&r[c]) })
+            .collect()
+    };
+    let blanks = |c: usize| values(c).iter().filter(|v| blank(v)).count();
+    let distinct = |c: usize| {
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        for v in values(c).into_iter().filter(|v| !blank(v)) {
+            *seen.entry(v).or_insert(0) += 1;
+        }
+        seen
+    };
+
+    let num_cols: Vec<usize> = picked
+        .iter()
+        .copied()
+        .filter(|c| kinds[*c] == Kind::Number)
+        .collect();
+    if !num_cols.is_empty() {
+        out.push_str("\n### 숫자 열\n| 열 | 값 | 빈 칸 | 고유 | 최소 | 최대 | 합계 | 평균 | 중앙값 | 표준편차 |\n|---|---|---|---|---|---|---|---|---|---|\n");
+        for &c in &num_cols {
+            let vals: Vec<f64> = numbers(c).into_iter().flatten().collect();
+            let Some(s) = num_stats(&vals) else { continue };
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                cell(&table.header[c]),
+                s.n,
+                blanks(c),
+                distinct(c).len(),
+                fmt_num(s.min),
+                fmt_num(s.max),
+                fmt_num(s.sum),
+                fmt_num(s.mean),
+                fmt_num(s.median),
+                s.std.map_or("-".to_string(), fmt_num),
+            ));
+        }
+    }
+    let date_cols: Vec<usize> = picked
+        .iter()
+        .copied()
+        .filter(|c| kinds[*c] == Kind::Date)
+        .collect();
+    if !date_cols.is_empty() {
+        out.push_str(
+            "\n### 날짜 열\n| 열 | 값 | 빈 칸 | 처음 | 마지막 | 기간(일) |\n|---|---|---|---|---|---|\n",
+        );
+        for &c in &date_cols {
+            let days: Vec<NaiveDate> = values(c).into_iter().filter_map(date).collect();
+            let (Some(first), Some(last)) = (days.iter().min(), days.iter().max()) else {
+                continue;
+            };
+            out.push_str(&format!(
+                "| {} | {} | {} | {first} | {last} | {} |\n",
+                cell(&table.header[c]),
+                days.len(),
+                blanks(c),
+                (*last - *first).num_days()
+            ));
+        }
+    }
+    let text_cols: Vec<usize> = picked
+        .iter()
+        .copied()
+        .filter(|c| matches!(kinds[*c], Kind::Text | Kind::Bool | Kind::Empty))
+        .collect();
+    if !text_cols.is_empty() {
+        out.push_str(
+            "\n### 글·분류 열\n| 열 | 종류 | 값 | 빈 칸 | 고유 | 많이 나온 값 |\n|---|---|---|---|---|---|\n",
+        );
+        for &c in &text_cols {
+            let seen = distinct(c);
+            let filled: usize = seen.values().sum();
+            let mut top: Vec<(&str, usize)> = seen.iter().map(|(k, v)| (*k, *v)).collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            let common = if !seen.is_empty() && seen.len() == filled && filled > 1 {
+                "모두 다름 (식별자일 수 있음)".to_string()
+            } else {
+                top.iter()
+                    .take(5)
+                    .map(|(v, n)| format!("{} ({n})", short(v, 30)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            out.push_str(&format!(
+                "| {} | {} | {filled} | {} | {} | {} |\n",
+                cell(&table.header[c]),
+                kinds[c].label(),
+                blanks(c),
+                seen.len(),
+                cell(&common)
+            ));
+        }
+    }
+
+    // Outliers: outside 1.5 × the interquartile range.
+    let mut outliers: Vec<String> = Vec::new();
+    for &c in &num_cols {
+        let vals: Vec<f64> = numbers(c).into_iter().flatten().collect();
+        let Some(s) = num_stats(&vals) else { continue };
+        let iqr = s.q3 - s.q1;
+        if vals.len() < 4 || iqr == 0.0 {
+            continue;
+        }
+        let (lo, hi) = (s.q1 - 1.5 * iqr, s.q3 + 1.5 * iqr);
+        let count = vals.iter().filter(|v| **v < lo || **v > hi).count();
+        if count > 0 {
+            outliers.push(format!(
+                "- {}: {count}개 ({} 미만 또는 {} 초과)",
+                table.header[c],
+                fmt_num(lo),
+                fmt_num(hi)
+            ));
+        }
+    }
+    if !outliers.is_empty() {
+        out.push_str("\n### 이상치 (사분위 범위 1.5배 밖)\n");
+        out.push_str(&outliers.join("\n"));
+        out.push('\n');
+    }
+
+    // Correlations between number columns, strongest first.
+    if num_cols.len() >= 2 {
+        let cols: Vec<Vec<Option<f64>>> = num_cols.iter().map(|c| numbers(*c)).collect();
+        let mut pairs: Vec<(f64, String)> = Vec::new();
+        for i in 0..num_cols.len() {
+            for j in i + 1..num_cols.len() {
+                let both: Vec<(f64, f64)> = cols[i]
+                    .iter()
+                    .zip(&cols[j])
+                    .filter_map(|(a, b)| Some(((*a)?, (*b)?)))
+                    .collect();
+                if let Some(r) = pearson(&both) {
+                    pairs.push((
+                        r,
+                        format!(
+                            "- {} ↔ {}: r = {:.3} (n={})",
+                            table.header[num_cols[i]],
+                            table.header[num_cols[j]],
+                            r,
+                            both.len()
+                        ),
+                    ));
+                }
+            }
+        }
+        if !pairs.is_empty() {
+            pairs.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
+            out.push_str("\n### 상관 (피어슨 r, 강한 순)\n");
+            for (_, line) in pairs.iter().take(MAX_CORRELATIONS) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+
+    for name in &spec.group_by {
+        let Some(g) = column(table, name) else {
+            missing.push(name.clone());
+            continue;
+        };
+        out.push_str(&group_report(table, g, &kinds, &numbers));
+    }
+    if !missing.is_empty() {
+        out.push_str(&format!(
+            "\n[없는 열: {}] (있는 열: {})\n",
+            missing.join(", "),
+            table.header.join(", ")
+        ));
+    }
+
+    // A few rows, to see what the data looks like.
+    let cols = table.header.len().min(SAMPLE_COLS);
+    out.push_str(&format!("\n### 앞 {}행\n|", rows.min(SAMPLE_ROWS)));
+    for h in &table.header[..cols] {
+        out.push_str(&format!(" {} |", cell(&short(h, SAMPLE_CELL))));
+    }
+    out.push_str(&format!("\n|{}\n", "---|".repeat(cols)));
+    for r in table.rows.iter().take(SAMPLE_ROWS) {
+        out.push('|');
+        for v in &r[..cols] {
+            out.push_str(&format!(" {} |", cell(&short(v, SAMPLE_CELL))));
+        }
+        out.push('\n');
+    }
+    if table.header.len() > cols {
+        out.push_str(&format!(
+            "(열 {}개 중 앞 {cols}개만 보임)\n",
+            table.header.len()
+        ));
+    }
+    out
+}
+
+/// Rows, and the sum and mean of each number column, per value of column `g`; the
+/// biggest groups first.
+fn group_report(
+    table: &Table,
+    g: usize,
+    kinds: &[Kind],
+    numbers: &dyn Fn(usize) -> Vec<Option<f64>>,
+) -> String {
+    let num_cols: Vec<usize> = (0..table.header.len())
+        .filter(|c| *c != g && kinds[*c] == Kind::Number)
+        .collect();
+    let cols: Vec<Vec<Option<f64>>> = num_cols.iter().map(|c| numbers(*c)).collect();
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for (i, r) in table.rows.iter().enumerate() {
+        let key = if blank(&r[g]) {
+            "(빈 칸)".to_string()
+        } else {
+            r[g].clone()
+        };
+        let at = *index.entry(key.clone()).or_insert_with(|| {
+            groups.push((key, Vec::new()));
+            groups.len() - 1
+        });
+        groups[at].1.push(i);
+    }
+    groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    let mut out = format!(
+        "\n### 묶음: {} (묶음 {}개)\n| {} | 행 |",
+        table.header[g],
+        groups.len(),
+        cell(&table.header[g])
+    );
+    for c in &num_cols {
+        out.push_str(&format!(
+            " {h} 합계 | {h} 평균 |",
+            h = cell(&table.header[*c])
+        ));
+    }
+    out.push_str(&format!(
+        "\n|---|---|{}\n",
+        "---|---|".repeat(num_cols.len())
+    ));
+    for (key, members) in groups.iter().take(MAX_GROUPS) {
+        out.push_str(&format!(
+            "| {} | {} |",
+            cell(&short(key, SAMPLE_CELL)),
+            members.len()
+        ));
+        for col in &cols {
+            let vals: Vec<f64> = members.iter().filter_map(|i| col[*i]).collect();
+            if vals.is_empty() {
+                out.push_str(" - | - |");
+            } else {
+                let sum: f64 = vals.iter().sum();
+                out.push_str(&format!(
+                    " {} | {} |",
+                    fmt_num(sum),
+                    fmt_num(sum / vals.len() as f64)
+                ));
+            }
+        }
+        out.push('\n');
+    }
+    if groups.len() > MAX_GROUPS {
+        out.push_str(&format!(
+            "(묶음 {}개 중 행이 많은 {MAX_GROUPS}개만 보임)\n",
+            groups.len()
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SALES: &str = "지역,제품,매출,수량,날짜\n서울,A,\"1,200\",3,2026-01-02\n부산,B,800,2,2026-01-05\n서울,B,1000,,2026-02-01\n대구,A,N/A,1,2026/02/10\n서울,A,5000,10,2026-03-01\n";
+
+    fn table(text: &str) -> Table {
+        tables_from_text("t", text, false).remove(0)
+    }
+
+    #[test]
+    fn csv_with_quotes_blanks_and_thousands() {
+        let t = table(SALES);
+        assert_eq!(t.header, ["지역", "제품", "매출", "수량", "날짜"]);
+        assert_eq!(t.rows.len(), 5);
+        assert_eq!(t.rows[0][2], "1,200", "a quoted comma stays in the cell");
+        let col = |c: usize| t.rows.iter().map(|r| r[c].as_str()).collect::<Vec<_>>();
+        assert_eq!(kind_of(&col(2)), Kind::Number, "N/A is blank");
+        assert_eq!(kind_of(&col(3)), Kind::Number);
+        assert_eq!(kind_of(&col(4)), Kind::Date);
+        assert_eq!(kind_of(&col(0)), Kind::Text);
+    }
+
+    #[test]
+    fn the_report_holds_exact_numbers() {
+        let r = report(&table(SALES), &Spec::default());
+        // 매출: 1200 + 800 + 1000 + 5000 = 8000 over 4 values; N/A is a blank.
+        assert!(
+            r.contains("| 매출 | 4 | 1 | 4 | 800 | 5000 | 8000 | 2000 | 1100 |"),
+            "{r}"
+        );
+        // 수량: 3, 2, 1, 10 → median 2.5, one blank.
+        assert!(
+            r.contains("| 수량 | 4 | 1 | 4 | 1 | 10 | 16 | 4 | 2.5 |"),
+            "{r}"
+        );
+        assert!(
+            r.contains("| 날짜 | 5 | 0 | 2026-01-02 | 2026-03-01 | 58 |"),
+            "{r}"
+        );
+        assert!(r.contains("서울 (3)"), "{r}");
+        assert!(r.contains("매출 ↔ 수량: r = "), "{r}");
+        assert!(r.contains("행 5개 · 열 5개"), "{r}");
+    }
+
+    #[test]
+    fn group_totals_and_missing_columns() {
+        let spec = Spec::parse("묶기: 지역\n열: 매출, 없는열\n이건 질문입니다");
+        assert_eq!(spec.group_by, ["지역"]);
+        assert_eq!(spec.columns, ["매출", "없는열"]);
+        let r = report(&table(SALES), &spec);
+        assert!(r.contains("### 묶음: 지역 (묶음 3개)"), "{r}");
+        // 서울: 매출 1200 + 1000 + 5000 = 7200, mean 2400; 수량 3 + 10 = 13 over 2.
+        assert!(r.contains("| 서울 | 3 | 7200 | 2400 | 13 | 6.5 |"), "{r}");
+        assert!(r.contains("| 대구 | 1 | - | - | 1 | 1 |"), "{r}");
+        assert!(r.contains("[없는 열: 없는열]"), "{r}");
+        assert!(
+            !r.contains("| 수량 | 4 |"),
+            "only the asked columns are profiled"
+        );
+    }
+
+    #[test]
+    fn stats_match_spreadsheet_formulas() {
+        let s = num_stats(&[2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]).unwrap();
+        assert_eq!(s.mean, 5.0);
+        assert_eq!(s.median, 4.5);
+        // STDEV.S of the same values.
+        assert!((s.std.unwrap() - 2.138_089_935).abs() < 1e-9);
+        assert_eq!((s.q1, s.q3), (4.0, 5.5));
+        assert!(num_stats(&[]).is_none());
+        assert_eq!(num_stats(&[3.0]).unwrap().std, None);
+        let r = pearson(&[(1.0, 2.0), (2.0, 4.0), (3.0, 6.0)]).unwrap();
+        assert!((r - 1.0).abs() < 1e-12);
+        assert!(pearson(&[(1.0, 1.0), (2.0, 1.0), (3.0, 1.0)]).is_none());
+    }
+
+    #[test]
+    fn numbers_and_dates_as_people_write_them() {
+        assert_eq!(number("₩3,000"), Some(3000.0));
+        assert_eq!(number("12%"), Some(12.0));
+        assert_eq!(number("5원"), Some(5.0));
+        assert_eq!(number("-1,234.5"), Some(-1234.5));
+        assert_eq!(number("1,2"), None, "not a thousands group");
+        assert_eq!(number("inf"), None);
+        assert_eq!(number("12a"), None);
+        assert_eq!(date("2026.11.14"), NaiveDate::from_ymd_opt(2026, 11, 14));
+        assert_eq!(
+            date("2026-11-14T09:30:00"),
+            NaiveDate::from_ymd_opt(2026, 11, 14)
+        );
+        assert_eq!(date("14/11/2026"), None);
+        assert_eq!(fmt_num(2.5), "2.5");
+        assert_eq!(fmt_num(1.0 / 3.0), "0.3333");
+        assert_eq!(fmt_num(-7.0), "-7");
+    }
+
+    #[test]
+    fn json_markdown_tsv_and_sheets() {
+        let j = table(r#"[{"a": 1, "b": "x"}, {"a": 2, "c": null}]"#);
+        assert_eq!(j.header, ["a", "b", "c"]);
+        assert_eq!(j.rows, [vec!["1", "x", ""], vec!["2", "", ""]]);
+        let l = table("{\"a\": 1}\n{\"a\": 3, \"b\": true}\n");
+        assert_eq!(l.header, ["a", "b"]);
+        assert_eq!(l.rows[1], ["3", "true"]);
+        let arrays = table(r#"[["x", "y"], [1, 2]]"#);
+        assert_eq!(arrays.header, ["x", "y"]);
+        let md =
+            table("요약입니다.\n\n| 이름 | 점수 |\n|---|:---:|\n| 가 | 90 |\n| 나 | 80 |\n\n끝");
+        assert_eq!(md.header, ["이름", "점수"]);
+        assert_eq!(md.rows.len(), 2);
+        let tsv = table("a\tb\n1\t2\n");
+        assert_eq!(tsv.header, ["a", "b"]);
+        let book = tables_from_text(
+            "b.xlsx",
+            "[시트 매출]\n월\t금액\n1\t10\n\n[시트 비용]\n월\t금액\n1\t3\n",
+            false,
+        );
+        assert_eq!(book.len(), 2);
+        assert_eq!(book[1].name, "b.xlsx · 비용");
+        assert_eq!(book[1].rows, [vec!["1", "3"]]);
+        // A last column mostly empty (its empty cells left off), and a cell that starts
+        // with a quote: still the sheet, a row a line.
+        let notes = tables_from_text(
+            "c.xlsx",
+            "[시트 목록]\n이름\t금액\t비고\n가\t1\n나\t2\n다\t3\t급함\n\"따옴표\t4\n",
+            false,
+        );
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].header, ["이름", "금액", "비고"]);
+        assert_eq!(notes[0].rows.len(), 4, "{:?}", notes[0].rows);
+        assert_eq!(notes[0].rows[3][0], "\"따옴표");
+    }
+
+    #[test]
+    fn prose_from_another_node_is_no_table() {
+        let prose = "오늘 회의에서는 예산을 정했습니다.\n다음 주에 다시 봅니다.";
+        assert!(tables_from_text("요약", prose, true).is_empty());
+        // A sentence with commas is not a table either: its lines disagree on width.
+        let commas = "가, 나, 다를 샀습니다\n그리고 집에 갔습니다\n끝, 정말 끝\n또 한 줄\n";
+        assert!(tables_from_text("글", commas, true).is_empty());
+        let err = analyze(
+            "",
+            &[],
+            &[InputDoc {
+                title: "요약".into(),
+                text: prose.into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(err.contains("분석할 표가 없습니다"), "{err}");
+    }
+
+    #[test]
+    fn headers_are_named_and_rows_padded() {
+        // Two rows of another width among ten: still a table.
+        let mut text = "a,,a\n1,2\n3,4,5,6\n".to_string();
+        text.push_str(&"7,8,9\n".repeat(8));
+        let t = table(&text);
+        assert_eq!(t.header, ["a", "열2", "a (2)", "열4"]);
+        assert_eq!(t.rows[0], ["1", "2", "", ""]);
+        assert_eq!(t.rows.len(), 10);
+    }
+
+    #[test]
+    fn files_are_read_and_unreadable_ones_named() {
+        let dir = std::env::temp_dir().join(format!("dataprof-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("판매.csv");
+        std::fs::write(&csv, SALES).unwrap();
+        let files = vec![
+            csv.to_string_lossy().into_owned(),
+            dir.join("없음.csv").to_string_lossy().into_owned(),
+        ];
+        let out = analyze("묶기: 제품", &files, &[]).unwrap();
+        assert!(
+            out.starts_with("[읽지 못한 파일]\n- 없음.csv: 파일을 찾지 못했습니다"),
+            "{out}"
+        );
+        assert!(out.contains("## 데이터 분석: 판매.csv"), "{out}");
+        assert!(out.contains("### 묶음: 제품 (묶음 2개)"), "{out}");
+        // An input that holds a table is analyzed too, under its title.
+        let out = analyze(
+            "",
+            &[],
+            &[InputDoc {
+                title: "표".into(),
+                text: "| x | y |\n|---|---|\n| 1 | 2 |\n".into(),
+            }],
+        )
+        .unwrap();
+        assert!(out.contains("## 데이터 분석: 표"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outliers_beyond_the_interquartile_range() {
+        let mut text = "v\n".to_string();
+        for v in [10, 11, 12, 13, 12, 11, 10, 500] {
+            text.push_str(&format!("{v}\n"));
+        }
+        let r = report(&table(&text), &Spec::default());
+        assert!(r.contains("- v: 1개"), "{r}");
+    }
+
+    /// K10 (2026-11-25 evening): pandas `orient="split"` keeps its header and every row,
+    /// and an answer from "[1]" to "[2]" still gives its table.
+    #[test]
+    fn split_json_and_bracketed_answers_read_as_tables() {
+        let split =
+            r#"{"columns":["도시","가격"],"index":[0,1],"data":[["서울",1200],["부산",900]]}"#;
+        let t = table(split);
+        assert_eq!(t.header, vec!["도시".to_string(), "가격".to_string()]);
+        assert_eq!(t.rows.len(), 2, "{:?}", t.rows);
+        let answer = "[1] 표입니다\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n출처 [2]";
+        assert_eq!(table(answer).rows.len(), 1);
+    }
+}

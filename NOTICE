@@ -1,0 +1,8 @@
+Symphony Canvas
+Copyright 2026 yhlee
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This binary distribution bundles third-party open-source Rust crates and
+embedded fonts. Their copyright notices, license elections, source pointers,
+and full license texts are provided in THIRD_PARTY_NOTICES.txt.

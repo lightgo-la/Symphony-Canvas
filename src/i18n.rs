@@ -1,0 +1,4734 @@
+//! Korean/English UI strings. Keys are the Korean source; returns the source when no English entry exists.
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lang {
+    #[default]
+    Ko,
+    En,
+}
+
+impl Lang {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Ko => "한국어",
+            Self::En => "English",
+        }
+    }
+}
+
+/// Look up a UI string. `key` is the Korean source text.
+pub fn t(lang: Lang, key: &'static str) -> &'static str {
+    match lang {
+        Lang::Ko => key,
+        Lang::En => en(key).unwrap_or(key),
+    }
+}
+
+/// `t` for text that is only known at run time, including messages built with `format!`:
+/// a table entry whose `{...}` holes the message fills. Unknown text comes back as it is.
+pub fn translated(lang: Lang, text: &str) -> String {
+    match lang {
+        Lang::Ko => text.to_string(),
+        Lang::En => en(text)
+            .map(str::to_string)
+            .or_else(|| en_from_template(text))
+            .unwrap_or_else(|| text.to_string()),
+    }
+}
+
+/// A table string cut at its `{name}` / `{}` holes: one more literal than holes.
+struct Cut {
+    literals: Vec<&'static str>,
+    holes: Vec<&'static str>,
+}
+
+fn cut_at_holes(mut rest: &'static str) -> Cut {
+    let (mut literals, mut holes) = (Vec::new(), Vec::new());
+    let mut from = 0;
+    while let Some(open) = rest[from..].find('{').map(|i| i + from) {
+        let close = rest[open..].find('}').map(|i| i + open);
+        let name = close.map(|c| &rest[open + 1..c]);
+        match (close, name) {
+            (Some(close), Some(name))
+                if !rest[close + 1..].starts_with('}')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+            {
+                literals.push(&rest[..open]);
+                holes.push(name);
+                rest = &rest[close + 1..];
+                from = 0;
+            }
+            _ => from = open + 1,
+        }
+    }
+    literals.push(rest);
+    Cut { literals, holes }
+}
+
+/// What fills the holes of `cut` in `text`, or None when `text` is not of that shape.
+fn holes_filled<'a>(cut: &Cut, text: &'a str) -> Option<Vec<&'a str>> {
+    let mut rest = text.strip_prefix(cut.literals[0])?;
+    let mut values = Vec::with_capacity(cut.holes.len());
+    for (i, literal) in cut.literals.iter().enumerate().skip(1) {
+        let at = if i + 1 == cut.literals.len() {
+            rest.strip_suffix(literal)?.len()
+        } else {
+            rest.find(literal)?
+        };
+        values.push(&rest[..at]);
+        rest = &rest[at + literal.len()..];
+    }
+    rest.is_empty().then_some(values)
+}
+
+fn en_from_template(text: &str) -> Option<String> {
+    // Most specific first, so "{}: 전송 실패: {}" wins over a looser shape.
+    static TEMPLATES: LazyLock<Vec<(Cut, Cut)>> = LazyLock::new(|| {
+        let mut list: Vec<(Cut, Cut)> = EN_TABLE
+            .iter()
+            .chain(EN_RUNTIME)
+            .map(|&(ko, en)| (cut_at_holes(ko), cut_at_holes(en)))
+            .filter(|(ko, _)| {
+                !ko.holes.is_empty()
+                    && ko
+                        .literals
+                        .iter()
+                        .any(|l| l.chars().any(|c| ('가'..='힣').contains(&c)))
+            })
+            .collect();
+        list.sort_by_key(|(ko, _)| {
+            std::cmp::Reverse(ko.literals.iter().map(|l| l.len()).sum::<usize>())
+        });
+        list
+    });
+    TEMPLATES.iter().find_map(|(ko, english)| {
+        let values = holes_filled(ko, text)?;
+        // Unnamed holes go by position. A value can be translatable text of its own (a channel
+        // name, a nested message); it is shorter than `text`, so this ends. A quoted value is
+        // the person's own name for something, which stays as they wrote it.
+        let mut unnamed = ko
+            .holes
+            .iter()
+            .zip(&values)
+            .filter(|(h, _)| h.is_empty())
+            .map(|(_, v)| *v);
+        let mut out = String::with_capacity(text.len());
+        for (i, literal) in english.literals.iter().enumerate() {
+            out.push_str(literal);
+            let Some(hole) = english.holes.get(i) else {
+                continue;
+            };
+            let value = if hole.is_empty() {
+                unnamed.next()
+            } else {
+                ko.holes.iter().position(|h| h == hole).map(|p| values[p])
+            }?;
+            if literal.ends_with('\'') {
+                out.push_str(value);
+            } else {
+                out.push_str(&translated(Lang::En, value));
+            }
+        }
+        Some(out)
+    })
+}
+
+/// Text that reaches the screen from worker threads, which have no UI language: job errors
+/// and the like. `{...}` holes are filled from the message, see `translated`.
+const EN_RUNTIME: &[(&str, &str)] = &[
+    // The MCP question form's checks (askui).
+    ("'{name}': 숫자가 아닙니다", "'{name}': not a number"),
+    (
+        "'{name}': 정수여야 합니다",
+        "'{name}': must be a whole number",
+    ),
+    ("'{name}': 범위 밖입니다", "'{name}': out of range"),
+    (
+        "'{name}': 고를 수 있는 값이 아닙니다",
+        "'{name}': not one of the choices",
+    ),
+    ("'{name}'을(를) 채우세요", "Fill in '{name}'"),
+    (
+        "노드 형식이 아니라 빈 노드로 읽었습니다.",
+        "Not in node format, so it was read as an empty node.",
+    ),
+    (
+        "숫자가 아닌 입력 {bad}개를 뺐습니다.",
+        "Removed {bad} non-numeric inputs.",
+    ),
+    (
+        "숫자가 아닌 캔버스 연결 {bad}개를 뺐습니다.",
+        "Removed {bad} non-numeric canvas links.",
+    ),
+    (
+        "설계 JSON을 읽지 못했습니다: {e}",
+        "Could not read the plan JSON: {e}",
+    ),
+    (
+        "설계 JSON에 nodes 목록이 없습니다.",
+        "The plan JSON has no nodes list.",
+    ),
+    (
+        "노드가 없습니다. 설명을 더 구체적으로 쓰세요.",
+        "No nodes. Describe it in more detail.",
+    ),
+    (
+        "모드 '{}'를 몰라 일반 모드로 바꿨습니다.",
+        "Unknown mode '{}', changed to the normal mode.",
+    ),
+    (
+        "자기 자신을 가리키는 입력을 뺐습니다.",
+        "Removed an input that pointed at the node itself.",
+    ),
+    (
+        "범위를 벗어난 입력 {src}번을 뺐습니다.",
+        "Removed input {src}, which is out of range.",
+    ),
+    (
+        "온도 {t}를 0~2 안으로 맞췄습니다.",
+        "Brought temperature {t} into 0 to 2.",
+    ),
+    (
+        "캔버스에 없는 노드 {id}번 {what}을 뺐습니다.",
+        "Removed {what} of node {id}, which is not on the canvas.",
+    ),
+    (
+        "읽는 캔버스 노드로 다시 보내면 순환이 생겨 그 연결을 뺐습니다.",
+        "Removed a link that would loop back into a canvas node it reads.",
+    ),
+    (
+        "프롬프트가 비어 제목으로 채웠습니다.",
+        "The prompt was empty, so it was filled with the title.",
+    ),
+    ("{}번 노드 '{}': {what}", "Node {} '{}': {what}"),
+    (
+        "뒤 노드를 입력으로 가리키는 노드가 있어 순서를 바꿨습니다.",
+        "Reordered: a node took a later node as input.",
+    ),
+    ("순환 연결을 끊었습니다.", "Broke a circular link."),
+    ("{}번 노드 '{}'", "Node {} '{}'"),
+    (
+        "{tag}: {} 모드는 지금 설정으로 실행할 수 없습니다 ({why}).",
+        "{tag}: {} mode cannot run with the current settings ({why}).",
+    ),
+    (
+        "{tag}: 평가는 입력이 둘 이상이어야 비교할 수 있습니다.",
+        "{tag}: an evaluation needs at least two inputs to compare.",
+    ),
+    (
+        "{tag}: 반복 프롬프트에 {{item}}이 없습니다.",
+        "{tag}: the repeat prompt has no {{item}}.",
+    ),
+    ("{tag}: 가지 규칙이 없습니다.", "{tag}: no branch rules."),
+    (
+        "{tag}: 템플릿에 {{…}} 자리가 없습니다.",
+        "{tag}: the template has no {{…}} slot.",
+    ),
+    (
+        "{tag}: 가지 '{b}'를 붙였지만 입력에 조건 분기 노드가 없습니다.",
+        "{tag}: branch '{b}' is set, but no input is a branch node.",
+    ),
+    (
+        "{tag}: 가지 '{b}'가 분기 규칙에 없습니다.",
+        "{tag}: branch '{b}' is not in the branch rules.",
+    ),
+    (
+        "{tag}: 다른 노드와 연결되지 않았습니다.",
+        "{tag}: not linked to any other node.",
+    ),
+    (
+        "{}번 노드 '{}': 뺀 노드의 가지 '{label}' 대신 '{own}'을 씁니다.",
+        "Node {} '{}': uses '{own}' in place of branch '{label}' of a removed node.",
+    ),
+    (
+        "저장 위치를 찾지 못했습니다",
+        "Could not find a place to save",
+    ),
+    (
+        "JSON을 찾지 못했습니다. 다시 생성해 보세요.",
+        "No JSON found. Try generating it again.",
+    ),
+    ("텔레그램", "Telegram"),
+    ("디스코드", "Discord"),
+    ("왓츠앱", "WhatsApp"),
+    ("{}: 전송 실패: {}", "{}: send failed: {}"),
+    ("{}: 서버 오류: {}", "{}: server error: {}"),
+    ("전송 실패: {}", "Send failed: {}"),
+    ("서버 오류: {}", "Server error: {}"),
+    (
+        "보낼 곳이 없습니다. 채널을 켜고 값을 입력하세요.",
+        "Nowhere to send. Turn on a channel and fill in its values.",
+    ),
+    (
+        "최대 단계에 도달했으나 최종 답을 받지 못했습니다 (마지막 단계에서도 도구를 부르려 했습니다).",
+        "Reached the step limit without a final answer (it tried to call a tool on the last step too).",
+    ),
+    (
+        "최대 단계에 도달했으나 최종 답을 받지 못했습니다.",
+        "Reached the step limit without a final answer.",
+    ),
+    (
+        "모델이 빈 답을 냈습니다 (stop: {}). 최대 토큰을 늘리거나 다시 실행하세요",
+        "The model returned an empty answer (stop: {}). Raise max tokens or run it again",
+    ),
+    (
+        "출력 한도에 닿아 도구 호출이 잘렸습니다. 최대 토큰을 늘리세요",
+        "The output limit cut off a tool call. Raise max tokens",
+    ),
+    (
+        "이미지는 한 노드에 {MAX_IMAGES}장까지 보낼 수 있습니다",
+        "A node can send up to {MAX_IMAGES} images",
+    ),
+    (
+        "{name}: 한 노드의 PDF는 합쳐서 {}MB까지입니다",
+        "{name}: a node's PDFs can total up to {} MB",
+    ),
+    (
+        "{name}: 읽을 수 있는 글자가 없습니다",
+        "{name}: no readable text",
+    ),
+    (
+        "{}: 파일을 읽지 못했습니다 ({e})",
+        "{}: could not read the file ({e})",
+    ),
+    (
+        "{name}: 파일을 찾지 못했습니다 ({e})",
+        "{name}: file not found ({e})",
+    ),
+    (
+        "{name}: 파일이 {}MB보다 큽니다",
+        "{name}: the file is larger than {} MB",
+    ),
+    (
+        "글자 파일이 아니라서 읽을 수 없습니다",
+        "Not a text file, so it cannot be read",
+    ),
+    (
+        "글자 인코딩을 알 수 없습니다 (UTF-8로 저장해 보세요)",
+        "Unknown text encoding (try saving it as UTF-8)",
+    ),
+    (
+        "문서를 열지 못했습니다 (암호가 걸렸거나 손상된 파일)",
+        "Could not open the document (password-protected or damaged)",
+    ),
+    (
+        "문서 안에 {name}이(가) 없습니다",
+        "{name} is missing from the document",
+    ),
+    ("문서를 읽지 못했습니다", "Could not read the document"),
+    (
+        "문서의 내용이 너무 큽니다",
+        "The document's content is too large",
+    ),
+    (
+        "문서에서 내용을 찾지 못했습니다",
+        "No content found in the document",
+    ),
+    (
+        "문서에서 시트를 찾지 못했습니다",
+        "No sheets found in the document",
+    ),
+    (
+        "JSON 스키마를 읽지 못했습니다: {e}",
+        "Could not read the JSON schema: {e}",
+    ),
+    (
+        "JSON 스키마는 객체여야 합니다",
+        "The JSON schema must be an object",
+    ),
+    (
+        "알 수 없는 필드 형식 '{other}' (number·integer·boolean·list)",
+        "Unknown field type '{other}' (number, integer, boolean, list)",
+    ),
+    (
+        "추출할 필드를 한 줄에 하나씩 쓰세요 (예: 회사명: 계약 상대 회사)",
+        "Write one field to extract per line (e.g. company: the other party)",
+    ),
+    ("답에 JSON 객체가 없습니다", "The answer has no JSON object"),
+    (
+        "답의 JSON을 읽지 못했습니다: {e}",
+        "Could not read the answer's JSON: {e}",
+    ),
+    (
+        "모르는 자리표시자: {} (입력: {})",
+        "Unknown placeholder: {} (inputs: {})",
+    ),
+    (
+        "첫 줄에 정규식을 쓰세요",
+        "Write the regex on the first line",
+    ),
+    ("정규식 오류: {e}", "Regex error: {e}"),
+    ("일치하는 부분이 없습니다", "Nothing matched"),
+    (
+        "그 시각을 이 시간대에서 찾을 수 없습니다",
+        "That time does not exist in this time zone",
+    ),
+    (
+        "대기 시간을 읽지 못했습니다 (예: 90, 5m, 2h, 14:30)",
+        "Could not read the wait time (e.g. 90, 5m, 2h, 14:30)",
+    ),
+    (
+        "모르는 단위 '{other}' (s·m·h)",
+        "Unknown unit '{other}' (s, m, h)",
+    ),
+    (
+        "대기는 하루(24시간)까지입니다",
+        "A wait can be at most one day (24 hours)",
+    ),
+    (
+        "설정에서 파일 노드가 쓸 폴더를 먼저 고르세요",
+        "First choose the file node folder in Settings",
+    ),
+    ("파일 이름이 비어 있습니다", "The file name is empty"),
+    (
+        "'{rel}': 폴더 안의 상대 경로만 쓸 수 있습니다 (.. 과 절대 경로 금지)",
+        "'{rel}': only relative paths inside the folder are allowed (no .. or absolute paths)",
+    ),
+    (
+        "허용 폴더를 찾을 수 없습니다: {e}",
+        "Cannot find the allowed folder: {e}",
+    ),
+    ("'{rel}': 폴더가 없습니다", "'{rel}': no such folder"),
+    (
+        "'{rel}': 허용 폴더 밖입니다",
+        "'{rel}': outside the allowed folder",
+    ),
+    (
+        "시스템 출력이 꺼져 있습니다. 설정의 '시스템 출력'에서 켜세요",
+        "System output is off. Turn it on under 'System output' in Settings",
+    ),
+    ("저장 위치가 비어 있습니다", "The save location is empty"),
+    (
+        "한 노드에서 파일은 10개까지 저장할 수 있습니다",
+        "A node can save up to 10 files",
+    ),
+    (
+        "PDF를 만들려면 Microsoft Edge나 Chrome이 필요합니다. 웹 페이지(.html)로 저장한 뒤 브라우저에서 PDF로 인쇄하세요",
+        "Making a PDF needs Microsoft Edge or Chrome. Save it as a web page (.html) and print it to PDF from a browser",
+    ),
+    ("PDF 만들기 시간이 초과됐습니다", "Making the PDF timed out"),
+    ("PDF 만들기 실패: {e}", "Could not make the PDF: {e}"),
+    (
+        "PDF 만들기 실패: Edge가 파일을 만들지 못했습니다",
+        "Could not make the PDF: Edge produced no file",
+    ),
+    ("파일 만들기 실패: {e}", "Could not make the file: {e}"),
+    (
+        "저장 위치에 파일 이름이 없습니다",
+        "The save location has no file name",
+    ),
+    (
+        "'{text}': 네트워크·장치 경로는 쓸 수 없습니다",
+        "'{text}': network and device paths are not allowed",
+    ),
+    (
+        "'{text}': 드라이브부터 전체 경로를 쓰세요",
+        "'{text}': write the full path, starting with the drive",
+    ),
+    (
+        "'{text}': 경로에 ':'를 쓸 수 없습니다",
+        "'{text}': ':' cannot be used in a path",
+    ),
+    (
+        "'{part}': 끝에 점이나 공백이 올 수 없습니다",
+        "'{part}': cannot end with a dot or space",
+    ),
+    (
+        "'{part}': 장치 이름이라 쓸 수 없습니다",
+        "'{part}': this is a device name",
+    ),
+    (
+        "'{}': 실행될 수 있는 파일 형식이라 저장할 수 없습니다",
+        "'{}': a file type Windows can run cannot be saved",
+    ),
+    (
+        "'{}': 시작프로그램 폴더에는 저장할 수 없습니다",
+        "'{}': saving in a Startup folder is not allowed",
+    ),
+    (
+        "'{}': 폴더입니다. 파일 이름까지 쓰세요",
+        "'{}': this is a folder. Include a file name",
+    ),
+    ("파일 이름이 없습니다", "No file name"),
+    (
+        "'{rel}': 링크 파일은 읽거나 쓸 수 없습니다",
+        "'{rel}': link files cannot be read or written",
+    ),
+    (
+        "읽을 파일을 한 줄에 하나씩 쓰세요",
+        "Write one file to read per line",
+    ),
+    (
+        "'{name}': 파일이 너무 큽니다 (2MB까지)",
+        "'{name}': the file is too large (2 MB at most)",
+    ),
+    (
+        "'{name}': UTF-8 글 파일이 아닙니다",
+        "'{name}': not a UTF-8 text file",
+    ),
+    ("저장 실패: {e}", "Save failed: {e}"),
+    (
+        "같은 이름의 파일이 너무 많습니다",
+        "Too many files with the same name",
+    ),
+    (
+        "첫 줄에 요청을 쓰세요 (예: GET https://…)",
+        "Write the request on the first line (e.g. GET https://…)",
+    ),
+    ("모르는 메서드 '{method}'", "Unknown method '{method}'"),
+    (
+        "'{url}': http:// 또는 https:// 주소여야 합니다",
+        "'{url}': must be an http:// or https:// address",
+    ),
+    (
+        "'{line}': 헤더는 '이름: 값' 형식입니다 (본문 앞에는 빈 줄)",
+        "'{line}': headers are 'name: value' (blank line before the body)",
+    ),
+    ("{{env:…}}가 닫히지 않았습니다", "{{env:…}} is not closed"),
+    (
+        "환경 변수 '{name}'는 쓸 수 없습니다 — {ENV_PREFIX}로 시작하는 이름만 됩니다",
+        "Environment variable '{name}' cannot be used: only names starting with {ENV_PREFIX}",
+    ),
+    (
+        "환경 변수 {name}가 없습니다",
+        "Environment variable {name} is not set",
+    ),
+    (
+        "'{line}': '이름: 조건' 형식으로 쓰세요",
+        "'{line}': write it as 'name: condition'",
+    ),
+    (
+        "'{line}': 가지 이름이 비어 있습니다",
+        "'{line}': the branch name is empty",
+    ),
+    ("'{name}' 정규식 오류: {e}", "'{name}' regex error: {e}"),
+    (
+        "'{name}': 조건이 비어 있습니다 (모든 경우는 *)",
+        "'{name}': the condition is empty (use * for everything)",
+    ),
+    (
+        "가지 규칙을 한 줄에 하나씩 쓰세요 (예: 긍정: 좋아)",
+        "Write one branch rule per line (e.g. positive: good)",
+    ),
+    (
+        "어느 가지 조건에도 맞지 않습니다 (모든 경우를 받으려면 '기타: *')",
+        "No branch condition matched (add 'other: *' to catch everything)",
+    ),
+    (
+        "평가 답에 JSON이 없습니다",
+        "The evaluation answer has no JSON",
+    ),
+    (
+        "평가 답에 후보 점수가 없습니다",
+        "The evaluation answer has no candidate scores",
+    ),
+    ("HTTP 준비 실패: {e}", "HTTP setup failed: {e}"),
+    (
+        "API 키가 없습니다. 설정에서 키를 입력하거나 환경 변수를 지정하세요",
+        "No API key. Enter one in Settings or set the environment variable",
+    ),
+    ("요청 시간이 초과되었습니다", "The request timed out"),
+    ("API 오류({status}): {msg}", "API error ({status}): {msg}"),
+    (
+        "{}은(는) PDF를 직접 읽지 못합니다 — 이 노드의 AI를 Claude나 Gemini로 바꾸세요",
+        "{} cannot read PDFs directly: switch this node's AI to Claude or Gemini",
+    ),
+    (
+        "{}: png·jpg·gif·webp만 보낼 수 있습니다",
+        "{}: only png, jpg, gif and webp can be sent",
+    ),
+    (
+        "{}: 이미지가 5MB보다 큽니다",
+        "{}: the image is larger than 5 MB",
+    ),
+    (
+        "이 공급자는 네이티브 도구 호출을 지원하지 않습니다",
+        "This provider does not support native tool calls",
+    ),
+    (
+        "이 공급자에는 내장 웹 검색이 없습니다 — 'AI 내장 검색' 대신 '웹 검색 + 답변' 모드를 쓰세요",
+        "This provider has no built-in web search: use the web search + answer mode instead",
+    ),
+    (
+        "{}은(는) 이미지를 받지 않습니다 (deepseek-flash·Claude·Gemini는 받습니다)",
+        "{} does not take images (deepseek-flash, Claude and Gemini do)",
+    ),
+    (
+        "choices가 비어 있습니다",
+        "The response's choices are empty",
+    ),
+    (
+        "출력 한도에 닿아 답이 비었습니다. 최대 토큰을 늘리거나 추론을 끄세요",
+        "The output limit left the answer empty. Raise max tokens or turn off reasoning",
+    ),
+    ("응답에 텍스트가 없습니다", "The response has no text"),
+    (
+        "모델이 요청을 거절했습니다(refusal). 프롬프트를 바꿔 다시 시도하세요",
+        "The model refused the request. Change the prompt and try again",
+    ),
+    (
+        "출력 한도(max_tokens)에 닿아 답이 비었습니다. 최대 토큰을 늘리세요",
+        "The output limit (max_tokens) left the answer empty. Raise max tokens",
+    ),
+    (
+        "작업이 {MAX_CONTINUES}번 이어 보낸 뒤에도 끝나지 않았습니다",
+        "The task did not finish after {MAX_CONTINUES} continuations",
+    ),
+    (
+        "파일 id가 이상합니다: {file_id}",
+        "Unexpected file id: {file_id}",
+    ),
+    (
+        "업로드 응답에 id가 없습니다",
+        "The upload response has no id",
+    ),
+    (
+        "Gemini 모델 이름이 올바르지 않습니다: {model}",
+        "Invalid Gemini model name: {model}",
+    ),
+    (
+        "Gemini가 답을 중단했습니다({reason}). 프롬프트를 바꿔 다시 시도하세요",
+        "Gemini stopped answering ({reason}). Change the prompt and try again",
+    ),
+    (
+        "Gemini가 요청을 차단했습니다({reason}). 프롬프트를 바꿔 다시 시도하세요",
+        "Gemini blocked the request ({reason}). Change the prompt and try again",
+    ),
+    (
+        "출력 한도에 닿아 답이 비었습니다. 추론도 한도를 씁니다 — 최대 토큰을 늘리거나 추론 강도를 낮추세요",
+        "The output limit left the answer empty. Reasoning uses the limit too: raise max tokens or lower the reasoning level",
+    ),
+    (
+        "응답에 텍스트가 없습니다(finishReason: {reason})",
+        "The response has no text (finishReason: {reason})",
+    ),
+    (
+        "candidates가 비어 있습니다",
+        "The response's candidates are empty",
+    ),
+    (
+        "프롬프트가 비어 있습니다. 위 입력창에 텍스트를 입력하세요.",
+        "The prompt is empty. Type some text in the box above.",
+    ),
+    ("result 필드 없음", "No result field"),
+    ("tools 배열 없음", "No tools array"),
+    ("tool.name 없음", "No tool.name"),
+    ("stdin 파이프 실패", "stdin pipe failed"),
+    ("stdout 파이프 실패", "stdout pipe failed"),
+    ("수신 스레드 실패: {e}", "Receive thread failed: {e}"),
+    ("initialize 실패", "initialize failed"),
+    (
+        "서버의 MCP 버전 {agreed}을(를) 지원하지 않습니다 (지원: {})",
+        "The server's MCP version {agreed} is not supported (supported: {})",
+    ),
+    ("stdin 잠금 실패", "stdin lock failed"),
+    ("HTTP 전송이 아닙니다", "Not an HTTP transport"),
+    (
+        "서버 세션이 끝났습니다. 다시 연결하세요",
+        "The server session ended. Connect again",
+    ),
+    ("응답 JSON 오류: {e}", "Response JSON error: {e}"),
+    (
+        "서버 스트림이 응답 없이 끝났습니다",
+        "The server stream ended without a response",
+    ),
+    ("호출 잠금 실패", "Call lock failed"),
+    ("응답 없음", "No response"),
+    ("수신함 잠금 실패", "Inbox lock failed"),
+    ("서버 출력 종료", "Server output ended"),
+    ("텍스트 자원이 아닙니다", "Not a text resource"),
+    (
+        "포트 {port}를 열 수 없습니다: {e}",
+        "Cannot open port {port}: {e}",
+    ),
+    ("다운로드 실패: {e}", "Download failed: {e}"),
+    ("서버 오류: {e}", "Server error: {e}"),
+    ("본문 읽기 실패: {e}", "Could not read the body: {e}"),
+    ("빈 응답", "Empty response"),
+    ("폴더 만들기 실패: {e}", "Could not create the folder: {e}"),
+    ("파일 쓰기 실패: {e}", "Could not write the file: {e}"),
+    ("음성 합성 실패: {e}", "Speech synthesis failed: {e}"),
+    (
+        "설치된 Windows 음성이 없습니다. Windows 설정 > 시간 및 언어 > 음성에서 추가하세요",
+        "No Windows voice is installed. Add one in Windows Settings > Time & language > Speech",
+    ),
+    (
+        "한국어 Windows 음성이 없습니다. Windows 설정 > 시간 및 언어 > 음성에서 추가하세요",
+        "No Korean Windows voice is installed. Add one in Windows Settings > Time & language > Speech",
+    ),
+    (
+        "음성이 너무 깁니다. 글을 나눠 주세요",
+        "The speech is too long. Split the text",
+    ),
+    (
+        "오디오 노드는 Windows에서만 쓸 수 있습니다",
+        "Audio nodes work on Windows only",
+    ),
+    (
+        "입력 파일을 쓰지 못했습니다: {e}",
+        "Could not write the input file: {e}",
+    ),
+    (
+        "파이썬을 찾을 수 없습니다({last_err}). python을 설치하고 PATH에 등록하세요.",
+        "Python not found ({last_err}). Install python and add it to PATH.",
+    ),
+    ("실행되지 않음", "Did not run"),
+    ("연결 작업이 중단됨", "The connection job stopped"),
+    (
+        "스킬 폴더를 정할 수 없습니다",
+        "Cannot determine the skill folder",
+    ),
+    ("초안 JSON이 없습니다", "The draft has no JSON"),
+    ("스킬 폴더 없음", "No skill folder"),
+    (
+        "SKILL.md는 --- 머리말로 시작해야 합니다",
+        "SKILL.md must start with a --- header",
+    ),
+    (
+        "머리말이 ---로 닫히지 않았습니다",
+        "The header is not closed with ---",
+    ),
+    ("description이 비어 있습니다", "description is empty"),
+    (
+        "이름 '{name}'은 소문자·숫자·-만 됩니다",
+        "The name '{name}' can only use lowercase letters, digits and -",
+    ),
+    (
+        "파일이 너무 많거나 큽니다 ({}개 · {}KB, 한도 {MAX_FILES}개·16MB)",
+        "Too many or too large files ({} files, {} KB; limit {MAX_FILES} files, 16 MB)",
+    ),
+    (
+        "4MB보다 큰 파일이 있어 검증할 수 없습니다",
+        "A file larger than 4 MB cannot be verified",
+    ),
+    (
+        "SKILL.md가 링크입니다 (승인할 수 없습니다)",
+        "SKILL.md is a link (it cannot be approved)",
+    ),
+    (
+        "SKILL.md가 읽는 사이에 바뀌었습니다. 다시 찾기를 누르세요",
+        "SKILL.md changed while being read. Press rescan",
+    ),
+    (
+        "'{rel}'은(는) 스킬 '{}'의 파일이 아닙니다",
+        "'{rel}' is not a file of the skill '{}'",
+    ),
+    ("이 스킬은 폴더가 없습니다", "This skill has no folder"),
+    (
+        "'{rel}'이(가) 승인 뒤에 바뀌었습니다. 스킬을 다시 승인하세요",
+        "'{rel}' changed after approval. Approve the skill again",
+    ),
+    (
+        "'{rel}'은(는) 글 파일이 아닙니다",
+        "'{rel}' is not a text file",
+    ),
+    (
+        "스킬 폴더를 만들 수 없습니다: {e}",
+        "Cannot create the skill folder: {e}",
+    ),
+    ("폴더 없는 스킬", "Skill without a folder"),
+    ("{}이(가) 바뀌었습니다", "{} has changed"),
+    ("skill:// 주소가 아닙니다", "Not a skill:// address"),
+    ("파일이 없는 주소입니다", "The address has no file"),
+    ("모르는 스킬입니다", "Unknown skill"),
+    ("주소와 이름이 다릅니다", "The address and name differ"),
+    (
+        "매니페스트에 SKILL.md가 없습니다",
+        "The manifest has no SKILL.md",
+    ),
+    (
+        "서버의 SKILL.md가 매니페스트와 다릅니다",
+        "The server's SKILL.md differs from the manifest",
+    ),
+    (
+        "서버의 SKILL.md 이름이 목록과 다릅니다",
+        "The server's SKILL.md name differs from the list",
+    ),
+    (
+        "하위 캔버스에 켜진 노드가 없습니다",
+        "The sub-canvas has no enabled nodes",
+    ),
+    (
+        "하위 캔버스의 '{}' 노드는 {} 모드라 여기서 실행할 수 없습니다 (에이전트·승인·시스템 출력·이미지·오디오는 창이 필요합니다)",
+        "Sub-canvas node '{}' is in {} mode and cannot run here (agents, approvals, system output, images and audio need the window)",
+    ),
+    (
+        "{} 모드는 여기서 실행할 수 없습니다",
+        "{} mode cannot run here",
+    ),
+    ("'{}': 반복할 항목이 없습니다", "'{}': no items to map"),
+    (
+        "'{}': 항목 {}개 — 반복은 한 번에 {}개까지입니다",
+        "'{}': {} items — a map takes at most {} at once",
+    ),
+    ("'{}': 평가할 입력이 없습니다", "'{}': nothing to judge"),
+    (
+        "하위 캔버스는 {n}단계까지만 겹칠 수 있습니다",
+        "Sub-canvases nest at most {n} deep",
+    ),
+    (
+        "하위 캔버스가 자기 자신을 다시 부릅니다: {path}",
+        "The sub-canvas runs itself again: {path}",
+    ),
+    (
+        "[오류] 실행 변수 '{name}'가 없습니다.",
+        "[error] There is no run variable '{name}'.",
+    ),
+    (
+        "'{}': AI 공급자를 쓸 수 없습니다",
+        "'{}': the AI provider cannot be used",
+    ),
+    ("검색어가 비어 있습니다", "The search words are empty"),
+    (
+        "{} API 키가 없습니다. 설정 > AI > 웹 검색에서 입력하거나 {} 환경 변수를 지정하세요",
+        "No {} API key. Enter it in Settings > AI > Web search or set {}",
+    ),
+    (
+        "{} API 키가 없습니다. 설정 > AI에서 공급자 DeepSeek의 키를 입력하거나 {} 환경 변수를 지정하세요",
+        "No {} API key. Enter the DeepSeek provider's key in Settings > AI or set {}",
+    ),
+    (
+        "검색 API 오류({}): {short}",
+        "Search API error ({}): {short}",
+    ),
+    (
+        "내부 주소라서 막았습니다: {} (설정에서 내부망 허용을 켜면 됩니다)",
+        "Blocked an internal address: {} (allow internal networks in Settings)",
+    ),
+    (
+        "내부 주소라서 막았습니다: {host}",
+        "Blocked an internal address: {host}",
+    ),
+    ("리디렉션이 너무 많습니다", "Too many redirects"),
+    (
+        "내부 주소로의 리디렉션을 막았습니다",
+        "Blocked a redirect to an internal address",
+    ),
+    ("주소 오류: {e}", "Address error: {e}"),
+    ("응답 읽기 실패: {e}", "Could not read the response: {e}"),
+    ("주소가 아닙니다: {s}", "Not an address: {s}"),
+    (
+        "크롤링할 주소가 없습니다. 한 줄에 하나씩 URL을 적으세요",
+        "No addresses to crawl. Write one URL per line",
+    ),
+    ("읽은 페이지가 없습니다", "No pages were read"),
+    (
+        "텍스트가 아닌 문서({ctype})",
+        "Not a text document ({ctype})",
+    ),
+    (
+        "외부 글(웹·HTTP·에이전트)이 섞인 입력이라 하위 캔버스의 이 노드를 실행하지 않았습니다. 바깥 캔버스에서 승인 노드를 거치게 하거나 이 노드의 '외부 글이 와도 실행'을 켜세요",
+        "Outside text (web, HTTP, an agent) is in the input, so this sub-canvas node did not run. Route it through an approval node on the outer canvas, or turn on 'Run even with outside text' for this node",
+    ),
+    (
+        "서버가 추가 입력을 요구합니다(input_required) — 이 앱은 아직 지원하지 않습니다",
+        "The server asks for more input (input_required) — this app does not support that yet",
+    ),
+    (
+        "일괄 처리 id가 없습니다",
+        "The batch came back without an id",
+    ),
+    (
+        "끝난 일괄 처리에 결과 주소가 없습니다",
+        "The ended batch has no results address",
+    ),
+    (
+        "일괄 처리가 24시간 안에 끝나지 않아 만료됐습니다",
+        "The batch did not finish within 24 hours and expired",
+    ),
+    ("알 수 없는 일괄 결과: {}", "Unknown batch result: {}"),
+    (
+        "일괄 처리 결과에 이 노드가 없습니다",
+        "The batch results do not include this node",
+    ),
+    ("input_tokens가 없습니다", "input_tokens is missing"),
+    (
+        "일괄 처리 결과 주소가 API와 다른 곳을 가리킵니다: {url}",
+        "The batch results address points somewhere other than the API: {url}",
+    ),
+    (
+        "Gemini가 답을 중간에 끊어(CONTINUATION) JSON이 완성되지 않았습니다. 최대 토큰을 줄이거나 나누어 요청하세요",
+        "Gemini cut the answer (CONTINUATION), so the JSON is incomplete. Lower the max tokens or ask in smaller parts",
+    ),
+    (
+        "일괄 처리를 제출했지만 응답을 받지 못했습니다. 이미 접수됐을 수 있어 다시 제출하지 않습니다 — Anthropic 콘솔에서 확인하세요",
+        "The batch was handed in but no answer came back. It may have been taken already, so it is not handed in again — check the Anthropic console",
+    ),
+    (
+        "모델이 요청을 거절했습니다: {}",
+        "The model refused the request: {}",
+    ),
+    (
+        "내용 필터가 답을 중간에 멈췄습니다",
+        "A content filter stopped the answer partway",
+    ),
+    (
+        "출력 한도에 닿아 JSON이 완성되지 않았습니다. 최대 토큰을 늘리거나 추론 강도를 낮추세요",
+        "The output limit cut the JSON before it was complete. Raise the max tokens or lower the reasoning effort",
+    ),
+    (
+        "일괄 처리 결과가 JSON 줄이 아닙니다",
+        "The batch results are not JSON lines",
+    ),
+];
+
+/// English translation table. Keys are Korean source, values are English translations.
+const EN_TABLE: &[(&str, &str)] = &[
+    ("(없음)", "(none)"),
+    ("(출력 없음)", "(no output)"),
+    (
+        "[오류] 요청 시간이 초과되었습니다.",
+        "[error] request timed out.",
+    ),
+    ("＋ 노드 추가", "+ Add node"),
+    ("＋ 컨텍스트", "+ Context"),
+    ("▶ ON 전체 실행", "▶ Run all ON"),
+    ("▶ 실행", "▶ Run"),
+    ("● 키 OK", "● Key OK"),
+    ("○ 키 없음", "○ No key"),
+    ("→ 연결", "→ Link"),
+    ("· 끊김", "· off"),
+    ("· 세션 키: 없음", "· session key: none"),
+    ("· 세션 키: 입력됨", "· session key: set"),
+    ("· 연결됨", "· connected"),
+    ("· 연결 중…", "· connecting…"),
+    ("API 키", "API key"),
+    ("API 설정 저장", "Save API settings"),
+    ("API 설정 초기화", "Reset API settings"),
+    (
+        "API 설정을 기본값으로 되돌렸습니다.",
+        "API settings reset to defaults.",
+    ),
+    ("✨ 블루프린트", "✨ Blueprint"),
+    (
+        "프롬프트로 노드 여러 개 만들기",
+        "Create multiple nodes from one prompt",
+    ),
+    (
+        "블루프린트 — 프롬프트로 노드 만들기",
+        "Blueprint — create nodes from a prompt",
+    ),
+    (
+        "만들 노드 구성을 설명하세요. 예: 기사 요약 → 영문 번역 → 검수 3단계",
+        "Describe the nodes to create. E.g.: summarize article → translate to English → review, 3 steps",
+    ),
+    (
+        "뺀 노드를 반영하면 확인할 점 {n}개",
+        "{n} things to check with the nodes left out",
+    ),
+    (
+        "큰 계획은 수정 답이 잘릴 수 있습니다. 실패하면 설명을 고쳐 다시 만드세요.",
+        "A revision of a large plan may come back cut off. If it fails, edit the description and plan again.",
+    ),
+    (
+        "메모지를 추가했습니다. 확대하면 입력할 수 있습니다.",
+        "Note added. Zoom in to type in it.",
+    ),
+    (
+        "순환이 생기는 캔버스 연결 {n}개는 건너뛰었습니다.",
+        "{n} canvas links were skipped: they would close a loop.",
+    ),
+    ("시간 초과", "Timed out"),
+    ("작업이 중단됨", "The job stopped"),
+    ("잘라내기", "Cut"),
+    ("전체 선택", "Select all"),
+    ("선택한 노드 {n}개", "{n} selected nodes"),
+    ("선택 켜기/끄기", "Turn selection on/off"),
+    ("선택을 그룹으로 묶기", "Group the selection"),
+    ("선택 복사", "Copy selection"),
+    ("이 노드", "This node"),
+    ("■ 실행 취소", "■ Stop run"),
+    ("끄기 (OFF)", "Turn off (OFF)"),
+    ("켜기 (ON)", "Turn on (ON)"),
+    ("펼치기", "Expand"),
+    ("제목만 보기", "Title only"),
+    ("제목 편집", "Edit title"),
+    ("→ 연결 시작", "→ Start link"),
+    ("입력 연결 모두 끊기", "Remove all input links"),
+    ("출력 창으로 보기", "Open output window"),
+    ("제목 복사", "Copy title"),
+    ("메모 편집", "Edit memo"),
+    ("배경색", "Background"),
+    ("이 노드 보기 (100%)", "Show this node (100%)"),
+    (
+        "드래그: 이동 · 우클릭: 색·복제·삭제",
+        "Drag: move · right-click: color, duplicate, delete",
+    ),
+    ("글자 서식", "Text format"),
+    ("굵게", "Bold"),
+    ("기울임", "Italic"),
+    ("밑줄", "Underline"),
+    ("취소선", "Strikethrough"),
+    ("크기", "Size"),
+    ("글자색", "Text color"),
+    ("글자 크기 줄이기", "Smaller text"),
+    ("글자 크기 키우기", "Larger text"),
+    ("글꼴", "Font"),
+    ("글꼴 검색", "Search fonts"),
+    ("글꼴 목록을 읽는 중…", "Reading installed fonts…"),
+    ("기본 글꼴", "Default font"),
+    (
+        "이 PC에 없는 글꼴입니다: {name}",
+        "Not installed on this PC: {name}",
+    ),
+    ("기본값으로", "Reset to default"),
+    ("메모지 복제", "Duplicate note"),
+    ("글 복사", "Copy text"),
+    ("메모지 삭제", "Delete note"),
+    ("메모를 입력하세요", "Type a note"),
+    ("메모지 글을 복사했습니다.", "Note text copied."),
+    ("메모지를 삭제했습니다.", "Note deleted."),
+    ("여기에 메모지 추가", "Add a note here"),
+    ("다시 실행", "Redo"),
+    ("100% 보기", "Zoom to 100%"),
+    ("미니맵 보기", "Show minimap"),
+    (
+        "메모지를 추가했습니다. 바로 입력하세요.",
+        "Note added. Type away.",
+    ),
+    ("예시:", "Examples:"),
+    ("최근 설명 불러오기", "Recent descriptions"),
+    (
+        "선택한 노드 {n}개에 이어 붙이기",
+        "Build onto the {n} selected nodes",
+    ),
+    (
+        "새 노드가 선택한 노드를 읽거나 그 사이에 끼어들도록 계획합니다",
+        "Plans new nodes that read the selected ones or slot in between them",
+    ),
+    ("계획 만들기", "Make plan"),
+    (
+        "만든 계획은 확인한 뒤 캔버스에 추가합니다",
+        "You check the plan before it goes on the canvas",
+    ),
+    ("{s}초", "{s}s"),
+    ("계획 미리보기", "Plan preview"),
+    ("{kept}/{total}개 사용", "{kept}/{total} used"),
+    ("이름:", "Name:"),
+    ("그룹 제목이 됩니다", "Becomes the group title"),
+    ("확인할 점 {n}개", "{n} things to check"),
+    (
+        "끄면 이 노드를 빼고 앞뒤를 이어 줍니다",
+        "Off: leaves this node out and links its neighbours",
+    ),
+    ("캔버스 연결", "Canvas links"),
+    ("프롬프트·메모", "Prompt & memo"),
+    ("그룹으로 묶기", "Wrap in a group"),
+    ("추가한 뒤 바로 실행", "Run after adding"),
+    ("캔버스에 추가 ({n}개)", "Add to canvas ({n})"),
+    ("버리기", "Discard"),
+    (
+        "예: 3번 뒤에 검수 단계를 넣어 줘",
+        "E.g.: add a review step after node 3",
+    ),
+    ("수정 요청", "Request changes"),
+    (
+        "지금 계획과 요청을 함께 보내 고친 계획을 받습니다",
+        "Sends the plan with your request and gets a revised plan",
+    ),
+    ("블루프린트 라이브러리", "Blueprint library"),
+    (
+        "API 없이 불러와 미리보기로 엽니다 (Mock에서도 됩니다)",
+        "Loads into the preview without an API (works with Mock too)",
+    ),
+    ("기본 제공", "Built-in"),
+    ("불러오기", "Load"),
+    ("저장한 계획", "Saved plans"),
+    (
+        "저장할 이름 (비우면 계획 이름)",
+        "Name to save (empty: the plan's name)",
+    ),
+    ("미리보기 저장", "Save preview"),
+    ("파일로 내보내기", "Export to file"),
+    ("파일에서 가져오기", "Import from file"),
+    ("고칠 내용을 입력하세요.", "Describe what to change."),
+    ("계획을 고치는 중…", "Revising the plan…"),
+    (
+        "답을 읽지 못해 한 번 더 요청하는 중… ({e})",
+        "Could not read the answer, asking once more… ({e})",
+    ),
+    (
+        "{n}개 노드 계획을 만들었습니다. 확인한 뒤 캔버스에 추가하세요.",
+        "Planned {n} nodes. Check them, then add them to the canvas.",
+    ),
+    (
+        "{n}개 노드 계획을 만들었습니다 (확인할 점 {w}개). 확인한 뒤 캔버스에 추가하세요.",
+        "Planned {n} nodes ({w} things to check). Check them, then add them to the canvas.",
+    ),
+    ("블루프린트", "Blueprint"),
+    ("불러오지 못했습니다: {e}", "Could not load: {e}"),
+    (
+        "라이브러리에 저장했습니다: {name}",
+        "Saved to the library: {name}",
+    ),
+    ("저장하지 못했습니다: {e}", "Could not save: {e}"),
+    ("파일로 내보냈습니다: {path}", "Exported: {path}"),
+    (
+        "뉴스 기사를 요약하고 영어로 번역한 뒤 오역을 검수",
+        "Summarize a news article, translate it to English, then check the translation",
+    ),
+    (
+        "주제를 웹에서 조사해 핵심을 정리하고 1쪽 보고서로 작성",
+        "Research a topic on the web, list the key points, and write a one-page report",
+    ),
+    (
+        "홍보 문구 초안 3개를 만들고 평가로 가장 좋은 것을 고르기",
+        "Write three ad copy drafts and let a judge pick the best",
+    ),
+    (
+        "고객 문의를 분류해 칭찬·불만·질문에 따라 다른 답장을 쓰기",
+        "Sort customer messages into praise, complaint or question and reply to each kind",
+    ),
+    (
+        "기사 요약 → 영어 번역 → 검수",
+        "Article summary → English translation → review",
+    ),
+    (
+        "웹 조사 → 정리 → 보고서",
+        "Web research → key points → report",
+    ),
+    (
+        "아이디어 → 장단점 → 실행 계획",
+        "Ideas → pros & cons → action plan",
+    ),
+    (
+        "초안 3개 → 평가로 최선 고르기",
+        "Three drafts → a judge picks the best",
+    ),
+    (
+        "이메일 초안 → 다듬기 → 승인",
+        "Email draft → polish → approval",
+    ),
+    ("노드 수:", "Nodes:"),
+    ("자동", "Auto"),
+    ("직접 지정", "Exactly"),
+    ("개", ""),
+    (
+        "모델이 작업에 필요한 만큼 정합니다",
+        "The model picks as many as the job needs",
+    ),
+    ("개수 제한은 없습니다.", "No limit on the count."),
+    (
+        "개수 제한은 없습니다. {parts}번에 나눠 만들어 시간이 더 걸립니다.",
+        "No limit on the count. Built in {parts} parts, so it takes longer.",
+    ),
+    (
+        "블루프린트 생성 중… ({part}/{parts}번째 묶음, {done}/{total}개 완료)",
+        "Creating blueprint… (part {part}/{parts}, {done}/{total} nodes done)",
+    ),
+    (
+        "블루프린트 생성을 취소했습니다.",
+        "Blueprint creation cancelled.",
+    ),
+    (
+        "블루프린트 해석 실패 ({done}/{total}개에서 멈춤, 만든 노드 없음): {e}",
+        "Could not read the blueprint (stopped at {done}/{total}, nothing created): {e}",
+    ),
+    ("노드 만들기", "Create nodes"),
+    ("블루프린트 생성 중…", "Creating blueprint…"),
+    ("이미 생성 중입니다.", "Already creating."),
+    (
+        "Mock에서는 블루프린트를 만들 수 없습니다. 실제 API(Meta·Claude·Gemini·DeepSeek·OpenAI)를 선택하세요.",
+        "Mock cannot plan a blueprint. Select a real API (Meta, Claude, Gemini, DeepSeek or OpenAI).",
+    ),
+    (
+        "블루프린트 설명을 입력하세요.",
+        "Enter a blueprint description.",
+    ),
+    ("{n}개 노드를 만들었습니다.", "Created {n} nodes."),
+    ("블루프린트 해석 실패: {e}", "Blueprint parse failed: {e}"),
+    ("블루프린트 실패: {e}", "Blueprint failed: {e}"),
+    (
+        "블루프린트 시간 초과. 다시 시도하세요.",
+        "Blueprint timed out. Try again.",
+    ),
+    ("블루프린트 작업이 중단됨", "Blueprint job interrupted"),
+    ("이 PC에 키 저장", "Remember key on this PC"),
+    ("초기화 확인", "Confirm reset"),
+    (
+        "한 번 더 누르면 API 설정이 초기화됩니다.",
+        "Press again to reset API settings.",
+    ),
+    ("· 저장된 키: 없음", "· saved key: none"),
+    ("· 저장된 키: 있음", "· saved key: set"),
+    ("MCP 서버 (stdio)", "MCP servers (stdio)"),
+    ("MCP 연결", "MCP"),
+    (
+        "Mock은 네트워크 없이 데모 출력을 만듭니다. 실제 호출은 Meta·Claude·Gemini·DeepSeek·OpenAI 중 하나를 선택하세요.",
+        "Mock generates demo output offline. Select Meta, Claude, Gemini, DeepSeek or OpenAI for real calls.",
+    ),
+    ("OFF — 전체 실행 제외", "OFF — excluded from batch run"),
+    (
+        "같은 이름의 서버가 이미 있습니다.",
+        "A server with this name already exists.",
+    ),
+    ("개별 출력:", "Output:"),
+    ("결과 패널 닫기", "Hide results"),
+    (
+        "결과는 노드의 컨텍스트로 첨부되어 다음 생성에 함께 전송됩니다.",
+        "Results are attached as node context and sent with the next generation.",
+    ),
+    (
+        "공백으로 구분, 공백 든 경로는 큰따옴표로 감싸기, 예: -y @modelcontextprotocol/server-x",
+        "Space-separated; wrap paths with spaces in double quotes, e.g. -y @modelcontextprotocol/server-x",
+    ),
+    (
+        "저장 파일을 읽지 못해 따로 보관했습니다: {path} ({e})",
+        "Couldn't read the save file, so it was set aside: {path} ({e})",
+    ),
+    ("기능", "Tools"),
+    ("닫기", "Close"),
+    ("도구 목록 새로고침", "Refresh tools"),
+    ("도구 실행", "Run tool"),
+    ("도구", "Tool"),
+    ("명령", "Command"),
+    ("모델:", "Model:"),
+    ("모든 출력을 지웠습니다.", "Cleared all outputs."),
+    ("바둑판 정렬", "Tile"),
+    ("복제", "Clone"),
+    (
+        "빈 곳 드래그: 캔버스 이동 · 설정에서 AI·MCP 연결",
+        "Drag background: pan canvas · AI/MCP in Settings",
+    ),
+    ("빈 곳 드래그: 캔버스 이동", "Drag background: pan canvas"),
+    ("삭제", "Delete"),
+    ("상태:", "Status:"),
+    (
+        "새 노드를 추가했습니다. 타이틀바로 이동하세요.",
+        "Node added. Drag it by the title bar.",
+    ),
+    ("생성 중…", "Generating…"),
+    (
+        "서버 명령어·인자만 저장됩니다. 도구 결과는 노드의 컨텍스트로 첨부됩니다.",
+        "Only server commands/args are stored. Tool results attach as context.",
+    ),
+    ("서버 추가:", "Add server:"),
+    ("서버", "Server"),
+    (
+        "서버를 추가했습니다. 연결을 눌러보세요.",
+        "Server added. Press Connect.",
+    ),
+    ("설정", "Settings"),
+    (
+        "세션 키 입력 — 메모리에만 보관",
+        "Session key — memory only",
+    ),
+    ("실행 모드:", "Run mode:"),
+    (
+        "실행되면 여기에 실시간으로 모입니다",
+        "Outputs gather here live",
+    ),
+    (
+        "실행을 누르면 여기 출력이 표시됩니다.",
+        "Press Run to show output here.",
+    ),
+    ("언어 모델", "Language model"),
+    ("여기에 프롬프트를 입력하세요…", "Type a prompt here…"),
+    ("연결 모드를 취소했습니다.", "Link mode cancelled."),
+    (
+        "연결 성공: 모델이 응답했습니다.",
+        "Connected: the model responded.",
+    ),
+    ("연결 실패: 시간 초과", "Connection failed: timed out"),
+    ("연결 실패: 작업이 중단됨", "Connection failed: job aborted"),
+    ("연결 취소", "Cancel link"),
+    ("연결 테스트 중…", "Testing…"),
+    ("연결 테스트", "Test connection"),
+    ("연결", "Connect"),
+    (
+        "연결된 MCP 서버가 없습니다. 설정 → MCP 연결에서 서버를 연결하세요.",
+        "No MCP server connected. Connect one under Settings → MCP.",
+    ),
+    (
+        "연결된 서버의 도구가 여기에 표시됩니다.",
+        "Connected tools appear here.",
+    ),
+    ("연결을 끊었습니다.", "Unlinked."),
+    (
+        "연결할 노드의 타이틀바를 클릭하세요 (다시 누르면 취소).",
+        "Click a node's title bar to link (click again to cancel).",
+    ),
+    (
+        "우선순위: 세션 키 > 저장된 키 > {env} 환경 변수.",
+        "Priority: session key > saved key > {env} env var.",
+    ),
+    ("최신 모델", "Latest models"),
+    (
+        "Claude는 온도(temperature)를 받지 않습니다. 노드의 온도 설정은 무시됩니다.",
+        "Claude takes no temperature; the nodes' temperature setting is ignored.",
+    ),
+    (
+        "DeepSeek 추론(생각) 켜기",
+        "Turn on DeepSeek reasoning (thinking)",
+    ),
+    ("추론 강도:", "Reasoning level:"),
+    ("복사했습니다: {text}", "Copied: {text}"),
+    ("맵 크기 제한 없음", "Unlimited map size"),
+    ("알 수 없는 모드", "Unknown mode"),
+    ("토큰", "Tokens"),
+    ("JSON 추출", "Extract JSON"),
+    ("데이터 분석", "Data analysis"),
+    ("데이터 분석 + 답변", "Data analysis + answer"),
+    (
+        "분석 옵션 (선택 — 묶기: 열 · 열: 열1, 열2):",
+        "Options (optional — group: column · columns: col1, col2):",
+    ),
+    (
+        "질문 (계산한 통계로 답합니다 · 묶기: 열):",
+        "Question (answered from the computed statistics · group: column):",
+    ),
+    (
+        "예: 묶기: 지역\n열: 매출, 수량",
+        "e.g. group: region\ncolumns: sales, units",
+    ),
+    (
+        "예: 지역별 매출에서 눈에 띄는 점은?\n묶기: 지역",
+        "e.g. What stands out in sales by region?\ngroup: region",
+    ),
+    ("분석할 파일 없음", "No files to analyze"),
+    (
+        "CSV·TSV·xlsx·JSON 파일을 골라 분석합니다. 파일을 카드에 끌어다 놓아도 됩니다",
+        "Pick CSV, TSV, xlsx or JSON files to analyze. You can also drop files on the card",
+    ),
+    (
+        "데이터 분석 노드를 만들었습니다. 실행하면 파일의 통계를 계산합니다.",
+        "Made a data analysis node. Run it to compute the files' statistics.",
+    ),
+    ("템플릿", "Template"),
+    ("합치기", "Merge"),
+    ("정규식", "Regex"),
+    ("대기", "Wait"),
+    (
+        "추출할 필드 (한 줄에 하나 — 이름: 설명):",
+        "Fields to extract (one per line — name: description):",
+    ),
+    (
+        "템플릿 ({{1}}·{{제목}}·{{input}}·{{제목.필드}}):",
+        "Template ({{1}}·{{title}}·{{input}}·{{title.field}}):",
+    ),
+    (
+        "머리말 (선택 — 비우면 입력만 이어 붙임):",
+        "Heading (optional — empty joins the inputs only):",
+    ),
+    (
+        "정규식 (둘째 줄에 => 바꿀 글):",
+        "Regex (line 2: => replacement):",
+    ),
+    (
+        "대기 (90 · 5m · 2h · 14:30):",
+        "Wait (90 · 5m · 2h · 14:30):",
+    ),
+    (
+        "파이썬 코드… 앞 노드 출력은 INPUT(합친 글)·INPUTS(목록)",
+        "Python code… upstream outputs are INPUT (joined) and INPUTS (list)",
+    ),
+    (
+        "예: 회사명: 계약 상대 회사\n금액 (number): 계약 총액",
+        "e.g. company: the other party\namount (number): contract total",
+    ),
+    (
+        "예: {{요약}}을 바탕으로 {{1.회사명}}에 보낼 메일",
+        "e.g. An email to {{1.company}} based on {{summary}}",
+    ),
+    ("예: 세 가지 초안", "e.g. Three drafts"),
+    ("예: [\\w.]+@[\\w.]+", "e.g. [\\w.]+@[\\w.]+"),
+    ("예: 5m", "e.g. 5m"),
+    ("노드 '{title}' 실행 중…", "Running node '{title}'…"),
+    (
+        " (가격 미상 모델 제외)",
+        " (models without a known price left out)",
+    ),
+    (
+        "입력 {input} (캐시 읽기 {read} · 캐시 쓰기 {write}) · 출력 {output} (추론 {reasoning})\n비용은 {date} 기준 공개 단가로 낸 추정치입니다. 가격을 모르는 모델은 —로 표시합니다.",
+        "Input {input} (cache read {read} · cache write {write}) · output {output} (reasoning {reasoning})\nCost is an estimate from public prices as of {date}. Models without a known price show —.",
+    ),
+    ("모든 앞 노드", "All upstream nodes"),
+    ("바로 앞 노드만", "Directly linked only"),
+    ("입력 범위:", "Inputs:"),
+    (
+        "이 노드가 받을 앞 노드 출력: 모든 앞 노드는 긴 체인의 첫 글까지 따라옵니다",
+        "Which upstream outputs this node gets: all upstream carries a long chain's first text along",
+    ),
+    (
+        "노드 '{title}': 이 버전이 모르는 모드({mode})라 실행할 수 없습니다.",
+        "Node '{title}': this version does not know the mode ({mode}), so it cannot run.",
+    ),
+    (
+        "켜면 카드를 캔버스 어디에나 둘 수 있습니다. 끄면 아래 크기의 맵 안에 가둡니다.",
+        "On: cards can go anywhere on the canvas. Off: they stay inside a map of the size below.",
+    ),
+    ("모델 기본값", "Model default"),
+    ("낮음", "Low"),
+    ("중간", "Medium"),
+    ("높음", "High"),
+    (
+        "Gemini 3 이상은 추론을 끌 수 없고, 추론도 최대 토큰을 씁니다. 온도(temperature)는 보내지 않습니다.",
+        "Gemini 3 and later cannot turn reasoning off, and reasoning uses the max tokens too. No temperature is sent.",
+    ),
+    (
+        "요청마다 store:false를 보내 Google 쪽 요청 기록 저장을 끕니다.",
+        "Every request sends store:false so Google does not log it.",
+    ),
+    (
+        "추론은 출력 한도를 먼저 씁니다. 켜면 최대 토큰을 넉넉히 주세요.",
+        "Reasoning uses the output limit first. With it on, give a generous max tokens.",
+    ),
+    (
+        "키는 제공자마다 따로 보관되며, 다른 제공자로 보내지지 않습니다.",
+        "Keys are kept per provider and never sent to another provider.",
+    ),
+    (
+        "저장된 키는 설정 파일에 평문으로 보관됩니다.",
+        "Saved keys are stored in plain text in the settings file.",
+    ),
+    (
+        "이 서버의 도구 목록이 없습니다. 설정에서 새로고침하세요.",
+        "No tools for this server. Refresh in Settings.",
+    ),
+    ("이름", "Name"),
+    ("이름과 명령어를 입력하세요.", "Enter a name and a command."),
+    (
+        "이미 실행 중인 작업이 있습니다.",
+        "A job is already running.",
+    ),
+    ("이전 작업을 불러왔습니다.", "Restored previous work."),
+    ("맑은고딕", "Malgun Gothic"),
+    ("아이디어 1", "Idea 1"),
+    ("아이디어 2", "Idea 2"),
+    ("끄기 예시", "OFF example"),
+    (
+        "신상품 네이밍 아이디어 5개를 짧게 제안해줘.",
+        "Suggest 5 short name ideas for a new product.",
+    ),
+    (
+        "출근길 10분 운동 루틴을 요일별로 짜줘.",
+        "Plan a 10-minute commute workout routine for each weekday.",
+    ),
+    (
+        "이 노드는 OFF라서 전체 실행에서 제외됩니다.",
+        "This node is OFF, so Run all skips it.",
+    ),
+    ("인자 (JSON 객체):", "Args (JSON object):"),
+    ("인자", "Args"),
+    ("입력 ←", "Input ←"),
+    ("작업을 취소했습니다.", "Job cancelled."),
+    ("작업 중…", "Working…"),
+    ("전체 결과 보기", "Show results"),
+    ("전체 결과", "All results"),
+    ("전체 결과를 복사했습니다.", "Copied all results."),
+    ("전체 복사", "Copy all"),
+    (
+        "전체 실행 완료. 전체 결과 버튼으로 모아보세요.",
+        "Batch complete. See All results.",
+    ),
+    ("제공자", "Provider"),
+    ("제목", "Title"),
+    ("초", "s"),
+    ("추가", "Add"),
+    ("출력 복사", "Copy"),
+    ("출력 지우기", "Clear outputs"),
+    ("출력을 클립보드에 복사했습니다.", "Copied to clipboard."),
+    ("취소", "Cancel"),
+    ("새창으로 열기", "Open in new window"),
+    ("전체 결과 — 전문", "Full results — full text"),
+    ("라이브 결과", "Live results"),
+    ("라이브 결과창 열기", "Open live results"),
+    // Memory reads that find nothing; answers lost to thinking
+    ("(기억 없음: {spec})", "(no memory: {spec})"),
+    (
+        "기억이 없으면 빈 채로 계속",
+        "Go on when there is no memory",
+    ),
+    (
+        "첫 실행처럼 아직 기억이 없을 때 실패하지 않고 '(기억 없음)'을 다음 노드에 넘깁니다. 이번 실행에서 같은 이름을 쓰는 노드가 있으면 그 노드가 끝날 때까지 기다립니다",
+        "When there is no memory yet (a first run), passes '(no memory)' on instead of failing. A node writing the same name in this run is waited for first",
+    ),
+    (
+        " (출력 {n}토큰을 쓰고도 답이 없었습니다)",
+        " ({n} output tokens used without an answer)",
+    ),
+    // Live results AI, second round (liveai.rs, liveground.rs)
+    ("AI 사실 확인", "AI fact check"),
+    ("AI 교차 확인", "AI cross-check"),
+    ("AI 오류 진단", "AI error diagnosis"),
+    ("AI 변화 요약", "AI changes summary"),
+    (
+        "주장을 하나씩 따로 검색해 맞음·다름·확인 불가를 표로 (호출이 더 많음)",
+        "Looks each claim up on its own: confirmed, contradicted or unverified, as a table (more calls)",
+    ),
+    (
+        "두 번째 AI도 답하게 해 같은 점·다른 점을 가립니다 (비용 약 3배)",
+        "A second AI answers too, then where they agree and differ (about 3× the cost)",
+    ),
+    (
+        "실패·건너뜀의 원인과 고치는 방법 (앱이 찾은 사실 + AI 설명)",
+        "Why it failed or was skipped and how to fix it (the app's findings + an AI explanation)",
+    ),
+    (
+        "지난 실행과 달라진 줄만 모아 무엇이 왜 바뀌었는지",
+        "Only the lines that changed since the last run: what changed and why it matters",
+    ),
+    ("확인할 주장을 고르는 중…", "Picking the claims to check…"),
+    ("내 문서에서 찾는 중…", "Searching your documents…"),
+    ("두 AI가 각각 답하는 중…", "Both AIs are answering…"),
+    ("두 답을 견주는 중…", "Comparing the two answers…"),
+    (
+        "교차 확인할 두 번째 AI가 없습니다",
+        "There is no second AI for the cross-check",
+    ),
+    (
+        "사실 확인을 못 했습니다: 견줄 근거가 하나도 없습니다 ({why}). 결과는 자기 자신의 근거가 될 수 없습니다.",
+        "No fact check: there is no source to check against ({why}). A result is no source for itself.",
+    ),
+    ("웹 근거가 꺼져 있습니다", "Web sources are off"),
+    (
+        "DuckDuckGo가 잠시 검색을 막았습니다(짧은 시간에 검색이 많음). 몇 분 뒤 다시 하거나 설정 > AI > 웹 검색에서 키가 있는 검색 API를 고르세요",
+        "DuckDuckGo is blocking searches for a while (too many in a short time). Try again in a few minutes, or pick a search API with a key in Settings > AI > Web search",
+    ),
+    (
+        "두 AI 중 하나가 답하지 못했습니다",
+        "One of the two AIs did not answer",
+    ),
+    ("이번 실행 결과 ({n}개)", "This run's results ({n})"),
+    (
+        "네트워크 문제입니다: 인터넷 연결, 프록시·방화벽, 설정의 엔드포인트 주소를 확인하세요.",
+        "A network problem: check the internet connection, the proxy or firewall, and the endpoint address in the settings.",
+    ),
+    (
+        "보안 연결(TLS·인증서) 문제입니다: PC의 날짜·시간, 회사 프록시의 인증서, 엔드포인트 주소(https)를 확인하세요.",
+        "A secure connection (TLS, certificate) problem: check the PC's date and time, a company proxy's certificate, and the endpoint address (https).",
+    ),
+    (
+        "공급자 쪽 오류(5xx·과부하)입니다: 이 PC의 설정 문제가 아닙니다. 잠시 뒤 다시 실행하거나 대체 모델을 지정하세요.",
+        "An error on the provider's side (5xx, overloaded), not this PC's settings. Run again later or set a fallback model.",
+    ),
+    (
+        "요청이 모델의 컨텍스트 길이를 넘었습니다: 앞 노드 결과·첨부·지식 묶음을 줄이거나, 더 긴 컨텍스트의 모델을 고르세요.",
+        "The request is longer than the model's context: send less from earlier nodes, attachments or the knowledge base, or pick a model with a longer context.",
+    ),
+    ("AI 이어 묻기", "AI follow-up"),
+    (
+        "앞 답에 이어 질문하고, 결과와 근거로 답을 받습니다",
+        "Ask on from an earlier answer, answered from the result and sources",
+    ),
+    ("이어 묻기", "Ask on"),
+    (
+        "이 답에 이어 질문합니다. 같은 결과와 근거로 답합니다.",
+        "Ask a question on from this answer. It is answered from the same result and sources.",
+    ),
+    ("이 답에 이어 물을 것", "What to ask on from this answer"),
+    ("보내기", "Send"),
+    ("고정", "Pin"),
+    ("고정 풀기", "Unpin"),
+    (
+        "고정한 답은 최근 {n}개 한도에서 빠지지 않습니다.",
+        "A pinned answer is kept past the limit of the latest {n}.",
+    ),
+    (
+        "인용 확인: 없는 출처 번호 {nums} — 그 부분은 근거가 없습니다",
+        "Citation check: no source has the number {nums}; that part has no basis",
+    ),
+    (
+        "인용 확인: 답이 쓰지 않은 출처 {nums}",
+        "Citation check: sources the answer does not use {nums}",
+    ),
+    ("이전 답과 비교", "Compare with the answer before"),
+    ("이전 답과 같습니다.", "The same as the answer before."),
+    (
+        "가격 모르는 모델 포함",
+        "includes models with no known price",
+    ),
+    (
+        "이번 세션 AI 분석: 요청 {n}개 · 토큰 {tokens} · {usd}",
+        "AI analysis this session: {n} requests · {tokens} tokens · {usd}",
+    ),
+    ("내 디자인", "My designs"),
+    ("바꾸기 전 디자인으로 되돌리기", "Back to the design before"),
+    (
+        "방금 고르기 전에 쓰던 디자인으로 돌아갑니다.",
+        "Goes back to the design in use before the last pick.",
+    ),
+    ("디자인 이름", "Design name"),
+    ("이 디자인 저장", "Save this design"),
+    (
+        "지금 디자인을 이 이름으로 둡니다. 같은 이름이면 바꿉니다.",
+        "Keeps the design in use under this name. The same name replaces it.",
+    ),
+    ("내 디자인에서 빼기", "Remove from my designs"),
+    (
+        "이 이름의 디자인을 목록에서 뺍니다. 지금 보고서의 모양은 그대로입니다.",
+        "Takes this named design off the list. The report keeps its look.",
+    ),
+    (
+        "같은 이름의 파일이 있어 새 이름으로 저장합니다: {name}",
+        "A file of that name is there, so it is saved under a new name: {name}",
+    ),
+    (
+        "앞의 저장이 끝나면 다시 저장할 수 있습니다.",
+        "You can save again once the save before ends.",
+    ),
+    (
+        "(앞부분만 들어갔습니다. 전체 답은 클립보드에 있으니 여기에 붙여 넣으세요.)",
+        "(Only the start fits here. The whole answer is on the clipboard: paste it here.)",
+    ),
+    (
+        "메일 앱을 열었습니다. 답이 길어 앞부분만 들어갔고, 전체는 클립보드에 복사했습니다.",
+        "Opened the mail app. The answer is long, so only its start went in; the whole of it is on the clipboard.",
+    ),
+    (
+        "AI 요약을 시작하지 않았습니다: {why}",
+        "The AI summary did not start: {why}",
+    ),
+    (
+        "두 AI 중 하나가 답하지 못했습니다: {why}",
+        "One of the two AIs did not answer: {why}",
+    ),
+    (
+        "AI 분석이 쓴 비용이 실행 예산에 닿아 멈췄습니다",
+        "The AI analysis stopped: what it used reached the run budget",
+    ),
+    (
+        "'{model}'의 가격을 몰라 실행 예산을 확인할 수 없습니다. 한 번 더 누르면 예산 확인 없이 시작합니다.",
+        "The price of '{model}' is unknown, so the run budget cannot be checked. Press again to start without the check.",
+    ),
+    ("내 문서 (지식 묶음)", "Your documents (knowledge base)"),
+    (
+        "공급자 자체 검색 (Claude·Gemini)",
+        "Provider's own search (Claude, Gemini)",
+    ),
+    (
+        "앱 대신 Claude 웹 검색·Gemini Google 검색이 근거를 찾고 인용합니다. 다른 공급자는 앱 검색을 씁니다. 검색 요금은 공급자가 따로 받습니다.",
+        "Claude web search or Gemini Google Search finds and cites the sources instead of the app. Other providers use the app's search. The provider bills its searches apart.",
+    ),
+    ("실행이 끝나면 AI 요약 자동", "AI summary after each run"),
+    (
+        "전체·선택 실행이 끝날 때마다 전체 결과를 AI로 요약합니다 (비용이 듭니다).",
+        "Summarizes all results with AI whenever a run of all or selected nodes ends (it costs).",
+    ),
+    ("고른 부분 ({n}자)", "Selected part ({n} characters)"),
+    ("고른 부분 {kind}", "{kind} of the selection"),
+    ("고른 부분", "selection"),
+    ("고른 부분이 없습니다.", "Nothing is selected."),
+    (
+        "지난 실행과 달라진 결과가 없습니다.",
+        "No result changed since the last run.",
+    ),
+    ("규칙 (모델 없음)", "rules (no model)"),
+    (
+        "같은 요청의 답이 있어 다시 보여 줍니다. 새로 받으려면 '다시 만들기'를 누르세요.",
+        "The same request has an answer: shown again. Press 'Again' for a new one.",
+    ),
+    (
+        "예상 비용 ${cost}이(가) 실행 예산 ${budget}을(를) 넘어 시작하지 않았습니다.",
+        "Not started: the estimated ${cost} is over the run budget of ${budget}.",
+    ),
+    (
+        "교차 확인할 두 번째 AI가 없습니다. 설정 > AI에서 다른 공급자의 키를 넣으세요.",
+        "There is no second AI for the cross-check. Enter another provider's key in Settings > AI.",
+    ),
+    ("문서를 저장했습니다: {path}", "Saved the document: {path}"),
+    ("AI 요약을 시작했습니다.", "AI summary started."),
+    (
+        "AI 결과를 노드로 추가했습니다.",
+        "Added the AI result as a node.",
+    ),
+    ("문서를 만드는 중…", "Making the document…"),
+    ("공급자 자체 검색", "provider's own search"),
+    ("오래됨", "old"),
+    (
+        "Markdown·Word·PowerPoint·한글(.hwpx)·PDF·웹 페이지·텍스트",
+        "Markdown, Word, PowerPoint, Hanword (.hwpx), PDF, web page or text",
+    ),
+    ("노드로", "As node"),
+    (
+        "이 답을 캔버스에 노드로 추가합니다. 웹 글이 들어간 답은 외부 글 표시가 붙어, 뒤의 부작용 노드가 승인을 기다립니다.",
+        "Adds this answer to the canvas as a node. An answer with web text carries the outside-text mark, so side-effect nodes after it wait for approval.",
+    ),
+    ("다시 만들기", "Again"),
+    ("같은 요청을 새로 보냅니다.", "Sends the same request anew."),
+    ("AI 분석 설정", "AI analysis settings"),
+    (
+        "쓰지 않을 사이트 (쉼표·줄로 나눔, 하위 도메인 포함):",
+        "Sites never used (comma or line separated, subdomains included):",
+    ),
+    (
+        "한 사이트에서는 최대 {n}쪽만 씁니다. 검색·페이지는 6시간 동안 다시 씁니다.",
+        "At most {n} pages a site. Searches and pages are reused for 6 hours.",
+    ),
+    (
+        "기억: {key} (외부 글 포함)",
+        "Memory: {key} (holds outside text)",
+    ),
+    ("기억: {key}", "Memory: {key}"),
+    (
+        "노드 '{title}': 모드 {mode}, 모델 {model}, 최대 토큰 {max}",
+        "Node '{title}': mode {mode}, model {model}, max tokens {max}",
+    ),
+    (
+        "지정 안 함 (Claude 기본 16000)",
+        "not set (Claude default 16000)",
+    ),
+    (
+        "건너뛴 까닭이 된 앞 노드를 찾지 못했습니다(이미 다시 실행됐을 수 있습니다).",
+        "No failed node above was found (it may have run again since).",
+    ),
+    (
+        "이번 실행의 비용·토큰 상한에 닿아 건너뛰었습니다. 설정 > 실행의 상한을 올리거나 비우고 이 노드부터 다시 실행하세요.",
+        "Skipped because this run reached its spending or token limit. Raise or clear the limit in Settings > Run and run again from this node.",
+    ),
+    (
+        "앞 노드 '{title}'을(를) 사람이 거절하거나 취소해서 이 노드를 건너뛰었습니다: {why}",
+        "A person rejected or cancelled the earlier node '{title}', so this node was skipped: {why}",
+    ),
+    (
+        "앞 노드 '{title}'이(가) 실패해서 이 노드를 건너뛰었습니다: {error}",
+        "Skipped because node '{title}' above failed: {error}",
+    ),
+    (
+        "이 캔버스에는 기억 '{key}'를 쓰는 노드가 없습니다. 기억 쓰기 노드를 만들거나 이름을 맞추세요.",
+        "No node on this canvas writes memory '{key}'. Add a memory write node or match the name.",
+    ),
+    (
+        "기억 '{key}'는 '{title}'이(가) 씁니다. 그 노드가 끝나기 전에 읽었거나 그 노드가 실패·건너뜀이었습니다. 이제 실행은 쓰기를 기다립니다.",
+        "Memory '{key}' is written by '{title}'. It was read before that node finished, or that node failed or was skipped. Runs now wait for the write.",
+    ),
+    (
+        "기억 '{key}'를 쓰는 '{title}'은(는) 이 노드 뒤에 있어서, 이 노드는 지난 실행의 기억을 읽습니다. 첫 실행에는 아직 없습니다.",
+        "'{title}', which writes memory '{key}', comes after this node: this node reads the last run's memory, which a first run does not have yet.",
+    ),
+    (
+        "고치기: 노드의 '기억이 없으면 빈 채로 계속'을 켜면 첫 실행에도 멈추지 않습니다.",
+        "Fix: turn on the node's 'Go on when there is no memory' so a first run does not stop.",
+    ),
+    (
+        "출력 한도에 닿아 답이 비었습니다: 생각(추론)에 한도를 다 썼습니다. 최대 토큰을 늘리거나(예: 32000) 노력(effort)을 낮추세요. 앱은 이미 한 번 낮은 노력으로 다시 물었습니다.",
+        "The output limit ran out with no answer: thinking used it all. Raise max tokens (e.g. 32000) or lower the effort. The app already asked once more with low effort.",
+    ),
+    (
+        "이번 실패에 쓴 토큰: 입력 {input}, 출력 {output}",
+        "Tokens this failure used: input {input}, output {output}",
+    ),
+    (
+        "키 문제입니다: 설정 > AI에서 이 공급자의 키를 넣거나 확인하세요.",
+        "A key problem: enter or check this provider's key in Settings > AI.",
+    ),
+    (
+        "요청 한도(429)입니다: 잠시 뒤 다시 실행하거나 설정의 동시 실행 수를 줄이세요.",
+        "Rate limited (429): run again in a while or lower the parallel runs in the settings.",
+    ),
+    (
+        "설정 > 실행에서 파일 노드가 쓸 폴더를 고르세요.",
+        "Pick the folder file nodes use in Settings > Run.",
+    ),
+    (
+        "시간 초과입니다: 노드의 제한 시간이나 설정의 요청 시간을 늘리세요.",
+        "Timed out: raise the node's time limit or the request time in the settings.",
+    ),
+    // Live results AI (liveai.rs)
+    ("AI 요약", "AI summary"),
+    ("AI 인사이트", "AI insights"),
+    ("AI 첨언", "AI remarks"),
+    ("AI 보고서", "AI report"),
+    (
+        "결론과 핵심 요점, 웹 근거로 사실 확인",
+        "Conclusion and key points, fact-checked against web sources",
+    ),
+    (
+        "숨은 패턴·위험·기회를 근거·확신도와 함께",
+        "Hidden patterns, risks and opportunities, with basis and confidence",
+    ),
+    (
+        "전문가 관점의 덧붙임·빠진 관점·다음 단계",
+        "An expert's remarks, missing viewpoints and next steps",
+    ),
+    (
+        "요약·주요 결과·수치 표·위험·권고·출처를 갖춘 공유용 보고서",
+        "A report to share: summary, findings, figures, risks, recommendations, sources",
+    ),
+    ("시작하는 중…", "Starting…"),
+    ("검색어를 만드는 중…", "Writing search queries…"),
+    ("웹에서 근거를 찾는 중…", "Searching the web for sources…"),
+    ("근거 페이지를 읽는 중…", "Reading the source pages…"),
+    ("답을 쓰는 중…", "Writing the answer…"),
+    (
+        "다른 AI 분석이 진행 중입니다.",
+        "Another AI analysis is running.",
+    ),
+    ("웹 근거", "Web sources"),
+    (
+        "설정 > AI > 웹 검색의 검색 API로 근거를 찾아 출처 번호를 붙입니다. 끄면 결과만 보고 답합니다.",
+        "Finds sources with the search API of Settings > AI > Web search and cites them by number. Off: answers from the result alone.",
+    ),
+    ("AI 분석", "AI analysis"),
+    ("출처", "Sources"),
+    (
+        "웹 근거 사용 (인터넷 검색 RAG)",
+        "Use web sources (internet search RAG)",
+    ),
+    ("전체 결과 복사", "Copy all results"),
+    (
+        "일부만 복사: 끌어서 고른 뒤 Ctrl+C",
+        "Copy a part: drag to select, then Ctrl+C",
+    ),
+    ("AI ▼", "AI ▼"),
+    (
+        "분석할 결과가 없습니다. 먼저 노드를 실행하세요.",
+        "There is no result to analyze. Run a node first.",
+    ),
+    (
+        "AI 키가 없습니다. 설정 > AI에서 키를 입력하세요.",
+        "No AI key. Enter one in Settings > AI.",
+    ),
+    (
+        "AI 분석을 시작하지 못했습니다.",
+        "Could not start the AI analysis.",
+    ),
+    ("{kind} 중: {subject}", "{kind}: {subject}…"),
+    ("{kind} 완료: {subject}", "{kind} done: {subject}"),
+    ("{kind} 실패: {subject}", "{kind} failed: {subject}"),
+    ("{kind}을(를) 멈췄습니다.", "Stopped {kind}."),
+    (
+        "저장할 AI 결과가 지워졌습니다.",
+        "The AI result to save was removed.",
+    ),
+    ("중지", "Stop"),
+    ("웹 근거 안 씀", "no web sources"),
+    ("웹 근거 {n}개", "{n} web sources"),
+    ("웹 검색 실패: {e}", "web search failed: {e}"),
+    ("[오류]", "[Error]"),
+    (
+        "Markdown·Word(.docx)·웹 페이지(.html)·텍스트",
+        "Markdown, Word (.docx), web page (.html) or text",
+    ),
+    ("지우기", "Remove"),
+    ("Symphony Canvas AI 결과", "Symphony Canvas AI result"),
+    ("취소됨", "Cancelled"),
+    ("검색 결과가 없습니다", "No search results"),
+    ("작업이 중단되었습니다", "The job stopped"),
+    ("보기:", "View:"),
+    ("필터:", "Filter:"),
+    ("노드별", "Per node"),
+    ("합침", "Combined"),
+    ("전체", "All"),
+    ("실행 중", "Running"),
+    ("오류만", "Errors only"),
+    ("자동 스크롤", "Auto-scroll"),
+    ("자동 줄바꿈", "Word wrap"),
+    ("파이썬", "Python"),
+    ("파이썬 코드:", "Python code:"),
+    (
+        "노드 '{title}' 파이썬 실행 중…",
+        "Node '{title}' running Python…",
+    ),
+    ("결과 알람", "Result alarms"),
+    (
+        "전체·선택 실행이 끝나면 켜진 채널로 결과 요약을 보냅니다.",
+        "Sends a result summary to enabled channels when a batch finishes.",
+    ),
+    ("텔레그램 봇", "Telegram bot"),
+    ("봇 토큰", "Bot token"),
+    ("챗 ID", "Chat ID"),
+    ("디스코드 웹훅", "Discord webhook"),
+    ("웹훅 주소", "Webhook URL"),
+    ("왓츠앱 Cloud API", "WhatsApp Cloud API"),
+    ("토큰", "Token"),
+    ("발신 번호 ID", "Sender number ID"),
+    ("수신 번호", "Recipient number"),
+    (
+        "알람 키·주소는 설정 파일에 평문으로 보관됩니다.",
+        "Alarm keys and URLs are stored in plain text in the config file.",
+    ),
+    ("테스트 알람", "Test alarm"),
+    ("알람 전송 중…", "Sending alarm…"),
+    ("알람 전송됨: {sent}", "Alarm sent: {sent}"),
+    ("알람 실패: {e}", "Alarm failed: {e}"),
+    ("알람 실패: 시간 초과", "Alarm failed: timed out"),
+    ("알람 실패: 작업이 중단됨", "Alarm failed: job aborted"),
+    (
+        "켜진 알람 채널이 없습니다. 채널을 켜고 값을 입력하세요.",
+        "No alarm channel is enabled. Enable one and fill in the values.",
+    ),
+    (
+        "Symphony Canvas 테스트 알람입니다.",
+        "This is a Symphony Canvas test alarm.",
+    ),
+    ("이미지 표시 크기", "Image display size"),
+    ("출력 이미지 높이", "Output image height"),
+    (
+        "결과 패널·라이브 창·출력 창의 이미지에 함께 적용됩니다.",
+        "Applies to images in the results panel, live window, and output window.",
+    ),
+    ("글자 크기", "Font size"),
+    ("고정폭", "Monospace"),
+    ("복사", "Copy"),
+    ("파일", "File"),
+    ("새로 시작", "New"),
+    ("새로 시작할까요?", "Start new?"),
+    ("이 파일을 열까요?", "Open this file?"),
+    ("실행에 포함", "Include in runs"),
+    ("모드", "Mode"),
+    ("AI", "AI"),
+    ("모델", "Model"),
+    (
+        "끄면 전체 실행에서 이 노드를 건너뜁니다",
+        "When off, full runs skip this node",
+    ),
+    ("실행 중지", "Stop"),
+    ("화면에서 찾기", "Find on canvas"),
+    (
+        "캔버스를 이 노드로 옮깁니다",
+        "Moves the canvas to this node",
+    ),
+    ("한 번 더 눌러 삭제", "Press again to delete"),
+    ("모델 기본값", "Default model"),
+    ("입력", "Inputs"),
+    ("연결된 입력이 없습니다", "No inputs connected"),
+    ("연결 끊기", "Disconnect"),
+    ("입력 범위", "Input scope"),
+    ("첨부 파일 {n}개", "{n} attachments"),
+    ("역할·스킬", "Role and skills"),
+    ("샌드박스", "Sandbox"),
+    ("메모·모양", "Notes and style"),
+    ("실행 정보", "Run details"),
+    ("실행 횟수", "Runs"),
+    ("출력", "Output"),
+    ("걸린 시간", "Duration"),
+    ("토큰", "Tokens"),
+    ("비용", "Cost"),
+    ("마지막 실행", "Last run"),
+    ("▶ 선택 실행", "▶ Run selected"),
+    ("AI 일괄", "AI for all"),
+    ("바꿀 AI 선택", "Choose AI"),
+    ("정렬", "Align"),
+    ("그룹으로 묶기", "Group"),
+    ("온도", "Temperature"),
+    ("최대 토큰", "Max tokens"),
+    ("추론 깊이", "Reasoning"),
+    ("최근 쓴 모델", "Recent models"),
+    ("대기 중", "Idle"),
+    (
+        "날짜를 읽을 수 없어 실행하지 않습니다 (YYYY-MM-DD)",
+        "Date not understood, so this will not run (YYYY-MM-DD)",
+    ),
+    ("열기", "Open"),
+    (
+        "지금 캔버스가 파일 내용으로 바뀝니다. Ctrl+Z로 되돌릴 수 있습니다.",
+        "This canvas will be replaced by the file. Ctrl+Z brings it back.",
+    ),
+    (
+        "실행 중인 작업 {n}개가 멈춥니다.",
+        "{n} running jobs will stop.",
+    ),
+    (
+        "간격이 0이면 실행되지 않습니다",
+        "An interval of 0 never runs",
+    ),
+    (
+        "저장하지 않은 내용이 사라집니다.",
+        "Unsaved changes will be lost.",
+    ),
+    ("저장하고 새로 만들기", "Save and start new"),
+    ("저장하지 않고 새로 만들기", "Start new without saving"),
+    ("새로 시작했습니다.", "Started a new canvas."),
+    ("단축키: Ctrl+S", "Shortcut: Ctrl+S"),
+    ("타이틀바 드래그: 노드 이동", "Title-bar drag: move node"),
+    ("프롬프트 입력:", "Prompt:"),
+    ("해제", "Disconnect"),
+    ("환경변수 키: 미설정", "Env key: missing"),
+    ("환경변수 키: 설정됨", "Env key: set"),
+    (
+        "노드 입력을 연결하면 출력이 다음 노드로 이어집니다",
+        "Link a node input to chain outputs into the next node",
+    ),
+    ("[오류] {e}", "[error] {e}"),
+    ("정말 지우기", "Really remove"),
+    (
+        "색인을 새 이름으로 옮기지 못했습니다: {e}",
+        "Could not move the index to the new name: {e}",
+    ),
+    (
+        "결과를 새 이름으로 옮기지 못했습니다: {e}",
+        "Could not move the results to the new name: {e}",
+    ),
+    (
+        "색인을 만드는 동안에는 이름을 바꿀 수 없습니다.",
+        "The name cannot change while the index is being built.",
+    ),
+    (
+        "'{name}'이(가) 대화상자가 열린 사이에 지워지거나 이름이 바뀌어 고른 것을 넣지 않았습니다.",
+        "'{name}' was removed or renamed while the dialog was open, so the choice was not added.",
+    ),
+    (
+        "[오류] 실행되지 않았습니다: 기다리던 앞 노드가 이 실행 밖의 작업이었습니다. 다시 실행하세요.",
+        "[error] Did not run: the node it waited for was busy with work outside this run. Run it again.",
+    ),
+    ("'{}' 이동 중…", "Moving '{}'…"),
+    ("{}자", "{} chars"),
+    ("{}회", "×{}"),
+    (
+        "{mode_label} {started}개 실행 중 (OFF {skipped_off}개·빈 프롬프트 {skipped_empty}개 제외)",
+        "{mode_label}: {started} running (OFF {skipped_off} · empty {skipped_empty} skipped)",
+    ),
+    ("MCP '{name}' 연결 실패: {e}", "MCP '{name}' failed: {e}"),
+    ("MCP '{name}' 연결됨.", "MCP '{name}' connected."),
+    ("MCP '{name}' 연결 중…", "Connecting MCP '{name}'…"),
+    ("도구 목록을 불러오는 중…", "Loading tool lists…"),
+    ("내보내기 실패: {e}", "Export failed: {e}"),
+    ("{} 복사", "{} copy"),
+    ("노드 {n}개를 모두 선택했습니다.", "Selected all {n} nodes."),
+    ("노드 {n}개를 복사했습니다.", "Copied {n} nodes."),
+    ("노드 {n}개를 붙여 넣었습니다.", "Pasted {n} nodes."),
+    (
+        "복사한 노드를 읽지 못했습니다.",
+        "Could not read the copied nodes.",
+    ),
+    (
+        "붙여 넣은 글로 노드를 만들었습니다.",
+        "Made a node from the pasted text.",
+    ),
+    ("선택한 노드를 정렬했습니다.", "Aligned the selected nodes."),
+    ("격자에 맞추기", "Snap to grid"),
+    (
+        "놓은 카드를 격자 칸에 맞춥니다",
+        "Dropped cards snap to the grid",
+    ),
+    ("선택 정렬:", "Align selection:"),
+    ("왼쪽", "Left"),
+    ("오른쪽", "Right"),
+    ("위", "Top"),
+    ("아래", "Bottom"),
+    ("가로 간격", "Space across"),
+    ("세로 간격", "Space down"),
+    ("여기에 노드 추가", "Add node here"),
+    ("붙여넣기", "Paste"),
+    (
+        "Ctrl+V는 다른 문서에서 복사한 노드도 붙입니다",
+        "Ctrl+V also pastes nodes copied from another document",
+    ),
+    ("모두 선택 (Ctrl+A)", "Select all (Ctrl+A)"),
+    ("선택 복사 (Ctrl+C)", "Copy selection (Ctrl+C)"),
+    ("선택 실행", "Run selection"),
+    ("선택 맞춰 보기 (F)", "Fit selection (F)"),
+    ("선택 삭제", "Delete selection"),
+    ("선택 정렬", "Align selection"),
+    ("웹 검색", "Web search"),
+    ("웹 검색 + 답변", "Web search + answer"),
+    ("웹 크롤링", "Web crawl"),
+    ("검색어:", "Search query:"),
+    (
+        "질문 (웹에서 찾아 답합니다):",
+        "Question (answered from the web):",
+    ),
+    ("URL (한 줄에 하나):", "URLs (one per line):"),
+    (
+        "예: 2026 생성형 AI 트렌드",
+        "e.g. generative AI trends 2026",
+    ),
+    (
+        "예: 올해 출시된 오픈소스 LLM 중 한국어가 강한 것은?",
+        "e.g. Which open-source LLMs released this year handle Korean best?",
+    ),
+    ("예: https://example.com", "e.g. https://example.com"),
+    ("노드 '{title}' 웹 크롤링 중…", "Node '{title}': crawling…"),
+    (
+        "노드 '{title}' 웹 검색 후 답하는 중…",
+        "Node '{title}': searching and answering…",
+    ),
+    (
+        "노드 '{title}' 웹 검색 중…",
+        "Node '{title}': searching the web…",
+    ),
+    ("웹 검색·크롤링", "Web search & crawl"),
+    (
+        "노드 모드 '웹 검색', '웹 검색 + 답변', '웹 크롤링'에서 씁니다.",
+        "Used by the node modes Web search, Web search + answer and Web crawl.",
+    ),
+    ("검색 API:", "Search API:"),
+    ("결과 수:", "Results:"),
+    (
+        "API 키 (비우면 {env} 환경 변수)",
+        "API key (empty: {env} env var)",
+    ),
+    (
+        "검색 API 키는 설정 파일에 평문으로 보관되고, 내보내기 파일에서는 빠집니다.",
+        "Search API keys are stored in plain text in the config file and left out of exports.",
+    ),
+    (
+        "DuckDuckGo는 키 없이 씁니다 (결과 페이지를 읽음).",
+        "DuckDuckGo needs no key (it reads the results page).",
+    ),
+    ("크롤링 깊이:", "Crawl depth:"),
+    (
+        "0 = 적은 주소만 · 1 이상 = 같은 사이트 링크를 그만큼 따라감",
+        "0 = only the listed URLs · 1+ = follow same-site links that many hops",
+    ),
+    ("최대 페이지:", "Max pages:"),
+    (
+        "내부망·localhost 크롤링 허용",
+        "Allow intranet / localhost crawling",
+    ),
+    (
+        "끄면 사설·루프백 주소는 리디렉션을 거쳐도 막습니다. 사내 문서를 읽을 때만 켜세요.",
+        "Off: private and loopback addresses are refused, even through redirects. Turn on only for internal docs.",
+    ),
+    (
+        "robots.txt를 지키고, 페이지당 2MB·30초까지 읽습니다.",
+        "Respects robots.txt and reads up to 2 MB / 30 s per page.",
+    ),
+    ("그룹 {n}", "Group {n}"),
+    (
+        "그룹을 만들었습니다. 제목을 끌면 함께 움직입니다.",
+        "Group created. Drag its title to move it with its nodes.",
+    ),
+    (
+        "드래그: 그룹과 안의 노드 이동 · 더블클릭: 이름 바꾸기 · 우클릭: 메뉴",
+        "Drag: move the group and its nodes · Double-click: rename · Right-click: menu",
+    ),
+    ("이름 바꾸기", "Rename"),
+    ("색:", "Color:"),
+    ("안의 노드 선택", "Select nodes inside"),
+    ("안의 노드 실행", "Run nodes inside"),
+    ("그룹 해제", "Ungroup"),
+    (
+        "그룹을 해제했습니다. 노드는 그대로 남습니다.",
+        "Ungrouped. The nodes stay where they are.",
+    ),
+    ("선택을 그룹으로 묶기 (Ctrl+G)", "Group selection (Ctrl+G)"),
+    ("예약 닫기", "Close schedule"),
+    ("예약 설정", "Schedule…"),
+    (
+        "전체 실행을 정한 시각·요일·간격에 자동으로 시작합니다",
+        "Start Run all automatically at a set time, weekdays or interval",
+    ),
+    ("다음 {at} · {left}", "Next {at} · {left}"),
+    ("예약 꺼짐", "Schedule off"),
+    ("빠른 예약:", "Quick:"),
+    ("10분 후", "In 10 min"),
+    ("30분 후", "In 30 min"),
+    ("1시간 후", "In 1 hour"),
+    ("내일 이 시각", "This time tomorrow"),
+    ("매일 (요일 선택)", "Daily (pick weekdays)"),
+    ("며칠마다", "Every N days"),
+    ("일마다 (시작 날짜부터)", "days apart (from the start date)"),
+    ("요일:", "Days:"),
+    ("월", "Mon"),
+    ("화", "Tue"),
+    ("수", "Wed"),
+    ("목", "Thu"),
+    ("금", "Fri"),
+    ("토", "Sat"),
+    ("일", "Sun"),
+    ("평일", "Weekdays"),
+    ("주말", "Weekend"),
+    ("고급: 종료 조건", "Stop conditions"),
+    ("최대 횟수:", "Max runs:"),
+    ("0 = 무제한", "0 = no limit"),
+    ("{done}/{max}회 실행함", "{done}/{max} runs done"),
+    ("종료 날짜:", "End date:"),
+    (
+        "비우면 끝없이 반복합니다",
+        "Leave empty to repeat without end",
+    ),
+    ("다음 실행 예정:", "Upcoming runs:"),
+    ("곧", "soon"),
+    ("{d}일 {h}시간 후", "in {d}d {h}h"),
+    ("{h}시간 {m}분 후", "in {h}h {m}m"),
+    ("{m}분 후", "in {m} min"),
+    ("켜진 요일이 없습니다.", "No weekday is switched on."),
+    (
+        "정한 횟수를 모두 실행했습니다.",
+        "All scheduled runs are done.",
+    ),
+    ("종료 날짜가 지났습니다.", "The end date has passed."),
+    (
+        "이미 지난 시각입니다. 시간을 다시 정하세요.",
+        "That time has already passed. Pick a new time.",
+    ),
+    ("AI·키 설정", "AI & keys"),
+    (
+        "제공자·모델·API 키·MCP 설정 열기",
+        "Open provider, model, API key and MCP settings",
+    ),
+    ("설정 열기", "Open settings"),
+    ("문서 저장 실패: {e}", "Saving the document failed: {e}"),
+    ("Symphony Canvas 결과", "Symphony Canvas results"),
+    (
+        "아직 출력이 없습니다. 노드를 실행하세요.",
+        "No output yet. Run a node.",
+    ),
+    ("서버 실행 실패: {msg}", "Could not start the server: {msg}"),
+    ("입출력 오류: {msg}", "I/O error: {msg}"),
+    ("MCP 응답 시간 초과", "MCP response timed out"),
+    ("프로토콜 오류: {msg}", "Protocol error: {msg}"),
+    ("서버 오류({code}): {msg}", "Server error ({code}): {msg}"),
+    ("도구 목록을 새로 불러왔습니다.", "Tool lists refreshed."),
+    (
+        "MCP '{server}'에 연결되어 있지 않습니다.",
+        "MCP '{server}' is not connected.",
+    ),
+    ("노드 '{}' 삭제됨.", "Deleted '{}'."),
+    ("노드 '{}' 실행 실패.", "'{}' failed."),
+    ("노드 '{}' 실행 완료.", "'{}' done."),
+    (
+        "노드 '{}': 프롬프트가 비어 있습니다.",
+        "'{}': prompt is empty.",
+    ),
+    (
+        "노드 '{title}' 생성 중…({client_name})",
+        "Generating '{title}'…({client_name})",
+    ),
+    (
+        "도구 '{tool}' 결과를 컨텍스트에 추가했습니다.",
+        "Added '{tool}' result to context.",
+    ),
+    ("도구 '{tool}' 호출 실패: {e}", "Tool '{tool}' failed: {e}"),
+    (
+        "도구 목록 실패({name}): {e}",
+        "Tool list failed ({name}): {e}",
+    ),
+    ("도구 실행 — {title}", "Run tool — {title}"),
+    (
+        "도구 인자는 JSON 객체여야 합니다. 예: {}",
+        "Tool args must be a JSON object, e.g. {}",
+    ),
+    ("도구 인자는", "Tool args"),
+    ("도구 호출 시간 초과.", "Tool call timed out."),
+    ("도구 호출 중…", "Calling tool…"),
+    ("실행 모드: {}", "Run mode: {}"),
+    ("연결 실패: {e}", "Connection failed: {e}"),
+    ("자동 저장 실패: {e}", "Autosave failed: {e}"),
+    ("작업 중단됨", "job aborted"),
+    (
+        "전체 {total} · ON {on_count}",
+        "Total {total} · ON {on_count}",
+    ),
+    ("프롬프트 {}", "Prompt {}"),
+    ("{} · 폰트: {name}", "{} · font: {name}"),
+    ("Mock (데모)", "Mock (demo)"),
+    ("다중(병렬)", "Parallel"),
+    ("순차", "Sequential"),
+    (
+        "따로 연결된 묶음은 동시에 실행",
+        "Run separate groups side by side",
+    ),
+    (
+        "서로 연결되지 않은 노드 묶음마다 하나씩 동시에 실행합니다. 한 묶음 안에서는 순서대로 하나씩 실행합니다 (실행 슬롯 한도는 그대로).",
+        "Runs one node of each group of unlinked nodes at the same time. Inside a group, nodes still run one at a time in order (the run slot limit still applies).",
+    ),
+    (
+        "순차: 따로 연결된 묶음을 동시에 실행합니다.",
+        "Sequential: separate groups run side by side.",
+    ),
+    (
+        "순차: 전부 하나씩 실행합니다.",
+        "Sequential: everything runs one at a time.",
+    ),
+    ("연결 순서(A→B→C)", "Chain (A→B→C)"),
+    ("켜진 노드를 전부 동시에 실행", "Run all ON nodes at once"),
+    (
+        "캔버스 순서대로 하나씩 실행",
+        "Run one at a time, canvas order",
+    ),
+    (
+        "입력 연결을 따라 실행, 갈라진 노드는 동시에 실행, 앞 출력이 뒤 입력으로 전달",
+        "Follow input links, run forks at the same time, feed outputs forward",
+    ),
+    ("언어", "Language"),
+    ("테마", "Theme"),
+    ("줌:", "Zoom:"),
+    (
+        "휠: 확대/축소 · 긴 글 위는 내용 스크롤",
+        "Wheel: zoom · long text scrolls instead",
+    ),
+    (
+        "Shift+드래그: 박스 선택 · 선 ×·카드 ×: 연결 끊기 · Delete: 선택 삭제",
+        "Shift+drag: box select · × on link/card: unlink · Delete: remove selection",
+    ),
+    (
+        "클릭: 연결 끊기 · 우클릭: 메뉴",
+        "Click: unlink · right-click: menu",
+    ),
+    ("클릭: 노드로 이동", "Click: go to node"),
+    ("연결 끊기", "Unlink"),
+    ("양방향으로 만들기", "Make bidirectional"),
+    ("단방향으로 되돌리기", "Back to one-way"),
+    ("단방향으로 되돌렸습니다.", "Reverted to one-way link."),
+    ("원본 실행: {t}", "Run source: {t}"),
+    ("대상 실행: {t}", "Run target: {t}"),
+    ("{n}개 선택됨", "{n} selected"),
+    ("모두 켜기", "Enable all"),
+    ("모두 끄기", "Disable all"),
+    ("모두 삭제", "Delete all"),
+    ("{n}개 노드 삭제됨.", "{n} nodes deleted."),
+    (
+        "선택 {n}개를 지우려면 Delete를 한 번 더 누르세요.",
+        "Press Delete again to remove {n} selected nodes.",
+    ),
+    ("맞춤", "Reset"),
+    ("공유:", "Share:"),
+    ("메일", "Email"),
+    ("메일 앱을 열었습니다.", "Opened the mail app."),
+    ("메일 앱을 열지 못했습니다.", "Could not open the mail app."),
+    (
+        "캡션을 복사했습니다. 페이스북에 붙여넣으세요.",
+        "Caption copied. Paste it on Facebook.",
+    ),
+    ("Threads 작성 창을 열었습니다.", "Opened Threads composer."),
+    (
+        "캡션을 복사했습니다. 인스타그램에 붙여넣으세요.",
+        "Caption copied. Paste it on Instagram.",
+    ),
+    ("문서 저장", "Save doc"),
+    ("문서를 저장했습니다.", "Document saved."),
+    ("일반", "Normal"),
+    ("에이전트", "Agent"),
+    ("모드:", "Mode:"),
+    ("단계", " steps"),
+    ("모양", "Style"),
+    ("파랑", "Blue"),
+    ("초록", "Green"),
+    ("노랑", "Yellow"),
+    ("분홍", "Pink"),
+    ("보라", "Purple"),
+    ("어둡게", "Dark"),
+    ("카드 배경 색상", "Card background color"),
+    ("주황", "Orange"),
+    ("회색", "Gray"),
+    ("둥글게", "Round"),
+    ("약간", "Soft"),
+    ("각지게", "Sharp"),
+    (
+        "에이전트는 연결된 MCP 서버가 필요합니다.",
+        "Agent mode needs a connected MCP server.",
+    ),
+    ("[에이전트 {n}단계]", "[agent: {n} steps]"),
+    ("노드별 출력", "Per node"),
+    ("세부 옵션", "Details"),
+    ("온도:", "Temperature:"),
+    ("최대 토큰:", "Max tokens:"),
+    ("기본값", "Default"),
+    ("노드를 바둑판으로 정렬했습니다.", "Tiled the nodes."),
+    ("노드를 복제했습니다.", "Node cloned."),
+    ("노드를 연결했습니다.", "Nodes linked."),
+    (
+        "노드를 추가하고 실행을 눌러보세요.",
+        "Add a node and press Run.",
+    ),
+    ("노드형 멀티 프롬프트", "Node-based multi prompt"),
+    ("직접", "Custom"),
+    ("테마 미리 보기", "Theme preview"),
+    ("실행", "Run"),
+    ("노드", "Nodes"),
+    ("화면", "Display"),
+    ("편집", "Edit"),
+    ("저장", "Save"),
+    ("배경:", "Background:"),
+    ("격자:", "Grid:"),
+    ("도트", "Dots"),
+    ("선", "Lines"),
+    ("없음", "None"),
+    ("미니맵 끄기", "Hide minimap"),
+    ("미니맵 켜기", "Show minimap"),
+    ("우하단 전체 지도 표시 전환", "Toggle overview map"),
+    ("◀ 결과", "◀ Results"),
+    ("결과 패널 열기 (Ctrl+R)", "Open results (Ctrl+R)"),
+    (
+        "좌우 드래그: 너비 조절 · 더블클릭: 원래대로",
+        "Drag sideways: resize · double-click: reset",
+    ),
+    ("순환 연결은 만들 수 없습니다.", "Links cannot form a loop."),
+    ("단축키: Ctrl+Enter", "Shortcut: Ctrl+Enter"),
+    ("단축키: Esc", "Shortcut: Esc"),
+    ("단축키: Ctrl+Z", "Shortcut: Ctrl+Z"),
+    ("단축키: Ctrl+Y", "Shortcut: Ctrl+Y"),
+    ("■ 전체 취소", "■ Cancel all"),
+    ("되돌리기", "Undo"),
+    ("다시 하기", "Redo"),
+    ("되돌렸습니다.", "Undone."),
+    ("다시 적용했습니다.", "Redone."),
+    ("전체 {n}개 작업을 멈췄습니다.", "Stopped {n} jobs."),
+    ("진행 중인 작업이 없습니다.", "No jobs running."),
+    ("전체 보기", "Fit all"),
+    ("모든 노드가 들어오게 맞춥니다", "Fit all nodes into view"),
+    ("줌 100%·원점으로 되돌립니다", "Reset zoom and origin"),
+    ("노드를 격자로 가지런히 놓습니다", "Arrange nodes in a grid"),
+    ("지우기 확인", "Confirm clear"),
+    ("한 번 더 누르면 지워집니다.", "Press again to clear."),
+    ("내보내기", "Export"),
+    ("가져오기", "Import"),
+    ("캔버스를 JSON 파일로 저장합니다", "Save canvas as JSON"),
+    ("JSON 파일에서 캔버스를 불러옵니다", "Load canvas from JSON"),
+    ("캔버스를 내보냈습니다.", "Canvas exported."),
+    ("캔버스를 가져왔습니다.", "Canvas imported."),
+    ("가져오기 실패: {e}", "Import failed: {e}"),
+    ("저장된 파일 열기", "Open saved file"),
+    ("단축키: Ctrl+O", "Shortcut: Ctrl+O"),
+    ("저장된 파일을 열었습니다.", "Opened saved file."),
+    ("검색:", "Search:"),
+    ("제목·메모 검색", "Search titles & memos"),
+    ("메모:", "Memo:"),
+    ("첨부 파일:", "Files:"),
+    ("파일 추가", "Add files"),
+    (
+        "실행할 때 AI에게 함께 보내 분석하게 합니다. 글·CSV·코드·docx·xlsx·pptx·hwpx·이미지(최대 10개), PDF는 Claude·Gemini",
+        "Sent to the AI with the prompt for analysis. Text, CSV, code, docx, xlsx, pptx, hwpx, images (up to 10); PDF on Claude and Gemini",
+    ),
+    ("분석할 수 있는 파일", "Files it can analyze"),
+    ("모든 파일", "All files"),
+    (
+        "외 {n}개 — 검색어를 더 입력하세요",
+        "{n} more: type more to narrow it down",
+    ),
+    ("프롬프트가 비어 있습니다", "The prompt is empty"),
+    (
+        "보낼 이미지가 없습니다. 카드에 이미지를 넣거나 이미지 노드를 연결하세요",
+        "No image to send. Add an image to the card or link an image node",
+    ),
+    ("종료 코드가 0이 아님", "Exit code was not 0"),
+    (
+        "합칠 입력이 없습니다. 앞 노드를 연결하고 먼저 실행하세요",
+        "Nothing to merge. Link a node before this one and run it first",
+    ),
+    (
+        "저장할 입력이 없습니다. 앞 노드를 연결하고 먼저 실행하세요",
+        "Nothing to save. Link a node before this one and run it first",
+    ),
+    ("보낼 글이 없습니다", "No text to send"),
+    ("이미지 형식을 알 수 없음", "Unknown image format"),
+    (
+        "검색 결과가 없습니다. 검색어를 바꿔 보세요",
+        "No results. Try different search words",
+    ),
+    (
+        "파일 노드 폴더가 없어 내려받지 않았습니다",
+        "No file node folder is set, so nothing was downloaded",
+    ),
+    (
+        "(앞부분 생략 — 전체는 새창으로 보거나 복사하세요)",
+        "(start omitted: open in a new window or copy to see it all)",
+    ),
+    (
+        "… (여기는 앞부분만 — 전체는 라이브 결과·출력 창에서 보거나 복사하세요)",
+        "… (only the start shows here: see or copy it all in Live results or the output window)",
+    ),
+    (
+        "파일 창이 이미 열려 있습니다.",
+        "A file dialog is already open.",
+    ),
+    ("첨부 빼기", "Remove file"),
+    ("첨부 {n}개", "{n} file(s) attached"),
+    (
+        "첨부는 한 노드에 {n}개까지입니다.",
+        "A node takes up to {n} files.",
+    ),
+    (
+        "파일 {n}개를 첨부했습니다. 실행하면 함께 분석합니다.",
+        "Attached {n} file(s). They are analyzed when the node runs.",
+    ),
+    (
+        "첨부 '{name}'이(가) 길어 앞 {kept}자만 보냈습니다 (전체 {total}자)",
+        "'{name}' is long: sent the first {kept} of {total} characters",
+    ),
+    (
+        "xlsx로 저장한 뒤 첨부하세요",
+        "Save it as xlsx, then attach it",
+    ),
+    (
+        "docx로 저장한 뒤 첨부하세요",
+        "Save it as docx, then attach it",
+    ),
+    (
+        "pptx로 저장한 뒤 첨부하세요",
+        "Save it as pptx, then attach it",
+    ),
+    (
+        "hwpx로 저장한 뒤 첨부하세요",
+        "Save it as hwpx, then attach it",
+    ),
+    (
+        "png나 jpg로 저장한 뒤 첨부하세요",
+        "Save it as png or jpg, then attach it",
+    ),
+    (
+        "압축을 풀고 파일을 첨부하세요",
+        "Unzip it and attach the files",
+    ),
+    (
+        "실행 파일은 첨부할 수 없습니다",
+        "Programs can't be attached",
+    ),
+    ("클릭해서 편집", "Click to edit"),
+    (
+        "나만 보는 메모 (모델에 보내지 않음)",
+        "Private note (never sent to the model)",
+    ),
+    ("일치하는 노드 없음", "No matches"),
+    ("'{}'로 이동했습니다.", "Jumped to '{}'."),
+    ("전체 보기로 맞췄습니다.", "Fitted to view."),
+    ("정보", "About"),
+    ("버전", "Version"),
+    (
+        "노드형 멀티 프롬프트 캔버스 (Meta Muse API + MCP)",
+        "Node-based multi-prompt canvas (Meta Muse API + MCP)",
+    ),
+    ("라이선스: Apache-2.0", "License: Apache-2.0"),
+    ("오픈소스 라이선스 고지", "Third-Party Notices"),
+    (
+        "크레이트·폰트·라이선스 검색",
+        "Search crates, fonts, or licenses",
+    ),
+    (
+        "오픈소스 라이선스 고지문을 클립보드에 복사했습니다.",
+        "Copied third-party notices to the clipboard.",
+    ),
+    (
+        "언급된 타사 상표는 호환성 표시용이며 제휴 관계가 아닙니다.",
+        "Third-party trademarks indicate compatibility only; no affiliation.",
+    ),
+    (
+        "API 키는 '이 PC에 키 저장'을 켤 때만 디스크에 저장됩니다.",
+        "API keys are saved to disk only when 'Remember key on this PC' is on.",
+    ),
+    (
+        "단축키: Ctrl+Enter 실행 · Ctrl+N 노드 · Ctrl+S 저장 · Ctrl+Z 되돌리기 · Esc 전체 취소",
+        "Shortcuts: Ctrl+Enter run · Ctrl+N node · Ctrl+S save · Ctrl+Z undo · Esc cancel all",
+    ),
+    ("이 노드만 실행합니다", "Run only this node"),
+    ("진행 중인 작업을 멈춥니다", "Stop the running job"),
+    ("MCP 도구 결과를 붙입니다", "Attach an MCP tool result"),
+    ("같은 설정으로 복사합니다", "Clone with the same settings"),
+    (
+        "출력 포트에서 드래그해도 연결됩니다",
+        "You can also drag from the output port",
+    ),
+    ("두 번 누르면 삭제됩니다", "Press twice to delete"),
+    ("이전 출력", "Previous"),
+    ("이전 닫기", "Hide previous"),
+    ("이전 출력:", "Previous:"),
+    ("덮어쓰기 전 출력을 봅니다", "Show output before overwrite"),
+    ("{}초 전", "{}s ago"),
+    ("{}분 전", "{}m ago"),
+    ("{}시간 전", "{}h ago"),
+    ("{}일 전", "{}d ago"),
+    ("저장했습니다.", "Saved."),
+    ("아직 노드가 없습니다", "No nodes yet"),
+    (
+        "버튼을 눌러 첫 프롬프트를 만드세요",
+        "Press the button to create your first prompt",
+    ),
+    ("＋ 첫 노드 만들기", "+ Create first node"),
+    ("이미지 노드를 만들었습니다.", "Created an image node."),
+    (
+        "터미널에서 같은 명령을 직접 실행해 STDIO 응답을 확인하세요.",
+        "Run the same command in a terminal to inspect its STDIO.",
+    ),
+    (
+        "연결할 노드의 동그라미에 놓거나 타이틀바를 클릭하세요.",
+        "Drop on another node's circle, or click its title bar.",
+    ),
+    (
+        "입력 동그라미를 클릭하거나 타이틀바를 클릭하세요.",
+        "Click an input circle or a title bar to complete the link.",
+    ),
+    (
+        "노드 오른쪽 동그라미를 눌러 드래그하면 연결됩니다",
+        "Drag from a node's right circle to link nodes",
+    ),
+    (
+        "연결: 동그라미 드래그 · 카드의 → 연결 버튼 · L(선택 연결)",
+        "Link: drag a circle · → Link button on card · L (link selection)",
+    ),
+    (
+        "연결할 노드를 2개 이상 선택하세요.",
+        "Select 2 or more nodes to link.",
+    ),
+    ("더 연결할 게 없습니다.", "Nothing more to link."),
+    ("{n}개 연결했습니다.", "Linked {n}."),
+    ("이미 연결되어 있습니다.", "Already linked."),
+    ("기본", "Default"),
+    ("제목만 표시 전환", "Toggle title-only view"),
+    ("모두 접기", "Collapse all"),
+    ("모두 펼치기", "Expand all"),
+    ("모든 노드를 접었습니다.", "Collapsed all nodes."),
+    ("모든 노드를 펼쳤습니다.", "Expanded all nodes."),
+    ("저장 중…", "Saving…"),
+    ("저장됨", "Saved"),
+    ("저장되지 않은 변경 있음", "Unsaved changes"),
+    (
+        "드래그: 이동 · 더블클릭: 제목 편집",
+        "Drag: move · double-click: rename",
+    ),
+    ("MCP 연결 필요", "Needs MCP connection"),
+    ("이미지:", "Image:"),
+    ("이미지 선택", "Choose image"),
+    ("이미지 지우기", "Remove image"),
+    ("대표 이미지를 설정했습니다.", "Set the node image."),
+    ("(이미지를 찾을 수 없음)", "(image not found)"),
+    ("0이면 기본값 사용", "0 = use default"),
+    ("보기", "Preview"),
+    ("삭제 확인", "Confirm delete"),
+    ("한 번 더 누르면 삭제됩니다.", "Press again to delete."),
+    ("대기", "Idle"),
+    ("완료", "Done"),
+    ("오류", "Error"),
+    ("실행 중…", "Running…"),
+    ("▶ 재실행", "▶ Re-run"),
+    ("[취소됨] {e}", "[cancelled] {e}"),
+    (
+        "API 키가 없습니다. 설정에서 키를 입력하세요.",
+        "No API key. Enter a key in Settings.",
+    ),
+    ("네트워크 오류: {e}", "Network error: {e}"),
+    ("서버 오류 {code}: {body}", "Server error {code}: {body}"),
+    ("응답 해석 실패: {e}", "Failed to parse response: {e}"),
+    (
+        "제한 시간 초과. 다시 실행하세요.",
+        "Timed out. Please run again.",
+    ),
+    ("취소됨.", "Cancelled."),
+    ("MCP 오류: {e}", "MCP error: {e}"),
+    (
+        "[건너뜀] 연결된 이전 노드가 실패했습니다.",
+        "[skipped] a linked earlier node failed.",
+    ),
+    (
+        "노드 '{}' 건너뜀 (이전 실패).",
+        "Skipped '{}' (earlier failure).",
+    ),
+    (
+        "전체 실행 완료 (실패 {failed}개). 전체 결과 버튼으로 모아보세요.",
+        "Batch done ({failed} failed). See Combined results.",
+    ),
+    (" 다시 실행해 보세요.", " Try again."),
+    ("[오류] {e}{hint}", "[error] {e}{hint}"),
+    ("기록", "History"),
+    ("선택 노드", "Selected node"),
+    ("선택 해제", "Deselect"),
+    ("ON: 실행함", "ON: will run"),
+    ("OFF: 건너뜀", "OFF: skipped"),
+    ("너비 {pct}%", "Width {pct}%"),
+    ("너비 {w}% · 높이 {h}%", "Width {w}% · Height {h}%"),
+    (
+        "모서리 드래그: 크기 조절 · 더블클릭: 원래대로",
+        "Corner drag: resize · double-click: reset",
+    ),
+    (
+        "가장자리 드래그: 너비 조절 · 더블클릭: 원래대로",
+        "Edge drag: width · double-click: reset",
+    ),
+    (
+        "가장자리 드래그: 높이 조절 · 더블클릭: 원래대로",
+        "Edge drag: height · double-click: reset",
+    ),
+    ("연결 {n}개", "{n} links"),
+    ("이미지", "Image"),
+    ("프롬프트", "Prompt"),
+    ("(이미지 불러오는 중…)", "(loading image…)"),
+    ("오디오", "Audio"),
+    ("요약", "Summarize"),
+    ("영어로 번역", "Translate to EN"),
+    ("한국어로 번역", "Translate to KO"),
+    ("문장 다듬기", "Polish"),
+    ("불릿 정리", "Bullets"),
+    ("표로 정리", "Table"),
+    ("아이디어 확장", "Expand ideas"),
+    ("반박·비판", "Critique"),
+    ("질문 만들기", "Questions"),
+    ("코드 설명", "Explain code"),
+    ("코드 작성", "Write code"),
+    ("이메일 작성", "Email"),
+    ("SNS 문구", "SNS copy"),
+    ("제목 짓기", "Titles"),
+    ("키워드 추출", "Keywords"),
+    ("실행 계획", "Plan"),
+    ("장단점 분석", "Pros & cons"),
+    ("쉽게 설명", "Explain simply"),
+    (
+        "노드 '{title}' {kind} 생성 중…",
+        "Generating {kind} for '{title}'…",
+    ),
+    ("[이미지 저장됨] {path}", "[image saved] {path}"),
+    ("[오디오 저장됨] {path}", "[audio saved] {path}"),
+    ("오디오를 재생합니다.", "Playing audio."),
+    (
+        "오디오를 열 수 없습니다: {path}",
+        "Cannot open audio: {path}",
+    ),
+    ("▶ 재생", "▶ Play"),
+    ("예약 실행", "Scheduled run"),
+    ("예약 켜기", "Enable schedule"),
+    ("날짜:", "Date:"),
+    ("시간:", "Time:"),
+    ("YYYY-MM-DD", "YYYY-MM-DD"),
+    ("HH:MM", "HH:MM"),
+    ("날짜를 비우면 오늘로 봅니다", "Empty date means today"),
+    ("반복:", "Repeat:"),
+    ("한 번만", "Once"),
+    ("매일", "Daily"),
+    ("간격 반복", "Repeat on interval"),
+    ("간격:", "Every:"),
+    ("시간", "hr"),
+    ("분", "min"),
+    ("이 노드 예약 켜기", "Enable schedule for this node"),
+    ("대기:", "Wait:"),
+    ("루프 횟수 (1=한 번만):", "Loop count (1=once):"),
+    ("성공하면 중단", "Stop on success"),
+    (
+        "에러가 아닌 출력이 나오면 루프를 멈춥니다",
+        "Stop looping on non-error output",
+    ),
+    ("출력에 포함되면 중단:", "Stop when output contains:"),
+    ("예약 실행: 노드 '{title}'", "Scheduled run: node '{title}'"),
+    ("{n}회 실행", "{n} runs done"),
+    ("다음 실행: {at}", "Next run: {at}"),
+    ("날짜·시간 형식이 틀렸습니다.", "Bad date/time format."),
+    ("예약이 꺼져 있습니다.", "Schedule is off."),
+    (
+        "예약 시각이 되어 전체 실행을 시작합니다.",
+        "Scheduled time reached. Starting batch run.",
+    ),
+    ("▶ 선택 {n}개 실행", "▶ Run {n} selected"),
+    (
+        "선택한 노드만 실행합니다 (Shift+클릭·Shift+드래그로 선택)",
+        "Run only the selected nodes (Shift+click / Shift+drag to select)",
+    ),
+    (
+        "먼저 노드를 선택하세요 (Shift+클릭·Shift+드래그).",
+        "Select nodes first (Shift+click / Shift+drag).",
+    ),
+    (
+        "선택한 노드는 실행할 게 없습니다 (OFF·빈 프롬프트·실행 중 제외).",
+        "Nothing runnable in the selection (OFF, empty or busy nodes excluded).",
+    ),
+    ("선택 실행", "Selected run"),
+    (
+        "선택 실행 완료. 전체 결과 버튼으로 모아보세요.",
+        "Selected run complete. See All results.",
+    ),
+    (
+        "선택 실행 완료 (실패 {failed}개). 전체 결과 버튼으로 모아보세요.",
+        "Selected run done ({failed} failed). See Combined results.",
+    ),
+    ("← 이 노드에 연결", "← Link to this node"),
+    ("누르면 바로 연결됩니다", "Click to link immediately"),
+    ("편집", "Edit"),
+    ("제목을 편집합니다", "Edit the title"),
+    ("＋ 추가", "＋ Add"),
+    ("＋ 추가 닫기", "＋ Close"),
+    ("연결할 노드를 골라 잇습니다", "Pick a node to link"),
+    ("전체 끊기", "Unlink all"),
+    ("입력 연결을 모두 끊습니다", "Unlink all inputs"),
+    ("입력 연결을 모두 끊었습니다.", "Unlinked all inputs."),
+    ("× 끊기", "× Unlink"),
+    ("'{title}' 연결을 끊습니다.", "Unlink '{title}'."),
+    ("더 이을 노드가 없습니다", "No more nodes to link"),
+    ("제목으로 찾기", "Find by title"),
+    (
+        "{n}개 더 있습니다. 제목으로 찾아 좁히세요.",
+        "{n} more. Find by title to narrow the list.",
+    ),
+    ("맞는 노드가 없습니다", "No node matches"),
+    (
+        "어시스턴트 말투·역할 지시 (선택):",
+        "Assistant tone/role instruction (optional):",
+    ),
+    (
+        "예: 너는 친절한 한국어 튜터야.",
+        "E.g.: You are a friendly Korean tutor.",
+    ),
+    ("이 컨텍스트를 지웁니다", "Remove this context"),
+    (
+        "OFF 상태입니다. 켜야 실행됩니다",
+        "This node is OFF. Turn it on to run",
+    ),
+    ("실행 중입니다", "Running"),
+    (
+        "설정에서 MCP 서버를 먼저 연결하세요",
+        "Connect an MCP server in Settings first",
+    ),
+    ("크게 보기", "Zoom"),
+    (
+        "출력을 큰 창으로 봅니다",
+        "View the output in a large window",
+    ),
+    ("맵 크기:", "Map size:"),
+    ("양방향으로 연결했습니다.", "Linked both ways."),
+    ("설정 따름 ({})", "Follow settings ({})"),
+    (
+        "이 노드만 다른 AI로 실행합니다. 키·주소는 설정에서 그 공급자에 넣은 값을 씁니다",
+        "Runs only this node on another AI. Uses the key and address entered for that provider in Settings",
+    ),
+    ("AI:", "AI:"),
+    ("통과 점수:", "Pass score:"),
+    (
+        "최고 점수가 이보다 낮으면 입력 노드를 평가 의견과 함께 다시 실행합니다. 0이면 끔",
+        "Below this best score the input nodes run again with the judge's feedback. 0 = off",
+    ),
+    ("재시도:", "Retries:"),
+    ("AI 비교", "Compare AIs"),
+    (
+        "키가 있는 AI마다 복사해 함께 실행하고, 평가 노드가 점수를 매깁니다",
+        "Copies this node for every AI with a key, runs them together, and a judge node scores them",
+    ),
+    (
+        "이 노드만 쓰는 AI 공급자",
+        "AI provider used by this node only",
+    ),
+    (
+        "노드 '{title}': 평가할 입력이 없습니다. 답을 낸 노드를 연결하세요.",
+        "Node '{title}': nothing to judge. Link nodes that have answers.",
+    ),
+    ("노드 '{title}' 평가 중…", "Judging node '{title}'…"),
+    (
+        "평가 {score}점 < 통과 {pass}점: {n}개 노드를 의견과 함께 다시 실행합니다 ({round}/{max})",
+        "Score {score} < pass {pass}: rerunning {n} nodes with feedback ({round}/{max})",
+    ),
+    (
+        "실행 중인 일괄 작업이 끝난 뒤 다시 시도하세요.",
+        "Try again once the running batch ends.",
+    ),
+    (
+        "AI 비교는 프롬프트가 있는 AI 답변 노드에서만 할 수 있습니다.",
+        "Compare works only on AI answer nodes that have a prompt.",
+    ),
+    (
+        "AI 비교에는 키가 있는 공급자가 2개 이상 필요합니다 (지금 {n}개). 설정에서 키를 넣으세요.",
+        "Compare needs at least 2 providers with a key (now {n}). Add keys in Settings.",
+    ),
+    ("{} · 평가", "{} · Judge"),
+    (
+        "AI 비교: {n}개 노드 실행 중",
+        "Compare AIs: running {n} nodes",
+    ),
+    (
+        "AI 비교 완료. 평가 노드에서 점수를 보세요.",
+        "Compare done. See the scores in the judge node.",
+    ),
+    (
+        "AI 비교 완료 (실패 {failed}개). 평가 노드에서 점수를 보세요.",
+        "Compare done ({failed} failed). See the scores in the judge node.",
+    ),
+    ("평가", "Judge"),
+    (
+        "평가 기준 (비우면 정확성·완성도·명료성):",
+        "Criteria (empty: accuracy, completeness, clarity):",
+    ),
+    (
+        "예: 사실 정확성, 근거 제시, 읽기 쉬움",
+        "e.g. factual accuracy, cites evidence, easy to read",
+    ),
+    ("승인 대기 중", "Waiting for approval"),
+    (
+        "■ 중지 ({n}개 승인 대기)",
+        "■ Stop ({n} waiting for approval)",
+    ),
+    ("이 실행에 필요한 키", "Keys this run needs"),
+    (
+        "이 PC 메모리에만 보관합니다. 저장하려면 위에서 그 제공자를 고른 뒤 넣으세요.",
+        "Kept in memory on this PC only. To save one, pick that provider above and enter it there.",
+    ),
+    ("지울까요?", "Delete?"),
+    ("승인 대기 {n}개 — 보기", "{n} waiting for approval — show"),
+    (
+        "사람의 승인을 기다리는 노드로 이동합니다. 승인하기 전에는 뒤 노드가 실행되지 않습니다.",
+        "Goes to the node waiting for a person's approval. The nodes after it do not run until it is approved.",
+    ),
+    (
+        "고친 글이 다음 노드로 갑니다",
+        "The edited text goes to the next node",
+    ),
+    ("승인", "Approve"),
+    ("거절", "Reject"),
+    (
+        "거절하면 뒤 노드는 실행되지 않습니다",
+        "Rejecting skips the nodes after this one",
+    ),
+    (
+        "가지: {names} — 연결선 우클릭으로 가지를 고르세요",
+        "Branches: {names} — right-click a link to pick its branch",
+    ),
+    ("선택된 가지: {b}", "Picked branch: {b}"),
+    ("분기 제외", "Branch not taken"),
+    (
+        "앞 조건 분기가 다른 가지를 골라 실행하지 않았습니다 (실패 아님)",
+        "The branch before this picked another way, so this did not run (not a failure)",
+    ),
+    (
+        "노드 '{title}': 승인을 기다립니다.",
+        "Node '{title}': waiting for approval.",
+    ),
+    (
+        "승인 대기: {title} — 앱에서 승인하거나 거절하세요.",
+        "Approval needed: {title} — approve or reject it in the app.",
+    ),
+    ("사람이 거절했습니다.", "Rejected by a person."),
+    (
+        "노드 '{}': 선택되지 않은 가지라 건너뜁니다.",
+        "Node '{}': on a branch that was not picked, left out.",
+    ),
+    (
+        "이 연결은 '{b}' 가지일 때만 전달합니다.",
+        "This link delivers only on branch '{b}'.",
+    ),
+    (
+        "이 연결은 가지와 상관없이 전달합니다.",
+        "This link always delivers.",
+    ),
+    ("가지: 항상 전달", "Branch: always"),
+    ("가지: {b}", "Branch: {b}"),
+    (
+        "이 가지가 선택될 때만 대상 노드가 실행됩니다",
+        "The target runs only when this branch is picked",
+    ),
+    ("조건 분기", "Branch"),
+    ("사람 승인", "Approval"),
+    (
+        "가지 규칙 (한 줄에 하나 — 이름: 조건):",
+        "Branch rules (one per line — name: condition):",
+    ),
+    (
+        "승인하는 사람에게 보일 안내 (선택):",
+        "Note for the approver (optional):",
+    ),
+    (
+        "예: 긍정: 좋아\n오류: /error|실패/\n높음: score >= 8\n기타: *",
+        "e.g. positive: great\nerror: /error|fail/\nhigh: score >= 8\nother: *",
+    ),
+    (
+        "예: 고객에게 보내기 전에 금액을 확인하세요",
+        "e.g. Check the amounts before it goes to the customer",
+    ),
+    (
+        "노드 '{title}': 반복할 항목이 없습니다. 목록을 내는 노드를 연결하세요.",
+        "Node '{title}': no items to map. Link a node that outputs a list.",
+    ),
+    (
+        "노드 '{title}': 항목 {n}개 — 반복은 한 번에 {max}개까지입니다.",
+        "Node '{title}': {n} items — a map runs up to {max} at a time.",
+    ),
+    (
+        "노드 '{title}' 반복 {done}/{n}",
+        "Node '{title}' map {done}/{n}",
+    ),
+    ("노드 '{title}' 반복 0/{n}", "Node '{title}' map 0/{n}"),
+    ("반복", "Map"),
+    (
+        "항목마다 실행할 프롬프트 ({{item}}·{{index}}):",
+        "Prompt per item ({{item}}·{{index}}):",
+    ),
+    (
+        "예: {{item}}을 한 문장으로 소개하세요",
+        "e.g. Introduce {{item}} in one sentence",
+    ),
+    (
+        "DeepSeek 할인 시간에만 실행",
+        "Run only in DeepSeek discount hours",
+    ),
+    (
+        "평일 10–13시·15–19시(한국 시간) 피크를 피해 반값 시간으로 미룹니다. 중국 공휴일은 반영하지 않습니다",
+        "Moves runs out of the weekday peaks (10–13 and 15–19 KST) to the half-price hours. Chinese public holidays are not counted",
+    ),
+    ("추론 깊이:", "Reasoning:"),
+    (
+        "Claude effort·Gemini 추론 수준·OpenAI reasoning.effort. 낮추면 빠르고 싸며, 다른 AI는 무시합니다",
+        "Claude effort / Gemini thinking level / OpenAI reasoning.effort. Lower is faster and cheaper; other AIs ignore it",
+    ),
+    ("Claude 프롬프트 캐시", "Claude prompt cache"),
+    (
+        "같은 지시·자료를 되풀이하는 체인·배치에서 입력 비용을 줄입니다. 짧은 프롬프트는 캐시되지 않습니다 — 카드의 토큰 표시에서 '캐시 읽기'로 확인하세요",
+        "Cuts input cost in chains and batches that repeat the same instructions and data. Short prompts are not cached — check 'cache read' in the card's token info",
+    ),
+    (
+        "대기 (90 · 5m · 2h · 14:30 · 할인):",
+        "Wait (90 · 5m · 2h · 14:30 · offpeak):",
+    ),
+    ("MCP 서버 (stdio·HTTP)", "MCP servers (stdio·HTTP)"),
+    (
+        "명령 대신 https:// 주소를 넣으면 원격 서버(Streamable HTTP)로 연결합니다. 토큰은 이 PC 사용자 암호화로 저장되고 내보내기에서 빠집니다.",
+        "Put an https:// address instead of a command to reach a remote server (Streamable HTTP). Tokens are saved encrypted for this Windows user and left out of exports.",
+    ),
+    (
+        "에이전트가 파괴적 도구도 쓰게 허용",
+        "Let the agent use destructive tools",
+    ),
+    (
+        "읽기 전용으로 표시되지 않은 도구(삭제·변경, 표시가 없는 도구 포함)입니다. 끄면 에이전트 목록에서 빠지고 호출도 거부됩니다",
+        "Tools not marked read-only (delete/change, including tools with no marks). Off: they are left out of the agent's list and refused if called",
+    ),
+    ("선택", "optional"),
+    ("⚠ 파괴적", "⚠ destructive"),
+    (
+        "서버가 삭제·변경하는 도구로 표시했습니다",
+        "The server marks this tool as deleting or changing things",
+    ),
+    ("이 캔버스를 MCP 서버로", "This canvas as an MCP server"),
+    (
+        "켜기 (이 PC 안에서만 · 토큰 필요)",
+        "On (this PC only · token required)",
+    ),
+    (
+        "Claude Code 같은 외부 에이전트가 노드 목록을 보고, 출력을 읽고, 노드를 실행할 수 있습니다",
+        "Outside agents such as Claude Code can list the nodes, read outputs and run nodes",
+    ),
+    ("포트", "Port"),
+    ("주소:", "Address:"),
+    ("토큰 복사", "Copy token"),
+    ("토큰을 복사했습니다.", "Token copied."),
+    ("Claude Code 연결 명령 복사", "Copy Claude Code command"),
+    (
+        "토큰이 들어 있습니다. 다른 사람과 공유하지 마세요",
+        "It contains the token. Do not share it",
+    ),
+    ("연결 명령을 복사했습니다.", "Command copied."),
+    ("토큰 새로 만들기", "New token"),
+    (
+        "이전 토큰으로 연결한 에이전트는 다시 연결해야 합니다",
+        "Agents connected with the old token must connect again",
+    ),
+    (
+        "HTTP 요청 노드도 같은 내부망 규칙을 따릅니다. 비밀 값은 {{env:SYMPHONY_이름}} 환경 변수로 넣으세요.",
+        "HTTP request nodes follow the same intranet rule. Put secrets in {{env:SYMPHONY_NAME}} environment variables.",
+    ),
+    ("파일 노드 폴더", "File node folder"),
+    ("시스템 출력", "System output"),
+    ("시스템 출력 노드 허용", "Allow system output nodes"),
+    (
+        "저장할 파일 (문장이나 경로, 한 줄에 하나):",
+        "Files to save (a sentence or a path, one per line):",
+    ),
+    (
+        "예: 바탕화면에 회의록을 워드와 PDF로 저장해줘",
+        "e.g. save report as word and pdf to desktop",
+    ),
+    ("저장 위치: {path}", "Save to: {path}"),
+    (
+        "켜면 시스템 출력 노드가 입력을 이 PC의 바탕화면·문서·다운로드나 지정한 경로에 파일로 저장합니다. 워드·엑셀·파워포인트·PDF·한글·웹페이지·CSV·JSON 등 이름의 형식대로 만듭니다. 처음 쓰는 폴더는 실행 때 승인을 받습니다.",
+        "When on, system output nodes save their input as a file on this PC's Desktop, Documents, Downloads or a path you give, in the format its name asks for: Word, Excel, PowerPoint, PDF, Hanword, web page, CSV, JSON and more. A folder used for the first time asks for approval when the node runs.",
+    ),
+    (
+        "기존 파일은 덮어쓰지 않습니다. 실행 파일 형식, 시작프로그램 폴더, 네트워크 경로는 막습니다.",
+        "Existing files are never replaced. Executable file types, Startup folders and network paths are blocked.",
+    ),
+    (
+        "승인한 폴더 (다음부터 묻지 않음):",
+        "Approved folders (not asked again):",
+    ),
+    ("승인 취소", "Revoke"),
+    (
+        "묻지 않고 바로 저장 (자동 승인)",
+        "Save without asking (auto-approve)",
+    ),
+    (
+        "켜면 어느 폴더든 승인 없이 저장합니다. 다른 사람이 만든 캔버스를 실행할 때는 꺼 두세요. 막는 항목과 덮어쓰기 금지는 그대로입니다.",
+        "When on, any folder is saved to without approval. Turn this off before running a canvas made by someone else. The blocked items and the no-replace rule still apply.",
+    ),
+    ("(꺼짐 — 폴더를 고르세요)", "(off — pick a folder)"),
+    ("폴더 선택", "Pick folder"),
+    ("끄기", "Turn off"),
+    (
+        "파일 읽기·저장 노드는 이 폴더 안만 씁니다. 저장은 기존 파일을 덮어쓰지 않고 새 이름을 붙입니다.",
+        "File read/save nodes only use this folder. Saving never overwrites: a new name is used.",
+    ),
+    ("파일 읽기", "Read file"),
+    ("파일 저장", "Save file"),
+    ("HTTP 요청", "HTTP request"),
+    ("알림 보내기", "Send alert"),
+    (
+        "읽을 파일 (허용 폴더 안, 한 줄에 하나):",
+        "Files to read (inside the folder, one per line):",
+    ),
+    (
+        "저장할 파일 이름 (허용 폴더 안):",
+        "File name to save (inside the folder):",
+    ),
+    (
+        "요청 (메서드 주소 · 헤더 · 빈 줄 · 본문):",
+        "Request (method URL · headers · blank line · body):",
+    ),
+    (
+        "알림 글 (비우면 입력 그대로, {{input}} 사용 가능):",
+        "Alert text (empty: the input as is; {{input}} works):",
+    ),
+    ("예: 보고서/초안.md", "e.g. reports/draft.md"),
+    ("예: 결과/요약.md", "e.g. results/summary.md"),
+    (
+        "예: POST https://hooks.example.com/x\nAuthorization: Bearer {{env:SYMPHONY_TOKEN}}\n\n{\"text\": \"{{input}}\"}",
+        "e.g. POST https://hooks.example.com/x\nAuthorization: Bearer {{env:SYMPHONY_TOKEN}}\n\n{\"text\": \"{{input}}\"}",
+    ),
+    (
+        "예: 오늘 요약: {{input}}",
+        "e.g. Today's summary: {{input}}",
+    ),
+    ("이미지도 보내기 (비전)", "Send images too (vision)"),
+    (
+        "카드 이미지와 연결된 노드의 이미지를 함께 보냅니다 (최대 4장·5MB) — Claude·Gemini·deepseek-flash",
+        "Sends the card's image and the linked nodes' images (up to 4, 5 MB each) — Claude, Gemini, deepseek-flash",
+    ),
+    ("글 보기", "Text view"),
+    ("표 보기", "Table view"),
+    (
+        "보고서 전체를 표로 정리해 보여 줍니다.",
+        "Shows the whole report laid out as tables.",
+    ),
+    ("종류", "Kind"),
+    ("대상", "Subject"),
+    ("근거", "Grounding"),
+    ("개요", "Overview"),
+    ("항목", "Section"),
+    ("내용", "Content"),
+    ("날짜", "Date"),
+    ("주소", "Address"),
+    ("디자인 편집", "Edit design"),
+    (
+        "디자인 26종 중 고르고, 색·제목 띠·서체·크기·여백을 고칩니다. Word·PDF·웹 페이지에도 그대로 씁니다.",
+        "Pick one of 26 designs and change its colours, title band, typeface, sizes and spacing. Word, PDF and web page files use it too.",
+    ),
+    ("편집됨", "edited"),
+    ("디자인", "Design"),
+    ("제목 띠 모양", "Title band"),
+    ("서체 (파일)", "Typeface (files)"),
+    ("줄무늬", "Stripes"),
+    ("처음 디자인으로", "Back to the design"),
+    (
+        "고친 것을 버리고 고른 디자인으로 돌아갑니다.",
+        "Drops the changes and goes back to the picked design.",
+    ),
+    ("앱 테마 따르기", "Follow the app theme"),
+    ("채운 띠", "Filled band"),
+    ("옆 막대", "Side bar"),
+    ("고딕", "Sans"),
+    ("명조", "Serif"),
+    ("제목 띠", "Title band colour"),
+    ("제목 글자", "Title text"),
+    ("머리줄", "Header row"),
+    ("머리줄 글자", "Header text"),
+    ("항목 칸", "Section cells"),
+    ("강조 표시", "Accent marks"),
+    ("경고 칸", "Warning cells"),
+    ("본문 글자", "Body text"),
+    ("모서리 둥글기", "Corner rounding"),
+    ("제목 크기 (pt)", "Title size (pt)"),
+    ("본문 크기 (pt)", "Body size (pt)"),
+    ("칸 여백", "Cell spacing"),
+    ("코퍼릿 블루", "Corporate Blue"),
+    ("이그제큐티브 네이비", "Executive Navy"),
+    ("미드나잇 골드", "Midnight Gold"),
+    ("에메랄드 파이낸스", "Emerald Finance"),
+    ("버건디 클래식", "Burgundy Classic"),
+    ("슬레이트 미니멀", "Slate Minimal"),
+    ("그래파이트 모노", "Graphite Mono"),
+    ("오션 틸", "Ocean Teal"),
+    ("로열 퍼플", "Royal Purple"),
+    ("선셋 코랄", "Sunset Coral"),
+    ("포레스트", "Forest"),
+    ("차콜 오렌지", "Charcoal Orange"),
+    ("아이보리 클래식", "Ivory Classic"),
+    ("노르딕 프로스트", "Nordic Frost"),
+    ("로즈 골드", "Rose Gold"),
+    ("사파이어", "Sapphire"),
+    ("코퍼", "Copper"),
+    ("올리브", "Olive"),
+    ("인디고 테크", "Indigo Tech"),
+    ("크림슨", "Crimson"),
+    ("샌드 베이지", "Sand Beige"),
+    ("아틱 시안", "Arctic Cyan"),
+    ("플럼", "Plum"),
+    ("스틸 블루", "Steel Blue"),
+    ("모노 에디토리얼", "Mono Editorial"),
+    ("민트 프레시", "Mint Fresh"),
+    ("AI 분석 결과", "AI analysis results"),
+    ("답 {n}개", "{n} answers"),
+    (
+        "오른쪽 패널의 AI 버튼(보고서·요약·인사이트)을 누르면 결과가 여기에 나옵니다.",
+        "Results appear here when you press an AI button (report, summary, insight) in the right panel.",
+    ),
+    ("AI 분석 중…", "AI analysis running…"),
+    ("AI 답 {n}개", "{n} AI answers"),
+    ("AI 결과 창 앞으로", "Bring AI window forward"),
+    ("AI 결과 창 열기", "Open AI results window"),
+    (
+        "보고서·요약 결과를 새 창에서 보고 Word·텍스트로 저장합니다.",
+        "See report and summary results in a new window and save them as Word or text.",
+    ),
+    ("Word로 저장", "Save as Word"),
+    (
+        "이 답을 Word 문서(.docx)로 저장합니다.",
+        "Saves this answer as a Word document (.docx).",
+    ),
+    ("텍스트로 저장", "Save as text"),
+    (
+        "이 답을 텍스트 파일(.txt)로 저장합니다.",
+        "Saves this answer as a text file (.txt).",
+    ),
+    (
+        "노드 '{title}': 하위 캔버스를 읽지 못했습니다 — {e}",
+        "Node '{title}': could not read the sub-canvas — {e}",
+    ),
+    (
+        "노드 '{title}' 하위 캔버스 {done}/{n}",
+        "Node '{title}' sub-canvas {done}/{n}",
+    ),
+    (
+        "노드 '{title}' 하위 캔버스 실행 중…",
+        "Running node '{title}' sub-canvas…",
+    ),
+    ("하위 캔버스", "Sub-canvas"),
+    ("캔버스 파일 경로 (.json):", "Canvas file path (.json):"),
+    (
+        "예: C:\\작업\\요약 파이프라인.json",
+        "e.g. C:\\work\\summary pipeline.json",
+    ),
+    ("내 프리셋", "My presets"),
+    ("프리셋으로 저장", "Save as preset"),
+    (
+        "이 지시를 노드 제목으로 저장해 다른 노드에 씁니다",
+        "Saves this instruction under the node's title for other nodes",
+    ),
+    ("프리셋 '{name}'을 저장했습니다.", "Saved preset '{name}'."),
+    (
+        "노드의 '프리셋으로 저장'으로 역할 지시를 모아 두면 다른 노드에 한 번에 넣을 수 있습니다.",
+        "Collect role instructions with a node's 'Save as preset' and put them on other nodes in one click.",
+    ),
+    ("AI 내장 검색", "AI built-in search"),
+    (
+        "질문 (AI 공급자의 웹 검색으로 답합니다):",
+        "Question (answered with the AI provider's own web search):",
+    ),
+    (
+        "비우면 꺼집니다. 노드 실행마다 스팬 하나(모델·토큰·시간, GenAI 규약)를 보냅니다. 프롬프트와 출력은 보내지 않습니다.",
+        "Empty turns it off. Each node run sends one span (model, tokens, time; GenAI conventions). Prompts and outputs are not sent.",
+    ),
+    ("OpenTelemetry", "OpenTelemetry"),
+    ("스킬:", "Skills:"),
+    (
+        "누르면 이 노드에서 뺍니다",
+        "Click to remove it from this node",
+    ),
+    ("+ 스킬", "+ Skill"),
+    (
+        "설정 → MCP 연결 → 스킬에서 승인하세요",
+        "Approve skills in Settings → MCP → Skills",
+    ),
+    ("Claude 샌드박스 스킬:", "Claude sandbox skills:"),
+    (
+        "Claude가 코드 실행 샌드박스에서 돌리는 스킬(pptx·xlsx·docx·pdf 또는 올린 스킬). 만든 파일은 파일 노드 폴더에 저장됩니다",
+        "Skills Claude runs in its code-execution sandbox (pptx, xlsx, docx, pdf or uploaded ones). Files they make are saved to the file-node folder",
+    ),
+    ("스킬 A/B", "Skill A/B"),
+    (
+        "스킬 있음/없음으로 함께 실행하고 평가 노드가 점수를 매깁니다 (결과는 benchmark.json)",
+        "Runs with and without the skills side by side; a judge node scores them (result in benchmark.json)",
+    ),
+    ("스킬 초안", "Skill draft"),
+    (
+        "우승 답과 평가 기준으로 SKILL.md 초안을 만듭니다 (승인 전에는 쓰이지 않음)",
+        "Drafts a SKILL.md from the winning answer and the criteria (not used until approved)",
+    ),
+    ("스킬 (Agent Skills)", "Skills (Agent Skills)"),
+    (
+        "SKILL.md 폴더입니다. 승인한 스킬만 노드에 붙고, 파일이 하나라도 바뀌면 다시 승인해야 합니다. 스크립트는 이 PC에서 실행하지 않습니다.",
+        "SKILL.md folders. Only approved skills go on nodes, and any changed file needs a new approval. Scripts never run on this PC.",
+    ),
+    ("~/.agents/skills 읽기", "Read ~/.agents/skills"),
+    ("~/.claude/skills 읽기", "Read ~/.claude/skills"),
+    ("폴더 추가", "Add folder"),
+    ("다시 찾기", "Rescan"),
+    ("앱 스킬 폴더 열기", "Open app skills folder"),
+    ("찾은 스킬이 없습니다.", "No skills found."),
+    ("스크립트형", "needs scripts"),
+    ("코디네이터형", "coordinator"),
+    ("다른 제품용", "other product"),
+    (
+        "fork: 캔버스로 펼쳐 쓰세요",
+        "fork: spread it into a canvas",
+    ),
+    ("캔버스 스킬", "canvas skill"),
+    ("초안", "draft"),
+    ("승인됨", "approved"),
+    ("철회", "Revoke"),
+    ("바뀜 — 다시 승인", "Changed — approve again"),
+    ("캔버스로 펼치기", "Spread into canvas"),
+    (
+        "블루프린트가 이 스킬의 절차를 노드 그래프로 만듭니다",
+        "The blueprint turns this skill's procedure into a node graph",
+    ),
+    ("하위 캔버스로 넣기", "Add as sub-canvas"),
+    ("트리거 평가", "Trigger eval"),
+    ("올리기 확인", "Confirm upload"),
+    ("Claude에 올리기", "Upload to Claude"),
+    (
+        "Claude 워크스페이스에 올립니다. 같은 워크스페이스의 모든 API 키가 읽고 지울 수 있습니다",
+        "Uploads to the Claude workspace. Every API key of that workspace can read and delete it",
+    ),
+    ("스킬 이름", "Skill name"),
+    (
+        "선택한 노드를 스킬로 저장",
+        "Save selected nodes as a skill",
+    ),
+    (
+        "선택이 없으면 캔버스 전체를 SKILL.md + assets/canvas.json으로 저장합니다",
+        "Without a selection the whole canvas is saved as SKILL.md + assets/canvas.json",
+    ),
+    ("한 번 더 누르면 올립니다.", "Click again to upload."),
+    ("스킬로 저장했습니다: {dir}", "Saved as a skill: {dir}"),
+    (
+        "노드 '{title}': 샌드박스 스킬은 Claude 노드에서만 됩니다.",
+        "Node '{title}': sandbox skills work only on Claude nodes.",
+    ),
+    (
+        "샌드박스 스킬 '{name}'을 모릅니다: pptx·xlsx·docx·pdf이거나 설정 → 스킬에서 Claude에 올린 스킬이어야 합니다.",
+        "Unknown sandbox skill '{name}': use pptx, xlsx, docx, pdf or a skill uploaded to Claude in Settings → Skills.",
+    ),
+    (
+        "노드 '{title}' Claude 샌드박스에서 실행 중…",
+        "Running node '{title}' in the Claude sandbox…",
+    ),
+    (
+        "스킬 '{name}'을 찾을 수 없습니다",
+        "Skill '{name}' was not found",
+    ),
+    (
+        "스킬 '{name}'이 승인되지 않았거나 승인 뒤에 바뀌었습니다. 설정 → 스킬에서 승인하세요",
+        "Skill '{name}' is not approved or changed after approval. Approve it in Settings → Skills",
+    ),
+    (
+        "스킬 '{name}'은 스크립트를 실행해야 해서 노드에 붙일 수 없습니다 (Claude 샌드박스 스킬로 쓰세요)",
+        "Skill '{name}' needs to run scripts, so it cannot go on a node (use it as a Claude sandbox skill)",
+    ),
+    (
+        "스킬 '{name}'은 다른 제품용입니다 ({compat})",
+        "Skill '{name}' is for another product ({compat})",
+    ),
+    (
+        "스킬 '{name}'은 승인된 지침형 스킬이어야 합니다.",
+        "Skill '{name}' must be an approved instruction skill.",
+    ),
+    ("내보낼 노드가 없습니다.", "No nodes to export."),
+    (
+        "승인된 캔버스 스킬만 하위 캔버스로 넣을 수 있습니다.",
+        "Only approved canvas skills can be added as a sub-canvas.",
+    ),
+    (
+        "스킬 A/B는 스킬이 붙은 노드에서만 할 수 있습니다.",
+        "Skill A/B works only on nodes with skills.",
+    ),
+    ("{} · 스킬 없음", "{} · without skill"),
+    ("{} · 스킬 있음", "{} · with skill"),
+    ("{} · 스킬 평가", "{} · skill judge"),
+    ("과제 달성, 정확성, 명료성", "task done, accuracy, clarity"),
+    (
+        "스킬 '{skill}': 있음 {with}점 · 없음 {without}점 (차이 {delta:+})",
+        "Skill '{skill}': with {with} · without {without} (delta {delta:+})",
+    ),
+    (
+        "스킬 '{skill}': 평가 점수를 읽지 못했습니다",
+        "Skill '{skill}': could not read the scores",
+    ),
+    (
+        "다른 스킬 작업이 진행 중입니다.",
+        "Another skill job is running.",
+    ),
+    ("먼저 평가 노드를 실행하세요.", "Run the judge node first."),
+    ("스킬 초안을 만드는 중…", "Drafting a skill…"),
+    (
+        "스킬 초안을 저장했습니다(승인 전): {dir}",
+        "Saved a skill draft (not approved): {dir}",
+    ),
+    (
+        "트리거 평가 '{name}': {report}",
+        "Trigger eval '{name}': {report}",
+    ),
+    (
+        "Claude에 올렸습니다: {name} → {id}",
+        "Uploaded to Claude: {name} → {id}",
+    ),
+    ("스킬 작업 실패: {e}", "Skill job failed: {e}"),
+    (
+        "서버 스킬 '{name}'을 읽었습니다.",
+        "Read server skill '{name}'.",
+    ),
+    (
+        "서버 스킬 '{name}'을 쓸 수 없습니다: {e}",
+        "Cannot use server skill '{name}': {e}",
+    ),
+    (
+        "트리거 평가에는 evals/eval_queries.json([{query, should_trigger}])이 필요합니다.",
+        "Trigger eval needs evals/eval_queries.json ([{query, should_trigger}]).",
+    ),
+    (
+        "트리거 평가는 네이티브 도구 호출이 되는 공급자(Claude·Gemini·DeepSeek)에서만 됩니다.",
+        "Trigger eval works only with native tool calling (Claude, Gemini, DeepSeek).",
+    ),
+    ("트리거 평가 중…", "Running trigger eval…"),
+    (
+        "승인된 폴더 스킬만 올릴 수 있습니다.",
+        "Only approved folder skills can be uploaded.",
+    ),
+    (
+        "이름에 anthropic·claude가 들어간 스킬은 Claude에 올릴 수 없습니다.",
+        "Skills named with anthropic or claude cannot be uploaded to Claude.",
+    ),
+    ("Claude에 올리는 중…", "Uploading to Claude…"),
+    (
+        "에이전트는 연결된 MCP 서버나 승인된 스킬이 필요합니다.",
+        "An agent needs a connected MCP server or an approved skill.",
+    ),
+    ("오류 시", "on error"),
+    ("재시도 {n}초", "retry in {n}s"),
+    (
+        "일시적인 오류라 잠시 뒤 자동으로 다시 시도합니다",
+        "A passing error: it tries again by itself shortly",
+    ),
+    (
+        "바뀐 것이 없어 지난 답을 다시 썼습니다",
+        "Nothing changed, so the last answer was reused",
+    ),
+    ("뒤 노드까지 실행", "Also run the nodes after it"),
+    (
+        "예약 시각마다 이 노드와 그 뒤에 연결된 노드를 함께 실행합니다",
+        "Each scheduled time runs this node and the nodes linked after it",
+    ),
+    ("▶ 여기부터 아래로", "▶ From here down"),
+    (
+        "이 노드와 그 뒤 노드를 실행합니다",
+        "Runs this node and the nodes after it",
+    ),
+    ("▶ 여기까지", "▶ Up to here"),
+    (
+        "앞 노드들부터 이 노드까지 실행합니다",
+        "Runs the nodes before this one, then this one",
+    ),
+    ("건너뜀", "Skip"),
+    ("답한 입력만으로 실행", "Run on the inputs that answered"),
+    (
+        "실패 내용까지 받아 실행",
+        "Run with the failure notices too",
+    ),
+    (
+        "[오류] 실행 변수 '{name}'가 없습니다. 메뉴 → 실행 → 실행 변수에서 만드세요.",
+        "[error] There is no run variable '{name}'. Add it in Menu → Run → Run variables.",
+    ),
+    ("중단됨", "Interrupted"),
+    ("입력 실패", "On fail"),
+    (
+        "입력 노드가 실패했을 때: 건너뜀(기본) · 답한 입력만으로 실행 · 실패 내용까지 받아 실행",
+        "When an input node failed: skip (default) · run on the inputs that answered · run with the failure notices too",
+    ),
+    ("재시도", "Retries"),
+    ("회", "×"),
+    (
+        "요청 한도(429)·서버 오류·네트워크·시간 초과일 때 잠시 기다렸다가 다시 시도합니다. 파일 쓰기·전송·POST처럼 두 번 하면 안 되는 노드는 기본 0회",
+        "On a rate limit (429), server error, network error or time-out it waits a little and tries again. Nodes that must not act twice (file writes, sending, POST) default to 0",
+    ),
+    ("제한 시간", "Time limit"),
+    ("설정 따름", "From settings"),
+    (
+        "이 노드만의 제한 시간(초). 0이면 설정의 값을 씁니다",
+        "This node's own time limit in seconds. 0 uses the one in settings",
+    ),
+    (
+        "파일이 바뀌면 실행 (뒤 노드까지)",
+        "Run when the files change (and the nodes after it)",
+    ),
+    (
+        "읽는 파일의 크기나 수정 시각이 바뀌면 이 노드와 그 뒤 노드를 실행합니다 (몇 초마다 확인)",
+        "When a file it reads changes size or time, runs this node and the nodes after it (checked every few seconds)",
+    ),
+    ("일괄 실행", "Batch runs"),
+    ("동시 실행 상한", "Run at once, at most"),
+    (
+        "모델·웹·프로세스처럼 밖으로 나가는 작업을 한 번에 몇 개까지 돌릴지 (템플릿 같은 로컬 단계와 데모는 세지 않음)",
+        "How many jobs that go out (models, web, processes) a batch runs at once (local steps like templates and the demo do not count)",
+    ),
+    ("AI 공급자별", "per AI provider"),
+    (
+        "공급자 하나에 동시에 보내는 요청 수 (요청 한도 429를 피함)",
+        "Requests sent to one provider at once (keeps clear of 429 rate limits)",
+    ),
+    (
+        "바뀐 것만 실행 (같은 입력이면 지난 답 재사용)",
+        "Run only what changed (reuse the last answer for the same input)",
+    ),
+    (
+        "프롬프트·모델·입력·첨부가 지난 성공 실행과 같으면 다시 부르지 않습니다. 웹·파일·에이전트·전송 노드는 항상 실행하고, 노드를 직접 실행하면 항상 새로 부릅니다",
+        "When prompt, model, inputs and attachments are the same as the last good run, it does not call again. Web, file, agent and sending nodes always run, and running a node yourself always calls anew",
+    ),
+    ("실행당 비용 상한 $", "Spend per run, at most $"),
+    ("토큰 상한", "Token limit"),
+    (
+        "0이면 제한 없음. 상한에 닿으면 남은 유료 노드를 건너뜁니다 (가격을 모르는 모델은 토큰 상한으로만 막힘).",
+        "0 means no limit. At the limit the paid nodes left are skipped (a model without a known price is held only by the token limit).",
+    ),
+    ("실행 기록 보관", "Keep run records"),
+    (
+        "최근 실행을 몇 개까지 남길지. 0이면 기록하지 않고, 앱이 꺼진 실행도 이어서 할 수 없습니다",
+        "How many recent runs to keep. 0 writes none, and a run the app closed during cannot be taken up again",
+    ),
+    ("개 (0 = 끔)", "(0 = off)"),
+    ("▶ 실패한 것만 다시 ({n})", "▶ Run the failed again ({n})"),
+    (
+        "직전 실행에서 실패·건너뜀·중단된 노드만 다시 실행합니다 (성공한 앞 노드의 답을 그대로 씀)",
+        "Runs again only the nodes the last run failed, skipped or stopped (the good answers before them are used as they are)",
+    ),
+    ("실행 기록", "Run records"),
+    (
+        "지난 실행의 결과·비용을 보고 되돌립니다",
+        "See past runs' results and cost, and put them back",
+    ),
+    ("실행 변수 ({n})", "Run variables ({n})"),
+    (
+        "프롬프트의 {{var.이름}}을 실행할 때 채웁니다",
+        "Fills {{var.name}} in prompts when a run starts",
+    ),
+    (
+        "{when}에 시작한 실행이 끝나지 않았습니다 ({done}/{n} 완료).",
+        "The run started {when} did not finish ({done}/{n} done).",
+    ),
+    ("중단된 실행", "Interrupted run"),
+    (
+        "이어서 하면 끝난 노드의 답은 두고 나머지만 실행합니다. 꺼질 때 파일을 쓰거나 보내던 노드는 다시 하지 않고 '결과 모름'으로 남깁니다.",
+        "Going on keeps the answers of the finished nodes and runs the rest. A node that was writing or sending when the app went away is not repeated; it is left as 'result unknown'.",
+    ),
+    ("이어서 실행", "Go on"),
+    ("실행 변수", "Run variables"),
+    (
+        "프롬프트·역할 지시에 {{var.이름}}으로 쓰면 실행할 때 값이 들어갑니다. 앞 노드의 출력 안에 있는 {{var.…}}은 채우지 않습니다.",
+        "Write {{var.name}} in a prompt or instructions and the value goes in when a run starts. A {{var.…}} inside an earlier node's output is not filled.",
+    ),
+    (
+        "변수는 캔버스와 함께 저장됩니다. 이름에 key·token·secret이 들어가면 내보낼 때 값을 지웁니다.",
+        "Variables are saved with the canvas. A name with key, token or secret in it has its value removed on export.",
+    ),
+    ("값", "Value"),
+    ("＋ 변수 추가", "＋ Add variable"),
+    (
+        "빨간 이름은 쓸 수 없습니다 (글자·숫자·_·-·. 만, 띄어쓰기 없이).",
+        "A red name cannot be used (letters, digits, _ - . only, no spaces).",
+    ),
+    (
+        "설정에서 실행 기록 보관이 꺼져 있습니다.",
+        "Keeping run records is off in settings.",
+    ),
+    ("{n}개", "{n}"),
+    ("새로 고침", "Refresh"),
+    ("아직 기록된 실행이 없습니다.", "No runs recorded yet."),
+    (" · 실패 {n}", " · {n} failed"),
+    ("왼쪽에서 실행을 고르세요.", "Pick a run on the left."),
+    ("이 실행의 답으로 되돌리기", "Put this run's answers back"),
+    (
+        "같은 노드(번호·제목)에 이 실행의 출력을 다시 넣습니다. Ctrl+Z로 취소할 수 있습니다",
+        "Puts this run's outputs back on the same nodes (number and title). Ctrl+Z undoes it",
+    ),
+    ("재사용", "reused"),
+    ("실패", "failed"),
+    (" · 재시도 {n}", " · {n} retries"),
+    (" · 지난 실행과 다름", " · differs from the run before"),
+    (
+        "실행 기록에서 노드 {n}개의 답을 되돌렸습니다.",
+        "Put back the answers of {n} nodes from the run record.",
+    ),
+    (
+        "이 연결은 앞 노드가 실패했을 때만 전달합니다 (오류 처리 경로).",
+        "This link delivers only when the earlier node failed (an error path).",
+    ),
+    (
+        "이 연결은 다시 보통 연결입니다.",
+        "This link is a plain one again.",
+    ),
+    (
+        "실패했을 때만 전달 (오류 처리)",
+        "Deliver only on failure (error handling)",
+    ),
+    (
+        "앞 노드가 실패하면 이 연결로 오류 내용을 넘기고 대상 노드를 실행합니다. 성공하면 대상은 건너뜁니다",
+        "When the earlier node fails, this link passes the error on and runs the target node. On success the target is skipped",
+    ),
+    (
+        "켜진 노드를 전부 동시에 실행 (승인·분기·대기·평가와 그 뒤 노드는 입력을 기다림)",
+        "Runs every node that is on at once (approvals, branches, waits, judges and the nodes after them wait for their inputs)",
+    ),
+    ("재시도 대기", "Waiting to retry"),
+    ("재사용됨", "Reused"),
+    ("실행 정책", "How it runs"),
+    (
+        "노드 '{title}': {e} — {secs}초 뒤 다시 시도합니다 ({n}/{max})",
+        "Node '{title}': {e} — trying again in {secs}s ({n}/{max})",
+    ),
+    (" (자동 재시도 {n}회 뒤)", " (after {n} automatic retries)"),
+    ("[거절됨] {e}", "[rejected] {e}"),
+    (
+        "[건너뜀] 앞 노드에서 사람이 거절했습니다.",
+        "[skipped] a person rejected an earlier node.",
+    ),
+    ("거절 {n}개", "{n} rejected"),
+    ("재사용 {n}개", "{n} reused"),
+    (
+        "[건너뜀] 이번 실행의 비용 상한(${cap})에 닿았습니다 (사용 ${spent}).",
+        "[skipped] this run reached its spending limit (${cap}; spent ${spent}).",
+    ),
+    (
+        "[건너뜀] 이번 실행의 토큰 상한({cap})에 닿았습니다 (사용 {spent}).",
+        "[skipped] this run reached its token limit ({cap}; used {spent}).",
+    ),
+    (
+        "노드 '{}': 바뀐 것이 없어 지난 답을 다시 씁니다.",
+        "Node '{}': nothing changed, so the last answer is reused.",
+    ),
+    (
+        "실행할 노드가 없습니다 (OFF·빈 프롬프트·실행 중 제외).",
+        "Nothing to run (OFF, empty prompts and running nodes are left out).",
+    ),
+    (
+        "다시 실행할 실패 노드가 없습니다.",
+        "No failed nodes to run again.",
+    ),
+    (
+        "예약 실행: 노드 '{title}'와 그 뒤 노드",
+        "Scheduled run: node '{title}' and the nodes after it",
+    ),
+    (
+        "파일이 바뀌어 실행합니다: {titles}",
+        "Files changed, running: {titles}",
+    ),
+    (
+        "[오류] 앱이 이 노드를 실행하던 중에 꺼져 결과를 모릅니다. 확인한 뒤 직접 실행하세요.",
+        "[error] The app went away while this node ran, so its result is unknown. Check, then run it yourself.",
+    ),
+    (
+        "노드 '{title}': 실행하기 전에 확인을 기다립니다.",
+        "Node '{title}': waiting for a check before it runs.",
+    ),
+    (
+        "확인 대기: {title} — 앱에서 승인하거나 거절하세요.",
+        "Check needed: {title} — approve or reject it in the app.",
+    ),
+    ("실행 전 확인", "Check before running"),
+    (
+        "승인하면 이 노드가 실행되고, 거절하면 뒤 노드는 실행되지 않습니다",
+        "Approving runs this node; rejecting skips the nodes after it",
+    ),
+    ("외부 글이 와도 실행", "Run even with outside text"),
+    (
+        "웹·HTTP·에이전트에서 온 글이 입력에 섞여도 묻지 않고 실행합니다 (그 글을 쓴 사람이 이 노드를 조종할 수 있음)",
+        "Runs without asking even when text from the web, HTTP or an agent is in its inputs (whoever wrote that text can steer this node)",
+    ),
+    (
+        "외부 글이 섞이면 실행 전에 묻기",
+        "Ask before running with outside text",
+    ),
+    (
+        "웹·HTTP·에이전트에서 온 글이 입력에 있으면 HTTP·알림·파이썬·에이전트·시스템 출력 노드가 승인을 기다립니다 (승인 노드를 거친 글은 묻지 않음)",
+        "When text from the web, HTTP or an agent is in the inputs, HTTP, notification, Python, agent and system output nodes wait for approval (text that went through an approval node does not ask)",
+    ),
+    (
+        "파이썬에 환경 변수 전부 넘기기",
+        "Give Python every environment variable",
+    ),
+    (
+        "끄면 파이썬은 실행에 필요한 것(PATH·TEMP·PYTHON… 등)만 받고, 셸에 있는 API 키 같은 값은 받지 않습니다",
+        "Off: Python gets only what it needs to start (PATH, TEMP, PYTHON… and so on), not values such as API keys in the shell",
+    ),
+    ("다른 곳에서 온 캔버스", "Canvas from elsewhere"),
+    (
+        "파이썬·HTTP·파일 쓰기·알림·에이전트·하위 캔버스 노드는 처음 실행할 때 묻습니다",
+        "Python, HTTP, file write, notification, agent and sub-canvas nodes ask the first time they run",
+    ),
+    ("이 캔버스 믿기", "Trust this canvas"),
+    (
+        "노드의 코드와 주소를 확인한 뒤에 누르세요",
+        "Press after checking the nodes' code and addresses",
+    ),
+    (
+        "다른 곳에서 온 캔버스의 노드입니다. 승인하면 이 캔버스를 믿고 실행합니다.",
+        "This node is from a canvas that came from elsewhere. Approving trusts this canvas and runs it.",
+    ),
+    (
+        "노드 '{from}'에서 온 외부 글이 입력에 섞여 있습니다. 승인하면 이번에 한 번 실행합니다.",
+        "Outside text from node '{from}' is in its inputs. Approving runs it this once.",
+    ),
+    ("실행할 내용 ({mode}):", "What it runs ({mode}):"),
+    ("받은 입력:", "What it is given:"),
+    (
+        "유료 AI 노드가 없어 비용이 들지 않습니다",
+        "No paid AI nodes: it costs nothing",
+    ),
+    (
+        "예상: 약 {usd} · 약 {tokens}토큰 (유료 노드 {n}개)",
+        "Estimate: about {usd} · about {tokens} tokens ({n} paid nodes)",
+    ),
+    (
+        " · 입력 {n}개는 공급자가 셈",
+        " · {n} inputs counted by the provider",
+    ),
+    (
+        " · 출력 {n}개는 지난 기록이 없어 {guess}토큰으로 가정",
+        " · {n} outputs have no past runs, assumed {guess} tokens",
+    ),
+    (
+        " · {n}개는 가격을 몰라 금액에 없음",
+        " · {n} with no known price are not in the amount",
+    ),
+    (
+        " · 반복 {n}개는 항목 수를 몰라 1회로 셈",
+        " · {n} maps counted once (item count not known yet)",
+    ),
+    ("{n}토큰", "{n} tokens"),
+    (
+        "예상 비용(약 {usd}, 약 {tokens}토큰)이 실행당 상한 {limit}을 넘어 시작하지 않았습니다. 메뉴 → 실행에서 '그래도 실행'을 누르거나 상한을 올리세요.",
+        "The estimate (about {usd}, about {tokens} tokens) is over the per-run limit {limit}, so the run did not start. Press 'Run anyway' in Menu → Run, or raise the limit.",
+    ),
+    (
+        "예상 비용이 상한을 넘어 멈춘 실행이 있습니다",
+        "A run is held: its estimate is over the limit",
+    ),
+    ("그래도 실행", "Run anyway"),
+    (
+        "멈춘 실행을 시작합니다. 실행 중에 상한에 닿으면 남은 유료 노드는 여전히 건너뜁니다",
+        "Starts the held run. Reaching the limit while it runs still skips the paid nodes left",
+    ),
+    ("예상 비용", "Estimate cost"),
+    (
+        "켜진 노드를 지금 실행하면 대략 얼마가 드는지 (Claude 노드의 입력은 Claude가 무료로 셈)",
+        "Roughly what running the nodes that are on would cost now (Claude counts its nodes' input for free)",
+    ),
+    ("녹화에서 재생 {n}개", "{n} replayed from the record"),
+    (
+        "노드 '{}': 녹화된 답을 다시 씁니다.",
+        "Node '{}': using the recorded answer again.",
+    ),
+    (
+        "[오류] 녹화에 이 입력의 답이 없어 실행하지 않았습니다 (녹화만 쓰는 재생).",
+        "[error] The record has no answer for this input, so it did not run (replay from the record only).",
+    ),
+    ("이 기록으로 재생 실행", "Replay this run"),
+    (
+        "켜진 노드를 실행하되, 받은 것이 이 기록 때와 같은 노드는 기록된 답을 씁니다 (호출·전송·파일 쓰기 없음). 바뀐 노드만 실제로 실행합니다",
+        "Runs the nodes that are on, but a node given the same as in this run uses the recorded answer (no call, no sending, no file write). Only what changed runs for real",
+    ),
+    ("녹화만 쓰기", "Record only"),
+    (
+        "켜면 기록에 없는 노드도 실제로 실행하지 않고 실패로 남깁니다 (돈이 들지 않는 시연·시험)",
+        "On: a node the record has no answer for is not run for real either; it is left failed (demos and tests that cost nothing)",
+    ),
+    ("Ollama (이 PC)", "Ollama (this PC)"),
+    (
+        "Ollama의 자체 API(/api/chat)로 이 PC의 모델을 부릅니다. 키가 필요 없고 비용이 들지 않습니다. 요청마다 프롬프트 길이에 맞는 문맥 창(num_ctx)을 보냅니다 — OpenAI 호환 주소(/v1)는 이 값을 무시해 긴 입력이 잘립니다.",
+        "Calls a model on this PC through Ollama's own API (/api/chat). No key and no cost. Each request asks for a context window (num_ctx) that fits the prompt — the OpenAI-compatible address (/v1) ignores it and cuts long inputs.",
+    ),
+    (
+        "Mock은 네트워크 없이 데모 출력을 만듭니다. 실제 호출은 Meta·Claude·Gemini·DeepSeek·OpenAI 또는 이 PC의 Ollama를 선택하세요.",
+        "Mock makes demo output without the network. For real calls pick Meta, Claude, Gemini, DeepSeek, OpenAI or Ollama on this PC.",
+    ),
+    (
+        "▶ 할인 실행 (Claude 일괄 50%)",
+        "▶ Discount run (Claude batch, 50%)",
+    ),
+    (
+        "켜진 노드를 실행하되 Claude 노드는 Message Batches로 반값에 보냅니다. 연결 단계마다 답이 오기까지 최대 24시간 걸리고, 앱을 닫았다 열어도 이어서 받습니다",
+        "Runs the nodes that are on, sending Claude nodes through Message Batches at half price. Each step of links can take up to 24 hours to answer, and closing and reopening the app picks the answers up",
+    ),
+    (
+        "노드 '{title}': 할인 일괄 처리에 넣었습니다 (최대 24시간).",
+        "Node '{title}': put in the discount batch (up to 24 hours).",
+    ),
+    (
+        "승인·분기·대기·평가 노드가 있는 캔버스는 할인 실행을 할 수 없습니다 (단계마다 최대 24시간이 걸립니다).",
+        "A canvas with approval, branch, wait or judge nodes cannot use a discount run (each step can take up to 24 hours).",
+    ),
+    (
+        "할인 실행할 Claude 노드가 없습니다 (첨부·이미지·스킬이 없는 Claude AI 답변 노드만 일괄 처리됩니다).",
+        "No Claude nodes for a discount run (only Claude AI answer nodes without attachments, images or skills go in a batch).",
+    ),
+    (
+        "할인 일괄 처리 중 {done}/{total}",
+        "Discount batch running {done}/{total}",
+    ),
+    (
+        "MCP로 실행을 시작한 쪽이 준 실행 변수가 이 노드에 들어갑니다. 승인하면 이번에 한 번 실행합니다.",
+        "Run variables given by whoever started this run over MCP go into this node. Approving runs it this once.",
+    ),
+    (
+        "[잘림] Gemini가 여기서 답을 끊고 이어받기(CONTINUATION)를 요청했습니다. 이 앱은 아직 이어받지 않으니 나누어 요청하세요.",
+        "[cut] Gemini stopped the answer here and asked to continue (CONTINUATION). This app does not continue yet, so ask in smaller parts.",
+    ),
+    (
+        "노드형 멀티 프롬프트 캔버스 (Claude·OpenAI·Gemini·DeepSeek·Meta·Ollama + MCP)",
+        "Node-based multi-prompt canvas (Claude, OpenAI, Gemini, DeepSeek, Meta, Ollama + MCP)",
+    ),
+    (
+        "Responses API로 보냅니다. 요청마다 store:false를 보내 OpenAI 쪽 저장을 끄고, 추론 모델이라 온도는 보내지 않습니다. 노드의 추론 깊이가 reasoning.effort가 됩니다.",
+        "Sent through the Responses API. Each request carries store:false so OpenAI keeps nothing, and no temperature is sent (the models reason). A node's depth becomes reasoning.effort.",
+    ),
+    (
+        "DeepSeek 검색은 AI 공급자 DeepSeek의 키(또는 DEEPSEEK_API_KEY)를 씁니다. 답을 받은 검색 1,000회에 $0.75입니다.",
+        "DeepSeek search uses the key of the DeepSeek AI provider (or DEEPSEEK_API_KEY). It costs $0.75 per 1,000 answered searches.",
+    ),
+    (
+        "노드 '{title}': {was} 실패({e}) — {now}로 넘깁니다",
+        "Node '{title}': {was} failed ({e}) — handing over to {now}",
+    ),
+    ("대체 {n}", "Fallback {n}"),
+    ("설정의 모델", "Model in settings"),
+    ("이 대체 빼기", "Remove this fallback"),
+    ("+ 대체 공급자", "+ Fallback provider"),
+    (
+        "이 노드의 AI가 답하지 못하면(잔액·키·없는 모델·거절, 재시도 뒤에도 과부하) 다음 공급자로 넘깁니다",
+        "When this node's AI cannot answer (no balance or key, a model that is gone, a refusal, or still overloaded after retries), the next provider takes over",
+    ),
+    ("이 PC 밖으로 보내도 됨", "May leave this PC"),
+    (
+        "이 노드는 이 PC의 모델로 돕니다. 끄면 유료 클라우드 대체는 건너뜁니다",
+        "This node runs on a model on this PC. Off: paid cloud fallbacks are skipped",
+    ),
+    (
+        "지난 실행은 {who}가 대신 답했습니다",
+        "The last run was answered by {who} instead",
+    ),
+    (
+        "비우면 꺼집니다. 실행마다 트레이스 하나: 실행 스팬 아래에 노드 스팬(모델·토큰·시간, GenAI 규약), 에이전트 노드 아래에 도구 호출 스팬. 프롬프트와 출력은 보내지 않습니다.",
+        "Empty turns it off. One trace per run: node spans (model, tokens, time; GenAI conventions) under a run span, tool call spans under agent nodes. Prompts and outputs are not sent.",
+    ),
+    (
+        "도구 인자·결과도 보내기",
+        "Send tool arguments and results too",
+    ),
+    (
+        "에이전트의 도구 호출 스팬에 인자와 결과(각 4,000자까지)를 넣습니다. 비밀이 섞일 수 있습니다",
+        "Puts arguments and results (up to 4,000 characters each) into the agent's tool call spans. They may hold secrets",
+    ),
+    ("지식 검색", "Knowledge search"),
+    ("지식 검색 + 답변", "Knowledge search + answer"),
+    (
+        "찾을 내용 (비우면 입력 그대로, {{input}} 사용 가능):",
+        "What to find (empty: the input as is; {{input}} works):",
+    ),
+    (
+        "질문 (내 문서에서 찾아 답합니다, {{input}} 사용 가능):",
+        "Question (answered from your documents; {{input}} works):",
+    ),
+    (
+        "예: ACME 계약의 납기 조건",
+        "e.g. delivery terms of the ACME contract",
+    ),
+    (
+        "예: 지난 분기 회의에서 정한 예산은?",
+        "e.g. what budget did last quarter's meeting set?",
+    ),
+    (
+        "참고 자료(번호가 붙은 문서 조각)만 근거로 답하고, 쓴 자료의 번호를 [1]처럼 붙이세요. 자료에 없는 내용이면 없다고 말하세요.",
+        "Answer only from the reference material (numbered document passages) and cite the numbers you used, like [1]. If the material does not say, say so.",
+    ),
+    (
+        "지식 묶음 '{name}' 색인 완료: 파일 {f}개 · 조각 {c}개 · 건너뜀 {s}개",
+        "Knowledge base '{name}' indexed: {f} files · {c} chunks · {s} skipped",
+    ),
+    ("색인 작업이 멈췄습니다", "The indexing job stopped"),
+    ("지식 묶음 '{name}': {e}", "Knowledge base '{name}': {e}"),
+    (
+        "노드 '{title}': 지식 묶음을 고르세요 (설정 → 지식 묶음)",
+        "Node '{title}': pick a knowledge base (Settings → Knowledge bases)",
+    ),
+    (
+        "노드 '{title}' 지식 묶음 '{base}'에서 찾는 중…",
+        "Node '{title}' searching knowledge base '{base}'…",
+    ),
+    ("지식 묶음", "Knowledge bases"),
+    (
+        "내 문서 폴더를 색인해 두면 '지식 검색' 노드와 에이전트가 찾아 씁니다. 글자로 읽는 파일(텍스트·코드·docx·xlsx·pptx·hwpx·PDF)만 넣습니다. 스캔한 PDF처럼 글자가 없는 파일은 건너뜁니다. 이 PC의 Ollama 모델이면 비용이 없습니다.",
+        "Index your document folders and 'Knowledge search' nodes and agents search them. Only files read as text (text, code, docx, xlsx, pptx, hwpx, PDF) go in; files with no text, such as scanned PDFs, are skipped. An Ollama model on this PC costs nothing.",
+    ),
+    ("+ 폴더", "+ Folder"),
+    ("확장자", "Extensions"),
+    ("비우면 읽을 수 있는 전부", "Empty: every readable kind"),
+    ("임베딩", "Embedding"),
+    ("조각", "Chunk"),
+    ("자", " chars"),
+    (
+        "색인: 파일 {f}개 · 조각 {c}개 · {model}",
+        "Index: {f} files · {c} chunks · {model}",
+    ),
+    ("아직 색인이 없습니다", "No index yet"),
+    ("색인 중 {d}/{n}", "Indexing {d}/{n}"),
+    ("파일 세는 중…", "Counting files…"),
+    ("멈추기", "Stop"),
+    ("색인 만들기·갱신", "Build or update index"),
+    ("묶음 지우기", "Remove base"),
+    ("단가 모름", "price unknown"),
+    (
+        "'{name}': 파일 {f}개 중 {c}개를 새로 읽어 조각 {n}개(약 {tok}토큰)를 임베딩합니다. 예상 {money}",
+        "'{name}': reads {c} of {f} files again and embeds {n} chunks (about {tok} tokens). Estimated {money}",
+    ),
+    ("시작", "Start"),
+    ("+ 지식 묶음", "+ Knowledge base"),
+    ("(쓰지 않음)", "(none)"),
+    ("(고르세요)", "(pick one)"),
+    (
+        "설정 → 지식 묶음에서 폴더를 색인해 두세요",
+        "Index folders under Settings → Knowledge bases",
+    ),
+    ("가져올 조각 수", "Passages to return"),
+    (
+        "실행 중에는 판을 되돌릴 수 없습니다.",
+        "A version cannot be put back while something runs.",
+    ),
+    ("그 판을 찾지 못했습니다.", "That version was not found."),
+    (
+        "판 {h}로 되돌렸습니다 (되돌리기로 취소).",
+        "Put version {h} back (undo takes it away).",
+    ),
+    (
+        "다른 실행이 끝난 뒤에 시작하세요.",
+        "Start it once the other run is over.",
+    ),
+    ("평가할 노드가 없습니다.", "There is no node to grade."),
+    (
+        "스위트 예상 ${usd} · {tok}토큰(행 {n}개)이 상한을 넘어 시작하지 않습니다.",
+        "The suite's estimate of ${usd} · {tok} tokens ({n} rows) is over the limit, so it does not start.",
+    ),
+    (
+        "평가 스위트를 멈췄습니다: {e}",
+        "The evaluation suite stopped: {e}",
+    ),
+    (
+        "평가 '{name}': {p}/{n} 통과 · ${usd}",
+        "Suite '{name}': {p}/{n} passed · ${usd}",
+    ),
+    (
+        " · 지난번보다 좋아짐 {b} · 나빠짐 {w}",
+        " · better than last time {b} · worse {w}",
+    ),
+    ("평가 스위트", "Evaluation suites"),
+    (
+        "데이터셋(CSV·JSONL)의 행마다 캔버스를 한 번 돌리고, 고른 노드의 답을 검사합니다. 열은 실행 변수 {{var.열}}로 들어가고, 검사에서는 {{열}}로 씁니다.",
+        "Runs the canvas once per row of a dataset (CSV or JSONL) and checks the chosen node's answer. Columns go in as run variables {{var.column}}; checks name them as {{column}}.",
+    ),
+    (
+        "'{name}' 실행 중: 행 {i}/{n}",
+        "'{name}' running: row {i}/{n}",
+    ),
+    ("스위트 지우기", "Remove suite"),
+    ("+ 평가 스위트", "+ Evaluation suite"),
+    ("판 이력", "Versions"),
+    (
+        "실행을 시작할 때마다 캔버스(노드·연결·프롬프트·모델, 결과 제외)를 판으로 남깁니다. 판을 고르면 지금과 무엇이 다른지 보여 줍니다.",
+        "Every run keeps the canvas (nodes, links, prompts, models; not results) as a version. Pick one to see what differs from now.",
+    ),
+    (
+        "아직 남은 판이 없습니다. 한 번 실행하세요.",
+        "No versions yet. Run the canvas once.",
+    ),
+    (" (지금)", " (now)"),
+    ("그 판 → 지금", "That version → now"),
+    (
+        "실행에 영향을 주는 차이가 없습니다.",
+        "Nothing that changes a run differs.",
+    ),
+    ("이 판으로 되돌리기", "Put this version back"),
+    ("데이터셋", "Dataset"),
+    ("검사할 노드", "Node to check"),
+    ("마지막 노드", "Last node"),
+    ("+ 검사", "+ Check"),
+    (
+        "검사가 없으면 노드가 실패하지 않았는지만 봅니다.",
+        "With no checks, only whether the node failed counts.",
+    ),
+    (
+        "최근: {p}/{n} 통과 · ${usd} · {tok}토큰 · 평균 {s}초 · 판 {v}",
+        "Latest: {p}/{n} passed · ${usd} · {tok} tokens · {s}s on average · version {v}",
+    ),
+    (
+        "(끝까지 돌지 않고 멈춘 실행)",
+        "(stopped before the last row)",
+    ),
+    (
+        "지난번 대비: 좋아짐 {b} · 나빠짐 {w} · 같음 {s}",
+        "Against last time: better {b} · worse {w} · same {s}",
+    ),
+    ("포함", "Contains"),
+    ("포함하지 않음", "Does not contain"),
+    ("(검사 값이 비었습니다)", "(the value to check is empty)"),
+    ("같음", "Equals"),
+    ("올바른 JSON", "Valid JSON"),
+    ("최대 글자 수", "At most N characters"),
+    ("실패하지 않음", "Did not fail"),
+    (
+        "실행할 때의 캔버스를 비교하고 되돌립니다",
+        "Compare the canvas as it was at each run, and put one back",
+    ),
+    (
+        "데이터셋의 행마다 돌려 답을 검사하고 지난번과 비교합니다",
+        "Run once per dataset row, check the answers, compare with last time",
+    ),
+    (
+        "MCP '{server}'가 묻습니다 — 창에서 답하세요.",
+        "MCP '{server}' is asking — answer in the window.",
+    ),
+    ("MCP 서버의 질문", "Question from an MCP server"),
+    ("'{server}' 서버가 묻습니다", "The server '{server}' asks"),
+    ("기다리는 질문 {n}개 더", "{n} more questions waiting"),
+    (
+        "이 페이지에서 진행하라고 합니다:",
+        "It asks you to continue on this page:",
+    ),
+    ("페이지 열기", "Open the page"),
+    ("다 했습니다", "Done"),
+    (
+        "비밀번호·API 키·카드 번호는 여기에 넣지 마세요 (서버는 그런 것을 이 양식으로 물으면 안 됩니다).",
+        "Do not type passwords, API keys or card numbers here (a server must not ask for those in this form).",
+    ),
+    ("보내기", "Send"),
+    (
+        "기억할 이름(키)을 프롬프트 첫 줄에 쓰세요",
+        "Write the name (key) to remember under in the prompt",
+    ),
+    (
+        "기억할 입력이 비어 있습니다",
+        "There is no input to remember",
+    ),
+    ("[기억함] {key} ({n}자)", "[Remembered] {key} ({n} chars)"),
+    (
+        "기억에 그런 것이 없습니다: {spec}",
+        "Nothing like that in memory: {spec}",
+    ),
+    ("캔버스 기억", "Canvas memory"),
+    (
+        "'기억 쓰기' 노드와 에이전트가 남긴 것입니다. 다음 실행에서 '기억 읽기' 노드가 꺼내 씁니다. ⚠ 표시는 웹·HTTP·에이전트 글에서 온 것이라, 그것을 읽은 노드 뒤의 전송·실행 노드는 승인을 기다립니다.",
+        "What 'memory write' nodes and agents kept. 'Memory read' nodes take it out in later runs. ⚠ marks text from the web, HTTP or an agent: sending and acting nodes after a node that read it wait for approval.",
+    ),
+    ("아직 기억이 없습니다.", "Nothing remembered yet."),
+    (
+        "확인했음 (외부 표시 지우기)",
+        "Checked (clear the outside mark)",
+    ),
+    ("모두 지우기", "Clear all"),
+    ("기억 읽기", "Memory read"),
+    ("기억 쓰기", "Memory write"),
+    (
+        "읽을 기억 (이름 · * 전부 · ?낱말 찾기):",
+        "Memory to read (a name · * all · ?words to search):",
+    ),
+    (
+        "기억할 이름 (+이름이면 덧붙임, 입력이 내용):",
+        "Name to remember under (+name adds to it; the input is the content):",
+    ),
+    ("예: 보낸 소식", "e.g. sent news"),
+    ("예: +보낸 소식", "e.g. +sent news"),
+    ("기억 ({n})", "Memory ({n})"),
+    (
+        "캔버스가 실행 사이에 남긴 것을 보고 고칩니다",
+        "See and edit what the canvas keeps between runs",
+    ),
+    (
+        "기억 도구 (remember·recall)",
+        "Memory tools (remember · recall)",
+    ),
+    (
+        "에이전트가 캔버스 기억을 읽고 남깁니다. 에이전트가 남긴 것은 외부 글로 표시됩니다",
+        "The agent reads and keeps canvas memory. What it keeps is marked as outside text",
+    ),
+    ("웹훅:", "Webhook:"),
+    (
+        "POST에 같은 토큰. JSON 본문의 값이 실행 변수가 되고(밖에서 온 값이라 전송 노드는 승인을 기다림), ?wait=초 로 결과까지 기다리며, Idempotency-Key 헤더가 같으면 한 번만 실행합니다.",
+        "POST with the same token. The JSON body's values become run variables (values from outside, so sending nodes wait for approval); ?wait=seconds waits for the result; requests with the same Idempotency-Key header run once.",
+    ),
+    ("웹훅 curl 복사", "Copy webhook curl"),
+    ("웹훅 명령을 복사했습니다.", "Copied the webhook command."),
+    ("Claude 대화 스레드", "Claude message thread"),
+    (
+        "둘째 턴부터 새 턴만 보내 긴 에이전트 루프의 첫 응답이 빨라집니다. 값은 같고, 대화가 Anthropic 서버에 최대 1시간 남아 ZDR·HIPAA 대상이 아닙니다",
+        "From the second turn only the new turns are sent, so long agent loops answer sooner. Same price; the conversation stays on Anthropic's servers for up to an hour, so it is not eligible for ZDR or HIPAA",
+    ),
+    (
+        "더 강한 모델로 올림: {n}개",
+        "Moved to a stronger model: {n}",
+    ),
+    (
+        "점수가 낮으면 더 강한 모델로",
+        "Low score: use a stronger model",
+    ),
+    (
+        "다시 실행하는 입력 노드가 자기 대체 사슬의 다음 공급자·모델로 답합니다. 입력 노드의 대체 사슬에 더 강한 모델을 순서대로 넣어 두세요",
+        "An input sent back answers with the next provider and model of its own fallback chain. List stronger models there, in order",
+    ),
+    (
+        "노드 '{title}': MCP로 부른 쪽에서 승인했습니다",
+        "Node '{title}': approved by the MCP caller",
+    ),
+    (
+        "노드 '{title}': MCP로 부른 쪽에서 거절했습니다",
+        "Node '{title}': rejected by the MCP caller",
+    ),
+    (
+        "부른 쪽에서 승인 노드를 물을 수 있음",
+        "Callers may ask their user to approve",
+    ),
+    (
+        "canvas_run에 wait를 주고 부르면, 승인 노드에서 멈출 때 부른 MCP 앱(예: Claude Code)이 그쪽 사람에게 승인을 묻습니다(input_required). 외부 글 때문에 멈춘 노드와 시스템 출력은 언제나 이 앱에서만 승인합니다",
+        "When canvas_run is called with wait, an approval node it stops at is asked of the calling MCP app's user (for example Claude Code) through input_required. Nodes held for outside text and system output are always approved in this app",
+    ),
+    (
+        "앱이 닫힐 때 남은 작업 {n}개를 취소했습니다.",
+        "Cancelled {n} task(s) left when the app closed.",
+    ),
+    (
+        "실행 중입니다. 모두 취소하려면 Esc를 한 번 더 누르세요 (Shift+Esc는 바로 취소).",
+        "A run is going. Press Esc again to cancel all of it (Shift+Esc cancels at once).",
+    ),
+    (
+        "더블클릭: 열기 · 우클릭: 메뉴",
+        "Double-click: open · Right-click: menu",
+    ),
+    (
+        "저장하지 않은 변경이 있습니다 (Ctrl+S)",
+        "There are unsaved changes (Ctrl+S)",
+    ),
+    ("○ 키 없음: {names}", "○ No key: {names}"),
+    ("API 키 설정 열기", "Open API key settings"),
+    (
+        "문서 파일에 저장합니다 (처음이면 위치를 묻습니다) · Ctrl+S",
+        "Save to the document file (asks where the first time) · Ctrl+S",
+    ),
+    ("다른 이름으로", "Save as"),
+    (
+        "다른 파일로 저장 · Ctrl+Shift+S",
+        "Save to another file · Ctrl+Shift+S",
+    ),
+    ("저장된 파일 열기 · Ctrl+O", "Open a saved file · Ctrl+O"),
+    (
+        "캔버스를 비우고 새로 시작합니다 (먼저 묻습니다)",
+        "Clear the canvas and start over (asks first)",
+    ),
+    ("실행 모드", "Run mode"),
+    ("■ 중지 ({done}/{total})", "■ Stop ({done}/{total})"),
+    ("■ 중지 ({n}개 실행 중)", "■ Stop ({n} running)"),
+    (
+        "실행 중인 노드를 모두 취소합니다 · Shift+Esc",
+        "Cancel every running node · Shift+Esc",
+    ),
+    (
+        "켜진 노드를 모두 실행 · Ctrl+Enter",
+        "Run every ON node · Ctrl+Enter",
+    ),
+    (
+        "선택한 노드만 실행합니다 (Shift+클릭·Shift+드래그로 선택) · Shift+Enter",
+        "Run only the selected nodes (select with Shift+click or Shift+drag) · Shift+Enter",
+    ),
+    (
+        "실행이 끝나거나 멈춘 뒤에 시작할 수 있습니다",
+        "Can start once the current run ends or is stopped",
+    ),
+    ("만들기", "Create"),
+    (
+        "보이는 곳에 새 노드 · Ctrl+N",
+        "A new node where you are looking · Ctrl+N",
+    ),
+    ("공유용 내보내기 (키 제외)", "Export to share (no keys)"),
+    (
+        "다른 사람에게 줄 JSON 파일: 키·토큰·이 PC의 폴더·기억은 빼고 저장합니다. 지금 문서 파일은 바뀌지 않습니다",
+        "A JSON file to give someone: saved without keys, tokens, this PC's folders or memory. The current document file is not changed",
+    ),
+    ("⏸ 승인 대기", "⏸ Waiting for approval"),
+    (
+        "설정은 바뀌는 대로 저장됩니다.",
+        "Settings are saved as they change.",
+    ),
+    ("언어·테마", "Language and theme"),
+    ("응답 제한 시간", "Response time limit"),
+    (
+        "저장된 키는 이 PC의 사용자 계정으로 암호화(DPAPI)해 설정 파일에 보관합니다.",
+        "A saved key is kept in the settings file, encrypted for this PC's user account (DPAPI).",
+    ),
+    (
+        "알람 토큰은 이 PC의 사용자 계정으로 암호화(DPAPI)해 보관합니다. 주소·번호는 평문입니다.",
+        "Alarm tokens are kept encrypted for this PC's user account (DPAPI). Addresses and numbers are plain text.",
+    ),
+    ("▶ 할인 실행 −50%", "▶ Discount run −50%"),
+    ("기록·평가 ▼", "History and evals ▼"),
+    ("모델·키", "Model and key"),
+    ("실행·예산", "Run and budget"),
+    ("웹·파일", "Web and files"),
+    ("지식·스킬", "Knowledge and skills"),
+    ("알림·연동", "Alerts and links"),
+    ("저장했습니다: {name}", "Saved: {name}"),
+    ("저장 실패: {e}", "Save failed: {e}"),
+    (
+        "API 키가 없어 실행하지 않았습니다: {names}. AI·키 설정에서 키를 넣으세요.",
+        "Did not run: no API key for {names}. Enter one in AI & key settings.",
+    ),
+    ("축소 · Ctrl+−", "Zoom out · Ctrl+−"),
+    ("확대 · Ctrl+＋", "Zoom in · Ctrl+＋"),
+    ("100%·원점", "100% · origin"),
+    (
+        "모든 노드가 들어오게 맞춥니다 · F",
+        "Fit every node in view · F",
+    ),
+    (
+        "제목·메모 검색 (Ctrl+F)",
+        "Search titles and notes (Ctrl+F)",
+    ),
+    ("100%로 · Ctrl+0", "To 100% · Ctrl+0"),
+    ("미니맵", "Minimap"),
+    (
+        "오른쪽 아래 전체 지도 켜기·끄기",
+        "Show or hide the map in the bottom-right corner",
+    ),
+    (
+        "미니맵 숨기기 (캔버스 왼쪽 아래 도구 막대에서 다시 켬)",
+        "Hide the minimap (turn it back on in the bar at the canvas's bottom left)",
+    ),
+    ("단축키", "Shortcuts"),
+    ("단축키 보기 (F1)", "Shortcuts (F1)"),
+    ("파일·실행", "File and run"),
+    ("문서 파일에 저장", "Save to the document file"),
+    ("다른 이름으로 저장", "Save as"),
+    ("켜진 노드 모두 실행", "Run every ON node"),
+    ("선택한 노드 실행", "Run the selected nodes"),
+    ("Esc ×2 · Shift+Esc", "Esc ×2 · Shift+Esc"),
+    ("실행 모두 취소", "Cancel the whole run"),
+    ("새 노드", "New node"),
+    ("선택 복제", "Duplicate the selection"),
+    ("선택한 노드 제목 편집", "Rename the selected node"),
+    ("Delete ×2", "Delete ×2"),
+    (
+        "선택한 노드를 차례로 연결",
+        "Link the selected nodes in order",
+    ),
+    ("선택을 그룹으로", "Group the selection"),
+    (
+        "모두 선택·복사·잘라내기·붙여넣기",
+        "Select all, copy, cut, paste",
+    ),
+    ("되돌리기·다시 하기", "Undo, redo"),
+    (
+        "선택으로 이동 (없으면 전체 보기)",
+        "Go to the selection (none: fit all)",
+    ),
+    ("확대·축소·100%", "Zoom in, out, 100%"),
+    ("Ctrl+휠", "Ctrl+wheel"),
+    ("포인터 자리에서 확대·축소", "Zoom at the pointer"),
+    ("방향키 (Shift: 크게)", "Arrow keys (Shift: bigger steps)"),
+    ("캔버스 이동", "Move the canvas"),
+    (
+        "빈 곳·가운데 버튼 드래그",
+        "Drag empty space or with the middle button",
+    ),
+    ("Shift+드래그", "Shift+drag"),
+    ("박스 선택", "Box select"),
+    ("결과 패널 열기·닫기", "Open or close the results panel"),
+    ("노드 검색", "Search nodes"),
+    ("출력 동그라미 드래그", "Drag from an output circle"),
+    ("연결 만들기", "Make a link"),
+    ("선 가운데 클릭", "Click the middle of a link"),
+    ("선 우클릭", "Right-click a link"),
+    ("연결 메뉴", "Link menu"),
+    ("우클릭 · Esc", "Right-click · Esc"),
+    ("연결 모드 취소", "Leave link mode"),
+    ("합친 결과 미리보기", "Combined results preview"),
+    ("(이어짐)", "(continued)"),
+    (
+        "모든 노드의 출력을 제목과 함께 복사",
+        "Copy every node's output with its title",
+    ),
+    ("새 창", "New window"),
+    (
+        "합친 결과를 큰 창으로",
+        "The combined results in a large window",
+    ),
+    ("라이브 결과창", "Live results"),
+    (
+        "노드별 결과를 따로 띄운 창 (실행 중 실시간)",
+        "A window of each node's result (live while running)",
+    ),
+    ("공유 ▼", "Share ▼"),
+    ("저장 ▼", "Save ▼"),
+    (
+        "연결이 {n}단이라 할인 실행은 묶음 {n}개를 차례로 보냅니다 (묶음마다 최대 24시간). 그래도 하려면 한 번 더 누르세요.",
+        "The links are {n} levels deep, so a discount run sends {n} batches one after another (each up to 24 hours). Press again to run it anyway.",
+    ),
+    (
+        "연결 {n}단: 묶음 {n}개를 차례로 보냅니다",
+        "{n} link levels: {n} batches one after another",
+    ),
+    (
+        "{done}/{total}개까지만 만들었습니다 (다음 묶음이 두 번 실패: {e}). 나머지는 더 만들어 달라고 다시 요청하세요.",
+        "Made {done}/{total} nodes only (the next part failed twice: {e}). Ask again for the rest.",
+    ),
+    (
+        "Markdown·텍스트, 또는 표(CSV·JSON: id·상태·모델·토큰·비용·답)",
+        "Markdown or text, or a table (CSV or JSON: id, status, model, tokens, cost, answer)",
+    ),
+    ("실패만 복사 (CSV)", "Copy failures only (CSV)"),
+    (
+        "실패·건너뜀 결과를 표로 복사했습니다.",
+        "Copied the failed and skipped results as a table.",
+    ),
+    (
+        "결과가 길어 {used}/{total}개를 실패 먼저, 각 앞부분만 보냈습니다.",
+        "The results are long: {used}/{total} sent, failures first, each from its start.",
+    ),
+    ("실패 {n}", "Failed {n}"),
+    ("전체 {n}", "All {n}"),
+    ("해당하는 노드가 없습니다.", "No nodes match."),
+    (
+        "실패·건너뜀만 봅니다 · F8: 다음 실패로",
+        "Show only failed and skipped · F8: next failure",
+    ),
+    ("실패한 노드가 없습니다.", "No node failed."),
+    ("실패 {i}/{n}", "Failure {i}/{n}"),
+    ("다음 실패한 노드로", "Go to the next failed node"),
+    (
+        "미니맵 — 누르거나 끌어 그곳으로 갑니다",
+        "Minimap — click or drag to go there",
+    ),
+    (
+        "메일·Threads에는 앞 {n}자쯤만 들어갑니다",
+        "Mail and Threads take only about the first {n} characters",
+    ),
+    (
+        "실행 중입니다. 답이 오면 여기에 보입니다.",
+        "Running. The answer shows here when it comes.",
+    ),
+    (
+        "(앞부분만 보입니다 — 전체는 크게 보기)",
+        "(Only the beginning is shown — see all with 'View large')",
+    ),
+    ("이 노드의 출력을 창으로", "This node's output in a window"),
+    ("출력을 복사했습니다.", "Copied the output."),
+    ("화면 크기", "Interface size"),
+    ("글자·버튼 크기", "Text and button size"),
+    (
+        "앱 전체의 글자와 버튼을 키우거나 줄입니다 (캔버스 줌과 별개)",
+        "Makes all text and buttons bigger or smaller (apart from the canvas zoom)",
+    ),
+    ("• 문서에 저장 안 됨", "• Not saved to the document"),
+    (
+        "Ctrl+S로 문서 파일에 저장합니다",
+        "Ctrl+S saves to the document file",
+    ),
+    ("줌", "Zoom"),
+    ("선택 {n}", "{n} selected"),
+    (
+        "실행 진행 · 멈추려면 Shift+Esc",
+        "Run progress · Shift+Esc stops it",
+    ),
+    ("승인 대기 {n}", "{n} waiting"),
+    ("오류 {n}", "{n} failed"),
+    ("실행 중 {n}", "{n} running"),
+    ("화면 밖 노드로 이동", "Go to the node out of view"),
+    ("복제·비교·연결·삭제", "Duplicate, compare, link, delete"),
+    (
+        "같은 설정으로 복사합니다 · Ctrl+D",
+        "Copy with the same settings · Ctrl+D",
+    ),
+    (
+        "드래그: 이동 · 더블클릭: 제목 편집 (F2)",
+        "Drag: move · Double-click: rename (F2)",
+    ),
+    (
+        "일괄 실행이 이미 진행 중입니다. 끝나거나 멈춘 뒤 다시 실행하세요.",
+        "A batch run is already going. Run again once it ends or is stopped.",
+    ),
+    ("더보기 ▼", "More ▼"),
+    (
+        "사실 확인·두 AI 비교·바뀐 점, AI 분석 설정",
+        "Fact check, two AIs, what changed; AI analysis settings",
+    ),
+    ("노드 {n}개", "{n} nodes"),
+    (
+        "AI 답은 최근 {n}개만 둡니다. 가장 오래된 답을 비웠습니다 (저장한 파일은 그대로).",
+        "Only the latest {n} AI answers are kept. The oldest was cleared (files you saved stay).",
+    ),
+    (
+        "두 번 누르면 이 답을 지웁니다",
+        "Press twice to delete this answer",
+    ),
+    (
+        "한 번 더 누르면 이 AI 답을 지웁니다.",
+        "Press again to delete this AI answer.",
+    ),
+    (
+        "파일 창이 이미 열려 있습니다. 작업 표시줄이나 Alt+Tab으로 앞으로 가져오세요.",
+        "A file window is already open. Bring it forward from the taskbar or with Alt+Tab.",
+    ),
+    ("이 폴더 빼기", "Remove this folder"),
+    ("이 기억 지우기", "Delete this memory"),
+    ("이 스킬 폴더 빼기", "Remove this skill folder"),
+    ("이 검사 지우기", "Delete this check"),
+    ("데이터셋 파일 고르기", "Pick the dataset file"),
+    ("글자 작게", "Smaller text"),
+    ("글자 크게", "Bigger text"),
+    ("자동 승인됨", "Auto-approved"),
+    (
+        "사람이 아니라 설정(설정 → 사용자 승인)이 이번 실행을 승인했습니다",
+        "The settings (Settings → Approvals) approved this run, not a person",
+    ),
+    (
+        "노드 '{title}': 설정대로 자동 승인했습니다.",
+        "Node '{title}': approved automatically, as the settings say.",
+    ),
+    (
+        "노드 '{title}': 답이 없어 설정대로 자동 승인했습니다.",
+        "Node '{title}': nobody answered, so it was approved automatically as the settings say.",
+    ),
+    ("{n}초 뒤 자동 승인", "Auto-approve in {n} s"),
+    (
+        "설정 → 사용자 승인에서 정한 대로, 그때까지 아무도 답하지 않으면 승인합니다",
+        "As set in Settings → Approvals: approved if nobody answers by then",
+    ),
+    ("자동 승인 멈춤", "Stop auto-approve"),
+    (
+        "이번 승인은 사람이 답할 때까지 기다립니다",
+        "This approval waits for a person to answer",
+    ),
+    ("사용자 승인", "Approvals"),
+    (
+        "승인 노드와 실행 전 확인은 사람이 답할 때까지 기다립니다. 예약 실행처럼 아무도 화면을 보지 않을 때는 여기서 자동 승인을 켤 수 있습니다.",
+        "Approval nodes and checks before a run wait until a person answers. For runs nobody watches, such as scheduled ones, auto-approval can be turned on here.",
+    ),
+    ("자동 승인", "Auto-approve"),
+    ("승인 노드", "Approval nodes"),
+    ("묻기", "Ask"),
+    (
+        "사람이 승인하거나 거절할 때까지 기다립니다",
+        "Waits until a person approves or rejects",
+    ),
+    (
+        "승인 카드를 보여 주고 알림도 보냅니다. 그 시간 안에 아무도 답하지 않으면 받은 글을 그대로 넘깁니다",
+        "Shows the approval card and sends the alarm. If nobody answers in that time, the text it got goes on unchanged",
+    ),
+    ("바로 자동 승인", "Approve at once"),
+    (
+        "묻지 않고 받은 글을 그대로 다음 노드로 넘깁니다. 승인 노드가 없는 것과 같습니다",
+        "Passes the text it got to the next node without asking, as if there were no approval node",
+    ),
+    ("외부 글 확인", "Outside-text checks"),
+    (
+        "외부 글이나 MCP로 받은 실행 변수가 들어간 HTTP·알림·파이썬·에이전트 노드를, 그 시간 안에 아무도 거절하지 않으면 실행합니다",
+        "Runs an HTTP, notification, Python or agent node given outside text or run variables from an MCP caller if nobody rejects it in that time",
+    ),
+    (
+        "위의 '외부 글이 섞이면 실행 전에 묻기'가 꺼져 있어 묻지 않고 실행합니다",
+        "'Ask before running with outside text' above is off, so these run without asking",
+    ),
+    ("기다리는 시간", "Wait"),
+    (
+        "'초 뒤 자동 승인'이 사람의 답을 기다리는 시간 (5초 ~ 24시간)",
+        "How long 'auto-approve in … s' waits for a person (5 s to 24 hours)",
+    ),
+    (
+        "다른 사람이 만든 캔버스를 실행할 때는 꺼 두세요. 기다리는 동안 카드의 '자동 승인 멈춤'으로 그 한 번은 사람이 답하게 할 수 있습니다.",
+        "Turn this off before running a canvas made by someone else. While one waits, 'Stop auto-approve' on its card leaves that one to a person.",
+    ),
+    (
+        "다른 곳에서 온 캔버스의 확인은 자동 승인하지 않습니다 (실행 메뉴의 '이 캔버스 믿기'로 직접). 시스템 출력 폴더의 자동 승인은 웹·파일 탭에 있습니다. 이 설정은 이 PC에만 저장되고 캔버스 파일로 옮겨 가지 않습니다.",
+        "Checks for a canvas from elsewhere are never auto-approved (use 'Trust this canvas' in the run menu). Auto-approving system output folders is in the Web and files tab. These settings stay on this PC and do not travel with a canvas file.",
+    ),
+];
+
+fn en(key: &str) -> Option<&'static str> {
+    // Built once: a frame looks up hundreds of strings. The first entry for a key wins.
+    static MAP: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
+        let mut map = HashMap::with_capacity(EN_TABLE.len());
+        for &(k, v) in EN_TABLE.iter().chain(EN_RUNTIME) {
+            map.entry(k).or_insert(v);
+        }
+        map
+    });
+    MAP.get(key).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_with_values_translate_around_the_values() {
+        let en = |s: &str| translated(Lang::En, s);
+        assert_eq!(
+            en("입력 파일을 쓰지 못했습니다: 권한 없음"),
+            "Could not write the input file: 권한 없음"
+        );
+        assert_eq!(
+            en("report.pdf: 파일이 32MB보다 큽니다"),
+            "report.pdf: the file is larger than 32 MB"
+        );
+        // Named and unnamed holes in one message.
+        assert_eq!(
+            en("서버의 MCP 버전 1.0을(를) 지원하지 않습니다 (지원: 2.0)"),
+            "The server's MCP version 1.0 is not supported (supported: 2.0)"
+        );
+        // Unnamed holes go by position.
+        assert_eq!(
+            en("모르는 자리표시자: a (입력: b)"),
+            "Unknown placeholder: a (inputs: b)"
+        );
+        // A known word in a hole reads in English too.
+        assert_eq!(en("텔레그램: 전송 실패: x"), "Telegram: send failed: x");
+        // A message nested in a message.
+        assert_eq!(
+            en("2번 노드 '요약': 순환 연결을 끊었습니다."),
+            "Node 2 '요약': Broke a circular link."
+        );
+        assert_eq!(
+            en("3번 노드 'A': 반복 프롬프트에 {{item}}이 없습니다."),
+            "Node 3 'A': the repeat prompt has no {{item}}."
+        );
+    }
+
+    #[test]
+    fn a_message_of_another_shape_is_left_alone() {
+        let en = |s: &str| translated(Lang::En, s);
+        assert_eq!(en("입력 파일을"), "입력 파일을");
+        assert_eq!(
+            en("앞말 입력 파일을 쓰지 못했습니다: x"),
+            "앞말 입력 파일을 쓰지 못했습니다: x"
+        );
+        assert_eq!(translated(Lang::Ko, "저장 실패: x"), "저장 실패: x");
+        // Doubled braces are text: another word there is another message.
+        assert_eq!(
+            en("3번 노드 'A': 반복 프롬프트에 {{다른}}이 없습니다."),
+            "Node 3 'A': 반복 프롬프트에 {{다른}}이 없습니다."
+        );
+        // Braces that are not holes are text.
+        assert_eq!(
+            en("{{env:…}}가 닫히지 않았습니다"),
+            "{{env:…}} is not closed"
+        );
+    }
+
+    #[test]
+    fn every_runtime_entry_keeps_its_holes_in_english() {
+        for (ko, english) in EN_RUNTIME {
+            let (mut a, mut b) = (cut_at_holes(ko).holes, cut_at_holes(english).holes);
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(a, b, "{ko}");
+        }
+    }
+
+    #[test]
+    fn run_time_text_translates_when_known() {
+        assert_eq!(
+            translated(Lang::En, "프롬프트가 비어 있습니다"),
+            "The prompt is empty"
+        );
+        assert_eq!(
+            translated(Lang::Ko, "프롬프트가 비어 있습니다"),
+            "프롬프트가 비어 있습니다"
+        );
+        assert_eq!(translated(Lang::En, "서버가 보낸 글"), "서버가 보낸 글");
+    }
+
+    #[test]
+    fn known_keys_translate() {
+        assert_eq!(t(Lang::En, "복제"), "Clone");
+        assert_eq!(t(Lang::En, "실행 모드:"), "Run mode:");
+        assert_eq!(t(Lang::Ko, "복제"), "복제");
+    }
+
+    #[test]
+    fn missing_key_falls_back_to_korean() {
+        assert_eq!(t(Lang::En, "없는 키"), "없는 키");
+    }
+
+    #[test]
+    fn templates_keep_placeholders() {
+        let s = t(Lang::En, "노드 '{}' 삭제됨.").replace("{}", "A");
+        assert_eq!(s, "Deleted 'A'.");
+    }
+
+    /// Check that every key used via t() across all sources has an English entry.
+    /// Without an English entry the Korean shows through and hides the gap, so
+    /// this test fails if even one key is missing.
+    #[test]
+    fn every_ui_key_has_english() {
+        // Every source file, read from disk: a hand-kept list missed alarm.rs, schedule.rs,
+        // media.rs and others, so their keys were never checked.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+            .collect();
+        files.sort();
+        assert!(files.len() >= 20, "source scan found only {files:?}");
+        let texts: Vec<String> = files
+            .iter()
+            // rustc reads a CRLF checkout as LF: a key broken over lines is "\n" at run time.
+            .map(|p| std::fs::read_to_string(p).unwrap().replace("\r\n", "\n"))
+            .collect();
+        let sources: Vec<&str> = texts.iter().map(String::as_str).collect();
+        // Keys intentionally left untranslated: used only by fallback-behavior tests.
+        const ALLOW_UNTRANSLATED: &[&str] = &["없는 키"];
+        let mut missing: Vec<String> = Vec::new();
+        for src in &sources {
+            for key in extract_t_keys(src) {
+                if !EN_TABLE.iter().any(|(k, _)| *k == key)
+                    && !ALLOW_UNTRANSLATED.contains(&key)
+                    && !missing.iter().any(|m| m == key)
+                {
+                    missing.push(key.to_string());
+                }
+            }
+        }
+        assert!(missing.is_empty(), "영어 번역이 없는 키: {missing:?}");
+    }
+
+    /// Extract only the keys from t(first-arg, "key") calls in source.
+    /// Skip t() inside strings/comments and lookalike names such as shorten(.
+    fn extract_t_keys(src: &str) -> Vec<&str> {
+        let b = src.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 1 < b.len() {
+            // Raw strings (r"…", r#"…"#): their quotes are not the ends of strings. Read as
+            // plain strings, a `"` inside one put the reader out of step for the rest of
+            // the file, and every key after it went unchecked.
+            if b[i] == b'r'
+                && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+                && (b[i + 1] == b'"' || b[i + 1] == b'#')
+            {
+                let mut j = i + 1;
+                let mut hashes = 0;
+                while j < b.len() && b[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < b.len() && b[j] == b'"' {
+                    j += 1;
+                    'raw: while j < b.len() {
+                        if b[j] == b'"' && b[j + 1..].iter().take(hashes).all(|&c| c == b'#') {
+                            j += 1 + hashes;
+                            break 'raw;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            // Character literals ('"', '\'', '가'): a quote inside one is not a string.
+            // A lifetime ('a) has no closing quote and is left alone.
+            if b[i] == b'\'' {
+                if b[i + 1] == b'\\' {
+                    // The escaped character itself may be a quote: look past it.
+                    if let Some(k) = b[i + 3..].iter().take(12).position(|&c| c == b'\'') {
+                        i += 4 + k;
+                        continue;
+                    }
+                } else {
+                    let len = match b[i + 1] {
+                        c if c < 0x80 => 1,
+                        c if c >= 0xF0 => 4,
+                        c if c >= 0xE0 => 3,
+                        _ => 2,
+                    };
+                    if b.get(i + 1 + len) == Some(&b'\'') {
+                        i += 2 + len;
+                        continue;
+                    }
+                }
+            }
+            // Skip string literals wholesale (including escapes).
+            if b[i] == b'"' {
+                let mut j = i + 1;
+                while j < b.len() {
+                    if b[j] == b'\\' {
+                        j += 2;
+                    } else if b[j] == b'"' {
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+            // Skip single-line comments.
+            if b[i] == b'/' && b[i + 1] == b'/' {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b[i] == b't'
+                && b[i + 1] == b'('
+                && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+            {
+                // Skip the first argument and read the second-argument string.
+                let mut j = i + 2;
+                let mut depth = 0usize;
+                let mut in_str = false;
+                let mut key_start: Option<usize> = None;
+                let mut key_end = 0usize;
+                while j < b.len() {
+                    let c = b[j];
+                    if in_str {
+                        if c == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if c == b'"' {
+                            in_str = false;
+                            if key_start.is_some() {
+                                key_end = j;
+                                break;
+                            }
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    match c {
+                        b'"' => {
+                            in_str = true;
+                            if depth == 0 && key_start.is_none() {
+                                // Past the comma after the first argument, treat the first string as the key.
+                                key_start = Some(j + 1);
+                            }
+                        }
+                        b'(' => depth += 1,
+                        b')' => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                // If the first argument contained a string (rare case), it is not a key.
+                // Since t()'s first argument is an identifier, check that a comma
+                // appeared before the string.
+                if let Some(s) = key_start {
+                    let before = &src[i..s];
+                    if before.contains(',') {
+                        out.push(&src[s..key_end]);
+                    }
+                }
+                i = j + 1;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// A quote in a character literal or a raw string used to read as the start of a
+    /// string and hid every key after it (38 in run.rs).
+    #[test]
+    fn extractor_reads_past_quote_chars_and_raw_strings() {
+        let src = "let q = '\"'; let r = r#\"a \" b\"#; let e = '\\''; let k = '가';\nlet a = t(lang, \"복제\");";
+        assert_eq!(extract_t_keys(src), vec!["복제"]);
+    }
+
+    #[test]
+    fn extractor_finds_keys() {
+        let src = "let a = t(lang, \"복제\");\nlet b = t(\n Lang::En, \"삭제\");\n// t(lang, \"주석\")\nshorten(\"x\");";
+        // Skip keys inside comments.
+        assert_eq!(extract_t_keys(src), vec!["복제", "삭제"]);
+    }
+}

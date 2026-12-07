@@ -1,0 +1,204 @@
+//! Ties a child process and everything it starts to one handle.
+//!
+//! Killing a child only ends that process: `npx` (cmd.exe → node) or a Python script that starts
+//! its own workers leave those running after a disconnect or cancel. On Windows the child goes
+//! into a Job Object with kill-on-close, so dropping the handle ends the whole tree
+//! (also when the app itself exits, since the OS closes the handle then).
+
+use std::process::{Child, Command};
+
+/// No console window for the child (the release build has none of its own).
+#[cfg(windows)]
+pub(crate) const NO_WINDOW: u32 = 0x0800_0000;
+
+/// Starts `cmd` (with `flags`) already inside its job: started first and assigned after, a
+/// child could start a grandchild (cmd.exe → node, a script's worker) in between, and that
+/// one stayed out of the job and outlived a cancel or disconnect. It starts suspended, goes
+/// into the job, then runs.
+#[cfg(windows)]
+pub(crate) fn spawn_in_tree(
+    cmd: &mut Command,
+    flags: u32,
+) -> std::io::Result<(Child, Option<ProcessTree>)> {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    cmd.creation_flags(flags | CREATE_SUSPENDED);
+    let mut child = cmd.spawn()?;
+    let tree = ProcessTree::attach(&child);
+    if !resume(child.id()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::other("could not start the process"));
+    }
+    Ok((child, tree))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn spawn_in_tree(
+    cmd: &mut Command,
+    _flags: u32,
+) -> std::io::Result<(Child, Option<ProcessTree>)> {
+    let child = cmd.spawn()?;
+    let tree = ProcessTree::attach(&child);
+    Ok((child, tree))
+}
+
+/// Resumes every thread of process `pid` (a suspended start has one). False when none was.
+#[cfg(windows)]
+fn resume(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    // SAFETY: a snapshot handle and thread handles opened here, each closed once; the entry
+    // struct is sized as the API asks.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut entry = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            ..std::mem::zeroed()
+        };
+        let mut resumed = false;
+        let mut more = Thread32First(snap, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                if !thread.is_null() {
+                    resumed |= ResumeThread(thread) != u32::MAX;
+                    CloseHandle(thread);
+                }
+            }
+            more = Thread32Next(snap, &mut entry) != 0;
+        }
+        CloseHandle(snap);
+        resumed
+    }
+}
+
+/// Owns the job a child was put in. Dropping it terminates every process still in the job.
+pub(crate) struct ProcessTree {
+    #[cfg(windows)]
+    job: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// The job handle is a kernel handle, usable from any thread.
+unsafe impl Send for ProcessTree {}
+unsafe impl Sync for ProcessTree {}
+
+impl ProcessTree {
+    /// Puts `child` in a new kill-on-close job. None when that is not possible (non-Windows,
+    /// or the OS refused); the caller then still kills the child itself.
+    #[cfg(windows)]
+    pub(crate) fn attach(child: &Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        // SAFETY: plain Win32 calls on a handle created here and the child's own process handle;
+        // the job handle is closed on every failure path and otherwise owned by the result.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if set == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self { job })
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn attach(_child: &Child) -> Option<Self> {
+        None
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreateJobObjectW and is closed exactly once, here.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.job);
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// Started inside its job: the child runs (it was started suspended) and its output
+    /// comes through.
+    #[test]
+    fn a_child_started_in_its_tree_runs() {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "echo ready"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let (mut child, tree) = spawn_in_tree(&mut cmd, NO_WINDOW).unwrap();
+        assert!(tree.is_some(), "in a job");
+        let mut out = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(out.contains("ready"), "{out}");
+    }
+
+    /// cmd.exe starts ping as a grandchild that shares the stdout pipe. Killing cmd alone leaves
+    /// ping holding the pipe open for a minute; dropping the tree must end it at once.
+    #[test]
+    fn dropping_the_tree_ends_grandchildren() {
+        let mut child = Command::new("cmd")
+            .args(["/c", "ping -n 60 127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let tree = ProcessTree::attach(&child).expect("job object");
+        let mut out = child.stdout.take().unwrap();
+        // Wait until ping is running (its first line came through the shared pipe).
+        let mut first = [0u8; 16];
+        let _ = out.read(&mut first).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(tree);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut rest = Vec::new();
+            let _ = out.read_to_end(&mut rest);
+            let _ = tx.send(());
+        });
+        let started = Instant::now();
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "grandchild still alive after {:?}",
+            started.elapsed()
+        );
+    }
+}

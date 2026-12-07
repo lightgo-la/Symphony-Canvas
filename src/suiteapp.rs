@@ -1,0 +1,748 @@
+//! The app side of canvas versions and evaluation suites: saving a version when a run
+//! starts, driving a suite one row (one batch) at a time, and their two windows.
+
+use std::time::Duration;
+
+use eframe::egui;
+
+use crate::evals::{self, Check, CheckKind, RowResult, Suite, SuiteRun};
+use crate::i18n::t;
+use crate::state::App;
+use crate::theme::{section_title, subtle};
+
+/// A suite running: one batch per row, graded when the batch ends.
+pub(crate) struct SuiteDrive {
+    pub suite: Suite,
+    pub rows: Vec<evals::Row>,
+    /// Next row to start.
+    pub next: usize,
+    /// A row's batch is running.
+    pub running: bool,
+    pub target: usize,
+    pub out: SuiteRun,
+    pub stop: bool,
+}
+
+impl App {
+    /// The document's id, made on first use.
+    pub(crate) fn doc_id(&mut self) -> String {
+        if self.extras.doc_id.is_empty() {
+            self.extras.doc_id = crate::versions::new_doc_id();
+            self.mark_dirty();
+        }
+        self.extras.doc_id.clone()
+    }
+
+    /// Saves the canvas as it is now as a version (once per distinct canvas) and returns
+    /// its hash.
+    pub(crate) fn save_version(&mut self) -> Option<String> {
+        let doc = self.doc_id();
+        let version = crate::versions::of(&self.nodes, &self.vars);
+        crate::versions::save(&doc, &version).ok()?;
+        Some(version.hash)
+    }
+
+    /// Puts an older version's nodes back (one undo step). A node still here keeps its
+    /// current answer; the run variables come back too.
+    pub(crate) fn restore_version(&mut self, hash: &str) {
+        let lang = self.config.lang;
+        if self.batch.is_active() || !self.pending.is_empty() {
+            self.status = t(lang, "실행 중에는 판을 되돌릴 수 없습니다.").to_string();
+            return;
+        }
+        let doc = self.doc_id();
+        let Some(version) = crate::versions::load(&doc, hash) else {
+            self.status = t(lang, "그 판을 찾지 못했습니다.").to_string();
+            return;
+        };
+        self.push_undo();
+        if let Some(step) = self.undo.last_mut() {
+            step.with_vars = true;
+        }
+        let mut cards = version.cards();
+        for c in cards.iter_mut() {
+            if let Some(now) = self.nodes.iter().find(|n| n.id == c.id) {
+                // A version has no results: the card keeps all of its own, its image and
+                // its outside-text mark among them (lost, a vision node had nothing to
+                // send and a node fed outside text ran past its check).
+                c.output = now.output.clone();
+                c.prev_output = now.prev_output.clone();
+                c.run_count = now.run_count;
+                c.last_done = now.last_done;
+                c.last_secs = now.last_secs;
+                c.last_usage = now.last_usage;
+                c.last_cost = now.last_cost;
+                c.last_skills = now.last_skills.clone();
+                c.image_path = now.image_path.clone();
+                c.audio_path = now.audio_path.clone();
+                c.outside_output = now.outside_output;
+                c.branch_taken = now.branch_taken.clone();
+                c.branch_skipped = now.branch_skipped;
+                c.answered_by = now.answered_by.clone();
+                c.reused = now.reused;
+                c.last_fingerprint = now.last_fingerprint.clone();
+                // When it runs on its own stays as it is now: a schedule that ended or
+                // was turned off came back on and started paid runs again.
+                c.sched = now.sched.clone();
+                c.watch_files = now.watch_files;
+            } else {
+                // A card the version brings back does not start running by itself.
+                c.sched.enabled = false;
+                c.watch_files = false;
+            }
+        }
+        self.next_id = self
+            .next_id
+            .max(cards.iter().map(|c| c.id + 1).max().unwrap_or(1));
+        self.nodes = cards;
+        if !version.vars.is_empty() {
+            // A secret-looking value was not kept: the current one stays.
+            let now = std::mem::take(&mut self.vars);
+            self.vars = version
+                .vars
+                .into_iter()
+                .map(|mut v| {
+                    if v.value.is_empty()
+                        && let Some(cur) = now.iter().find(|c| c.name == v.name)
+                    {
+                        v.value = cur.value.clone();
+                    }
+                    v
+                })
+                .collect();
+        }
+        self.prune_stale_refs();
+        self.status = t(lang, "판 {h}로 되돌렸습니다 (되돌리기로 취소).").replace("{h}", hash);
+        self.mark_dirty();
+    }
+
+    /// The suite at `i` was renamed from `old` (its field was left): kept unique and not
+    /// empty, and its results go with it.
+    pub(crate) fn rename_suite(&mut self, i: usize, old: &str) {
+        let lang = self.config.lang;
+        let Some(typed) = self.extras.suites.get(i).map(|s| s.name.trim().to_string()) else {
+            return;
+        };
+        if typed.is_empty() {
+            self.extras.suites[i].name = old.to_string();
+            return;
+        }
+        let taken = |n: &str, all: &[evals::Suite]| {
+            all.iter().enumerate().any(|(j, s)| j != i && s.name == n)
+        };
+        let mut name = typed.clone();
+        let mut n = 2;
+        while taken(&name, &self.extras.suites) {
+            name = format!("{typed} {n}");
+            n += 1;
+        }
+        self.extras.suites[i].name = name.clone();
+        if name == old {
+            return;
+        }
+        // A run going now saves under the name it started with: it follows the rename.
+        if let Some(drive) = self.suite_drive.as_mut()
+            && drive.out.suite == old
+        {
+            drive.out.suite = name.clone();
+            drive.suite.name = name.clone();
+        }
+        let doc = self.doc_id();
+        if let Err(e) = evals::rename(&doc, old, &name) {
+            self.status = t(lang, "결과를 새 이름으로 옮기지 못했습니다: {e}").replace("{e}", &e);
+        }
+        self.seen = Default::default();
+        self.mark_dirty();
+    }
+
+    /// The node a suite grades by default: the last of the run order with no node after it.
+    pub(crate) fn default_target(&self) -> Option<usize> {
+        let ids: Vec<usize> = self
+            .nodes
+            .iter()
+            .filter(|n| n.enabled)
+            .map(|n| n.id)
+            .collect();
+        let order = crate::node::topo_order(&self.nodes, &ids);
+        order
+            .iter()
+            .rev()
+            .find(|id| !self.nodes.iter().any(|n| n.inputs.contains(id)))
+            .or(order.last())
+            .copied()
+    }
+
+    /// Starts suite `i` of the document: reads its dataset and checks the cost limit.
+    pub(crate) fn start_suite(&mut self, i: usize) {
+        let lang = self.config.lang;
+        if self.suite_drive.is_some() || self.batch.is_active() {
+            self.status = t(lang, "다른 실행이 끝난 뒤에 시작하세요.").to_string();
+            return;
+        }
+        let Some(suite) = self.extras.suites.get(i).cloned() else {
+            return;
+        };
+        let rows = match evals::load_rows(&suite.dataset) {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.status = crate::i18n::translated(lang, &e);
+                return;
+            }
+        };
+        let Some(target) = suite
+            .target
+            .filter(|id| self.nodes.iter().any(|n| n.id == *id))
+            .or_else(|| self.default_target())
+        else {
+            self.status = t(lang, "평가할 노드가 없습니다.").to_string();
+            return;
+        };
+        // The whole suite against the limits: one canvas run per row.
+        if self.config.budget_usd > 0.0 || self.config.budget_tokens > 0 {
+            let ids: Vec<usize> = crate::node::runnable_ids(&self.nodes, &[]);
+            let est = self.estimate_run(&ids);
+            let total_usd = est.usd() * rows.len() as f64;
+            let total_tokens = est.tokens() * rows.len() as u64;
+            let over_usd = self.config.budget_usd > 0.0 && total_usd > self.config.budget_usd;
+            let over_tok =
+                self.config.budget_tokens > 0 && total_tokens > self.config.budget_tokens;
+            if over_usd || over_tok {
+                self.status = t(
+                    lang,
+                    "스위트 예상 ${usd} · {tok}토큰(행 {n}개)이 상한을 넘어 시작하지 않습니다.",
+                )
+                .replace("{usd}", &format!("{total_usd:.4}"))
+                .replace("{tok}", &total_tokens.to_string())
+                .replace("{n}", &rows.len().to_string());
+                return;
+            }
+        }
+        let version = self.save_version().unwrap_or_default();
+        self.suite_drive = Some(SuiteDrive {
+            out: SuiteRun {
+                suite: suite.name.clone(),
+                // Milliseconds: it names the result file, and two runs can end in one second.
+                started: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64),
+                version,
+                rows: Vec::new(),
+                stopped: false,
+            },
+            suite,
+            rows,
+            next: 0,
+            running: false,
+            target,
+            stop: false,
+        });
+        self.tick_suite();
+    }
+
+    /// Called every frame: grades the row whose batch ended and starts the next.
+    pub(crate) fn tick_suite(&mut self) {
+        let lang = self.config.lang;
+        let Some(mut drive) = self.suite_drive.take() else {
+            return;
+        };
+        if self.batch.is_active() {
+            self.suite_drive = Some(drive);
+            return;
+        }
+        if drive.running {
+            drive.running = false;
+            let index = drive.next - 1;
+            let node = self.nodes.iter().find(|n| n.id == drive.target);
+            let output = node.map(|n| n.output.clone()).unwrap_or_default();
+            let failed = node.is_none_or(|n| {
+                crate::node::is_failed_output(&n.output) || n.output.trim().is_empty()
+            });
+            let fails = evals::grade(&output, failed, &drive.rows[index], &drive.suite.checks);
+            let mut row = RowResult::new(index, &output, fails);
+            if let Some(rec) = &self.runctl.finished {
+                row.run_id = rec.id.clone();
+                row.usd = rec.nodes.iter().filter_map(|n| n.cost).sum::<f64>() + rec.extra.0;
+                row.tokens = rec
+                    .nodes
+                    .iter()
+                    .filter_map(|n| n.usage.map(|u| u.prompt() + u.output))
+                    .sum::<u64>()
+                    + rec.extra.1;
+                row.secs = rec
+                    .ended
+                    .map(|e| e.saturating_sub(rec.started) as f32)
+                    .unwrap_or_default();
+            }
+            drive.out.rows.push(row);
+        }
+        if drive.stop || drive.next >= drive.rows.len() {
+            drive.out.stopped = drive.next < drive.rows.len();
+            self.finish_suite(drive.out);
+            return;
+        }
+        self.runctl.vars_override = Some(evals::row_vars(&drive.rows[drive.next]));
+        self.runctl.vars_from_suite = true;
+        let before = self.runctl.last_run_id.clone();
+        self.run_batch();
+        let started = self.runctl.last_run_id != before;
+        drive.next += 1;
+        if !started {
+            // Refused (a limit, an untrusted canvas, nothing to run): the suite ends here.
+            self.runctl.vars_override = None;
+            self.runctl.vars_from_suite = false;
+            drive.out.stopped = true;
+            let why = self.status.clone();
+            self.finish_suite(drive.out);
+            self.status = t(lang, "평가 스위트를 멈췄습니다: {e}").replace("{e}", &why);
+            return;
+        }
+        drive.running = true;
+        self.suite_drive = Some(drive);
+    }
+
+    fn finish_suite(&mut self, run: SuiteRun) {
+        let lang = self.config.lang;
+        self.seen.suite_runs.clear();
+        let doc = self.doc_id();
+        let before = evals::list(&doc, &run.suite).into_iter().next();
+        let _ = evals::save(&doc, &run);
+        let mut line = t(lang, "평가 '{name}': {p}/{n} 통과 · ${usd}")
+            .replace("{name}", &run.suite)
+            .replace("{p}", &run.passed().to_string())
+            .replace("{n}", &run.rows.len().to_string())
+            .replace("{usd}", &format!("{:.4}", run.usd()));
+        if let Some(b) = before {
+            let c = evals::compare(&b, &run);
+            line.push_str(
+                &t(lang, " · 지난번보다 좋아짐 {b} · 나빠짐 {w}")
+                    .replace("{b}", &c.better.len().to_string())
+                    .replace("{w}", &c.worse.len().to_string()),
+            );
+        }
+        self.status = line;
+    }
+
+    /// The suites window.
+    pub(crate) fn render_suites_window(&mut self, ctx: &egui::Context) {
+        let lang = self.config.lang;
+        if !self.suites_open {
+            return;
+        }
+        let mut open = true;
+        let titles: Vec<(usize, String)> =
+            self.nodes.iter().map(|n| (n.id, n.title.clone())).collect();
+        let doc = self.extras.doc_id.clone();
+        let running = self
+            .suite_drive
+            .as_ref()
+            .map(|d| (d.suite.name.clone(), d.next, d.rows.len()));
+        let mut start = None;
+        let mut stop = false;
+        let mut pick_for = None;
+        let mut remove = None;
+        let confirm = self.confirm_remove;
+        let mut arm_remove = None;
+        let mut name_event: Option<(usize, bool, String)> = None;
+        let mut changed = false;
+        let key = std::iter::once(doc.as_str())
+            .chain(self.extras.suites.iter().map(|s| s.name.as_str()))
+            .collect::<Vec<_>>()
+            .join("\u{1f}");
+        let names: Vec<String> = self.extras.suites.iter().map(|s| s.name.clone()).collect();
+        let all_runs = self.seen.suite_runs.get(&key, Duration::from_secs(2), || {
+            names.iter().map(|n| evals::list(&doc, n)).collect()
+        });
+        // Above the cards, and the canvas under it is not the canvas: as the history window.
+        self.stage_modal_rect(ctx, "suites-window");
+        let screen_h = ctx.content_rect().height();
+        egui::Window::new(t(lang, "평가 스위트"))
+            .id(egui::Id::unique("suites-window"))
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.label(subtle(t(
+                    lang,
+                    "데이터셋(CSV·JSONL)의 행마다 캔버스를 한 번 돌리고, 고른 노드의 답을 검사합니다. 열은 실행 변수 {{var.열}}로 들어가고, 검사에서는 {{열}}로 씁니다.",
+                )));
+                if let Some((name, next, n)) = &running {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            t(lang, "'{name}' 실행 중: 행 {i}/{n}")
+                                .replace("{name}", name)
+                                .replace("{i}", &next.to_string())
+                                .replace("{n}", &n.to_string()),
+                        );
+                        if ui.button(t(lang, "멈추기")).clicked() {
+                            stop = true;
+                        }
+                    });
+                }
+                // Above the list: under a 560 px list it was past the bottom of the screen.
+                if ui.button(t(lang, "+ 평가 스위트")).clicked() {
+                    self.extras.suites.push(Suite {
+                        name: format!("suite{}", self.extras.suites.len() + 1),
+                        ..Suite::default()
+                    });
+                    changed = true;
+                }
+                // The list takes what height is left on the screen.
+                let room = (screen_h - 220.0).clamp(160.0, 560.0);
+                egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+                    for (i, s) in self.extras.suites.iter_mut().enumerate() {
+                        egui::CollapsingHeader::new(&s.name)
+                            .id_salt(("suite", i))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                changed |= suite_editor(
+                                    ui,
+                                    lang,
+                                    i,
+                                    s,
+                                    &titles,
+                                    &mut pick_for,
+                                    &mut name_event,
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(running.is_none(), egui::Button::new(t(lang, "▶ 실행")))
+                                        .clicked()
+                                    {
+                                        start = Some(i);
+                                    }
+                                    // Twice: its settings go with no undo.
+                                    let armed = confirm == Some(("suite", i));
+                                    let label =
+                                        if armed { "정말 지우기" } else { "스위트 지우기" };
+                                    if ui.button(t(lang, label)).clicked() {
+                                        if armed {
+                                            remove = Some(i);
+                                        } else {
+                                            arm_remove = Some(i);
+                                        }
+                                    }
+                                });
+                                let runs = all_runs.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                                if let Some(last) = runs.first() {
+                                    results_view(ui, lang, last, runs.get(1));
+                                }
+                            });
+                    }
+                });
+            });
+        if changed {
+            self.mark_dirty();
+        }
+        // The name left this frame is settled first: a pick or a remove clicked in the
+        // same frame works on the name as renamed.
+        match name_event {
+            Some((i, true, old)) => self.name_edit = Some(("suite", i, old)),
+            Some((i, false, _)) => {
+                if let Some(("suite", at, old)) = self.name_edit.take()
+                    && at == i
+                {
+                    self.rename_suite(i, &old);
+                }
+            }
+            None => {}
+        }
+        if let Some(name) = pick_for
+            .and_then(|i| self.extras.suites.get(i))
+            .map(|s| s.name.clone())
+        {
+            self.file_dialogs
+                .ask(crate::filedialog::FileFor::SuiteData(name), lang);
+        }
+        if let Some(i) = arm_remove {
+            self.confirm_remove = Some(("suite", i));
+        }
+        if let Some(i) = remove {
+            self.extras.suites.remove(i);
+            self.confirm_remove = None;
+            self.name_edit = None;
+            self.mark_dirty();
+        }
+        if stop && let Some(d) = self.suite_drive.as_mut() {
+            d.stop = true;
+        }
+        if let Some(i) = start {
+            self.start_suite(i);
+        }
+        if !open && matches!(self.confirm_remove, Some(("suite", _))) {
+            self.confirm_remove = None;
+        }
+        self.suites_open = open;
+    }
+
+    /// The versions window: the document's versions, what changed since one, putting one back.
+    pub(crate) fn render_versions_window(&mut self, ctx: &egui::Context) {
+        let lang = self.config.lang;
+        if !self.versions_open {
+            return;
+        }
+        let doc = self.doc_id();
+        let versions = self
+            .seen
+            .versions
+            .get(&doc, Duration::from_secs(2), || crate::versions::list(&doc));
+        // Hashing serializes every card (94 ms at 5,000): made again when the canvas was
+        // saved since, not once a second. Every change that is kept goes through the autosave.
+        let key = format!("{doc}#{}", self.save_gen);
+        let now = self
+            .seen
+            .version_now
+            .get(&key, Duration::from_secs(3600), || {
+                crate::versions::of(&self.nodes, &self.vars).hash
+            });
+        let now = now.as_str();
+        let mut open = true;
+        let mut pick = self.version_pick.clone();
+        let mut restore = None;
+        // Above the cards, and the canvas under it is not the canvas: as the history window.
+        self.stage_modal_rect(ctx, "versions-window");
+        let screen_h = ctx.content_rect().height();
+        egui::Window::new(t(lang, "판 이력"))
+            .id(egui::Id::unique("versions-window"))
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.label(subtle(t(
+                    lang,
+                    "실행을 시작할 때마다 캔버스(노드·연결·프롬프트·모델, 결과 제외)를 판으로 남깁니다. 판을 고르면 지금과 무엇이 다른지 보여 줍니다.",
+                )));
+                if versions.is_empty() {
+                    ui.label(t(lang, "아직 남은 판이 없습니다. 한 번 실행하세요."));
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("versions-list")
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        for v in versions.iter() {
+                            let when = chrono::DateTime::from_timestamp(v.saved as i64, 0)
+                                .map(|d| {
+                                    d.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string()
+                                })
+                                .unwrap_or_default();
+                            let mark = if v.hash == now { t(lang, " (지금)") } else { "" };
+                            // What the version holds, not its hash (the hash on hover).
+                            let label = format!(
+                                "{when} · {}{mark}",
+                                t(lang, "노드 {n}개").replace("{n}", &v.nodes.len().to_string())
+                            );
+                            if ui
+                                .selectable_label(pick.as_deref() == Some(&v.hash), label)
+                                .on_hover_text(&v.hash)
+                                .clicked()
+                            {
+                                pick = Some(v.hash.clone());
+                            }
+                        }
+                    });
+                if let Some(h) = &pick
+                    && let Some(v) = versions.iter().find(|v| &v.hash == h)
+                {
+                    ui.separator();
+                    ui.label(section_title(t(lang, "그 판 → 지금")));
+                    let lines = self
+                        .seen
+                        .version_diff
+                        .get(h, Duration::from_secs(1), || {
+                            crate::versions::diff(&v.cards(), &self.nodes)
+                        });
+                    // The action before the list: under sixty lines it fell off the screen.
+                    if v.hash != now && ui.button(t(lang, "이 판으로 되돌리기")).clicked() {
+                        restore = Some(v.hash.clone());
+                    }
+                    if lines.is_empty() {
+                        ui.label(subtle(t(lang, "실행에 영향을 주는 차이가 없습니다.")));
+                    }
+                    let room = (screen_h - 420.0).clamp(120.0, 600.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("versions-diff")
+                        .max_height(room)
+                        .show(ui, |ui| {
+                            for l in lines.iter() {
+                                ui.label(egui::RichText::new(l).monospace());
+                            }
+                        });
+                }
+            });
+        if let Some(h) = restore {
+            self.restore_version(&h);
+            self.seen.version_now.clear();
+            self.seen.version_diff.clear();
+        }
+        self.version_pick = pick;
+        self.versions_open = open;
+    }
+}
+
+/// One suite's settings. True when something changed.
+fn suite_editor(
+    ui: &mut egui::Ui,
+    lang: crate::i18n::Lang,
+    i: usize,
+    s: &mut Suite,
+    titles: &[(usize, String)],
+    pick_for: &mut Option<usize>,
+    name_event: &mut Option<(usize, bool, String)>,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(t(lang, "이름"));
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut s.name)
+                .id(egui::Id::unique(("suite-name", i)))
+                .desired_width(160.0),
+        );
+        changed |= field.changed();
+        // The rename (and its results) is carried out when the field is left.
+        if field.gained_focus() {
+            *name_event = Some((i, true, s.name.clone()));
+        } else if field.lost_focus() {
+            *name_event = Some((i, false, s.name.clone()));
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(t(lang, "데이터셋"));
+        changed |= ui
+            .add(
+                egui::TextEdit::singleline(&mut s.dataset)
+                    .desired_width(300.0)
+                    .hint_text("C:\\data\\cases.csv"),
+            )
+            .changed();
+        if ui
+            .small_button("…")
+            .on_hover_text(t(lang, "데이터셋 파일 고르기"))
+            .clicked()
+        {
+            *pick_for = Some(i);
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(t(lang, "검사할 노드"));
+        let shown = s
+            .target
+            .and_then(|id| titles.iter().find(|(n, _)| *n == id))
+            .map(|(_, t)| t.clone())
+            .unwrap_or_else(|| t(lang, "마지막 노드").to_string());
+        egui::ComboBox::from_id_salt(("suite-target", i))
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                changed |= ui
+                    .selectable_value(&mut s.target, None, t(lang, "마지막 노드"))
+                    .changed();
+                for (id, title) in titles {
+                    changed |= ui
+                        .selectable_value(&mut s.target, Some(*id), title)
+                        .changed();
+                }
+            });
+    });
+    let mut drop = None;
+    for (ci, c) in s.checks.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt(("suite-check", i, ci))
+                .selected_text(t(lang, c.kind.label()))
+                .show_ui(ui, |ui| {
+                    for k in CheckKind::ALL {
+                        changed |= ui
+                            .selectable_value(&mut c.kind, k, t(lang, k.label()))
+                            .changed();
+                    }
+                });
+            if c.kind.takes_value() {
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut c.value)
+                            .desired_width(220.0)
+                            .hint_text("{{expected}}"),
+                    )
+                    .changed();
+            }
+            if ui
+                .small_button("×")
+                .on_hover_text(t(lang, "이 검사 지우기"))
+                .clicked()
+            {
+                drop = Some(ci);
+            }
+        });
+    }
+    if let Some(ci) = drop {
+        s.checks.remove(ci);
+        changed = true;
+    }
+    if ui.small_button(t(lang, "+ 검사")).clicked() {
+        s.checks.push(Check::default());
+        changed = true;
+    }
+    if s.checks.is_empty() {
+        ui.label(subtle(t(
+            lang,
+            "검사가 없으면 노드가 실패하지 않았는지만 봅니다.",
+        )));
+    }
+    changed
+}
+
+/// The newest run of a suite, against the one before.
+/// A row's failed checks, in the screen's language.
+fn shown_fails(lang: crate::i18n::Lang, fails: &[String]) -> String {
+    fails
+        .iter()
+        .map(|f| evals::fail_text(lang, f))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn results_view(
+    ui: &mut egui::Ui,
+    lang: crate::i18n::Lang,
+    run: &SuiteRun,
+    before: Option<&SuiteRun>,
+) {
+    ui.label(
+        t(
+            lang,
+            "최근: {p}/{n} 통과 · ${usd} · {tok}토큰 · 평균 {s}초 · 판 {v}",
+        )
+        .replace("{p}", &run.passed().to_string())
+        .replace("{n}", &run.rows.len().to_string())
+        .replace("{usd}", &format!("{:.4}", run.usd()))
+        .replace("{tok}", &run.tokens().to_string())
+        .replace("{s}", &format!("{:.1}", run.mean_secs()))
+        .replace("{v}", run.version.get(..8).unwrap_or(&run.version)),
+    );
+    if run.stopped {
+        ui.label(subtle(t(lang, "(끝까지 돌지 않고 멈춘 실행)")));
+    }
+    if let Some(b) = before {
+        let c = evals::compare(b, run);
+        ui.label(
+            t(lang, "지난번 대비: 좋아짐 {b} · 나빠짐 {w} · 같음 {s}")
+                .replace("{b}", &c.better.len().to_string())
+                .replace("{w}", &c.worse.len().to_string())
+                .replace("{s}", &c.same.to_string()),
+        );
+        for idx in &c.worse {
+            if let Some(r) = run.rows.iter().find(|r| r.index == *idx) {
+                ui.label(
+                    egui::RichText::new(format!("× {} · {}", idx + 1, shown_fails(lang, &r.fails)))
+                        .color(egui::Color32::from_rgb(200, 70, 70)),
+                );
+            }
+        }
+    }
+    for r in run.rows.iter().filter(|r| !r.pass).take(10) {
+        ui.label(subtle(format!(
+            "{} · {} · {}",
+            r.index + 1,
+            shown_fails(lang, &r.fails),
+            r.output.chars().take(80).collect::<String>()
+        )));
+    }
+}

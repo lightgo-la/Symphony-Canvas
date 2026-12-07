@@ -1,0 +1,1653 @@
+//! Turns a node's text into the file its name asks for: real Word, Excel, PowerPoint, Hanword,
+//! PDF and web files from markdown, tables or JSON, and the text itself for anything else.
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::LazyLock;
+
+/// What a text is made of, read as markdown.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Block {
+    Heading(u8, String),
+    Bullet(String),
+    Numbered(String),
+    Table(Vec<Vec<String>>),
+    Code(Vec<String>),
+    Para(String),
+    Rule,
+}
+
+/// The file's content for its extension. `title` names documents with no heading of their own.
+pub fn render(path: &Path, text: &str, title: &str) -> Result<Vec<u8>, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "docx" => docx(text),
+        "xlsx" => xlsx(text),
+        "pptx" => pptx(text, title),
+        "hwpx" => hwpx(text),
+        "pdf" => pdf(text, title),
+        "html" | "htm" => Ok(html_file(text, title).into_bytes()),
+        "rtf" => Ok(rtf(text).into_bytes()),
+        "csv" => Ok(delimited(text, ',', true).into_bytes()),
+        "tsv" => Ok(delimited(text, '\t', false).into_bytes()),
+        "json" => Ok(json(text).into_bytes()),
+        "txt" | "md" | "markdown" | "log" | "" => Ok(text.as_bytes().to_vec()),
+        // Source and data files: a model wraps these in a code fence.
+        _ => Ok(unfenced(text).into_bytes()),
+    }
+}
+
+/// `render` for a text that may hold outside words (an AI answer about web pages): a web
+/// page is always laid out by the app, under its safety policy. A code fence of HTML in
+/// the answer became the whole file, the report dropped and its scripts able to run.
+pub fn render_as_text(path: &Path, text: &str, title: &str) -> Result<Vec<u8>, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => Ok(html_page(text, title).into_bytes()),
+        _ => render(path, text, title),
+    }
+}
+
+/// The inside of a text's only code fence, or the text.
+fn unfenced(text: &str) -> String {
+    let mut found: Vec<String> = Vec::new();
+    let mut open: Option<Vec<&str>> = None;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            match open.take() {
+                Some(lines) => found.push(lines.join("\n")),
+                None => open = Some(Vec::new()),
+            }
+        } else if let Some(lines) = open.as_mut() {
+            lines.push(line);
+        }
+    }
+    if open.is_none() && found.len() == 1 {
+        found.remove(0)
+    } else {
+        text.trim().to_string()
+    }
+}
+
+fn heading(line: &str) -> Option<(u8, &str)> {
+    let level = line.bytes().take_while(|b| *b == b'#').count();
+    let rest = line[level..].strip_prefix(' ')?;
+    (1..=6).contains(&level).then(|| (level as u8, rest.trim()))
+}
+
+fn is_rule(line: &str) -> bool {
+    let t = line.trim();
+    t.len() >= 3 && (t.chars().all(|c| c == '-') || t.chars().all(|c| c == '*'))
+}
+
+fn is_table_rule(line: &str) -> bool {
+    let t = line.trim();
+    t.contains('-') && t.contains('|') && t.chars().all(|c| "|-: \t".contains(c))
+}
+
+/// A table row's cells. `\|` is a bar inside a cell.
+pub(crate) fn cells(line: &str) -> Vec<String> {
+    let t = line.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = t.strip_suffix('|').unwrap_or(t);
+    let mut out = vec![String::new()];
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                chars.next();
+                out.last_mut().unwrap().push('|');
+            }
+            '|' => out.push(String::new()),
+            _ => out.last_mut().unwrap().push(c),
+        }
+    }
+    out.iter().map(|c| c.trim().to_string()).collect()
+}
+
+pub(crate) fn blocks(text: &str) -> Vec<Block> {
+    fn flush(para: &mut Vec<String>, out: &mut Vec<Block>) {
+        if !para.is_empty() {
+            out.push(Block::Para(para.join(" ")));
+            para.clear();
+        }
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut para = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.starts_with("```") {
+            flush(&mut para, &mut out);
+            i += 1;
+            let mut code = Vec::new();
+            while i < lines.len() && !lines[i].trim_start().starts_with("```") {
+                code.push(lines[i].to_string());
+                i += 1;
+            }
+            out.push(Block::Code(code));
+        } else if t.is_empty() {
+            flush(&mut para, &mut out);
+        } else if let Some((level, head)) = heading(t) {
+            flush(&mut para, &mut out);
+            out.push(Block::Heading(level, head.to_string()));
+        } else if is_rule(t) {
+            flush(&mut para, &mut out);
+            out.push(Block::Rule);
+        } else if t.starts_with('|') && lines.get(i + 1).is_some_and(|l| is_table_rule(l)) {
+            flush(&mut para, &mut out);
+            let mut rows = vec![cells(t)];
+            i += 2;
+            while i < lines.len() && lines[i].trim_start().starts_with('|') {
+                rows.push(cells(lines[i]));
+                i += 1;
+            }
+            out.push(Block::Table(rows));
+            continue;
+        } else if let Some(rest) = ["- ", "* ", "+ ", "• "]
+            .iter()
+            .find_map(|p| t.strip_prefix(p))
+        {
+            flush(&mut para, &mut out);
+            out.push(Block::Bullet(rest.trim().to_string()));
+        } else if t.split_once(". ").is_some_and(|(n, _)| {
+            !n.is_empty() && n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit())
+        }) {
+            flush(&mut para, &mut out);
+            out.push(Block::Numbered(t.to_string()));
+        } else {
+            para.push(t.to_string());
+        }
+        i += 1;
+    }
+    flush(&mut para, &mut out);
+    out
+}
+
+/// Text with its inline markdown read: (words, bold) pieces.
+pub(crate) fn runs(text: &str) -> Vec<(String, bool)> {
+    static LINK: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\[([^\]]+)\]\(([^)]+)\)").unwrap());
+    let linked = LINK.replace_all(text, "$1 ($2)").replace('`', "");
+    let pieces: Vec<&str> = linked.split("**").collect();
+    if pieces.len().is_multiple_of(2) {
+        return vec![(linked.clone(), false)];
+    }
+    pieces
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.is_empty())
+        .map(|(i, p)| (p.to_string(), i % 2 == 1))
+        .collect()
+}
+
+pub(crate) fn plain(text: &str) -> String {
+    runs(text).into_iter().map(|(t, _)| t).collect()
+}
+
+/// Text safe inside XML: characters XML 1.0 cannot hold are dropped.
+pub(crate) fn xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(c),
+            c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+const XML_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
+
+fn zipped(parts: &[(String, String)]) -> Result<Vec<u8>, String> {
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, body) in parts {
+        // Hanword reads the `mimetype` entry raw, as EPUB readers do.
+        let method = if name == "mimetype" {
+            zip::CompressionMethod::Stored
+        } else {
+            zip::CompressionMethod::Deflated
+        };
+        out.start_file(
+            name.as_str(),
+            zip::write::SimpleFileOptions::default().compression_method(method),
+        )
+        .map_err(|e| format!("파일 만들기 실패: {e}"))?;
+        out.write_all(body.as_bytes())
+            .map_err(|e| format!("파일 만들기 실패: {e}"))?;
+    }
+    out.finish()
+        .map(|c| c.into_inner())
+        .map_err(|e| format!("파일 만들기 실패: {e}"))
+}
+
+fn part(name: &str, body: impl Into<String>) -> (String, String) {
+    (name.to_string(), body.into())
+}
+
+// ── Word ────────────────────────────────────────────────────────
+
+fn word_runs(text: &str, extra: &str) -> String {
+    runs(text)
+        .into_iter()
+        .map(|(t, bold)| {
+            let props = format!("{}{extra}", if bold { "<w:b/>" } else { "" });
+            let props = if props.is_empty() {
+                String::new()
+            } else {
+                format!("<w:rPr>{props}</w:rPr>")
+            };
+            format!(
+                "<w:r>{props}<w:t xml:space=\"preserve\">{}</w:t></w:r>",
+                xml(&t)
+            )
+        })
+        .collect()
+}
+
+fn word_para(style: &str, text: &str) -> String {
+    format!(
+        "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/></w:pPr>{}</w:p>",
+        word_runs(text, "")
+    )
+}
+
+fn word_table(rows: &[Vec<String>]) -> String {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let width = 9000 / columns;
+    let edge = |side: &str| {
+        format!("<w:{side} w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"999999\"/>")
+    };
+    let mut out = format!(
+        "<w:tbl><w:tblPr><w:tblW w:w=\"5000\" w:type=\"pct\"/><w:tblBorders>{}{}{}{}{}{}</w:tblBorders></w:tblPr><w:tblGrid>{}</w:tblGrid>",
+        edge("top"),
+        edge("left"),
+        edge("bottom"),
+        edge("right"),
+        edge("insideH"),
+        edge("insideV"),
+        format!("<w:gridCol w:w=\"{width}\"/>").repeat(columns),
+    );
+    for (r, row) in rows.iter().enumerate() {
+        out.push_str("<w:tr>");
+        for c in 0..columns {
+            let extra = if r == 0 { "<w:b/>" } else { "" };
+            let text = row.get(c).map_or("", String::as_str);
+            out.push_str(&format!(
+                "<w:tc><w:tcPr><w:tcW w:w=\"{width}\" w:type=\"dxa\"/></w:tcPr><w:p>{}</w:p></w:tc>",
+                word_runs(text, extra)
+            ));
+        }
+        out.push_str("</w:tr>");
+    }
+    // Word needs a paragraph between a table and whatever follows it.
+    out.push_str("</w:tbl><w:p/>");
+    out
+}
+
+fn docx(text: &str) -> Result<Vec<u8>, String> {
+    let mut body = String::new();
+    for block in blocks(text) {
+        match block {
+            Block::Heading(level, t) => {
+                body.push_str(&word_para(&format!("Heading{}", level.min(3)), &t));
+            }
+            Block::Bullet(t) => body.push_str(&word_para("ListBullet", &format!("• {t}"))),
+            Block::Numbered(t) => body.push_str(&word_para("ListBullet", &t)),
+            Block::Table(rows) => body.push_str(&word_table(&rows)),
+            Block::Code(lines) => {
+                for line in lines {
+                    body.push_str(&format!(
+                        "<w:p><w:pPr><w:pStyle w:val=\"Code\"/></w:pPr><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+                        xml(&line)
+                    ));
+                }
+            }
+            Block::Para(t) => body.push_str(&word_para("Normal", &t)),
+            Block::Rule => body.push_str("<w:p/>"),
+        }
+    }
+    word_package(&body, &[], 1440, "Malgun Gothic", 22)
+}
+
+/// A Word file around `body` (the inside of `<w:body>`): its styles, and a relationship
+/// per external link (`links[i]` is `rIdL{i}`). `margin` is the page margin in twips.
+pub(crate) fn word_package(
+    body: &str,
+    links: &[String],
+    margin: u32,
+    font: &str,
+    size: u32,
+) -> Result<Vec<u8>, String> {
+    let ns = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
+    let style = |id: &str, name: &str, props: &str, run: &str| {
+        format!(
+            "<w:style w:type=\"paragraph\" w:styleId=\"{id}\"><w:name w:val=\"{name}\"/><w:basedOn w:val=\"Normal\"/><w:pPr>{props}</w:pPr><w:rPr>{run}</w:rPr></w:style>"
+        )
+    };
+    let styles = format!(
+        "{XML_HEAD}<w:styles {ns}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"{font}\" w:hAnsi=\"{font}\" w:eastAsia=\"{font}\" w:cs=\"{font}\"/><w:sz w:val=\"{size}\"/><w:lang w:eastAsia=\"ko-KR\"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:autoSpaceDE w:val=\"0\"/><w:autoSpaceDN w:val=\"0\"/><w:spacing w:after=\"120\" w:line=\"276\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style>{}{}{}{}{}</w:styles>",
+        style(
+            "Heading1",
+            "heading 1",
+            "<w:spacing w:before=\"240\"/><w:outlineLvl w:val=\"0\"/>",
+            "<w:b/><w:sz w:val=\"36\"/>"
+        ),
+        style(
+            "Heading2",
+            "heading 2",
+            "<w:spacing w:before=\"200\"/><w:outlineLvl w:val=\"1\"/>",
+            "<w:b/><w:sz w:val=\"30\"/>"
+        ),
+        style(
+            "Heading3",
+            "heading 3",
+            "<w:spacing w:before=\"160\"/><w:outlineLvl w:val=\"2\"/>",
+            "<w:b/><w:sz w:val=\"26\"/>"
+        ),
+        style(
+            "ListBullet",
+            "List Bullet",
+            "<w:ind w:left=\"360\" w:hanging=\"240\"/>",
+            ""
+        ),
+        style(
+            "Code",
+            "Code",
+            "<w:spacing w:after=\"0\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F2F2F2\"/>",
+            "<w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\"/><w:sz w:val=\"20\"/>"
+        ),
+    );
+    zipped(&[
+        part(
+            "[Content_Types].xml",
+            format!(
+                "{XML_HEAD}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/></Types>"
+            ),
+        ),
+        part(
+            "_rels/.rels",
+            format!(
+                "{XML_HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>"
+            ),
+        ),
+        part(
+            "word/_rels/document.xml.rels",
+            format!(
+                "{XML_HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>{}</Relationships>",
+                links
+                    .iter()
+                    .enumerate()
+                    .map(|(i, url)| format!(
+                        "<Relationship Id=\"rIdL{i}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{}\" TargetMode=\"External\"/>",
+                        xml(url)
+                    ))
+                    .collect::<String>()
+            ),
+        ),
+        part("word/styles.xml", styles),
+        part(
+            "word/document.xml",
+            format!(
+                "{XML_HEAD}<w:document {ns}><w:body>{body}<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"{margin}\" w:right=\"{margin}\" w:bottom=\"{margin}\" w:left=\"{margin}\" w:header=\"708\" w:footer=\"708\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>"
+            ),
+        ),
+    ])
+}
+
+// ── Tables: Excel, CSV, TSV ─────────────────────────────────────
+
+/// One sheet: its name, rows, and whether the first row is a header.
+struct Sheet {
+    name: String,
+    rows: Vec<Vec<String>>,
+    header: bool,
+}
+
+fn json_cell(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Rows from a JSON array of objects or arrays, or from an object's fields.
+fn json_rows(text: &str) -> Option<Vec<Vec<String>>> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    match &value {
+        serde_json::Value::Array(items)
+            if items.iter().all(|i| i.is_object()) && !items.is_empty() =>
+        {
+            let mut keys: Vec<String> = Vec::new();
+            for item in items {
+                for key in item.as_object()?.keys() {
+                    if !keys.contains(key) {
+                        keys.push(key.clone());
+                    }
+                }
+            }
+            // The parser sorts keys; columns stay in the order the text has them.
+            keys.sort_by_key(|k| text.find(&format!("\"{k}\"")).unwrap_or(usize::MAX));
+            let mut rows = vec![keys.clone()];
+            for item in items {
+                rows.push(keys.iter().map(|k| json_cell(&item[k.as_str()])).collect());
+            }
+            Some(rows)
+        }
+        serde_json::Value::Array(items)
+            if items.iter().all(|i| i.is_array()) && !items.is_empty() =>
+        {
+            Some(
+                items
+                    .iter()
+                    .map(|i| i.as_array().unwrap().iter().map(json_cell).collect())
+                    .collect(),
+            )
+        }
+        serde_json::Value::Object(map) => Some(
+            std::iter::once(vec!["항목".to_string(), "값".to_string()])
+                .chain(map.iter().map(|(k, v)| vec![k.clone(), json_cell(v)]))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// One line of comma-separated text, with `"…"` quoting.
+fn csv_line(line: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                out.last_mut().unwrap().push('"');
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => out.push(String::new()),
+            _ => out.last_mut().unwrap().push(c),
+        }
+    }
+    out.iter().map(|c| c.trim().to_string()).collect()
+}
+
+/// Rows when every line has the same number (two or more) of tab- or comma-separated cells.
+fn delimited_rows(text: &str) -> Option<Vec<Vec<String>>> {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    let same = |rows: Vec<Vec<String>>| {
+        (rows[0].len() >= 2 && rows.iter().all(|r| r.len() == rows[0].len())).then_some(rows)
+    };
+    same(
+        lines
+            .iter()
+            .map(|l| l.split('\t').map(|c| c.trim().to_string()).collect())
+            .collect(),
+    )
+    .or_else(|| same(lines.iter().map(|l| csv_line(l)).collect()))
+}
+
+fn sheets(text: &str) -> Vec<Sheet> {
+    let inner = unfenced(text);
+    if let Some(rows) = json_rows(&inner) {
+        return vec![Sheet {
+            name: "데이터".to_string(),
+            rows,
+            header: true,
+        }];
+    }
+    let parsed = blocks(text);
+    let mut out = Vec::new();
+    let mut heading_text = None;
+    let mut rest = Vec::new();
+    for block in &parsed {
+        match block {
+            Block::Heading(_, t) => {
+                heading_text = Some(plain(t));
+                rest.push(vec![plain(t)]);
+            }
+            Block::Table(rows) => out.push(Sheet {
+                name: heading_text
+                    .take()
+                    .unwrap_or_else(|| format!("표 {}", out.len() + 1)),
+                rows: rows
+                    .iter()
+                    .map(|r| r.iter().map(|c| plain(c)).collect())
+                    .collect(),
+                header: true,
+            }),
+            Block::Bullet(t) | Block::Numbered(t) | Block::Para(t) => rest.push(vec![plain(t)]),
+            Block::Code(lines) => rest.extend(lines.iter().map(|l| vec![l.clone()])),
+            Block::Rule => {}
+        }
+    }
+    if out.is_empty() {
+        if let Some(rows) = delimited_rows(&inner) {
+            return vec![Sheet {
+                name: "데이터".to_string(),
+                rows,
+                header: true,
+            }];
+        }
+        return vec![Sheet {
+            name: "내용".to_string(),
+            rows: rest,
+            header: false,
+        }];
+    }
+    // Words around the tables are kept, on a sheet of their own.
+    let headings = parsed
+        .iter()
+        .filter(|b| matches!(b, Block::Heading(..)))
+        .count();
+    if rest.len() > headings {
+        out.push(Sheet {
+            name: "본문".to_string(),
+            rows: rest,
+            header: false,
+        });
+    }
+    out
+}
+
+fn is_number(cell: &str) -> bool {
+    static NUMBER: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^-?(0|[1-9]\d{0,14})(\.\d+)?$").unwrap());
+    NUMBER.is_match(cell)
+}
+
+fn column_name(mut index: usize) -> String {
+    let mut name = String::new();
+    loop {
+        name.insert(0, (b'A' + (index % 26) as u8) as char);
+        if index < 26 {
+            return name;
+        }
+        index = index / 26 - 1;
+    }
+}
+
+fn sheet_names(sheets: &[Sheet]) -> Vec<String> {
+    let mut used: Vec<String> = Vec::new();
+    for (i, sheet) in sheets.iter().enumerate() {
+        let clean: String = sheet
+            .name
+            .chars()
+            .filter(|c| !"[]:*?/\\'".contains(*c) && !c.is_control())
+            .take(25)
+            .collect();
+        let base = if clean.trim().is_empty() {
+            format!("Sheet{}", i + 1)
+        } else {
+            clean.trim().to_string()
+        };
+        let mut name = base.clone();
+        let mut n = 2;
+        while used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
+            name = format!("{base} {n}");
+            n += 1;
+        }
+        used.push(name);
+    }
+    used
+}
+
+fn sheet_xml(sheet: &Sheet) -> String {
+    let mut widths: Vec<usize> = Vec::new();
+    let mut body = String::new();
+    for (r, row) in sheet.rows.iter().take(1_048_576).enumerate() {
+        body.push_str(&format!("<row r=\"{}\">", r + 1));
+        for (c, cell) in row.iter().take(16_384).enumerate() {
+            if widths.len() <= c {
+                widths.push(0);
+            }
+            let shown: usize = cell
+                .chars()
+                .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+                .sum();
+            widths[c] = widths[c].max(shown);
+            let at = format!("{}{}", column_name(c), r + 1);
+            let style = if sheet.header && r == 0 {
+                " s=\"1\""
+            } else {
+                ""
+            };
+            if is_number(cell) && !(sheet.header && r == 0) {
+                body.push_str(&format!("<c r=\"{at}\"><v>{cell}</v></c>"));
+            } else if !cell.is_empty() {
+                // An inline string is text to Excel, so a cell starting with `=` is no formula.
+                let cell: String = cell.chars().take(32_767).collect();
+                body.push_str(&format!(
+                    "<c r=\"{at}\"{style} t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>",
+                    xml(&cell)
+                ));
+            }
+        }
+        body.push_str("</row>");
+    }
+    let cols: String = widths
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let width = (*w + 2).clamp(8, 60);
+            format!(
+                "<col min=\"{0}\" max=\"{0}\" width=\"{width}\" customWidth=\"1\"/>",
+                i + 1
+            )
+        })
+        .collect();
+    let cols = if cols.is_empty() {
+        String::new()
+    } else {
+        format!("<cols>{cols}</cols>")
+    };
+    format!(
+        "{XML_HEAD}<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">{cols}<sheetData>{body}</sheetData></worksheet>"
+    )
+}
+
+fn xlsx(text: &str) -> Result<Vec<u8>, String> {
+    let sheets = sheets(text);
+    let names = sheet_names(&sheets);
+    let mut types = String::new();
+    let mut listed = String::new();
+    let mut rels = String::new();
+    let mut parts = Vec::new();
+    for (i, sheet) in sheets.iter().enumerate() {
+        let n = i + 1;
+        types.push_str(&format!("<Override PartName=\"/xl/worksheets/sheet{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"));
+        listed.push_str(&format!(
+            "<sheet name=\"{}\" sheetId=\"{n}\" r:id=\"rId{n}\"/>",
+            xml(&names[i])
+        ));
+        rels.push_str(&format!("<Relationship Id=\"rId{n}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{n}.xml\"/>"));
+        parts.push(part(
+            &format!("xl/worksheets/sheet{n}.xml"),
+            sheet_xml(sheet),
+        ));
+    }
+    let styles_id = sheets.len() + 1;
+    parts.push(part("[Content_Types].xml", format!("{XML_HEAD}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>{types}</Types>")));
+    parts.push(part("_rels/.rels", format!("{XML_HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")));
+    parts.push(part("xl/workbook.xml", format!("{XML_HEAD}<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>{listed}</sheets></workbook>")));
+    parts.push(part("xl/_rels/workbook.xml.rels", format!("{XML_HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{rels}<Relationship Id=\"rId{styles_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>")));
+    parts.push(part("xl/styles.xml", format!("{XML_HEAD}<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Malgun Gothic\"/></font><font><b/><sz val=\"11\"/><name val=\"Malgun Gothic\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/></cellXfs></styleSheet>")));
+    zipped(&parts)
+}
+
+/// A spreadsheet runs a cell that starts like a formula, so it is written as text.
+fn safe_cell(cell: &str) -> String {
+    if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(cell) {
+        format!("'{cell}")
+    } else {
+        cell.to_string()
+    }
+}
+
+fn delimited(text: &str, separator: char, excel_bom: bool) -> String {
+    let inner = unfenced(text);
+    let found = sheets(text);
+    let table = found.iter().find(|s| s.header);
+    let Some(table) = table else {
+        // Text that is no table, already in the shape asked for or not, stays as written.
+        return format!("{}{inner}", if excel_bom { "\u{FEFF}" } else { "" });
+    };
+    let mut out = String::from(if excel_bom { "\u{FEFF}" } else { "" });
+    for row in &table.rows {
+        let line: Vec<String> = row
+            .iter()
+            .map(|cell| {
+                let cell = safe_cell(cell);
+                if separator == '\t' {
+                    cell.replace(['\t', '\n', '\r'], " ")
+                } else if cell.contains([',', '"', '\n', '\r']) {
+                    format!("\"{}\"", cell.replace('"', "\"\""))
+                } else {
+                    cell
+                }
+            })
+            .collect();
+        out.push_str(&line.join(&separator.to_string()));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+fn json(text: &str) -> String {
+    let inner = unfenced(text);
+    // Valid JSON is kept as written: parsing and printing it would sort its keys.
+    if serde_json::from_str::<serde_json::Value>(&inner).is_ok() {
+        return inner;
+    }
+    let found = sheets(text);
+    let quoted = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    match found.iter().find(|s| s.header).filter(|s| s.rows.len() > 1) {
+        // Written by hand so the fields keep the table's column order.
+        Some(table) => {
+            let objects: Vec<String> = table.rows[1..]
+                .iter()
+                .map(|row| {
+                    let fields: Vec<String> = table.rows[0]
+                        .iter()
+                        .zip(row)
+                        .map(|(k, v)| format!("    {}: {}", quoted(k), quoted(v)))
+                        .collect();
+                    format!("  {{\n{}\n  }}", fields.join(",\n"))
+                })
+                .collect();
+            format!("[\n{}\n]", objects.join(",\n"))
+        }
+        None => format!("{{\n  \"text\": {}\n}}", quoted(text.trim())),
+    }
+}
+
+// ── PowerPoint ──────────────────────────────────────────────────
+
+struct Slide {
+    title: String,
+    lines: Vec<(String, bool)>,
+}
+
+/// Slides from a text: one per heading, continuing when the words would not fit.
+fn slides(text: &str, title: &str) -> Vec<Slide> {
+    const ROOM: usize = 9;
+    const LINE_CHARS: usize = 46;
+    let weight = |t: &str| 1 + t.chars().count() / LINE_CHARS;
+    let mut out = vec![Slide {
+        title: title.to_string(),
+        lines: Vec::new(),
+    }];
+    let mut titled = false;
+    let add = |out: &mut Vec<Slide>, line: String, bullet: bool| {
+        let last = out.last().unwrap();
+        let used: usize = last.lines.iter().map(|(t, _)| weight(t)).sum();
+        if !last.lines.is_empty() && used + weight(&line) > ROOM {
+            let base = last.title.trim_end_matches(" (계속)").to_string();
+            out.push(Slide {
+                title: format!("{base} (계속)"),
+                lines: Vec::new(),
+            });
+        }
+        out.last_mut().unwrap().lines.push((line, bullet));
+    };
+    for block in blocks(text) {
+        match block {
+            Block::Heading(level, t) if level <= 2 => {
+                if !titled && out.len() == 1 && out[0].lines.is_empty() {
+                    out[0].title = plain(&t);
+                } else {
+                    out.push(Slide {
+                        title: plain(&t),
+                        lines: Vec::new(),
+                    });
+                }
+                titled = true;
+            }
+            Block::Heading(_, t) | Block::Para(t) => add(&mut out, plain(&t), false),
+            Block::Bullet(t) | Block::Numbered(t) => add(&mut out, plain(&t), true),
+            Block::Table(rows) => {
+                for row in rows {
+                    let line = row
+                        .iter()
+                        .map(|c| plain(c))
+                        .collect::<Vec<_>>()
+                        .join("  |  ");
+                    add(&mut out, line, false);
+                }
+            }
+            Block::Code(lines) => {
+                for line in lines {
+                    add(&mut out, line, false);
+                }
+            }
+            Block::Rule => {}
+        }
+    }
+    out
+}
+
+const P_NS: &str = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"";
+const P_TREE: &str =
+    "<p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>";
+
+fn slide_shape(id: u32, name: &str, ph: &str, frame: &str, body: &str) -> String {
+    format!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{name}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph {ph}/></p:nvPr></p:nvSpPr><p:spPr>{frame}</p:spPr><p:txBody><a:bodyPr><a:normAutofit/></a:bodyPr><a:lstStyle/>{body}</p:txBody></p:sp>"
+    )
+}
+
+fn slide_xml(slide: &Slide) -> String {
+    let title = format!(
+        "<a:p><a:r><a:rPr lang=\"ko-KR\"/><a:t>{}</a:t></a:r></a:p>",
+        xml(&slide.title)
+    );
+    let mut body: String = slide
+        .lines
+        .iter()
+        .map(|(line, bullet)| {
+            let props = if *bullet {
+                ""
+            } else {
+                "<a:pPr marL=\"0\" indent=\"0\"><a:buNone/></a:pPr>"
+            };
+            format!(
+                "<a:p>{props}<a:r><a:rPr lang=\"ko-KR\"/><a:t>{}</a:t></a:r></a:p>",
+                xml(line)
+            )
+        })
+        .collect();
+    if body.is_empty() {
+        body.push_str("<a:p><a:endParaRPr lang=\"ko-KR\"/></a:p>");
+    }
+    format!(
+        "{XML_HEAD}<p:sld {P_NS}><p:cSld><p:spTree>{P_TREE}{}{}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>",
+        slide_shape(2, "Title", "type=\"title\"", "", &title),
+        slide_shape(3, "Content", "idx=\"1\"", "", &body),
+    )
+}
+
+fn theme_xml() -> String {
+    let fill = "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>";
+    let line = "<a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln>";
+    let effect = "<a:effectStyle><a:effectLst/></a:effectStyle>";
+    let font = |face: &str| {
+        format!("<a:latin typeface=\"{face}\"/><a:ea typeface=\"{face}\"/><a:cs typeface=\"\"/>")
+    };
+    let color = |name: &str, hex: &str| format!("<a:{name}><a:srgbClr val=\"{hex}\"/></a:{name}>");
+    format!(
+        "{XML_HEAD}<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"Symphony\"><a:themeElements><a:clrScheme name=\"Symphony\">{}{}{}{}{}{}{}{}{}{}{}{}</a:clrScheme><a:fontScheme name=\"Symphony\"><a:majorFont>{}</a:majorFont><a:minorFont>{}</a:minorFont></a:fontScheme><a:fmtScheme name=\"Symphony\"><a:fillStyleLst>{fill}{fill}{fill}</a:fillStyleLst><a:lnStyleLst>{line}{line}{line}</a:lnStyleLst><a:effectStyleLst>{effect}{effect}{effect}</a:effectStyleLst><a:bgFillStyleLst>{fill}{fill}{fill}</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>",
+        color("dk1", "1F2937"),
+        color("lt1", "FFFFFF"),
+        color("dk2", "1E3A8A"),
+        color("lt2", "EEF2FF"),
+        color("accent1", "2563EB"),
+        color("accent2", "0D9488"),
+        color("accent3", "D97706"),
+        color("accent4", "DC2626"),
+        color("accent5", "7C3AED"),
+        color("accent6", "4B5563"),
+        color("hlink", "2563EB"),
+        color("folHlink", "7C3AED"),
+        font("Malgun Gothic"),
+        font("Malgun Gothic"),
+    )
+}
+
+fn pptx(text: &str, title: &str) -> Result<Vec<u8>, String> {
+    let slides = slides(text, title);
+    let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
+    let frame = |x: u32, y: u32, w: u32, h: u32| {
+        format!("<a:xfrm><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"{w}\" cy=\"{h}\"/></a:xfrm>")
+    };
+    let empty = "<a:p><a:endParaRPr lang=\"ko-KR\"/></a:p>";
+    let run_style = |size: u32, bold: &str, face: &str| {
+        format!(
+            "<a:defRPr sz=\"{size}\"{bold}><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill><a:latin typeface=\"{face}\"/><a:ea typeface=\"{face}\"/></a:defRPr>"
+        )
+    };
+    let master = format!(
+        "{XML_HEAD}<p:sldMaster {P_NS}><p:cSld><p:bg><p:bgPr><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree>{P_TREE}{}{}</p:spTree></p:cSld><p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/><p:sldLayoutIdLst><p:sldLayoutId id=\"2147483649\" r:id=\"rId1\"/></p:sldLayoutIdLst><p:txStyles><p:titleStyle><a:lvl1pPr algn=\"l\">{}</a:lvl1pPr></p:titleStyle><p:bodyStyle><a:lvl1pPr marL=\"285750\" indent=\"-285750\"><a:spcBef><a:spcPts val=\"900\"/></a:spcBef><a:buFont typeface=\"Arial\"/><a:buChar char=\"•\"/>{}</a:lvl1pPr></p:bodyStyle><p:otherStyle><a:lvl1pPr>{}</a:lvl1pPr></p:otherStyle></p:txStyles></p:sldMaster>",
+        slide_shape(
+            2,
+            "Title",
+            "type=\"title\"",
+            &frame(838200, 365125, 10515600, 1325563),
+            empty
+        ),
+        slide_shape(
+            3,
+            "Body",
+            "type=\"body\" idx=\"1\"",
+            &frame(838200, 1825625, 10515600, 4351338),
+            empty
+        ),
+        run_style(3600, " b=\"1\"", "+mj-lt"),
+        run_style(2200, "", "+mn-lt"),
+        run_style(1800, "", "+mn-lt"),
+    );
+    let layout = format!(
+        "{XML_HEAD}<p:sldLayout {P_NS} type=\"obj\" preserve=\"1\"><p:cSld name=\"Title and Content\"><p:spTree>{P_TREE}{}{}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>",
+        slide_shape(2, "Title", "type=\"title\"", "", empty),
+        slide_shape(3, "Content", "idx=\"1\"", "", empty),
+    );
+    let mut types = String::new();
+    let mut ids = String::new();
+    let mut pres_rels = format!(
+        "<Relationship Id=\"rId1\" Type=\"{rel}/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/>"
+    );
+    let mut parts = Vec::new();
+    for (i, slide) in slides.iter().enumerate() {
+        let n = i + 1;
+        types.push_str(&format!("<Override PartName=\"/ppt/slides/slide{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"));
+        ids.push_str(&format!(
+            "<p:sldId id=\"{}\" r:id=\"rId{}\"/>",
+            255 + n,
+            n + 1
+        ));
+        pres_rels.push_str(&format!(
+            "<Relationship Id=\"rId{}\" Type=\"{rel}/slide\" Target=\"slides/slide{n}.xml\"/>",
+            n + 1
+        ));
+        parts.push(part(&format!("ppt/slides/slide{n}.xml"), slide_xml(slide)));
+        parts.push(part(&format!("ppt/slides/_rels/slide{n}.xml.rels"), format!("{XML_HEAD}<Relationships xmlns=\"{rels_ns}\"><Relationship Id=\"rId1\" Type=\"{rel}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/></Relationships>")));
+    }
+    pres_rels.push_str(&format!(
+        "<Relationship Id=\"rId{}\" Type=\"{rel}/theme\" Target=\"theme/theme1.xml\"/>",
+        slides.len() + 2
+    ));
+    parts.push(part("[Content_Types].xml", format!("{XML_HEAD}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/><Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/><Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/><Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>{types}</Types>")));
+    parts.push(part("_rels/.rels", format!("{XML_HEAD}<Relationships xmlns=\"{rels_ns}\"><Relationship Id=\"rId1\" Type=\"{rel}/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>")));
+    parts.push(part("ppt/presentation.xml", format!("{XML_HEAD}<p:presentation {P_NS}><p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst><p:sldIdLst>{ids}</p:sldIdLst><p:sldSz cx=\"12192000\" cy=\"6858000\"/><p:notesSz cx=\"6858000\" cy=\"9144000\"/></p:presentation>")));
+    parts.push(part(
+        "ppt/_rels/presentation.xml.rels",
+        format!("{XML_HEAD}<Relationships xmlns=\"{rels_ns}\">{pres_rels}</Relationships>"),
+    ));
+    parts.push(part("ppt/slideMasters/slideMaster1.xml", master));
+    parts.push(part("ppt/slideMasters/_rels/slideMaster1.xml.rels", format!("{XML_HEAD}<Relationships xmlns=\"{rels_ns}\"><Relationship Id=\"rId1\" Type=\"{rel}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/><Relationship Id=\"rId2\" Type=\"{rel}/theme\" Target=\"../theme/theme1.xml\"/></Relationships>")));
+    parts.push(part("ppt/slideLayouts/slideLayout1.xml", layout));
+    parts.push(part("ppt/slideLayouts/_rels/slideLayout1.xml.rels", format!("{XML_HEAD}<Relationships xmlns=\"{rels_ns}\"><Relationship Id=\"rId1\" Type=\"{rel}/slideMaster\" Target=\"../slideMasters/slideMaster1.xml\"/></Relationships>")));
+    parts.push(part("ppt/theme/theme1.xml", theme_xml()));
+    zipped(&parts)
+}
+
+// ── Hanword (HWPX) ──────────────────────────────────────────────
+
+fn hwpx(text: &str) -> Result<Vec<u8>, String> {
+    let hp = "xmlns:hp=\"http://www.hancom.co.kr/hwpml/2011/paragraph\"";
+    let hs = "xmlns:hs=\"http://www.hancom.co.kr/hwpml/2011/section\"";
+    let hh = "xmlns:hh=\"http://www.hancom.co.kr/hwpml/2011/head\" xmlns:hc=\"http://www.hancom.co.kr/hwpml/2011/core\"";
+    let para = |char_id: u8, words: &str, head: &str, n: usize| {
+        format!(
+            "<hp:p id=\"{n}\" paraPrIDRef=\"0\" styleIDRef=\"0\" pageBreak=\"0\" columnBreak=\"0\" merged=\"0\">{head}<hp:run charPrIDRef=\"{char_id}\"><hp:t>{}</hp:t></hp:run></hp:p>",
+            xml(words)
+        )
+    };
+    let mut lines: Vec<(u8, String)> = Vec::new();
+    for block in blocks(text) {
+        match block {
+            Block::Heading(_, t) => lines.push((1, plain(&t))),
+            Block::Bullet(t) => lines.push((0, format!("• {}", plain(&t)))),
+            Block::Numbered(t) | Block::Para(t) => lines.push((0, plain(&t))),
+            Block::Table(rows) => {
+                for row in rows {
+                    lines.push((
+                        0,
+                        row.iter().map(|c| plain(c)).collect::<Vec<_>>().join(" | "),
+                    ));
+                }
+            }
+            Block::Code(code) => lines.extend(code.into_iter().map(|l| (0, l))),
+            Block::Rule => lines.push((0, String::new())),
+        }
+    }
+    if lines.is_empty() {
+        lines.push((0, String::new()));
+    }
+    let section_head = "<hp:run charPrIDRef=\"0\"><hp:secPr textDirection=\"HORIZONTAL\" spaceColumns=\"1134\" tabStop=\"8000\" tabStopVal=\"4000\" tabStopUnit=\"HWPUNIT\" outlineShapeIDRef=\"0\" memoShapeIDRef=\"0\" textVerticalWidthHead=\"0\" masterPageCnt=\"0\"><hp:pagePr landscape=\"WIDELY\" width=\"59528\" height=\"84186\" gutterType=\"LEFT_ONLY\"><hp:margin header=\"4252\" footer=\"4252\" gutter=\"0\" left=\"8504\" right=\"8504\" top=\"5668\" bottom=\"4252\"/></hp:pagePr></hp:secPr></hp:run>";
+    let body: String = lines
+        .iter()
+        .enumerate()
+        .map(|(i, (id, t))| para(*id, t, if i == 0 { section_head } else { "" }, i))
+        .collect();
+    let faces: String = ["HANGUL", "LATIN", "HANJA", "JAPANESE", "OTHER", "SYMBOL", "USER"]
+        .iter()
+        .map(|lang| format!("<hh:fontface lang=\"{lang}\" fontCnt=\"1\"><hh:font id=\"0\" face=\"맑은 고딕\" type=\"TTF\" isEmbedded=\"0\"/></hh:fontface>"))
+        .collect();
+    let char_pr = |id: u8, height: u32, bold: &str| {
+        format!(
+            "<hh:charPr id=\"{id}\" height=\"{height}\" textColor=\"#000000\" shadeColor=\"none\" useFontSpace=\"0\" useKerning=\"0\" symMark=\"NONE\" borderFillIDRef=\"1\"><hh:fontRef hangul=\"0\" latin=\"0\" hanja=\"0\" japanese=\"0\" other=\"0\" symbol=\"0\" user=\"0\"/><hh:ratio hangul=\"100\" latin=\"100\" hanja=\"100\" japanese=\"100\" other=\"100\" symbol=\"100\" user=\"100\"/><hh:spacing hangul=\"0\" latin=\"0\" hanja=\"0\" japanese=\"0\" other=\"0\" symbol=\"0\" user=\"0\"/><hh:relSz hangul=\"100\" latin=\"100\" hanja=\"100\" japanese=\"100\" other=\"100\" symbol=\"100\" user=\"100\"/><hh:offset hangul=\"0\" latin=\"0\" hanja=\"0\" japanese=\"0\" other=\"0\" symbol=\"0\" user=\"0\"/>{bold}</hh:charPr>"
+        )
+    };
+    let header = format!(
+        "{XML_HEAD}<hh:head {hh} version=\"1.4\" secCnt=\"1\"><hh:beginNum page=\"1\" footnote=\"1\" endnote=\"1\" pic=\"1\" tbl=\"1\" equation=\"1\"/><hh:refList><hh:fontfaces itemCnt=\"7\">{faces}</hh:fontfaces><hh:borderFills itemCnt=\"1\"><hh:borderFill id=\"1\" threeD=\"0\" shadow=\"0\" centerLine=\"NONE\" breakCellSeparateLine=\"0\"><hh:slash type=\"NONE\" Crooked=\"0\" isCounter=\"0\"/><hh:backSlash type=\"NONE\" Crooked=\"0\" isCounter=\"0\"/><hh:leftBorder type=\"NONE\" width=\"0.1 mm\" color=\"#000000\"/><hh:rightBorder type=\"NONE\" width=\"0.1 mm\" color=\"#000000\"/><hh:topBorder type=\"NONE\" width=\"0.1 mm\" color=\"#000000\"/><hh:bottomBorder type=\"NONE\" width=\"0.1 mm\" color=\"#000000\"/><hh:diagonal type=\"SOLID\" width=\"0.1 mm\" color=\"#000000\"/></hh:borderFill></hh:borderFills><hh:charProperties itemCnt=\"2\">{}{}</hh:charProperties><hh:tabProperties itemCnt=\"1\"><hh:tabPr id=\"0\" autoTabLeft=\"0\" autoTabRight=\"0\"/></hh:tabProperties><hh:paraProperties itemCnt=\"1\"><hh:paraPr id=\"0\" tabPrIDRef=\"0\" condense=\"0\" fontLineHeight=\"0\" snapToGrid=\"1\" suppressLineNumbers=\"0\" checked=\"0\"><hh:align horizontal=\"JUSTIFY\" vertical=\"BASELINE\"/><hh:heading type=\"NONE\" idRef=\"0\" level=\"0\"/><hh:breakSetting breakLatinWord=\"KEEP_WORD\" breakNonLatinWord=\"KEEP_WORD\" widowOrphan=\"0\" keepWithNext=\"0\" keepLines=\"0\" pageBreakBefore=\"0\" lineWrap=\"BREAK\"/><hh:autoSpacing eAsianEng=\"0\" eAsianNum=\"0\"/><hh:margin><hc:intent value=\"0\" unit=\"HWPUNIT\"/><hc:left value=\"0\" unit=\"HWPUNIT\"/><hc:right value=\"0\" unit=\"HWPUNIT\"/><hc:prev value=\"0\" unit=\"HWPUNIT\"/><hc:next value=\"0\" unit=\"HWPUNIT\"/></hh:margin><hh:lineSpacing type=\"PERCENT\" value=\"160\" unit=\"HWPUNIT\"/><hh:border borderFillIDRef=\"1\" offsetLeft=\"0\" offsetRight=\"0\" offsetTop=\"0\" offsetBottom=\"0\" connect=\"0\" ignoreMargin=\"0\"/></hh:paraPr></hh:paraProperties><hh:styles itemCnt=\"1\"><hh:style id=\"0\" type=\"PARA\" name=\"바탕글\" engName=\"Normal\" paraPrIDRef=\"0\" charPrIDRef=\"0\" nextStyleIDRef=\"0\" langID=\"1042\" lockForm=\"0\"/></hh:styles></hh:refList></hh:head>",
+        char_pr(0, 1000, ""),
+        char_pr(1, 1600, "<hh:bold/>"),
+    );
+    zipped(&[
+        part("mimetype", "application/hwp+zip"),
+        part(
+            "version.xml",
+            format!(
+                "{XML_HEAD}<hv:HCFVersion xmlns:hv=\"http://www.hancom.co.kr/hwpml/2011/version\" tagetApplication=\"WORDPROCESSOR\" major=\"5\" minor=\"1\" micro=\"0\" buildNumber=\"0\" os=\"1\" xmlVersion=\"1.4\" application=\"Symphony Canvas\" appVersion=\"1.0\"/>"
+            ),
+        ),
+        part(
+            "META-INF/container.xml",
+            format!(
+                "{XML_HEAD}<ocf:container xmlns:ocf=\"urn:oasis:names:tc:opendocument:xmlns:container\" xmlns:hpf=\"http://www.hancom.co.kr/schema/2011/hpf\"><ocf:rootfiles><ocf:rootfile full-path=\"Contents/content.hpf\" media-type=\"application/hwpml-package+xml\"/></ocf:rootfiles></ocf:container>"
+            ),
+        ),
+        part(
+            "Contents/content.hpf",
+            format!(
+                "{XML_HEAD}<opf:package xmlns:opf=\"http://www.idpf.org/2007/opf/\" version=\"\" unique-identifier=\"\" id=\"\"><opf:metadata/><opf:manifest><opf:item id=\"header\" href=\"Contents/header.xml\" media-type=\"application/xml\"/><opf:item id=\"section0\" href=\"Contents/section0.xml\" media-type=\"application/xml\"/></opf:manifest><opf:spine><opf:itemref idref=\"header\" linear=\"yes\"/><opf:itemref idref=\"section0\" linear=\"yes\"/></opf:spine></opf:package>"
+            ),
+        ),
+        part("Contents/header.xml", header),
+        part(
+            "Contents/section0.xml",
+            format!("{XML_HEAD}<hs:sec {hs} {hp}>{body}</hs:sec>"),
+        ),
+    ])
+}
+
+// ── Web, RTF, PDF ───────────────────────────────────────────────
+
+fn html_inline(text: &str) -> String {
+    runs(text)
+        .into_iter()
+        .map(|(t, bold)| {
+            if bold {
+                format!("<strong>{}</strong>", xml(&t))
+            } else {
+                xml(&t)
+            }
+        })
+        .collect()
+}
+
+/// A web page holding the text. Everything in it is escaped and the policy loads nothing.
+fn html_page(text: &str, title: &str) -> String {
+    let mut body = String::new();
+    let mut in_list = false;
+    for block in blocks(text) {
+        if in_list && !matches!(block, Block::Bullet(_)) {
+            body.push_str("</ul>\n");
+            in_list = false;
+        }
+        match block {
+            Block::Heading(level, t) => {
+                body.push_str(&format!("<h{level}>{}</h{level}>\n", html_inline(&t)));
+            }
+            Block::Bullet(t) => {
+                if !in_list {
+                    body.push_str("<ul>\n");
+                    in_list = true;
+                }
+                body.push_str(&format!("<li>{}</li>\n", html_inline(&t)));
+            }
+            Block::Numbered(t) | Block::Para(t) => {
+                body.push_str(&format!("<p>{}</p>\n", html_inline(&t)))
+            }
+            Block::Table(rows) => {
+                body.push_str("<table>\n");
+                for (r, row) in rows.iter().enumerate() {
+                    let tag = if r == 0 { "th" } else { "td" };
+                    let cells: String = row
+                        .iter()
+                        .map(|c| format!("<{tag}>{}</{tag}>", html_inline(c)))
+                        .collect();
+                    body.push_str(&format!("<tr>{cells}</tr>\n"));
+                }
+                body.push_str("</table>\n");
+            }
+            Block::Code(lines) => {
+                body.push_str(&format!("<pre>{}</pre>\n", xml(&lines.join("\n"))))
+            }
+            Block::Rule => body.push_str("<hr>\n"),
+        }
+    }
+    if in_list {
+        body.push_str("</ul>\n");
+    }
+    format!(
+        "<!doctype html>\n<html lang=\"ko\"><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"><title>{}</title><style>body{{font-family:'Malgun Gothic',sans-serif;line-height:1.6;max-width:820px;margin:32px auto;padding:0 16px;color:#1f2937}}table{{border-collapse:collapse;width:100%;margin:12px 0}}th,td{{border:1px solid #bbb;padding:6px 10px;text-align:left}}th{{background:#eef2ff}}pre{{background:#f3f4f6;padding:12px;white-space:pre-wrap}}</style></head><body>\n{body}</body></html>\n",
+        xml(title)
+    )
+}
+
+/// A page the model already wrote as HTML is kept; anything else is laid out as one.
+fn html_file(text: &str, title: &str) -> String {
+    let inner = unfenced(text);
+    let start = inner.trim_start().to_ascii_lowercase();
+    if start.starts_with("<!doctype html") || start.starts_with("<html") {
+        inner
+    } else {
+        html_page(text, title)
+    }
+}
+
+fn rtf_text(text: &str) -> String {
+    let mut out = String::new();
+    for unit in text.encode_utf16() {
+        match unit {
+            0x5C => out.push_str("\\\\"),
+            0x7B => out.push_str("\\{"),
+            0x7D => out.push_str("\\}"),
+            0x20..=0x7E => out.push(unit as u8 as char),
+            // RTF numbers are signed 16-bit; `?` is the fallback an old reader shows.
+            _ => out.push_str(&format!("\\u{}?", unit as i16)),
+        }
+    }
+    out
+}
+
+fn rtf(text: &str) -> String {
+    let mut out = String::from("{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Malgun Gothic;}}\\f0\\fs22\n");
+    let mut line = |t: String, bold: bool| {
+        let (open, close) = if bold {
+            ("\\b\\fs30 ", "\\b0\\fs22")
+        } else {
+            ("", "")
+        };
+        out.push_str(&format!("{open}{}{close}\\par\n", rtf_text(&t)));
+    };
+    for block in blocks(text) {
+        match block {
+            Block::Heading(_, t) => line(plain(&t), true),
+            Block::Bullet(t) => line(format!("• {}", plain(&t)), false),
+            Block::Numbered(t) | Block::Para(t) => line(plain(&t), false),
+            Block::Table(rows) => {
+                for row in rows {
+                    line(
+                        row.iter().map(|c| plain(c)).collect::<Vec<_>>().join(" | "),
+                        false,
+                    );
+                }
+            }
+            Block::Code(code) => code.into_iter().for_each(|l| line(l, false)),
+            Block::Rule => line(String::new(), false),
+        }
+    }
+    out.push('}');
+    out
+}
+
+fn edge_path() -> Option<std::path::PathBuf> {
+    let bases: Vec<std::path::PathBuf> = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(std::path::PathBuf::from)
+        .collect();
+    first_browser(&bases, |p| p.is_file())
+}
+
+/// The first browser that prints headless found under `bases`: Edge first (every Windows
+/// has it), then the others that print the same way (a PC without Edge had no PDF at all).
+fn first_browser(
+    bases: &[std::path::PathBuf],
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    const BROWSERS: [&str; 4] = [
+        r"Microsoft\Edge\Application\msedge.exe",
+        r"Google\Chrome\Application\chrome.exe",
+        r"BraveSoftware\Brave-Browser\Application\brave.exe",
+        r"Chromium\Application\chrome.exe",
+    ];
+    BROWSERS.iter().find_map(|browser| {
+        bases
+            .iter()
+            .map(|base| base.join(browser))
+            .find(|p| exists(p))
+    })
+}
+
+/// Prints the page with headless Edge, in its own throwaway profile. HTML the model wrote
+/// is never passed in: the page is always the escaped one.
+fn pdf(text: &str, title: &str) -> Result<Vec<u8>, String> {
+    pdf_from_html(&pdf_page(text, title))
+}
+
+/// A page of the app's own making printed to PDF by headless Edge.
+pub(crate) fn pdf_from_html(page: &str) -> Result<Vec<u8>, String> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let edge = edge_path().ok_or(NO_BROWSER)?;
+    let once = || {
+        let dir = std::env::temp_dir().join(format!(
+            "pc_pdf_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("PDF 만들기 실패: {e}"))?;
+        let result = print_pdf(&edge, &dir, page);
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    };
+    // A headless Edge on a busy machine now and then ends without the file: one more try,
+    // in a fresh profile. A run that took the whole time limit is not tried again.
+    match once() {
+        Err(e) if e == NO_FILE => once(),
+        other => other,
+    }
+}
+
+const NO_FILE: &str = "PDF 만들기 실패: Edge가 파일을 만들지 못했습니다";
+const NO_BROWSER: &str = "PDF를 만들려면 Microsoft Edge나 Chrome이 필요합니다. 웹 페이지(.html)로 저장한 뒤 브라우저에서 PDF로 인쇄하세요";
+
+fn pdf_page(text: &str, title: &str) -> String {
+    html_page(text, title)
+}
+
+/// The page file's address for the browser, its path encoded: written as it was, a `#`
+/// or `%` in the temp folder (a user name with one) cut the address and Edge printed
+/// nothing, every time.
+fn page_address(source: &Path) -> Result<String, String> {
+    reqwest::Url::from_file_path(source)
+        .map(String::from)
+        .map_err(|()| format!("PDF 만들기 실패: {}", source.display()))
+}
+
+fn print_pdf(edge: &Path, dir: &Path, page: &str) -> Result<Vec<u8>, String> {
+    let source = dir.join("page.html");
+    let output = dir.join("page.pdf");
+    std::fs::write(&source, page).map_err(|e| format!("PDF 만들기 실패: {e}"))?;
+    let address = page_address(&source)?;
+    let mut command = std::process::Command::new(edge);
+    command
+        .arg("--headless")
+        .arg("--disable-gpu")
+        .arg("--disable-extensions")
+        .arg("--no-first-run")
+        .arg("--no-pdf-header-footer")
+        .arg(format!("--user-data-dir={}", dir.join("profile").display()))
+        .arg(format!("--print-to-pdf={}", output.display()))
+        .arg(&address)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    let flags = crate::proctree::NO_WINDOW;
+    #[cfg(not(windows))]
+    let flags = 0;
+    // Edge's helper processes go when the tree is dropped.
+    let (mut child, _tree) = crate::proctree::spawn_in_tree(&mut command, flags)
+        .map_err(|e| format!("PDF 만들기 실패: {e}"))?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() > std::time::Duration::from_secs(60) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("PDF 만들기 시간이 초과됐습니다".to_string());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => return Err(format!("PDF 만들기 실패: {e}")),
+        }
+    }
+    match std::fs::read(&output) {
+        Ok(bytes) if bytes.starts_with(b"%PDF") => Ok(bytes),
+        _ => Err(NO_FILE.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2026-12-01 G12: Edge prints when it is there; without it Chrome, Brave or Chromium
+    /// do, wherever they are installed; with none there is no browser.
+    #[test]
+    fn a_pdf_needs_edge_or_another_browser_that_prints() {
+        use std::path::{Path, PathBuf};
+        let bases = [PathBuf::from(r"C:\PF86"), PathBuf::from(r"C:\Local")];
+        fn with<'a>(have: &'a [&'a str]) -> impl Fn(&Path) -> bool + 'a {
+            move |p| have.iter().any(|h| p == Path::new(h))
+        }
+        let edge = r"C:\PF86\Microsoft\Edge\Application\msedge.exe";
+        let chrome = r"C:\PF86\Google\Chrome\Application\chrome.exe";
+        let brave = r"C:\Local\BraveSoftware\Brave-Browser\Application\brave.exe";
+        assert_eq!(
+            first_browser(&bases, with(&[chrome, edge])),
+            Some(PathBuf::from(edge)),
+            "Edge first"
+        );
+        assert_eq!(
+            first_browser(&bases, with(&[brave, chrome])),
+            Some(PathBuf::from(chrome))
+        );
+        assert_eq!(
+            first_browser(&bases, with(&[brave])),
+            Some(PathBuf::from(brave)),
+            "in the user's own folder too"
+        );
+        assert_eq!(first_browser(&bases, with(&[])), None);
+    }
+
+    /// 2026-12-01 A5: a `#` or `%` in the folder is encoded in the page's address, so
+    /// the browser opens the page instead of a cut-off name.
+    #[test]
+    fn the_page_address_encodes_its_folder() {
+        let dir = std::env::temp_dir();
+        for name in ["t#1", "p%41x", "사용자 이름"] {
+            let page = dir.join(name).join("page.html");
+            let address = page_address(&page).unwrap();
+            let back = reqwest::Url::parse(&address)
+                .unwrap()
+                .to_file_path()
+                .unwrap();
+            assert_eq!(back, page, "{address}");
+            assert!(!address.contains('#'), "{address}");
+        }
+    }
+    use std::io::Read as _;
+
+    const DOC: &str = "# 회의록\n\n**중요** 안건입니다 <태그> & 기호\n\n- 첫째\n- 둘째\n\n| 이름 | 금액 |\n|---|---|\n| 가 | 100 |\n| =1+1 | 007 |\n\n```\ncode()\n```\n";
+
+    fn entry(bytes: &[u8], name: &str) -> String {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut file = zip.by_name(name).unwrap_or_else(|_| panic!("no {name}"));
+        let mut out = String::new();
+        file.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    /// An AI answer that quotes one HTML block stays the report: the app lays the page out
+    /// (with its safety policy), the quoted page is text in it.
+    #[test]
+    fn an_answer_quoting_html_is_saved_as_the_report() {
+        let answer =
+            "## 요약\n본문\n\n```html\n<html><script>alert(1)</script></html>\n```\n\n출처 [1]";
+        let page = String::from_utf8(render_as_text(Path::new("r.html"), answer, "보고").unwrap())
+            .unwrap();
+        assert!(page.contains("Content-Security-Policy"), "{page}");
+        assert!(page.contains("요약") && page.contains("출처"), "{page}");
+        assert!(!page.contains("<script>"), "{page}");
+        // The model's own file stays its own where asked for (a file node).
+        let own = String::from_utf8(made("r.html", "```html\n<html><b>x</b></html>\n```")).unwrap();
+        assert!(own.starts_with("<html>"), "{own}");
+    }
+
+    fn made(name: &str, text: &str) -> Vec<u8> {
+        render(Path::new(name), text, "제목").unwrap()
+    }
+
+    fn string(name: &str, text: &str) -> String {
+        String::from_utf8(made(name, text)).unwrap()
+    }
+
+    #[test]
+    fn markdown_is_read_into_blocks() {
+        let parsed = blocks(DOC);
+        assert_eq!(parsed[0], Block::Heading(1, "회의록".to_string()));
+        assert!(matches!(&parsed[1], Block::Para(t) if t.starts_with("**중요**")));
+        assert_eq!(parsed[2], Block::Bullet("첫째".to_string()));
+        assert_eq!(
+            parsed[4],
+            Block::Table(vec![
+                vec!["이름".to_string(), "금액".to_string()],
+                vec!["가".to_string(), "100".to_string()],
+                vec!["=1+1".to_string(), "007".to_string()],
+            ])
+        );
+        assert_eq!(parsed[5], Block::Code(vec!["code()".to_string()]));
+        assert_eq!(cells(r"| a\|b | c |"), vec!["a|b", "c"]);
+        assert_eq!(heading("#없음"), None);
+        assert_eq!(heading("####### 일곱"), None);
+        assert!(matches!(blocks("3. 셋")[0], Block::Numbered(_)));
+        assert!(matches!(blocks("2026. 11월")[0], Block::Para(_)));
+        assert_eq!(blocks("---")[0], Block::Rule);
+    }
+
+    #[test]
+    fn inline_markdown_and_links_are_read() {
+        assert_eq!(
+            runs("앞 **굵게** 뒤"),
+            vec![
+                ("앞 ".to_string(), false),
+                ("굵게".to_string(), true),
+                (" 뒤".to_string(), false)
+            ]
+        );
+        assert_eq!(plain("**짝이 안 맞음"), "**짝이 안 맞음");
+        assert_eq!(plain("[글](http://a) `코드`"), "글 (http://a) 코드");
+    }
+
+    #[test]
+    fn xml_escapes_and_drops_what_xml_cannot_hold() {
+        assert_eq!(xml("<a&'\">\u{1}\t"), "&lt;a&amp;&apos;&quot;&gt;\t");
+    }
+
+    #[test]
+    fn word_holds_headings_tables_and_escaped_text() {
+        let body = entry(&made("a.docx", DOC), "word/document.xml");
+        assert!(body.contains("w:val=\"Heading1\""));
+        assert!(body.contains("<w:b/>"));
+        assert!(body.contains("안건입니다 &lt;태그&gt; &amp; 기호"));
+        assert!(body.contains("<w:tbl>"));
+        assert!(body.contains("• 첫째"));
+        assert!(body.contains("code()"));
+    }
+
+    #[test]
+    fn excel_types_cells_and_never_makes_formulas() {
+        let sheet = entry(&made("a.xlsx", DOC), "xl/worksheets/sheet1.xml");
+        assert!(sheet.contains("<c r=\"B2\"><v>100</v></c>"), "{sheet}");
+        assert!(
+            sheet.contains("<c r=\"A3\" t=\"inlineStr\"><is><t xml:space=\"preserve\">=1+1</t>"),
+            "{sheet}"
+        );
+        assert!(
+            sheet.contains("<c r=\"B3\" t=\"inlineStr\"><is><t xml:space=\"preserve\">007<"),
+            "a code is not a number: {sheet}"
+        );
+        assert!(sheet.contains("s=\"1\""), "the header is bold");
+        assert!(!sheet.contains("<f>"));
+        let book = entry(&made("a.xlsx", DOC), "xl/workbook.xml");
+        assert!(
+            book.contains("name=\"회의록\"") && book.contains("name=\"본문\""),
+            "{book}"
+        );
+    }
+
+    #[test]
+    fn excel_reads_json_csv_and_plain_lines() {
+        let sheet = |text: &str| entry(&made("a.xlsx", text), "xl/worksheets/sheet1.xml");
+        let from_json =
+            sheet("```json\n[{\"이름\":\"가\",\"값\":1},{\"이름\":\"나\",\"값\":2}]\n```");
+        assert!(
+            from_json.contains(">이름<") && from_json.contains("<v>2</v>"),
+            "{from_json}"
+        );
+        assert!(
+            from_json.contains(
+                "<c r=\"A1\" s=\"1\" t=\"inlineStr\"><is><t xml:space=\"preserve\">이름<"
+            ),
+            "columns follow the text: {from_json}"
+        );
+        let arrays = sheet("[[\"a\",1],[\"b\",2]]");
+        assert!(arrays.contains("<v>2</v>"), "{arrays}");
+        let object = sheet("{\"합계\": 3}");
+        assert!(
+            object.contains(">합계<") && object.contains("<v>3</v>"),
+            "{object}"
+        );
+        let csv = sheet("a,b\n\"1,5\",2");
+        assert!(csv.contains(">1,5<") && csv.contains("<v>2</v>"), "{csv}");
+        let tabs = sheet("a\tb\nc\td");
+        assert!(tabs.contains("r=\"B2\""), "{tabs}");
+        let lines = sheet("한 줄\n둘째 줄");
+        assert!(
+            lines.contains("한 줄 둘째 줄") || lines.contains(">한 줄<"),
+            "{lines}"
+        );
+        assert!(!lines.contains("s=\"1\""), "words are not a header");
+    }
+
+    #[test]
+    fn sheet_names_are_legal_and_unique() {
+        let sheet = |name: &str| Sheet {
+            name: name.to_string(),
+            rows: vec![],
+            header: false,
+        };
+        let names = sheet_names(&[
+            sheet("a/b*c"),
+            sheet("AB C"),
+            sheet("abc"),
+            sheet("[]"),
+            sheet(&"가".repeat(40)),
+        ]);
+        assert_eq!(names[0], "abc");
+        assert_eq!(names[2], "abc 2");
+        assert_eq!(names[3], "Sheet4");
+        assert_eq!(names[4].chars().count(), 25);
+        assert_eq!(column_name(0), "A");
+        assert_eq!(column_name(25), "Z");
+        assert_eq!(column_name(26), "AA");
+        assert_eq!(column_name(701), "ZZ");
+        assert_eq!(column_name(702), "AAA");
+    }
+
+    #[test]
+    fn slides_follow_headings_and_continue_when_full() {
+        let parsed = slides("# 표지\n## 다음\n", "제목");
+        assert_eq!(parsed.len(), 2, "the second heading replaced the first");
+        assert_eq!(parsed[0].title, "표지");
+        let parsed = slides("# 처음\n- 하나\n## 둘째\n본문\n### 작은 제목\n", "제목");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].title, "처음");
+        assert_eq!(parsed[1].title, "둘째");
+        assert_eq!(parsed[1].lines.len(), 2);
+        let long: String = (0..30).map(|i| format!("- 항목 {i}\n")).collect();
+        let parsed = slides(&long, "제목");
+        assert_eq!(parsed[0].title, "제목");
+        assert!(parsed.len() >= 3);
+        assert_eq!(parsed[1].title, "제목 (계속)");
+        assert_eq!(parsed[2].title, "제목 (계속)", "not (계속) (계속)");
+        assert!(parsed.iter().all(|s| s.lines.len() <= 9));
+        let bytes = made("a.pptx", "# 표지\n\n## 다음 <쪽>\n- 내용");
+        assert!(entry(&bytes, "ppt/slides/slide2.xml").contains("다음 &lt;쪽&gt;"));
+        assert!(entry(&bytes, "ppt/presentation.xml").contains("r:id=\"rId3\""));
+    }
+
+    #[test]
+    fn hanword_holds_the_text() {
+        let bytes = made("a.hwpx", DOC);
+        assert_eq!(entry(&bytes, "mimetype"), "application/hwp+zip");
+        let section = entry(&bytes, "Contents/section0.xml");
+        assert!(section.contains("<hp:t>회의록</hp:t>"));
+        assert!(section.contains("&lt;태그&gt;"));
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let first = zip.by_index(0).unwrap();
+        assert_eq!(first.name().unwrap(), "mimetype");
+        assert_eq!(first.compression(), zip::CompressionMethod::Stored);
+    }
+
+    #[test]
+    fn web_pages_escape_what_they_lay_out_and_keep_what_was_a_page() {
+        let page = string("a.html", "# 제목\n<script>alert(1)</script>\n- 항목");
+        assert!(!page.contains("<script>"), "{page}");
+        assert!(page.contains("&lt;script&gt;"));
+        assert!(page.contains("<ul>\n<li>항목</li>\n</ul>"), "{page}");
+        assert!(page.contains("default-src 'none'"));
+        let written = "```html\n<!DOCTYPE html><html><body>모델</body></html>\n```";
+        assert_eq!(
+            string("a.htm", written),
+            "<!DOCTYPE html><html><body>모델</body></html>"
+        );
+    }
+
+    #[test]
+    fn rtf_escapes_and_writes_korean_as_unicode() {
+        let out = string("a.rtf", "가{b}\\");
+        assert!(
+            out.contains(&format!("\\u{}?", '가' as u32 as u16 as i16)),
+            "{out}"
+        );
+        assert!(out.contains("\\{b\\}\\\\"), "{out}");
+        assert!(
+            string("a.rtf", "x\\y").contains("x\\\\y"),
+            "a lone backslash starts a command"
+        );
+        // Above U+7FFF a 16-bit unit is negative in RTF.
+        assert_eq!(rtf_text("\u{D55C}"), format!("\\u{}?", 0xD55Cu16 as i16));
+    }
+
+    #[test]
+    fn csv_quotes_guards_formulas_and_opens_in_excel() {
+        let out = string(
+            "a.csv",
+            "| 이름 | 값 |\n|---|---|\n| a,b | =SUM(A1) |\n| \"q\" | -5 |\n| @x | +y |",
+        );
+        assert!(
+            out.starts_with('\u{FEFF}'),
+            "Excel reads Korean only with the mark"
+        );
+        assert!(out.contains("\"a,b\",'=SUM(A1)\r\n"), "{out}");
+        assert!(out.contains("\"\"\"q\"\"\",-5\r\n"), "{out}");
+        assert!(out.contains("'@x,'+y\r\n"), "{out}");
+        let tabs = string("a.tsv", "| a | b |\n|---|---|\n| c | =d |");
+        assert_eq!(tabs, "a\tb\r\nc\t'=d\r\n");
+        assert_eq!(string("a.tsv", "표가 아닌 글"), "표가 아닌 글");
+        assert_eq!(
+            string("a.csv", "```\nx,y\n1,2\n```"),
+            "\u{FEFF}x,y\r\n1,2\r\n"
+        );
+    }
+
+    #[test]
+    fn json_is_pretty_or_built_from_the_table() {
+        assert_eq!(
+            string("a.json", "```json\n{\"b\":1,\"a\":2}\n```"),
+            "{\"b\":1,\"a\":2}",
+            "valid JSON is left as written"
+        );
+        let ordered = string("a.json", "| z | a |\n|---|---|\n| 1 | 2 |");
+        assert!(ordered.find("\"z\"") < ordered.find("\"a\""), "{ordered}");
+        let table: serde_json::Value =
+            serde_json::from_slice(&made("a.json", "| k | v |\n|---|---|\n| a | 1 |")).unwrap();
+        assert_eq!(table, serde_json::json!([{"k":"a","v":"1"}]));
+        let words: serde_json::Value = serde_json::from_slice(&made("a.json", "그냥 글")).unwrap();
+        assert_eq!(words, serde_json::json!({"text":"그냥 글"}));
+    }
+
+    #[test]
+    fn plain_files_stay_as_written_and_code_loses_its_fence() {
+        assert_eq!(string("a.txt", "```\n그대로\n```"), "```\n그대로\n```");
+        assert_eq!(string("a.md", "# 그대로"), "# 그대로");
+        assert_eq!(string("a", "그대로"), "그대로");
+        assert_eq!(
+            string("a.py", "설명 없이\n```python\nprint(1)\n```"),
+            "print(1)"
+        );
+        assert_eq!(string("A.PY", "```\nx\n```"), "x");
+        let two = "```\na\n```\n```\nb\n```";
+        assert_eq!(string("a.py", two), two, "which one would it be?");
+        assert_eq!(string("a.py", "```\n안 닫힘"), "```\n안 닫힘");
+        let unclosed = "```\na\n```\n```\n안 닫힘";
+        assert_eq!(string("a.py", unclosed), unclosed);
+    }
+
+    /// Edge runs what it opens, so a page the model wrote never reaches it unescaped.
+    #[test]
+    fn a_pdf_page_never_holds_html_the_model_wrote() {
+        let page = pdf_page(
+            "<!doctype html><html><script>alert(1)</script></html>",
+            "제목",
+        );
+        assert!(!page.contains("<script>"), "{page}");
+        assert!(page.contains("&lt;script&gt;"));
+    }
+
+    /// Runs the real Edge when this PC has one.
+    #[test]
+    fn pdf_is_printed_by_edge() {
+        if edge_path().is_none() {
+            return;
+        }
+        let bytes = made("a.pdf", DOC);
+        assert!(bytes.starts_with(b"%PDF"));
+        assert!(bytes.len() > 1000);
+    }
+}

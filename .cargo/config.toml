@@ -1,0 +1,4 @@
+[alias]
+c = "check --all-targets"
+t = "test --locked --bin prompt_canvas_gui"
+timings = "build --timings"

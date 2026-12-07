@@ -1,0 +1,829 @@
+//! Screens around batch runs: the run settings, the run menu's extra buttons, a node's run
+//! policy, and the windows for run variables, run records and taking up an interrupted run.
+
+use eframe::egui;
+
+use crate::i18n::{Lang, t};
+use crate::node::{FailPolicy, MAX_AUTO_RETRIES, NodeMode, PromptNode};
+use crate::runctl::{RunRecord, RunState};
+use crate::state::App;
+use crate::theme::*;
+
+/// Local time of a unix second, for lists.
+fn when(secs: u64) -> String {
+    chrono::DateTime::from_timestamp(secs as i64, 0)
+        .map(|d| crate::schedule::fmt_when(d.with_timezone(&chrono::Local)))
+        .unwrap_or_default()
+}
+
+fn state_label(lang: Lang, state: RunState) -> &'static str {
+    match state {
+        RunState::Done => t(lang, "완료"),
+        RunState::Cancelled => t(lang, "취소"),
+        RunState::Interrupted | RunState::Running => t(lang, "중단됨"),
+    }
+}
+
+/// "$0.0123 · 1,234 tok", the parts that are known.
+fn spent_text(record: &RunRecord) -> String {
+    let (cost, tokens) = record.spent();
+    let mut parts = Vec::new();
+    if cost > 0.0 {
+        parts.push(format!("${cost:.4}"));
+    }
+    if tokens > 0 {
+        parts.push(format!("{tokens} tok"));
+    }
+    parts.join(" · ")
+}
+
+/// A node's run policy: what it does when an input failed, automatic retries, its own time
+/// limit, and (file reading) running on file changes. True when anything changed.
+pub(crate) fn run_policy_fields(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    node: &mut PromptNode,
+    salt: usize,
+) -> bool {
+    use crate::inspector::prop_row as row;
+    let mut changed = false;
+    changed |= row(ui, t(lang, "입력 실패"), |ui| {
+        let mut hit = false;
+        egui::ComboBox::from_id_salt(("run-policy-fail", salt))
+            .selected_text(node.on_input_failed.label(lang))
+            .show_ui(ui, |ui| {
+                for p in FailPolicy::ALL {
+                    hit |= ui
+                        .selectable_value(&mut node.on_input_failed, p, p.label(lang))
+                        .changed();
+                }
+            })
+            .response
+            .on_hover_text(t(
+                lang,
+                "입력 노드가 실패했을 때: 건너뜀(기본) · 답한 입력만으로 실행 · 실패 내용까지 받아 실행",
+            ));
+        hit
+    });
+    changed |= row(ui, t(lang, "재시도"), |ui| {
+        let default = node.retry_limit();
+        let mut n = node.auto_retries.unwrap_or(default);
+        let mut hit = false;
+        let drag = ui.add(
+            egui::DragValue::new(&mut n)
+                .range(0.0..=f64::from(MAX_AUTO_RETRIES))
+                .suffix(t(lang, "회")),
+        );
+        if drag.changed() {
+            node.auto_retries = Some(n.min(MAX_AUTO_RETRIES));
+            hit = true;
+        }
+        drag.on_hover_text(t(
+            lang,
+            "요청 한도(429)·서버 오류·네트워크·시간 초과일 때 잠시 기다렸다가 다시 시도합니다. 파일 쓰기·전송·POST처럼 두 번 하면 안 되는 노드는 기본 0회",
+        ));
+        if ui
+            .add_enabled(node.auto_retries.is_some(), egui::Button::new("↺").small())
+            .on_hover_text(t(lang, "기본값"))
+            .clicked()
+        {
+            node.auto_retries = None;
+            hit = true;
+        }
+        hit
+    });
+    changed |= row(ui, t(lang, "제한 시간"), |ui| {
+        let mut secs = node.timeout_secs.unwrap_or(0);
+        let follow = t(lang, "설정 따름");
+        let drag = ui.add(
+            egui::DragValue::new(&mut secs)
+                .range(0.0..=crate::run::NODE_TIMEOUT_MAX as f64)
+                .speed(5.0)
+                .custom_formatter(move |v, _| {
+                    if v == 0.0 {
+                        follow.to_string()
+                    } else {
+                        format!("{v:.0}s")
+                    }
+                }),
+        );
+        let hit = drag.changed();
+        if hit {
+            node.timeout_secs = (secs > 0).then_some(secs.max(10));
+        }
+        drag.on_hover_text(t(
+            lang,
+            "이 노드만의 제한 시간(초). 0이면 설정의 값을 씁니다",
+        ));
+        hit
+    });
+    if node.is_taint_sink() || node.mode == NodeMode::SubCanvas {
+        changed |= ui
+            .checkbox(&mut node.trust_inputs, t(lang, "외부 글이 와도 실행"))
+            .on_hover_text(t(
+                lang,
+                "웹·HTTP·에이전트에서 온 글이 입력에 섞여도 묻지 않고 실행합니다 (그 글을 쓴 사람이 이 노드를 조종할 수 있음)",
+            ))
+            .changed();
+    }
+    if node.mode == NodeMode::FileRead {
+        changed |= ui
+            .checkbox(&mut node.watch_files, t(lang, "파일이 바뀌면 실행 (뒤 노드까지)"))
+            .on_hover_text(t(
+                lang,
+                "읽는 파일의 크기나 수정 시각이 바뀌면 이 노드와 그 뒤 노드를 실행합니다 (몇 초마다 확인)",
+            ))
+            .changed();
+    }
+    changed
+}
+
+impl App {
+    /// Settings → AI: how batches run (slots, reuse, budget, records).
+    pub(crate) fn settings_run(&mut self, ui: &mut egui::Ui) {
+        let lang = self.config.lang;
+        ui.label(section_title(t(lang, "일괄 실행")));
+        let before = (
+            self.config.max_concurrent,
+            self.config.provider_concurrent,
+            self.config.reuse_unchanged,
+            self.config.budget_usd,
+            self.config.budget_tokens,
+            self.config.keep_runs,
+        );
+        let before_safety = self.config.python_env_all;
+        let max = f64::from(crate::store::MAX_CONCURRENT);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(lang, "동시 실행 상한"));
+            ui.add(egui::DragValue::new(&mut self.config.max_concurrent).range(1.0..=max))
+                .on_hover_text(t(
+                    lang,
+                    "모델·웹·프로세스처럼 밖으로 나가는 작업을 한 번에 몇 개까지 돌릴지 (템플릿 같은 로컬 단계와 데모는 세지 않음)",
+                ));
+            ui.label(t(lang, "AI 공급자별"));
+            ui.add(egui::DragValue::new(&mut self.config.provider_concurrent).range(1.0..=max))
+                .on_hover_text(t(lang, "공급자 하나에 동시에 보내는 요청 수 (요청 한도 429를 피함)"));
+        });
+        ui.checkbox(
+            &mut self.config.reuse_unchanged,
+            t(lang, "바뀐 것만 실행 (같은 입력이면 지난 답 재사용)"),
+        )
+        .on_hover_text(t(
+            lang,
+            "프롬프트·모델·입력·첨부가 지난 성공 실행과 같으면 다시 부르지 않습니다. 웹·파일·에이전트·전송 노드는 항상 실행하고, 노드를 직접 실행하면 항상 새로 부릅니다",
+        ));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(lang, "실행당 비용 상한 $"));
+            ui.add(
+                egui::DragValue::new(&mut self.config.budget_usd)
+                    .range(0.0..=10_000.0)
+                    .speed(0.05)
+                    .max_decimals(2),
+            );
+            ui.label(t(lang, "토큰 상한"));
+            ui.add(
+                egui::DragValue::new(&mut self.config.budget_tokens)
+                    .range(0.0..=1e10)
+                    .speed(1000.0),
+            );
+        });
+        ui.label(subtle(t(
+            lang,
+            "0이면 제한 없음. 상한에 닿으면 남은 유료 노드를 건너뜁니다 (가격을 모르는 모델은 토큰 상한으로만 막힘).",
+        )));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(lang, "실행 기록 보관"));
+            ui.add(egui::DragValue::new(&mut self.config.keep_runs).range(0.0..=500.0))
+                .on_hover_text(t(
+                    lang,
+                    "최근 실행을 몇 개까지 남길지. 0이면 기록하지 않고, 앱이 꺼진 실행도 이어서 할 수 없습니다",
+                ));
+            ui.label(subtle(t(lang, "개 (0 = 끔)")));
+        });
+        ui.checkbox(
+            &mut self.config.python_env_all,
+            t(lang, "파이썬에 환경 변수 전부 넘기기"),
+        )
+        .on_hover_text(t(
+            lang,
+            "끄면 파이썬은 실행에 필요한 것(PATH·TEMP·PYTHON… 등)만 받고, 셸에 있는 API 키 같은 값은 받지 않습니다",
+        ));
+        let after = (
+            self.config.max_concurrent,
+            self.config.provider_concurrent,
+            self.config.reuse_unchanged,
+            self.config.budget_usd,
+            self.config.budget_tokens,
+            self.config.keep_runs,
+        );
+        let after_safety = self.config.python_env_all;
+        if before != after || before_safety != after_safety {
+            self.config.budget_usd = self.config.budget_usd.max(0.0);
+            self.mark_dirty();
+        }
+    }
+
+    /// Settings › Approvals: what waits for a person, and which waits may answer themselves.
+    pub(crate) fn settings_approvals(&mut self, ui: &mut egui::Ui) {
+        use crate::store::AutoApprove;
+        let lang = self.config.lang;
+        ui.label(section_title(t(lang, "사용자 승인")));
+        ui.label(subtle(t(
+            lang,
+            "승인 노드와 실행 전 확인은 사람이 답할 때까지 기다립니다. 예약 실행처럼 아무도 화면을 보지 않을 때는 여기서 자동 승인을 켤 수 있습니다.",
+        )));
+        ui.checkbox(
+            &mut self.config.outside_text_gate,
+            t(lang, "외부 글이 섞이면 실행 전에 묻기"),
+        )
+        .on_hover_text(t(
+            lang,
+            "웹·HTTP·에이전트에서 온 글이 입력에 있으면 HTTP·알림·파이썬·에이전트·시스템 출력 노드가 승인을 기다립니다 (승인 노드를 거친 글은 묻지 않음)",
+        ));
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(t(lang, "자동 승인")).strong());
+        let secs = self.config.auto_approve_secs;
+        let after = t(lang, "{n}초 뒤 자동 승인").replace("{n}", &secs.to_string());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(lang, "승인 노드"));
+            ui.radio_value(
+                &mut self.config.auto_approve_nodes,
+                AutoApprove::Ask,
+                t(lang, "묻기"),
+            )
+            .on_hover_text(t(lang, "사람이 승인하거나 거절할 때까지 기다립니다"));
+            ui.radio_value(
+                &mut self.config.auto_approve_nodes,
+                AutoApprove::After,
+                after.as_str(),
+            )
+            .on_hover_text(t(
+                lang,
+                "승인 카드를 보여 주고 알림도 보냅니다. 그 시간 안에 아무도 답하지 않으면 받은 글을 그대로 넘깁니다",
+            ));
+            ui.radio_value(
+                &mut self.config.auto_approve_nodes,
+                AutoApprove::Now,
+                t(lang, "바로 자동 승인"),
+            )
+            .on_hover_text(t(
+                lang,
+                "묻지 않고 받은 글을 그대로 다음 노드로 넘깁니다. 승인 노드가 없는 것과 같습니다",
+            ));
+        });
+        let gate = self.config.outside_text_gate;
+        ui.add_enabled_ui(gate, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t(lang, "외부 글 확인"));
+                // "At once" would be the check turned off, which the box above already is.
+                if self.config.auto_approve_outside == AutoApprove::Now {
+                    self.config.auto_approve_outside = AutoApprove::After;
+                }
+                ui.radio_value(
+                    &mut self.config.auto_approve_outside,
+                    AutoApprove::Ask,
+                    t(lang, "묻기"),
+                )
+                .on_hover_text(t(lang, "사람이 승인하거나 거절할 때까지 기다립니다"));
+                ui.radio_value(
+                    &mut self.config.auto_approve_outside,
+                    AutoApprove::After,
+                    after.as_str(),
+                )
+                .on_hover_text(t(
+                    lang,
+                    "외부 글이나 MCP로 받은 실행 변수가 들어간 HTTP·알림·파이썬·에이전트 노드를, 그 시간 안에 아무도 거절하지 않으면 실행합니다",
+                ));
+            });
+        })
+        .response
+        .on_disabled_hover_text(t(
+            lang,
+            "위의 '외부 글이 섞이면 실행 전에 묻기'가 꺼져 있어 묻지 않고 실행합니다",
+        ));
+        let range = crate::store::AUTO_APPROVE_SECS;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(lang, "기다리는 시간"));
+            ui.add(
+                egui::DragValue::new(&mut self.config.auto_approve_secs)
+                    .range(*range.start()..=*range.end())
+                    .speed(1.0),
+            )
+            .on_hover_text(t(
+                lang,
+                "'초 뒤 자동 승인'이 사람의 답을 기다리는 시간 (5초 ~ 24시간)",
+            ));
+            ui.label(subtle(t(lang, "초")));
+        });
+        if self.config.auto_approve_nodes != AutoApprove::Ask
+            || (gate && self.config.auto_approve_outside != AutoApprove::Ask)
+        {
+            ui.label(
+                egui::RichText::new(t(
+                    lang,
+                    "다른 사람이 만든 캔버스를 실행할 때는 꺼 두세요. 기다리는 동안 카드의 '자동 승인 멈춤'으로 그 한 번은 사람이 답하게 할 수 있습니다.",
+                ))
+                .color(crate::theme::warn_ink(ui)),
+            );
+        }
+        ui.label(subtle(t(
+            lang,
+            "다른 곳에서 온 캔버스의 확인은 자동 승인하지 않습니다 (실행 메뉴의 '이 캔버스 믿기'로 직접). 시스템 출력 폴더의 자동 승인은 웹·파일 탭에 있습니다. 이 설정은 이 PC에만 저장되고 캔버스 파일로 옮겨 가지 않습니다.",
+        )));
+    }
+
+    /// The run menu's extras: run the failed ones again, run records, run variables.
+    pub(crate) fn run_menu_extras(&mut self, ui: &mut egui::Ui) {
+        let lang = self.config.lang;
+        if self.untrusted {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(t(lang, "다른 곳에서 온 캔버스"))
+                        .color(crate::theme::warn_ink(ui))
+                        .strong(),
+                )
+                .on_hover_text(t(
+                    lang,
+                    "파이썬·HTTP·파일 쓰기·알림·에이전트·하위 캔버스 노드는 처음 실행할 때 묻습니다",
+                ));
+                if ui
+                    .small_button(t(lang, "이 캔버스 믿기"))
+                    .on_hover_text(t(lang, "노드의 코드와 주소를 확인한 뒤에 누르세요"))
+                    .clicked()
+                {
+                    self.trust_canvas();
+                }
+            });
+        }
+        let failed = self.runctl.last_batch.as_ref().map_or(0, |b| {
+            b.failed
+                .iter()
+                .filter(|id| self.nodes.iter().any(|n| n.id == **id))
+                .count()
+        });
+        let running = self.batch.is_active();
+        let busy_reason = t(lang, "실행이 끝나거나 멈춘 뒤에 시작할 수 있습니다");
+        // Shown only when there is something to run again.
+        if failed > 0 {
+            let label = t(lang, "▶ 실패한 것만 다시 ({n})").replace("{n}", &failed.to_string());
+            if crate::theme::side_button(ui, !running, label)
+                .on_hover_text(t(
+                    lang,
+                    "직전 실행에서 실패·건너뜀·중단된 노드만 다시 실행합니다 (성공한 앞 노드의 답을 그대로 씀)",
+                ))
+                .on_disabled_hover_text(busy_reason)
+                .clicked()
+            {
+                self.run_failed_again();
+            }
+        }
+        self.poll_estimate();
+        if self.runctl.blocked.is_some() {
+            ui.label(
+                egui::RichText::new(t(lang, "예상 비용이 상한을 넘어 멈춘 실행이 있습니다"))
+                    .color(crate::theme::warn_ink(ui)),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(t(lang, "그래도 실행"))
+                    .on_hover_text(t(
+                        lang,
+                        "멈춘 실행을 시작합니다. 실행 중에 상한에 닿으면 남은 유료 노드는 여전히 건너뜁니다",
+                    ))
+                    .clicked()
+                {
+                    self.run_anyway();
+                }
+                if ui.button(t(lang, "취소")).clicked() {
+                    self.runctl.blocked = None;
+                }
+            });
+        }
+        // Short enough for the narrowest menu: the "50%" was what got cut off.
+        if crate::theme::side_button(ui, !running, t(lang, "▶ 할인 실행 −50%"))
+            .on_hover_text(t(
+                lang,
+                "켜진 노드를 실행하되 Claude 노드는 Message Batches로 반값에 보냅니다. 연결 단계마다 답이 오기까지 최대 24시간 걸리고, 앱을 닫았다 열어도 이어서 받습니다",
+            ))
+            .on_disabled_hover_text(busy_reason)
+            .clicked()
+        {
+            self.run_discounted();
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(t(lang, "예상 비용"))
+                .on_hover_text(t(
+                    lang,
+                    "켜진 노드를 지금 실행하면 대략 얼마가 드는지 (Claude 노드의 입력은 Claude가 무료로 셈)",
+                ))
+                .clicked()
+            {
+                self.spawn_estimate();
+            }
+            if self.runctl.estimate_job.is_some() {
+                ui.spinner();
+            }
+        });
+        if let Some(est) = &self.runctl.estimate {
+            ui.add(egui::Label::new(subtle(est.line(lang))).wrap());
+        }
+        // Five windows of the same weight: one menu, not five buttons in a row.
+        ui.menu_button(t(lang, "기록·평가 ▼"), |ui| {
+            if ui
+                .button(t(lang, "실행 기록"))
+                .on_hover_text(t(lang, "지난 실행의 결과·비용을 보고 되돌립니다"))
+                .clicked()
+            {
+                ui.close();
+                self.runctl.history_open = !self.runctl.history_open;
+                self.runctl.history = None;
+                if !self.runctl.history_open {
+                    crate::runctl::forget_kept_records();
+                }
+            }
+            if ui
+                .button(t(lang, "판 이력"))
+                .on_hover_text(t(lang, "실행할 때의 캔버스를 비교하고 되돌립니다"))
+                .clicked()
+            {
+                ui.close();
+                self.versions_open = !self.versions_open;
+            }
+            let mem = t(lang, "기억 ({n})").replace("{n}", &self.extras.memory.len().to_string());
+            if ui
+                .button(mem)
+                .on_hover_text(t(lang, "캔버스가 실행 사이에 남긴 것을 보고 고칩니다"))
+                .clicked()
+            {
+                ui.close();
+                self.memory_open = !self.memory_open;
+            }
+            if ui
+                .button(t(lang, "평가 스위트"))
+                .on_hover_text(t(
+                    lang,
+                    "데이터셋의 행마다 돌려 답을 검사하고 지난번과 비교합니다",
+                ))
+                .clicked()
+            {
+                ui.close();
+                self.suites_open = !self.suites_open;
+            }
+            let vars = t(lang, "실행 변수 ({n})").replace("{n}", &self.vars.len().to_string());
+            if ui
+                .button(vars)
+                .on_hover_text(t(lang, "프롬프트의 {{var.이름}}을 실행할 때 채웁니다"))
+                .clicked()
+            {
+                ui.close();
+                self.runctl.vars_open = !self.runctl.vars_open;
+            }
+        });
+    }
+
+    /// The windows of this module, when open.
+    pub(crate) fn render_run_windows(&mut self, ctx: &egui::Context) {
+        self.render_resume_offer(ctx);
+        self.render_vars_window(ctx);
+        self.render_history_window(ctx);
+        self.render_suites_window(ctx);
+        self.render_versions_window(ctx);
+        self.render_ask_window(ctx);
+        self.render_memory_window(ctx);
+    }
+
+    /// Offers to take up the run the app went away during.
+    fn render_resume_offer(&mut self, ctx: &egui::Context) {
+        let lang = self.config.lang;
+        let Some(rec) = &self.runctl.resume else {
+            return;
+        };
+        let info = t(
+            lang,
+            "{when}에 시작한 실행이 끝나지 않았습니다 ({done}/{n} 완료).",
+        )
+        .replace("{when}", &when(rec.started))
+        .replace("{done}", &rec.done.len().to_string())
+        .replace("{n}", &rec.queue.len().to_string());
+        self.stage_modal_rect(ctx, "modal-resume");
+        let mut pick = None;
+        egui::Window::new(t(lang, "중단된 실행"))
+            .id(egui::Id::unique("modal-resume"))
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
+            .show(ctx, |ui| {
+                ui.label(info);
+                ui.label(subtle(t(
+                    lang,
+                    "이어서 하면 끝난 노드의 답은 두고 나머지만 실행합니다. 꺼질 때 파일을 쓰거나 보내던 노드는 다시 하지 않고 '결과 모름'으로 남깁니다.",
+                )));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(t(lang, "이어서 실행")).clicked() {
+                        pick = Some(true);
+                    }
+                    if ui.button(t(lang, "버리기")).clicked() {
+                        pick = Some(false);
+                    }
+                });
+            });
+        match pick {
+            Some(true) => self.resume_run(),
+            Some(false) => self.drop_resume(),
+            None => {}
+        }
+    }
+
+    /// Edits the canvas's run variables.
+    fn render_vars_window(&mut self, ctx: &egui::Context) {
+        let lang = self.config.lang;
+        if !self.runctl.vars_open {
+            return;
+        }
+        self.stage_modal_rect(ctx, "modal-vars");
+        let mut open = true;
+        let mut changed = false;
+        let mut remove = None;
+        egui::Window::new(t(lang, "실행 변수"))
+            .id(egui::Id::unique("modal-vars"))
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .default_size([420.0, 260.0])
+            .show(ctx, |ui| {
+                ui.label(subtle(t(
+                    lang,
+                    "프롬프트·역할 지시에 {{var.이름}}으로 쓰면 실행할 때 값이 들어갑니다. 앞 노드의 출력 안에 있는 {{var.…}}은 채우지 않습니다.",
+                )));
+                ui.label(subtle(t(
+                    lang,
+                    "변수는 캔버스와 함께 저장됩니다. 이름에 key·token·secret이 들어가면 내보낼 때 값을 지웁니다.",
+                )));
+                egui::Grid::new("vars-grid").num_columns(3).show(ui, |ui| {
+                    for (i, var) in self.vars.iter_mut().enumerate() {
+                        let ok = crate::runctl::valid_var_name(&var.name);
+                        let height = ui.spacing().interact_size.y;
+                        let name = ui.add_sized(
+                            [130.0, height],
+                            egui::TextEdit::singleline(&mut var.name)
+                                .hint_text(t(lang, "이름"))
+                                .text_color_opt((!ok).then_some(crate::theme::err_ink())),
+                        );
+                        let value = ui.add_sized(
+                            [220.0, height],
+                            egui::TextEdit::singleline(&mut var.value)
+                                .password(crate::store::looks_secret(&var.name))
+                                .hint_text(t(lang, "값")),
+                        );
+                        changed |= name.changed() || value.changed();
+                        if ui.small_button("×").on_hover_text(t(lang, "삭제")).clicked() {
+                            remove = Some(i);
+                        }
+                        ui.end_row();
+                    }
+                });
+                if ui.button(t(lang, "＋ 변수 추가")).clicked() {
+                    let n = self.vars.len() + 1;
+                    self.vars.push(crate::store::RunVar {
+                        name: format!("var{n}"),
+                        value: String::new(),
+                    });
+                    changed = true;
+                }
+                if self
+                    .vars
+                    .iter()
+                    .any(|v| !crate::runctl::valid_var_name(&v.name))
+                {
+                    ui.label(
+                        egui::RichText::new(t(
+                            lang,
+                            "빨간 이름은 쓸 수 없습니다 (글자·숫자·_·-·. 만, 띄어쓰기 없이).",
+                        ))
+                        .color(crate::theme::err_ink()),
+                    );
+                }
+            });
+        if let Some(i) = remove {
+            self.vars.remove(i);
+            changed = true;
+        }
+        if changed {
+            self.mark_dirty();
+        }
+        self.runctl.vars_open = open;
+    }
+
+    /// Past runs: what each node answered and cost, and putting a run's answers back.
+    fn render_history_window(&mut self, ctx: &egui::Context) {
+        let lang = self.config.lang;
+        if !self.runctl.history_open {
+            return;
+        }
+        if self.runctl.history.is_none() {
+            let max = self.config.keep_runs.max(1) as usize;
+            self.runctl.history = Some(
+                crate::runctl::runs_dir()
+                    .map(|dir| crate::runctl::list_records_kept(&dir, max))
+                    .unwrap_or_default(),
+            );
+        }
+        self.stage_modal_rect(ctx, "modal-history");
+        // Borrowed for the frame, not copied: each record holds every node's output, and
+        // this copied all of them every frame the window was open.
+        let records = self.runctl.history.take().unwrap_or_default();
+        let mut open = true;
+        let mut pick = self.runctl.history_pick.clone();
+        let mut restore: Option<RunRecord> = None;
+        let mut replay: Option<RunRecord> = None;
+        let mut refresh = false;
+        egui::Window::new(t(lang, "실행 기록"))
+            .id(egui::Id::unique("modal-history"))
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .default_size([620.0, 420.0])
+            .show(ctx, |ui| {
+                if self.config.keep_runs == 0 {
+                    ui.label(subtle(t(lang, "설정에서 실행 기록 보관이 꺼져 있습니다.")));
+                }
+                ui.horizontal(|ui| {
+                    ui.label(subtle(t(lang, "{n}개").replace("{n}", &records.len().to_string())));
+                    if ui.small_button(t(lang, "새로 고침")).clicked() {
+                        refresh = true;
+                    }
+                });
+                if records.is_empty() {
+                    ui.label(subtle(t(lang, "아직 기록된 실행이 없습니다.")));
+                    return;
+                }
+                ui.columns(2, |cols| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("history-list")
+                        .show(&mut cols[0], |ui| {
+                            for rec in &records {
+                                let failed = rec.nodes.iter().filter(|n| !n.ok).count();
+                                let mut line = format!(
+                                    "{} · {} · {}/{}",
+                                    when(rec.started),
+                                    state_label(lang, rec.state),
+                                    rec.nodes.len(),
+                                    rec.queue.len()
+                                );
+                                if failed > 0 {
+                                    line.push_str(
+                                        &t(lang, " · 실패 {n}").replace("{n}", &failed.to_string()),
+                                    );
+                                }
+                                let spent = spent_text(rec);
+                                if !spent.is_empty() {
+                                    line.push_str(&format!(" · {spent}"));
+                                }
+                                let on = pick.as_deref() == Some(rec.id.as_str());
+                                if ui.selectable_label(on, line).clicked() {
+                                    pick = Some(rec.id.clone());
+                                }
+                            }
+                        });
+                    let ui = &mut cols[1];
+                    let Some(i) = pick
+                        .as_ref()
+                        .and_then(|id| records.iter().position(|r| &r.id == id))
+                    else {
+                        ui.label(subtle(t(lang, "왼쪽에서 실행을 고르세요.")));
+                        return;
+                    };
+                    let rec = &records[i];
+                    // The run before it, to show what changed.
+                    let older = records.get(i + 1);
+                    ui.label(section_title(&when(rec.started)));
+                    ui.label(subtle(format!(
+                        "{} · {}",
+                        rec.mode.label(lang),
+                        state_label(lang, rec.state)
+                    )));
+                    if !rec.vars.is_empty() {
+                        let vars: Vec<String> = rec
+                            .vars
+                            .iter()
+                            .map(|v| format!("{}={}", v.name, v.value))
+                            .collect();
+                        ui.label(subtle(vars.join(", ")));
+                    }
+                    if ui
+                        .button(t(lang, "이 실행의 답으로 되돌리기"))
+                        .on_hover_text(t(
+                            lang,
+                            "같은 노드(번호·제목)에 이 실행의 출력을 다시 넣습니다. Ctrl+Z로 취소할 수 있습니다",
+                        ))
+                        .clicked()
+                    {
+                        restore = Some((**rec).clone());
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.batch.is_active(),
+                                egui::Button::new(t(lang, "이 기록으로 재생 실행")),
+                            )
+                            .on_hover_text(t(
+                                lang,
+                                "켜진 노드를 실행하되, 받은 것이 이 기록 때와 같은 노드는 기록된 답을 씁니다 (호출·전송·파일 쓰기 없음). 바뀐 노드만 실제로 실행합니다",
+                            ))
+                            .clicked()
+                        {
+                            replay = Some((**rec).clone());
+                        }
+                        ui.checkbox(
+                            &mut self.runctl.replay_offline,
+                            t(lang, "녹화만 쓰기"),
+                        )
+                        .on_hover_text(t(
+                            lang,
+                            "켜면 기록에 없는 노드도 실제로 실행하지 않고 실패로 남깁니다 (돈이 들지 않는 시연·시험)",
+                        ));
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("history-detail")
+                        .show(ui, |ui| {
+                            for n in &rec.nodes {
+                                let mark = if n.reused {
+                                    t(lang, "재사용")
+                                } else if n.ok {
+                                    t(lang, "완료")
+                                } else {
+                                    t(lang, "실패")
+                                };
+                                let mut head = format!("{} · {mark}", n.title);
+                                if n.tries > 0 {
+                                    head.push_str(
+                                        &t(lang, " · 재시도 {n}").replace("{n}", &n.tries.to_string()),
+                                    );
+                                }
+                                if let Some(s) = n.secs {
+                                    head.push_str(&format!(" · {s:.1}s"));
+                                }
+                                if let Some(c) = n.cost {
+                                    head.push_str(&format!(" · ${c:.4}"));
+                                }
+                                let changed = older
+                                    .and_then(|o| o.nodes.iter().find(|m| m.id == n.id))
+                                    .is_some_and(|m| m.output != n.output);
+                                if changed {
+                                    head.push_str(t(lang, " · 지난 실행과 다름"));
+                                }
+                                egui::CollapsingHeader::new(head)
+                                    .id_salt(("history-node", &rec.id, n.id))
+                                    .show(ui, |ui| {
+                                        let preview: String = n.output.chars().take(3000).collect();
+                                        ui.add(egui::Label::new(preview).wrap());
+                                    });
+                            }
+                        });
+                });
+            });
+        self.runctl.history = (!refresh).then_some(records);
+        if let Some(rec) = restore {
+            self.restore_run_outputs(&rec);
+        }
+        if let Some(rec) = replay {
+            let offline = self.runctl.replay_offline;
+            self.replay_run(rec, offline);
+        }
+        self.runctl.history_pick = pick;
+        if !open {
+            self.runctl.history = None;
+            crate::runctl::forget_kept_records();
+        }
+        self.runctl.history_open = open;
+    }
+
+    /// Puts a recorded run's answers back on the nodes it ran (same id and title).
+    pub(crate) fn restore_run_outputs(&mut self, rec: &RunRecord) {
+        let lang = self.config.lang;
+        self.push_undo();
+        let mut n = 0;
+        for r in &rec.nodes {
+            if let Some(node) = self
+                .nodes
+                .iter_mut()
+                .find(|x| x.id == r.id && x.title == r.title)
+                && node.output != r.output
+            {
+                // Not `stash_output`: it stamps the card as just run, and undo keeps the
+                // output of a card that ran since its step, so Ctrl+Z (as offered) could
+                // not take the old answers back out.
+                let when = node.last_done;
+                Self::stash_output(node);
+                node.last_done = when;
+                node.output = r.output.clone();
+                node.last_fingerprint = None;
+                n += 1;
+            }
+        }
+        self.mark_dirty();
+        self.status =
+            t(lang, "실행 기록에서 노드 {n}개의 답을 되돌렸습니다.").replace("{n}", &n.to_string());
+    }
+}

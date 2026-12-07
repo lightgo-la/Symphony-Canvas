@@ -1,0 +1,8073 @@
+//! Background job execution: LLM, agents, MCP, and batches.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::agent::{AgentTool, McpBackend, run_agent};
+use crate::i18n::{Lang, t, translated};
+use crate::llm::{
+    ClaudeClient, ContextBlock, GeminiClient, LlmClient, LlmError, LlmRequest, MetaClient,
+    MockClient,
+};
+use crate::mcp::{McpClient, McpError, McpTool};
+use crate::media::MediaKind;
+use crate::node::{
+    NodeMode, PromptNode, ancestor_context, combined_results, find_free_spot, runnable_ids,
+    runnable_subset, topo_order,
+};
+use crate::state::{App, BatchScope, BatchState};
+use crate::store::{Provider, RunMode};
+
+/// Background job failure reason. Categorized by kind instead of raw strings,
+/// for display messages and retry decisions.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum JobError {
+    /// API key is empty or not configured.
+    MissingKey,
+    /// Network/HTTP failure (may include a status code).
+    Network(String),
+    /// Server returned an error code.
+    ApiStatus(u16, String),
+    /// Rate limited or overloaded, with the seconds the server asked to wait.
+    Throttled(u16, String, u64),
+    /// A person rejected it at an approval.
+    Rejected,
+    /// Response parsing failed.
+    Parse(String),
+    /// The output limit ran out before any answer (thinking used it); the tokens it used.
+    NoAnswer(String, Option<crate::llm::Usage>),
+    /// Timed out.
+    Timeout,
+    /// Cancelled by the user.
+    Cancelled,
+    /// MCP server/tool problem.
+    Mcp(String),
+    /// Other.
+    Other(String),
+    /// A failure after calls that were billed (an agent's earlier steps): the error, and
+    /// what those calls used. Taken apart when the result is metered.
+    Spent(Box<JobError>, crate::llm::Usage),
+}
+
+impl JobError {
+    /// Converts to a display message.
+    pub(crate) fn display(&self, lang: Lang) -> String {
+        match self {
+            JobError::Spent(inner, _) => inner.display(lang),
+            JobError::MissingKey => {
+                t(lang, "API 키가 없습니다. 설정에서 키를 입력하세요.").to_string()
+            }
+            JobError::Network(e) => {
+                t(lang, "네트워크 오류: {e}").replace("{e}", &translated(lang, e))
+            }
+            JobError::ApiStatus(code, body) | JobError::Throttled(code, body, _) => {
+                t(lang, "서버 오류 {code}: {body}")
+                    .replace("{code}", &code.to_string())
+                    .replace("{body}", &shorten(body, 200))
+            }
+            JobError::Rejected => t(lang, "사람이 거절했습니다.").to_string(),
+            JobError::Parse(e) => {
+                t(lang, "응답 해석 실패: {e}").replace("{e}", &translated(lang, e))
+            }
+            JobError::NoAnswer(e, usage) => {
+                let mut msg = t(lang, "응답 해석 실패: {e}").replace("{e}", &translated(lang, e));
+                if let Some(u) = usage {
+                    msg.push_str(
+                        &t(lang, " (출력 {n}토큰을 쓰고도 답이 없었습니다)")
+                            .replace("{n}", &u.output.to_string()),
+                    );
+                }
+                msg
+            }
+            JobError::Timeout => t(lang, "제한 시간 초과. 다시 실행하세요.").to_string(),
+            JobError::Cancelled => t(lang, "취소됨.").to_string(),
+            JobError::Mcp(e) => t(lang, "MCP 오류: {e}").replace("{e}", &translated(lang, e)),
+            JobError::Other(e) => translated(lang, e),
+        }
+    }
+    /// Checks whether this is a transient failure that may succeed on retry: the network,
+    /// a time-out, a rate limit (429), a request time-out (408) or a server error (5xx).
+    pub(crate) fn is_retryable(&self) -> bool {
+        if let JobError::Spent(inner, _) = self {
+            return inner.is_retryable();
+        }
+        matches!(
+            self,
+            JobError::Network(_)
+                | JobError::Timeout
+                | JobError::Throttled(..)
+                | JobError::ApiStatus(408 | 429 | 500..=599, _)
+        )
+    }
+
+    /// A failure another provider may not have: no balance or spend left, no key or a
+    /// refused key, a model that is gone, a refusal, or (once its own retries are used
+    /// up) a provider still overloaded or unreachable. Not a cancel, a person's rejection,
+    /// a time-out (the request may have been taken and billed) or a malformed request.
+    pub(crate) fn falls_back(&self) -> bool {
+        match self {
+            JobError::Spent(inner, _) => inner.falls_back(),
+            JobError::MissingKey | JobError::Network(_) | JobError::Throttled(..) => true,
+            JobError::ApiStatus(401 | 402 | 403 | 404 | 408 | 429 | 500..=599, _) => true,
+            JobError::ApiStatus(_, body) => SPENT_CODES.iter().any(|c| body.contains(c)),
+            JobError::Parse(msg) => msg.contains("(refusal)"),
+            _ => false,
+        }
+    }
+
+    /// Seconds the server asked to wait before the next try.
+    pub(crate) fn retry_after(&self) -> Option<u64> {
+        match self {
+            JobError::Spent(inner, _) => inner.retry_after(),
+            JobError::Throttled(_, _, secs) => Some(*secs),
+            _ => None,
+        }
+    }
+}
+
+/// Idempotency keys remembered (with the run each started).
+const HOOK_KEYS: usize = 200;
+
+/// Tries a rate-limited call gets on top of the node's own retry count.
+pub(crate) const THROTTLE_EXTRA_TRIES: u32 = 2;
+
+/// Link levels above which a discount run asks again (each level is a batch of its own).
+pub(crate) const DISCOUNT_DEEP_LEVELS: usize = 10;
+
+/// A running batch's record is written at most this often while nodes end (it is also
+/// written at the start, when a batch is handed in and at the end).
+pub(crate) const RECORD_EVERY: Duration = Duration::from_secs(1);
+
+/// Error codes of a spent balance or limit (Anthropic answers these with 400).
+const SPENT_CODES: &[&str] = &[
+    "billing_error",
+    "credit_balance_exhausted",
+    "insufficient_quota",
+    "spend_limit_exceeded",
+    "usage_limit_exceeded",
+    "reached your specified API usage limits",
+    "Insufficient Balance",
+];
+
+impl JobError {
+    /// An agent run's failure: the model's own error when a call failed (so it falls back
+    /// or is retried as any node), with the tokens the run used.
+    pub(crate) fn from_agent(f: crate::agent::AgentFailure) -> JobError {
+        if f.message == "취소됨" {
+            return JobError::Cancelled;
+        }
+        // After a tool ran, the model's error stays text: a fallback or a retry starts the
+        // run over, and the tools would write or send a second time.
+        let base = match f.llm {
+            Some(e) if !f.acted => JobError::from(e),
+            _ => JobError::Other(f.message),
+        };
+        match f.usage {
+            Some(u) => JobError::Spent(Box::new(base), u),
+            None => base,
+        }
+    }
+}
+
+impl From<LlmError> for JobError {
+    fn from(e: LlmError) -> Self {
+        match e {
+            LlmError::EmptyPrompt => JobError::Other("프롬프트가 비어 있습니다".to_string()),
+            LlmError::MissingKey => JobError::MissingKey,
+            LlmError::Timeout => JobError::Timeout,
+            LlmError::Transport(msg) => JobError::Network(msg),
+            LlmError::Api(status, msg) => JobError::ApiStatus(status, msg),
+            LlmError::Throttled(status, msg, secs) => JobError::Throttled(status, msg, secs),
+            LlmError::BadResponse(msg) => JobError::Parse(msg),
+            LlmError::NoAnswer(msg, usage) => JobError::NoAnswer(msg, usage),
+            LlmError::Cancelled => JobError::Cancelled,
+        }
+    }
+}
+
+impl From<McpError> for JobError {
+    fn from(e: McpError) -> Self {
+        match e {
+            McpError::Timeout => JobError::Timeout,
+            other => JobError::Mcp(other.to_string()),
+        }
+    }
+}
+
+/// Current unix time in milliseconds. Avoids media filename collisions.
+fn unix_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// "토큰 1,234→56 tok · $0.0123" over the given nodes' last runs; None when none reported
+/// usage. The cost covers only priced models and says so when some were not.
+pub(crate) fn usage_summary(lang: Lang, nodes: &[PromptNode], ids: &[usize]) -> Option<String> {
+    let mut total = crate::llm::Usage::default();
+    let mut cost = 0.0;
+    let (mut any, mut unpriced) = (false, false);
+    // A set: `ids.contains` per node was 500 x 500 a frame.
+    let ids: std::collections::HashSet<usize> = ids.iter().copied().collect();
+    for node in nodes.iter().filter(|n| ids.contains(&n.id)) {
+        if let Some(u) = &node.last_usage {
+            any = true;
+            total.add(u);
+            match node.last_cost {
+                Some(c) => cost += c,
+                None => unpriced = true,
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    let mut out = format!(
+        "{} {} · {}",
+        t(lang, "토큰"),
+        crate::pricing::format_tokens(&total),
+        crate::pricing::format_cost(Some(cost))
+    );
+    if unpriced {
+        out.push_str(t(lang, " (가격 미상 모델 제외)"));
+    }
+    Some(out)
+}
+
+/// The cost and tokens of `ids` in a few characters for a narrow header ("$12.34 · 1.1M→330K"),
+/// the cost first: at the end of the long form it was what got cut off.
+pub(crate) fn usage_compact(nodes: &[PromptNode], ids: &[usize]) -> Option<String> {
+    let mut total = crate::llm::Usage::default();
+    let mut cost = 0.0;
+    let mut any = false;
+    let mut unpriced = false;
+    // A set: `ids.contains` per node was 500 x 500 a frame.
+    let ids: std::collections::HashSet<usize> = ids.iter().copied().collect();
+    for node in nodes.iter().filter(|n| ids.contains(&n.id)) {
+        if let Some(u) = &node.last_usage {
+            any = true;
+            total.add(u);
+            match node.last_cost {
+                Some(c) => cost += c,
+                None => unpriced = true,
+            }
+        }
+    }
+    // A model with no price is not free: "$0.00" read as exact. "+" marks a floor.
+    let money = match (unpriced, cost > 0.0) {
+        (true, false) => crate::pricing::format_cost(None),
+        (true, true) => format!("{}+", crate::pricing::format_cost(Some(cost))),
+        (false, _) => crate::pricing::format_cost(Some(cost)),
+    };
+    any.then(|| {
+        format!(
+            "{} · {}→{}",
+            money,
+            short_count(total.prompt()),
+            short_count(total.output)
+        )
+    })
+}
+
+/// 1234 → "1.2K", 1103508 → "1.1M".
+pub(crate) fn short_count(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => format!("{:.1}K", n as f64 / 1_000.0),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0),
+    }
+}
+
+/// Images a node with "send images" on carries: its own card image, then each direct
+/// input's, at most `MAX_IMAGES`. Unreadable or oversized files are reported.
+pub(crate) fn node_images(
+    node: &PromptNode,
+    nodes: &[PromptNode],
+) -> Result<Vec<crate::llm::ImageInput>, String> {
+    if !node.see_images {
+        return Ok(Vec::new());
+    }
+    let mut paths: Vec<&str> = node.image_path.as_deref().into_iter().collect();
+    for src in node
+        .inputs
+        .iter()
+        .filter_map(|id| nodes.iter().find(|n| n.id == *id))
+    {
+        if let Some(p) = src.image_path.as_deref()
+            && !paths.contains(&p)
+        {
+            paths.push(p);
+        }
+    }
+    if paths.is_empty() {
+        return Err(
+            "보낼 이미지가 없습니다. 카드에 이미지를 넣거나 이미지 노드를 연결하세요".to_string(),
+        );
+    }
+    paths
+        .into_iter()
+        .take(crate::llm::MAX_IMAGES)
+        .map(|p| crate::llm::ImageInput::from_file(std::path::Path::new(p)))
+        .collect()
+}
+
+/// On the worker thread: reads the node's files into the request, and reports on the status
+/// line any that went only in part (a shortened analysis must not pass for a whole one).
+fn add_attachments(
+    req: &mut LlmRequest,
+    files: &[String],
+    cut_note: &str,
+    progress: &mpsc::Sender<String>,
+) -> Result<(), JobError> {
+    let cuts = crate::attach::add_to(req, files).map_err(JobError::Other)?;
+    for cut in cuts {
+        let _ = progress.send(
+            cut_note
+                .replace("{name}", &cut.name)
+                .replace("{kept}", &cut.kept.to_string())
+                .replace("{total}", &cut.total.to_string()),
+        );
+    }
+    Ok(())
+}
+
+/// On the worker thread, for a data answer node: the statistics of the tables in its files
+/// and direct inputs, computed here, go in ahead of the model's call. With no question the
+/// model is asked for an overview (providers refuse an empty prompt).
+pub(crate) fn add_data_analysis(
+    req: &mut LlmRequest,
+    data: &Option<(String, Vec<crate::exec::InputDoc>)>,
+    files: &[String],
+) -> Result<(), JobError> {
+    let Some((spec, inputs)) = data else {
+        return Ok(());
+    };
+    let report = crate::dataprof::analyze(spec, files, inputs).map_err(JobError::Other)?;
+    req.context.push(ContextBlock::new("data:analysis", report));
+    if req.prompt.trim().is_empty() {
+        req.prompt = DATA_OVERVIEW.to_string();
+    }
+    Ok(())
+}
+
+/// What a data answer node with no question asks.
+pub(crate) const DATA_OVERVIEW: &str =
+    "이 데이터의 핵심 특징, 눈에 띄는 점, 더 살펴볼 것을 정리하세요.";
+
+/// What a data answer node computes on (its prompt and direct inputs); none for others.
+pub(crate) fn data_job(
+    node: &PromptNode,
+    nodes: &[PromptNode],
+) -> Option<(String, Vec<crate::exec::InputDoc>)> {
+    (node.mode == NodeMode::DataAnswer)
+        .then(|| (node.prompt.clone(), crate::node::direct_inputs(node, nodes)))
+}
+
+/// Judge feedback for a node's next run: its previous answer and what to fix, as reference
+/// data (the judge is a model, so its words are not instructions).
+pub(crate) fn push_feedback(node: &PromptNode, context: &mut Vec<ContextBlock>) {
+    if let Some(feedback) = &node.feedback {
+        if !node.output.trim().is_empty() {
+            context.push(ContextBlock::new(
+                "judge:previous-answer",
+                node.output.clone(),
+            ));
+        }
+        context.push(ContextBlock::new("judge:feedback", feedback.clone()));
+    }
+}
+
+/// The jobs holding a run slot, with the provider of each one that calls a model.
+#[derive(Default)]
+struct SlotsUsed {
+    jobs: Vec<(usize, Option<Provider>)>,
+}
+
+/// What one readiness pass looks up for every queued node (see `App::batch_view`).
+pub(crate) struct BatchView {
+    /// Node id → index in `App::nodes`.
+    pos: Arc<HashMap<usize, usize>>,
+    /// Queued node id → its first place in the queue.
+    queue_at: HashMap<usize, usize>,
+    done: HashSet<usize>,
+    /// Parallel runs: queued nodes with a queued flow gate somewhere above them.
+    gated: Option<HashSet<usize>>,
+}
+
+impl BatchView {
+    fn node<'a>(&self, nodes: &'a [PromptNode], id: usize) -> Option<&'a PromptNode> {
+        match self.pos.get(&id).and_then(|i| nodes.get(*i)) {
+            Some(n) if n.id == id => Some(n),
+            // The list changed since the view was built: look it up the slow way.
+            _ => nodes.iter().find(|n| n.id == id),
+        }
+    }
+}
+
+/// The prompt of a run: with judge feedback it also asks for a revision.
+#[cfg(test)]
+fn feedback_prompt(node: &PromptNode) -> String {
+    feedback_prompt_on(node, &node.prompt)
+}
+
+/// `feedback_prompt` on another prompt text (the prompt without its `/skill` command).
+fn feedback_prompt_on(node: &PromptNode, prompt: &str) -> String {
+    let node = &PromptNode {
+        prompt: prompt.to_string(),
+        ..node.clone()
+    };
+    if node.feedback.is_some() {
+        format!(
+            "{}\n\nA reviewer scored your previous answer (judge:previous-answer) and left \
+             feedback (judge:feedback). Write an improved, complete answer.",
+            node.prompt
+        )
+    } else {
+        node.prompt.clone()
+    }
+}
+
+/// Truncates a long error body from the front.
+fn shorten(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    s.chars().take(max).collect::<String>() + "…"
+}
+
+/// Background job result.
+pub(crate) enum JobResult {
+    Text(String),
+    /// A model answer with the tokens it used (summed over every call the job made).
+    Llm {
+        text: String,
+        usage: Option<crate::llm::Usage>,
+        model: String,
+    },
+    /// Calls to several models (a sub-canvas), priced call by call already.
+    Priced {
+        text: String,
+        usage: Option<crate::llm::Usage>,
+        model: String,
+        cost: Option<f64>,
+    },
+    Error(JobError),
+}
+
+impl JobResult {
+    /// Result of one model call.
+    pub(crate) fn from_llm(out: Result<crate::llm::LlmOutput, LlmError>, model: &str) -> JobResult {
+        match out {
+            Ok(out) => JobResult::Llm {
+                text: out.text,
+                usage: out.usage,
+                model: model.to_string(),
+            },
+            Err(e) => JobResult::Error(JobError::from(e)),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum JobKind {
+    Generate,
+    Media {
+        media: MediaKind,
+    },
+    Tool {
+        server: String,
+        tool: String,
+    },
+    ConnTest,
+    /// External process execution (Python). Result handling matches Generate.
+    Exec,
+    /// Blueprint planning. Not attached to a node; polled from a separate slot.
+    Blueprint,
+}
+
+pub(crate) struct PendingJob {
+    pub(crate) rx: mpsc::Receiver<JobResult>,
+    pub(crate) progress: Option<mpsc::Receiver<String>>,
+    pub(crate) started: Instant,
+    pub(crate) timeout: Duration,
+    pub(crate) kind: JobKind,
+    /// Raised when this job is dropped (cancel, undo, timeout) so the worker can stop its child process.
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
+}
+
+impl PendingJob {
+    /// A job with no progress channel and no cancel flag.
+    pub(crate) fn simple(rx: mpsc::Receiver<JobResult>, timeout: Duration) -> Self {
+        Self {
+            rx,
+            progress: None,
+            started: Instant::now(),
+            timeout,
+            kind: JobKind::Blueprint,
+            cancel: None,
+        }
+    }
+}
+
+/// `spawn_job` for the other modules.
+pub(crate) fn spawn_job_pub<F>(name: String, job: F) -> mpsc::Receiver<JobResult>
+where
+    F: FnOnce() -> JobResult + Send + 'static,
+{
+    spawn_job(name, job)
+}
+
+impl Drop for PendingJob {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// How long one frame keeps taking answers that come at once (see `App::poll_jobs`).
+const INSTANT_STEPS_PER_FRAME: Duration = Duration::from_millis(4);
+
+/// Spawns a background job on a named thread and returns the result receiver.
+/// Tokens a node's attached files will roughly add: about three bytes a token, capped like
+/// the text an attachment may send.
+fn attached_tokens(paths: &[String]) -> u64 {
+    paths
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| (m.len() / 3).min(400_000))
+        .sum()
+}
+
+/// Thread names exist to distinguish jobs in the profiler.
+/// Spawn failure is extremely rare; then only the channel closes and the poll side treats it as aborted.
+/// A sub-canvas job keeps its own time limit (a node's time per node it runs); the app
+/// waits this many nodes' time only to catch a job that never ends.
+const SUB_TIMEOUT_BACKSTOP: u32 = 256;
+
+/// A sub-canvas job's progress message that carries its real time limit (only its thread
+/// reads the file, so only it knows): the backstop moves past it. Kept at 256 node
+/// limits, it cut a night's wait for "09:00" hours before the sub-canvas's own limit.
+pub(crate) const SUB_LIMIT_MARK: &str = "\u{0}sub-limit:";
+
+/// Room past a job's own limit before the backstop gives up on its thread.
+const BACKSTOP_SLACK: Duration = Duration::from_secs(60);
+
+fn spawn_job<F>(name: String, job: F) -> mpsc::Receiver<JobResult>
+where
+    F: FnOnce() -> JobResult + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    if let Err(e) = std::thread::Builder::new().name(name).spawn(move || {
+        let _ = tx.send(job());
+    }) {
+        eprintln!("job thread spawn failed: {e}");
+    }
+    rx
+}
+
+/// Slow-frame detection. Only when `PC_FRAME_LOG=1`, logs frame intervals over 50ms to stderr.
+/// Called at the end of every `update()`. Normally returns right after a one-time env check.
+pub(crate) fn log_slow_frame(nodes: usize, pending: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    if !*ENABLED.get_or_init(|| std::env::var("PC_FRAME_LOG").is_ok_and(|v| v != "0")) {
+        return;
+    }
+    let now = unix_ms() as u64;
+    let prev = LAST_MS.swap(now, Ordering::Relaxed);
+    if prev == 0 {
+        return;
+    }
+    let dt = now.saturating_sub(prev);
+    if dt > 50 {
+        eprintln!("slow frame: {dt}ms (nodes={nodes} pending={pending})");
+    }
+}
+
+/// The line a Python node's code starts with: upstream outputs as `INPUTS` (a list of
+/// `{"title", "text"}`) and `INPUT` (all texts joined), read from the JSON file named by
+/// `SYMPHONY_INPUTS`. One line, so tracebacks are off by just one.
+const PY_PRELUDE: &str = r#"import json as _sc_j, os as _sc_o; INPUTS = _sc_j.load(open(_sc_o.environ["SYMPHONY_INPUTS"], encoding="utf-8")) if _sc_o.environ.get("SYMPHONY_INPUTS") else []; INPUT = "\n\n".join(i["text"] for i in INPUTS)"#;
+
+/// `code` with the prelude line inserted after any leading comments, blank lines and
+/// `from __future__` imports (those must stay first).
+pub(crate) fn with_py_prelude(code: &str) -> String {
+    let lines: Vec<&str> = code.lines().collect();
+    let at = lines
+        .iter()
+        .take_while(|l| {
+            let t = l.trim();
+            t.is_empty() || t.starts_with('#') || t.starts_with("from __future__")
+        })
+        .count();
+    let mut out: Vec<&str> = lines[..at].to_vec();
+    out.push(PY_PRELUDE);
+    out.extend_from_slice(&lines[at..]);
+    out.join("\n")
+}
+
+/// Runs Python code in a separate process.
+/// Looks up `python` → `python3` → `py` in order and returns combined stdout/stderr.
+/// The code goes through stdin (`python -`), so it is not bound by the ~32K command-line limit.
+/// `inputs` (a JSON array) reaches the script through a temporary file, deleted afterwards.
+/// Stops the child as soon as `cancel` is raised. Unless `env_all`, the child gets only the
+/// environment Python needs to start (`python_keeps_env`), not keys sitting in the shell.
+pub(crate) fn run_python(
+    code: &str,
+    inputs: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    env_all: bool,
+) -> JobResult {
+    // Unique per run: two nodes of a parallel batch can start in the same millisecond, and
+    // with a shared name one run deleted the other's inputs.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let file = std::env::temp_dir().join(format!(
+        "symphony-inputs-{}-{}-{}.json",
+        std::process::id(),
+        unix_ms(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    if let Err(e) = std::fs::write(&file, inputs) {
+        return JobResult::Error(JobError::Other(format!("입력 파일을 쓰지 못했습니다: {e}")));
+    }
+    let code = with_py_prelude(code);
+    let result = run_python_file(&code, &file, timeout, cancel, env_all);
+    let _ = std::fs::remove_file(&file);
+    result
+}
+
+/// Environment variables a Python node keeps when it does not get them all: what Windows
+/// and Python need to start, find packages and write temp files. Names that look like a
+/// secret go even when they would match.
+pub(crate) fn python_keeps_env(name: &str) -> bool {
+    const KEEP: &[&str] = &[
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "HOME",
+        "USERNAME",
+        "COMPUTERNAME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "OS",
+        "LANG",
+        "LC_ALL",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "CONDA_DEFAULT_ENV",
+    ];
+    let upper = name.to_ascii_uppercase();
+    (KEEP.contains(&upper.as_str()) || upper.starts_with("PYTHON"))
+        && !crate::store::looks_secret(name)
+}
+
+fn run_python_file(
+    code: &str,
+    inputs: &std::path::Path,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    env_all: bool,
+) -> JobResult {
+    let mut last_err = String::new();
+    for exe in ["python", "python3", "py"] {
+        let mut cmd = std::process::Command::new(exe);
+        if !env_all {
+            cmd.env_clear();
+            for (key, value) in std::env::vars_os() {
+                if key.to_str().is_some_and(python_keeps_env) {
+                    cmd.env(key, value);
+                }
+            }
+        }
+        cmd.arg("-")
+            // Pipes default to the ANSI code page (cp949) on Korean Windows: force UTF-8 both ways.
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
+            .env("SYMPHONY_INPUTS", inputs)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        // Keeps the console window from flashing.
+        #[cfg(windows)]
+        let flags = crate::proctree::NO_WINDOW;
+        #[cfg(not(windows))]
+        let flags = 0;
+        let (child, tree) = match crate::proctree::spawn_in_tree(&mut cmd, flags) {
+            Ok(started) => started,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        match wait_python(child, tree, code, timeout, cancel) {
+            // Windows' "App execution alias" stands in for a missing python: it prints a
+            // Microsoft Store hint and exits with 9009. A `py` launcher may still be there.
+            Err(store_hint) => last_err = store_hint,
+            Ok(result) => return result,
+        }
+    }
+    JobResult::Error(JobError::Other(format!(
+        "파이썬을 찾을 수 없습니다({last_err}). python을 설치하고 PATH에 등록하세요."
+    )))
+}
+
+/// Exit code of the Microsoft Store python stub (cmd's "not recognized" code).
+const STORE_ALIAS_EXIT: i32 = 9009;
+
+/// Feeds `code` to a started interpreter and waits for it. Err(output) when the process was
+/// only the Store alias stub.
+fn wait_python(
+    mut child: std::process::Child,
+    tree: Option<crate::proctree::ProcessTree>,
+    code: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<JobResult, String> {
+    // `tree` owns every process the script starts: ending the run (exit, cancel, timeout)
+    // ends them too, and a leftover worker can't hold the output pipes open forever.
+    // Feeds the code on its own thread: a script larger than the pipe buffer would otherwise
+    // block here while the child blocks writing stdout. Dropping the handle sends EOF.
+    if let Some(mut stdin) = child.stdin.take() {
+        let source = code.as_bytes().to_vec();
+        let _ = std::thread::Builder::new()
+            .name("py-stdin".to_string())
+            .spawn(move || {
+                use std::io::Write as _;
+                let _ = stdin.write_all(&source);
+            });
+    }
+    // Reads output on separate threads so a full pipe never blocks the child.
+    // On spawn failure, leaves just that stream empty.
+    let out_reader = child.stdout.take().and_then(|mut h| {
+        std::thread::Builder::new()
+            .name("py-stdout".to_string())
+            .spawn(move || {
+                use std::io::Read as _;
+                let mut buf = Vec::new();
+                let _ = h.read_to_end(&mut buf);
+                buf
+            })
+            .ok()
+    });
+    let err_reader = child.stderr.take().and_then(|mut h| {
+        std::thread::Builder::new()
+            .name("py-stderr".to_string())
+            .spawn(move || {
+                use std::io::Read as _;
+                let mut buf = Vec::new();
+                let _ = h.read_to_end(&mut buf);
+                buf
+            })
+            .ok()
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                drop(tree);
+                let out = out_reader.and_then(|t| t.join().ok()).unwrap_or_default();
+                let err = err_reader.and_then(|t| t.join().ok()).unwrap_or_default();
+                let stdout = String::from_utf8_lossy(&out);
+                let stderr = String::from_utf8_lossy(&err);
+                if status.code() == Some(STORE_ALIAS_EXIT) && stdout.trim().is_empty() {
+                    return Err(stderr.trim().to_string());
+                }
+                return Ok(combine_exec_output(status.success(), &stdout, &stderr));
+            }
+            Ok(None) => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(JobResult::Error(JobError::Cancelled));
+                }
+                if start.elapsed() > timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(JobResult::Error(JobError::Timeout));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Ok(JobResult::Error(JobError::Other(e.to_string()))),
+        }
+    }
+}
+
+/// Model calls a map node runs at once.
+pub(crate) const MAP_WORKERS: usize = 4;
+
+/// Calls to the model on this PC at once.
+pub(crate) const LOCAL_CONCURRENT: usize = 2;
+
+/// Share of the normal price a Message Batch answer costs.
+pub(crate) const BATCH_PRICE: f64 = 0.5;
+/// How long a node waits for its batch: a batch ends within 24 hours (then it expires).
+const BATCH_WAIT: Duration = Duration::from_secs(25 * 60 * 60);
+/// How often a batch is asked where it stands.
+#[cfg(not(test))]
+const BATCH_POLL: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const BATCH_POLL: Duration = Duration::from_millis(50);
+
+/// A batch API error that asking again will not change: a refused key or request, or an
+/// answer of a shape the API does not give (an ended batch without its results).
+fn batch_error_lasts(e: &LlmError) -> bool {
+    matches!(
+        e,
+        LlmError::MissingKey | LlmError::BadResponse(_) | LlmError::Api(400..=428 | 430..=499, _)
+    )
+}
+
+/// Waits until the next look at a batch, or until every node in it was cancelled.
+fn wait_poll(gone: &dyn Fn() -> bool) {
+    let start = Instant::now();
+    while start.elapsed() < BATCH_POLL {
+        if gone() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20).min(BATCH_POLL));
+    }
+}
+
+/// One discount batch from handing in (or, resumed, from its id) to every answer: polls
+/// until it ended, then gives each node its result. When every node in it was cancelled,
+/// the batch is cancelled too.
+fn run_claude_batch(
+    client: &crate::llm::ClaudeClient,
+    existing: Option<String>,
+    slots: Vec<crate::runctl::BatchSlot>,
+    log: &std::sync::Mutex<Vec<crate::runctl::RecordBatch>>,
+    lang: Lang,
+) {
+    use crate::llm::BatchState as Stage;
+    let custom = |id: usize| format!("node-{id}");
+    let fail_all = |slots: &[crate::runctl::BatchSlot], e: LlmError| {
+        for s in slots {
+            let _ = s.tx.send(JobResult::Error(e.clone().into()));
+        }
+    };
+    let note_batch = |id: &str| {
+        if let Ok(mut log) = log.lock() {
+            log.push(crate::runctl::RecordBatch {
+                id: id.to_string(),
+                nodes: slots.iter().map(|s| s.id).collect(),
+            });
+        }
+    };
+    let batch_id = match existing {
+        Some(id) => {
+            // The run that picked it up has a record of its own; without this a second
+            // restart would hand the same requests in (and pay for them) again.
+            note_batch(&id);
+            id
+        }
+        None => {
+            let items: Vec<(String, LlmRequest)> = slots
+                .iter()
+                .map(|s| (custom(s.id), s.req.clone()))
+                .collect();
+            match client.batch_create(&items) {
+                Ok(id) => {
+                    note_batch(&id);
+                    id
+                }
+                Err(e) => return fail_all(&slots, e),
+            }
+        }
+    };
+    let gone = || slots.iter().all(|s| s.cancel.load(Ordering::Relaxed));
+    loop {
+        if gone() {
+            let _ = client.batch_cancel(&batch_id);
+            return;
+        }
+        match client.batch_state(&batch_id) {
+            Ok(Stage::Ended(url)) => {
+                let results = match client.batch_results(&url) {
+                    Ok(results) => results,
+                    // Paid for already: a passing error (network, 5xx, 429) asks again at
+                    // the next poll instead of dropping them.
+                    Err(e) if !batch_error_lasts(&e) => {
+                        wait_poll(&gone);
+                        continue;
+                    }
+                    Err(e) => return fail_all(&slots, e),
+                };
+                for s in &slots {
+                    let got = results
+                        .iter()
+                        .find(|(id, _)| *id == custom(s.id))
+                        .map(|(_, r)| r.clone())
+                        .unwrap_or_else(|| {
+                            Err(LlmError::BadResponse(
+                                "일괄 처리 결과에 이 노드가 없습니다".to_string(),
+                            ))
+                        });
+                    let _ = s.tx.send(JobResult::from_llm(got, &s.req.model));
+                }
+                return;
+            }
+            Ok(Stage::Working { done, total }) => {
+                let note = t(lang, "할인 일괄 처리 중 {done}/{total}")
+                    .replace("{done}", &done.to_string())
+                    .replace("{total}", &total.to_string());
+                for s in &slots {
+                    let _ = s.progress.send(note.clone());
+                }
+            }
+            // A key or request the API refuses will not pass later; anything else is asked
+            // again at the next poll.
+            Err(e) if batch_error_lasts(&e) => return fail_all(&slots, e),
+            Err(_) => {}
+        }
+        wait_poll(&gone);
+    }
+}
+
+/// Longest time limit a node may set for itself, in seconds.
+pub(crate) const NODE_TIMEOUT_MAX: u64 = 3600;
+
+/// The map worker: `MAP_WORKERS` threads take items in turn until all are done or `cancel`
+/// is raised. Failed items stay in the output as errors; only all failing fails the node.
+pub(crate) fn run_map(
+    client: &dyn LlmClient,
+    items: &[String],
+    reqs: &[LlmRequest],
+    workers: usize,
+    cancel: &AtomicBool,
+    lang: Lang,
+    progress: impl Fn(usize, usize) + Sync,
+) -> JobResult {
+    use std::sync::atomic::AtomicUsize;
+    let n = reqs.len();
+    let next = AtomicUsize::new(0);
+    let finished = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Result<crate::llm::LlmOutput, JobError>>>> =
+        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..workers.clamp(1, MAP_WORKERS).min(n) {
+            s.spawn(|| {
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(req) = reqs.get(i) else {
+                        return;
+                    };
+                    let out = client.generate_full(req).map_err(JobError::from);
+                    if let Ok(mut slot) = slots[i].lock() {
+                        *slot = Some(out);
+                    }
+                    progress(finished.fetch_add(1, Ordering::Relaxed) + 1, n);
+                }
+            });
+        }
+    });
+    if cancel.load(Ordering::Relaxed) {
+        return JobResult::Error(JobError::Cancelled);
+    }
+    let mut usage: Option<crate::llm::Usage> = None;
+    let mut texts = Vec::with_capacity(n);
+    let mut first_error: Option<JobError> = None;
+    for slot in slots {
+        let out = slot
+            .into_inner()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Err(JobError::Other("실행되지 않음".to_string())));
+        texts.push(match out {
+            Ok(o) => {
+                if let Some(u) = o.usage {
+                    usage.get_or_insert_with(Default::default).add(&u);
+                }
+                Ok(o.text)
+            }
+            Err(e) => {
+                let shown = e.display(lang);
+                first_error.get_or_insert(e);
+                Err(shown)
+            }
+        });
+    }
+    // Every item failed: the error as itself, so a refused key or a rate limit falls back
+    // or is retried (as text it did neither).
+    if texts.iter().all(|r| r.is_err())
+        && let Some(e) = first_error
+    {
+        return JobResult::Error(e);
+    }
+    JobResult::Llm {
+        text: crate::exec::map_output(items, &texts),
+        usage,
+        model: reqs.first().map(|r| r.model.clone()).unwrap_or_default(),
+    }
+}
+
+/// A node waiting for a person: where the answer goes, the editable text, and the files a
+/// system output will write (none for an approval node).
+pub(crate) type PendingApproval = (mpsc::Sender<JobResult>, String, Vec<std::path::PathBuf>);
+
+fn save_system_output(paths: &[std::path::PathBuf], text: &str, title: &str) -> JobResult {
+    if text.trim().is_empty() {
+        return JobResult::Error(JobError::Other(
+            "저장할 입력이 없습니다. 앞 노드를 연결하고 먼저 실행하세요".to_string(),
+        ));
+    }
+    match crate::sysout::save_all(paths, text, title) {
+        Ok(written) => JobResult::Text(written),
+        Err(e) => JobResult::Error(JobError::Other(e)),
+    }
+}
+
+/// An approval waits for a person, not a server: effectively no deadline.
+const APPROVAL_WAIT: Duration = Duration::from_secs(60 * 60 * 24 * 365);
+
+/// Alarms kept while one is sending.
+const ALARM_QUEUE_MAX: usize = 5;
+
+/// Outcome of a background MCP connect: the client and its first tool list.
+/// A finished connect: the client, its tools, and how many tasks an earlier run of the app
+/// left on the server were cancelled.
+pub(crate) type McpConnectResult =
+    Result<(Arc<McpClient>, Result<Vec<McpTool>, McpError>, usize), McpError>;
+/// Outcome of a background tool-list refresh: (servers asked, tools, (server, error)).
+pub(crate) type ToolsRefresh = (Vec<String>, Vec<McpTool>, Vec<(String, String)>);
+
+fn sort_tools(tools: &mut [McpTool]) {
+    tools.sort_by(|a, b| (&a.server, &a.name).cmp(&(&b.server, &b.name)));
+}
+
+/// Combines a process run result. On success returns stdout (+stderr) as text,
+/// on failure returns the combined output as an error. Truncates from the front when too long.
+pub(crate) fn combine_exec_output(success: bool, stdout: &str, stderr: &str) -> JobResult {
+    let mut text = stdout.trim_end().to_string();
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() {
+            text.push_str("\n[stderr]\n");
+        }
+        text.push_str(stderr.trim_end());
+    }
+    let text = shorten(&text, 50_000);
+    if success {
+        JobResult::Text(text)
+    } else if text.is_empty() {
+        JobResult::Error(JobError::Other("종료 코드가 0이 아님".to_string()))
+    } else {
+        JobResult::Error(JobError::Other(text))
+    }
+}
+
+/// What a local step needs from the settings.
+pub(crate) struct LocalCtx {
+    pub(crate) file_dir: std::path::PathBuf,
+    pub(crate) allow_private: bool,
+    /// HTTP call time limit.
+    pub(crate) timeout: Duration,
+    pub(crate) alarm: crate::alarm::AlarmConfig,
+    /// Run variables an HTTP node fills itself (escaped per part of the request).
+    pub(crate) vars: Vec<crate::store::RunVar>,
+}
+
+impl LocalCtx {
+    pub(crate) fn of(cfg: &crate::store::AppConfig, timeout: Duration) -> LocalCtx {
+        LocalCtx {
+            file_dir: std::path::PathBuf::from(cfg.file_dir.trim()),
+            allow_private: cfg.crawl_allow_private,
+            timeout,
+            alarm: cfg.alarm.clone(),
+            vars: Vec::new(),
+        }
+    }
+}
+
+/// The work of a local step (template, merge, branch, regex, files, HTTP, notify, wait) on
+/// its direct inputs, on the caller's thread. The canvas and a sub-canvas both run it, so a
+/// step means the same in either.
+pub(crate) fn run_local(
+    mode: NodeMode,
+    spec: &str,
+    inputs: &[crate::exec::InputDoc],
+    files: &[String],
+    ctx: &LocalCtx,
+    cancel: &AtomicBool,
+) -> JobResult {
+    let done = |r: Result<String, String>| match r {
+        Ok(text) => JobResult::Text(text),
+        Err(e) => JobResult::Error(JobError::Other(e)),
+    };
+    match mode {
+        NodeMode::Template => done(crate::exec::render_template(spec, inputs)),
+        NodeMode::Merge => {
+            let text = crate::exec::merge(spec, inputs);
+            if text.trim().is_empty() {
+                JobResult::Error(JobError::Other(
+                    "합칠 입력이 없습니다. 앞 노드를 연결하고 먼저 실행하세요".to_string(),
+                ))
+            } else {
+                JobResult::Text(text)
+            }
+        }
+        NodeMode::Branch => {
+            let text = crate::exec::joined(inputs);
+            done(crate::exec::choose_branch(spec, &text).map(|_| text))
+        }
+        NodeMode::FileRead => done(crate::exec::read_files(&ctx.file_dir, spec)),
+        NodeMode::FileWrite => {
+            let content = crate::exec::joined(inputs);
+            if content.trim().is_empty() {
+                return JobResult::Error(JobError::Other(
+                    "저장할 입력이 없습니다. 앞 노드를 연결하고 먼저 실행하세요".to_string(),
+                ));
+            }
+            done(
+                crate::exec::write_file(&ctx.file_dir, spec.lines().next().unwrap_or(""), &content)
+                    .map(|path| format!("[저장됨] {path}")),
+            )
+        }
+        NodeMode::Http => done(
+            crate::exec::fill_env(spec)
+                .and_then(|s| crate::exec::render_http_vars(&s, inputs, &ctx.vars))
+                .and_then(|s| crate::exec::parse_http(&s))
+                .and_then(|req| crate::web::http_call(&req, ctx.allow_private, ctx.timeout)),
+        ),
+        NodeMode::Notify => {
+            let text = if spec.trim().is_empty() {
+                Ok(crate::exec::joined(inputs))
+            } else {
+                crate::exec::render_template(spec, inputs)
+            };
+            let text = match text {
+                Ok(t) if !t.trim().is_empty() => t,
+                Ok(_) => {
+                    return JobResult::Error(JobError::Other("보낼 글이 없습니다".to_string()));
+                }
+                Err(e) => return JobResult::Error(JobError::Other(e)),
+            };
+            done(
+                crate::alarm::send_all(&ctx.alarm, &crate::alarm::cap_text(&text, 3500))
+                    .map(|sent| format!("[보냄: {sent}]\n{text}")),
+            )
+        }
+        NodeMode::Regex => done(crate::exec::regex_apply(spec, &crate::exec::joined(inputs))),
+        NodeMode::DataProfile => done(crate::dataprof::analyze(spec, files, inputs)),
+        NodeMode::Wait => {
+            let wait = match crate::exec::wait_duration(spec, chrono::Local::now()) {
+                Ok(d) => d,
+                Err(e) => return JobResult::Error(JobError::Other(e)),
+            };
+            let start = Instant::now();
+            while start.elapsed() < wait {
+                if cancel.load(Ordering::Relaxed) {
+                    return JobResult::Error(JobError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(100).min(wait));
+            }
+            let text = crate::exec::joined(inputs);
+            JobResult::Text(if text.trim().is_empty() {
+                format!("대기 완료 ({})", chrono::Local::now().format("%H:%M:%S"))
+            } else {
+                text
+            })
+        }
+        other => JobResult::Error(JobError::Other(format!(
+            "{} 모드는 여기서 실행할 수 없습니다",
+            crate::blueprint::mode_name(other)
+        ))),
+    }
+}
+
+/// Web search results (listed) or crawled pages: the part of a web node before any model.
+pub(crate) fn web_fetch(
+    mode: NodeMode,
+    prompt: &str,
+    cfg: &crate::store::AppConfig,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<String, JobError> {
+    if mode == NodeMode::WebCrawl {
+        let urls: Vec<String> = prompt.lines().map(str::to_string).collect();
+        let opts = crate::web::CrawlOptions {
+            depth: cfg.crawl_depth.min(3),
+            max_pages: cfg.crawl_max_pages,
+            allow_private: cfg.crawl_allow_private,
+        };
+        // Per-page timeout: a slow site must not use up the whole run.
+        let page_timeout = timeout.min(Duration::from_secs(30));
+        return match crate::web::crawl(&urls, opts, page_timeout, cancel) {
+            Ok(text) => Ok(text),
+            Err(e) if e == "취소됨" => Err(JobError::Cancelled),
+            Err(e) => Err(JobError::Other(e)),
+        };
+    }
+    let key = cfg.search_key();
+    let key = (!key.is_empty()).then_some(key);
+    let hits = crate::web::search(
+        cfg.search_provider,
+        key,
+        prompt.trim(),
+        cfg.search_max as usize,
+        timeout,
+    )
+    .map_err(JobError::Other)?;
+    if hits.is_empty() {
+        return Err(JobError::Other(
+            "검색 결과가 없습니다. 검색어를 바꿔 보세요".to_string(),
+        ));
+    }
+    Ok(crate::web::format_hits(&hits))
+}
+
+/// Makes an image (from the text) or speech audio (of the text) and saves it; `stem`
+/// names the file. The answer is the saved file's path.
+pub(crate) fn make_media(
+    media: MediaKind,
+    text: String,
+    stem: String,
+    node_id: usize,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> JobResult {
+    // Cancelled or timed out: nothing is saved (a retry made the same file next to it).
+    let stopped = || cancel.load(Ordering::Relaxed);
+    match media {
+        MediaKind::Image => {
+            let prompt: String = text.chars().take(500).collect();
+            let url = crate::media::image_url(&prompt, node_id as u32);
+            match crate::media::fetch_bytes(&url, timeout) {
+                Ok(_) if stopped() => JobResult::Error(JobError::Cancelled),
+                Ok(bytes) => match crate::media::sniff_image_ext(&bytes) {
+                    Some(ext) => match crate::media::save_media(&stem, ext, &bytes) {
+                        Ok(p) => JobResult::Text(p.display().to_string()),
+                        Err(e) => JobResult::Error(JobError::Other(e)),
+                    },
+                    None => {
+                        JobResult::Error(JobError::Parse("이미지 형식을 알 수 없음".to_string()))
+                    }
+                },
+                Err(e) => JobResult::Error(JobError::Network(e)),
+            }
+        }
+        MediaKind::Audio => match crate::media::speak(&text, timeout, cancel) {
+            Ok(_) if stopped() => JobResult::Error(JobError::Cancelled),
+            Ok(wav) => match crate::media::save_media(&stem, media.ext(), &wav) {
+                Ok(p) => JobResult::Text(p.display().to_string()),
+                Err(e) => JobResult::Error(JobError::Other(e)),
+            },
+            Err(e) => JobResult::Error(e),
+        },
+    }
+}
+
+/// A Python node's inputs file: `[{title, text}]` of the blocks it reads.
+pub(crate) fn python_inputs(blocks: &[ContextBlock]) -> String {
+    serde_json::Value::Array(
+        blocks
+            .iter()
+            .map(|b| {
+                serde_json::json!({
+                    "title": b.source.strip_prefix("chain:").unwrap_or(&b.source),
+                    "text": b.text,
+                })
+            })
+            .collect(),
+    )
+    .to_string()
+}
+
+impl App {
+    // ── LLM execution ────────────────────────────────────────────
+
+    pub(crate) fn timeout(&self) -> Duration {
+        let _lang = self.config.lang;
+        // Same range as the settings slider; an imported file can hold any u64.
+        Duration::from_secs(self.config.timeout_secs.clamp(10, 600))
+    }
+
+    pub(crate) fn build_client(&self) -> Arc<dyn LlmClient> {
+        self.client_for(self.config.provider)
+    }
+
+    /// Client for provider `p` with that provider's own endpoint and key, so a node set to
+    /// another provider never sends the active provider's key to it.
+    pub(crate) fn client_for(&self, p: Provider) -> Arc<dyn LlmClient> {
+        self.client_timed(p, self.timeout())
+    }
+
+    /// `client_for` with its own request time limit.
+    pub(crate) fn client_timed(&self, p: Provider, timeout: Duration) -> Arc<dyn LlmClient> {
+        let (endpoint, _, _) = self.config.connection_for(p);
+        let key = self.key_for(p);
+        match p {
+            Provider::Mock => Arc::new(MockClient::new(600)),
+            Provider::Meta => Arc::new(MetaClient::new(endpoint, key, timeout)),
+            Provider::Claude => Arc::new(
+                ClaudeClient::new(endpoint, key, timeout).with_cache(self.config.claude_cache),
+            ),
+            Provider::Gemini => Arc::new(GeminiClient::new(
+                endpoint,
+                key,
+                timeout,
+                self.config.gemini_thinking.clone(),
+            )),
+            Provider::DeepSeek => Arc::new(MetaClient::deepseek(
+                endpoint,
+                key,
+                timeout,
+                self.config.deepseek_thinking,
+            )),
+            Provider::Local => Arc::new(crate::llm::OllamaClient::new(endpoint, timeout)),
+            Provider::OpenAi => Arc::new(crate::llm::OpenAiClient::new(endpoint, key, timeout)),
+        }
+    }
+
+    /// Time limit of one run of `node`: its own, else the one in settings.
+    pub(crate) fn node_timeout(&self, node: &PromptNode) -> Duration {
+        let base = node
+            .timeout_secs
+            .map(|s| Duration::from_secs(u64::from(s).clamp(10, NODE_TIMEOUT_MAX)))
+            .unwrap_or_else(|| self.timeout());
+        let times = self
+            .runctl
+            .stretched
+            .get(&node.id)
+            .copied()
+            .unwrap_or(0)
+            .min(3);
+        if times == 0 {
+            return base;
+        }
+        base.saturating_mul(1 << times)
+            .min(Duration::from_secs(NODE_TIMEOUT_MAX).max(base))
+    }
+
+    /// Client for `node`'s provider, timed by the node's limit.
+    pub(crate) fn node_client(&self, node: &PromptNode) -> Arc<dyn LlmClient> {
+        self.client_timed(self.node_provider(node), self.node_timeout(node))
+    }
+
+    /// An agent node's client: Claude in a message thread when the node asks for it.
+    pub(crate) fn agent_client(&self, node: &PromptNode) -> Arc<dyn LlmClient> {
+        if node.claude_thread && self.node_provider(node) == Provider::Claude {
+            let (endpoint, _, _) = self.config.connection_for(Provider::Claude);
+            return Arc::new(
+                ClaudeClient::new(
+                    endpoint,
+                    self.key_for(Provider::Claude),
+                    self.node_timeout(node),
+                )
+                .with_cache(self.config.claude_cache)
+                .with_threads(true),
+            );
+        }
+        self.node_client(node)
+    }
+
+    /// Provider a node runs on: the fallback its current run moved to, else its own, else
+    /// the one chosen in settings.
+    pub(crate) fn node_provider(&self, node: &PromptNode) -> Provider {
+        match self.active_fallback(node) {
+            Some(f) => f.provider,
+            None => node.provider.unwrap_or(self.config.provider),
+        }
+    }
+
+    /// Model name a node calls: on a fallback that step's model (else that provider's),
+    /// otherwise its override, else its provider's model.
+    pub(crate) fn node_model(&self, node: &PromptNode) -> String {
+        match self.active_fallback(node) {
+            Some(f) => match f.model.as_deref().map(str::trim) {
+                Some(m) if !m.is_empty() => m.to_string(),
+                _ => self.config.model_for(f.provider),
+            },
+            None => node.effective_model(&self.config.model_for(self.node_provider(node))),
+        }
+    }
+
+    /// The fallback step the node's current run is on, if any.
+    fn active_fallback<'a>(&self, node: &'a PromptNode) -> Option<&'a crate::node::Fallback> {
+        let step = *self.runctl.fallback.get(&node.id)?;
+        node.fallbacks.get(step.checked_sub(1)?)
+    }
+
+    /// The next usable step of the node's fallback chain after step `from` (0 = its own
+    /// provider): skips a step the PC must not send to, and a provider with no key.
+    pub(crate) fn next_fallback(&self, node: &PromptNode, from: usize) -> Option<usize> {
+        let stays_home = !node.provider.unwrap_or(self.config.provider).bills();
+        (from..node.fallbacks.len())
+            .find(|&i| {
+                let f = &node.fallbacks[i];
+                (node.fallback_cloud || !stays_home || !f.provider.bills())
+                    && self.provider_ready(f.provider)
+            })
+            .map(|i| i + 1)
+    }
+
+    /// After a failure the node's own provider (or the step it is on) cannot get past:
+    /// moves the run to the next step of its fallback chain with fresh tries, and starts it
+    /// as soon as there is a slot. Returns true when it will.
+    pub(crate) fn schedule_fallback(&mut self, id: usize, e: &JobError) -> bool {
+        let lang = self.config.lang;
+        if !e.falls_back() {
+            return false;
+        }
+        let Some(node) = self.nodes.iter().find(|n| n.id == id) else {
+            return false;
+        };
+        if !node.mode.calls_provider() || node.fallbacks.is_empty() {
+            return false;
+        }
+        let from = self.runctl.fallback.get(&id).copied().unwrap_or(0);
+        let Some(step) = self.next_fallback(node, from) else {
+            return false;
+        };
+        let was = format!(
+            "{} · {}",
+            self.node_provider(node).label(lang),
+            self.node_model(node)
+        );
+        self.runctl.fallback.insert(id, step);
+        let node = self
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .expect("checked above");
+        let now = format!(
+            "{} · {}",
+            self.node_provider(node).label(lang),
+            self.node_model(node)
+        );
+        self.status = t(lang, "노드 '{title}': {was} 실패({e}) — {now}로 넘깁니다")
+            .replace("{title}", &node.title)
+            .replace("{was}", &was)
+            .replace("{e}", &e.display(lang))
+            .replace("{now}", &now);
+        self.runctl.attempts.remove(&id);
+        // Another model gets the node's own time limit, not the one doubled for this one.
+        self.runctl.stretched.remove(&id);
+        self.runctl.retry.insert(
+            id,
+            crate::runctl::RetryWait {
+                due: Instant::now(),
+            },
+        );
+        true
+    }
+
+    /// Returns Some when the session key is non-empty, None otherwise (falls back to env vars).
+    /// Effective API key: session input > saved key. Empty means env vars are used.
+    #[cfg(test)]
+    pub(crate) fn api_key_value(&self) -> Option<String> {
+        self.key_for(self.config.provider)
+    }
+
+    /// Effective key of provider `p` (session input > saved key); None falls back to its env var.
+    /// The settings a job runs with: the config, plus the DeepSeek key typed for this
+    /// session for DeepSeek search.
+    pub(crate) fn job_config(&self) -> crate::store::AppConfig {
+        let mut cfg = self.config.clone();
+        if cfg.search_provider == crate::web::SearchProvider::DeepSeek {
+            cfg.search_session_key = self.key_for(Provider::DeepSeek).unwrap_or_default();
+        }
+        cfg
+    }
+
+    pub(crate) fn key_for(&self, p: Provider) -> Option<String> {
+        let session = if p == self.config.provider {
+            self.session_key.as_str()
+        } else {
+            self.session_keys.get(&p).map(String::as_str).unwrap_or("")
+        };
+        let session = session.trim();
+        if !session.is_empty() {
+            return Some(session.to_string());
+        }
+        let (_, _, saved) = self.config.connection_for(p);
+        let saved = saved.trim();
+        if !saved.is_empty() {
+            return Some(saved.to_string());
+        }
+        None
+    }
+
+    /// Providers that nodes among `targets` would call with no key there: neither its own
+    /// provider nor any of its fallbacks has one. Asked before a run starts, so a run with
+    /// no key does not pile up one "no API key" error per node.
+    pub(crate) fn missing_keys(&self, targets: &[usize]) -> Vec<Provider> {
+        let mut out = Vec::new();
+        for node in self.nodes.iter().filter(|n| targets.contains(&n.id)) {
+            if !node.mode.calls_provider() {
+                continue;
+            }
+            let own = node.provider.unwrap_or(self.config.provider);
+            if self.provider_ready(own)
+                || node
+                    .fallbacks
+                    .iter()
+                    .any(|f| self.provider_ready(f.provider))
+            {
+                continue;
+            }
+            if !out.contains(&own) {
+                out.push(own);
+            }
+        }
+        out
+    }
+
+    /// Whether provider `p` can run: Mock always, others with a typed, saved, or env key.
+    pub(crate) fn provider_ready(&self, p: Provider) -> bool {
+        !p.bills()
+            || self.key_for(p).is_some()
+            || std::env::var(p.key_env()).is_ok_and(|k| !k.trim().is_empty())
+    }
+
+    pub fn key_status_text(lang: Lang, env: &str) -> (&'static str, bool) {
+        let env_ok = !env.is_empty()
+            && std::env::var(env)
+                .map(|k| !k.trim().is_empty())
+                .unwrap_or(false);
+        if env_ok {
+            (t(lang, "환경변수 키: 설정됨"), true)
+        } else {
+            (t(lang, "환경변수 키: 미설정"), false)
+        }
+    }
+
+    /// Records the model name used for a run (latest 10, deduplicated).
+    pub(crate) fn note_model(&mut self, name: String) {
+        let _lang = self.config.lang;
+        if name.trim().is_empty() {
+            return;
+        }
+        self.model_history.retain(|m| m != &name);
+        self.model_history.insert(0, name);
+        self.model_history.truncate(10);
+    }
+
+    pub(crate) fn spawn_generate(&mut self, node_id: usize) {
+        let lang = self.config.lang;
+        self.runctl.failed_on_start = None;
+        // A new start: who approved the last one no longer tells anything.
+        self.runctl.auto_approved.remove(&node_id);
+        // Run variables go into the node's own prompt and instructions for this run only;
+        // what came from other nodes is never read for them.
+        let vars = self.active_vars();
+        let mut kept = None;
+        let caller = self
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .is_some_and(|n| self.uses_caller_vars(&n.prompt, &n.system));
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == node_id) {
+            let filled = (
+                crate::runctl::fill_vars(&node.prompt, &vars),
+                crate::runctl::fill_vars(&node.system, &vars),
+            );
+            match filled {
+                // An HTTP spec takes its variables as it takes inputs (escaped, read once):
+                // only checked here.
+                (Ok(_), Ok(_)) if node.mode == NodeMode::Http => {}
+                (Ok(prompt), Ok(system)) => {
+                    if prompt != node.prompt || system != node.system {
+                        kept = Some((
+                            std::mem::replace(&mut node.prompt, prompt),
+                            std::mem::replace(&mut node.system, system),
+                        ));
+                    }
+                }
+                (Err(name), _) | (_, Err(name)) => {
+                    Self::stash_output(node);
+                    node.output = t(
+                        lang,
+                        "[오류] 실행 변수 '{name}'가 없습니다. 메뉴 → 실행 → 실행 변수에서 만드세요.",
+                    )
+                    .replace("{name}", &name);
+                    self.status = format!("{}: {}", node.title, node.output);
+                    node.feedback = None;
+                    self.mark_dirty();
+                    self.runctl.failed_on_start = Some(node_id);
+                    return;
+                }
+            }
+        }
+        let fingerprint = self.node_fingerprint(node_id);
+        self.runctl.caller_filled = caller.then_some(node_id);
+        self.spawn_node(node_id);
+        self.runctl.caller_filled = None;
+        if let Some(n) = self.nodes.iter_mut().find(|n| n.id == node_id) {
+            if let Some((prompt, system)) = kept {
+                n.prompt = prompt;
+                n.system = system;
+            }
+            // Judge feedback is for one run: the next run starts clean, started or not
+            // (held for a person, it waits with it).
+            if !self.runctl.held.contains_key(&node_id) {
+                n.feedback = None;
+            }
+        }
+        match fingerprint {
+            Some(fp) if self.pending.contains_key(&node_id) => {
+                self.runctl.fingerprints.insert(node_id, fp);
+            }
+            _ => {
+                self.runctl.fingerprints.remove(&node_id);
+            }
+        }
+    }
+
+    fn spawn_node(&mut self, node_id: usize) {
+        let lang = self.config.lang;
+        if self.pending.contains_key(&node_id) {
+            return;
+        }
+        let Some(node) = self.nodes.iter().find(|n| n.id == node_id) else {
+            return;
+        };
+        if node.lacks_prompt() {
+            self.status =
+                t(lang, "노드 '{}': 프롬프트가 비어 있습니다.").replace("{}", &node.title);
+            return;
+        }
+        if node.mode == NodeMode::Unknown {
+            self.status = t(
+                lang,
+                "노드 '{title}': 이 버전이 모르는 모드({mode})라 실행할 수 없습니다.",
+            )
+            .replace("{title}", &node.title)
+            .replace("{mode}", node.mode_name.as_deref().unwrap_or("?"));
+            return;
+        }
+        // An untrusted canvas, or outside text in the inputs of a node that sends or runs
+        // code: a person looks first.
+        let hold = self.hold_reason(node_id);
+        if let Some(hold) = hold {
+            self.hold_for_person(node_id, hold);
+            return;
+        }
+        self.runctl.cleared.remove(&node_id);
+        if self.runctl.discount && self.batchable(node) {
+            self.queue_for_batch(node_id);
+            return;
+        }
+        if node.mode == NodeMode::Agent {
+            self.spawn_agent(node_id);
+            return;
+        }
+        if node.mode == NodeMode::Image {
+            self.spawn_media(node_id, MediaKind::Image);
+            return;
+        }
+        if node.mode == NodeMode::Audio {
+            self.spawn_media(node_id, MediaKind::Audio);
+            return;
+        }
+        if node.mode == NodeMode::Python {
+            self.spawn_python(node_id);
+            return;
+        }
+        if matches!(
+            node.mode,
+            NodeMode::WebSearch | NodeMode::WebAnswer | NodeMode::WebCrawl
+        ) {
+            self.spawn_web(node_id);
+            return;
+        }
+        if matches!(node.mode, NodeMode::Knowledge | NodeMode::KnowledgeAnswer) {
+            self.spawn_knowledge(node_id);
+            return;
+        }
+        if matches!(node.mode, NodeMode::MemoryRead | NodeMode::MemoryWrite) {
+            self.spawn_memory(node_id);
+            return;
+        }
+        if node.mode.is_local() {
+            self.spawn_local(node_id);
+            return;
+        }
+        if node.mode == NodeMode::Judge {
+            self.spawn_judge(node_id);
+            return;
+        }
+        if node.mode == NodeMode::Approve {
+            self.spawn_approval(node_id);
+            return;
+        }
+        if node.mode == NodeMode::Map {
+            self.spawn_map(node_id);
+            return;
+        }
+        if node.mode == NodeMode::SubCanvas {
+            self.spawn_subcanvas(node_id);
+            return;
+        }
+        if !node.hosted_skills.is_empty() {
+            self.spawn_hosted(node_id);
+            return;
+        }
+        let client = self.node_client(node);
+        // Prepends the outputs of connected source nodes.
+        let mut context = self.ancestor_blocks(node);
+        context.extend(node.context.iter().cloned());
+        push_feedback(node, &mut context);
+        // Falls back to the mode preset instructions when no custom system message exists.
+        let system = if node.system.trim().is_empty() {
+            node.mode.system_preset().unwrap_or("").to_string()
+        } else {
+            node.system.clone()
+        };
+        let model_name = self.node_model(node);
+        let images = match node_images(node, &self.nodes) {
+            Ok(images) => images,
+            Err(e) => {
+                self.status = format!("{}: {e}", node.title);
+                return;
+            }
+        };
+        let prep = match self.prepare_skills(node) {
+            Ok(prep) => prep,
+            Err(e) => {
+                self.status = format!("{}: {e}", node.title);
+                return;
+            }
+        };
+        let system = prep.system(system);
+        let prompt = feedback_prompt_on(node, prep.prompt.as_deref().unwrap_or(&node.prompt));
+        let mut req = LlmRequest::new(prompt, context, model_name.clone())
+            .with_options(node.temperature, node.max_tokens, system)
+            .with_effort(node.effort.map(|e| e.key()))
+            .with_images(images);
+        req.web_search = node.mode == NodeMode::AiSearch;
+        // Extraction: the prompt is a field list, sent as a schema plus an instruction.
+        let extract = node.mode == NodeMode::Extract;
+        let schema = if extract {
+            Some(crate::exec::field_schema(&node.prompt))
+        } else {
+            None
+        };
+        if let Some(Ok(schema)) = &schema {
+            req.prompt = crate::exec::extract_prompt(&node.prompt);
+            req = req.with_schema(schema.clone());
+        }
+        let title = node.title.clone();
+        let limit = self.node_timeout(node);
+        let client_name = client.name().to_string();
+        let files = node.attachments.clone();
+        let data = data_job(node, &self.nodes);
+        let cut_note = t(
+            lang,
+            "첨부 '{name}'이(가) 길어 앞 {kept}자만 보냈습니다 (전체 {total}자)",
+        );
+        self.note_model(model_name);
+        // The answer streams into `live` for the card; cancel drops the connection.
+        let live = Arc::new(std::sync::Mutex::new(String::new()));
+        self.streams.insert(node_id, Arc::clone(&live));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (ptx, prx) = mpsc::channel();
+        let limit = crate::llm::with_retry_room(&req, limit);
+        let rx = spawn_job(format!("job-generate-{node_id}"), move || {
+            if let Some(Err(e)) = schema {
+                return JobResult::Error(JobError::Other(e));
+            }
+            let mut req = req;
+            if let Err(e) = add_attachments(&mut req, &files, cut_note, &ptx) {
+                return JobResult::Error(e);
+            }
+            if let Err(e) = add_data_analysis(&mut req, &data, &files) {
+                return JobResult::Error(e);
+            }
+            let mut on_delta = |piece: &str| {
+                if worker_cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                if let Ok(mut text) = live.lock() {
+                    text.push_str(piece);
+                }
+                true
+            };
+            let first = client.generate_stream(&req, &mut on_delta);
+            let out = crate::llm::ask_again(client.as_ref(), &req, first, |r| {
+                client.generate_stream(r, &mut on_delta)
+            });
+            match JobResult::from_llm(out, &req.model) {
+                // The answer must be the JSON object, whatever the provider wrapped it in.
+                JobResult::Llm { text, usage, model } if extract => {
+                    match crate::exec::json_answer(&text) {
+                        Ok(json) => JobResult::Llm {
+                            text: json,
+                            usage,
+                            model,
+                        },
+                        Err(e) => JobResult::Error(JobError::Parse(e)),
+                    }
+                }
+                other => other,
+            }
+        });
+        self.pending.insert(
+            node_id,
+            PendingJob {
+                rx,
+                progress: Some(prx),
+                started: Instant::now(),
+                timeout: limit,
+                kind: JobKind::Generate,
+                cancel: Some(cancel),
+            },
+        );
+        self.record_skill_uses(node_id, prep.uses);
+        self.status = t(lang, "노드 '{title}' 생성 중…({client_name})")
+            .replace("{title}", &title)
+            .replace("{client_name}", &client_name);
+    }
+
+    /// S11: a Claude node with hosted skills: Claude runs them in its code-execution
+    /// container; the files they make are saved into the file-node folder.
+    pub(crate) fn spawn_hosted(&mut self, node_id: usize) {
+        let lang = self.config.lang;
+        let Some(node) = self.nodes.iter().find(|n| n.id == node_id).cloned() else {
+            return;
+        };
+        if self.node_provider(&node) != Provider::Claude {
+            self.status = t(
+                lang,
+                "노드 '{title}': 샌드박스 스킬은 Claude 노드에서만 됩니다.",
+            )
+            .replace("{title}", &node.title);
+            return;
+        }
+        let mut hosted = Vec::new();
+        for name in &node.hosted_skills {
+            let name = name.trim();
+            if crate::llm::ANTHROPIC_SKILLS.contains(&name) {
+                hosted.push(crate::llm::HostedSkill {
+                    kind: "anthropic".to_string(),
+                    id: name.to_string(),
+                });
+            } else if let Some(up) = self.config.skill_uploads.iter().find(|u| u.name == name) {
+                hosted.push(crate::llm::HostedSkill {
+                    kind: "custom".to_string(),
+                    id: up.skill_id.clone(),
+                });
+            } else {
+                self.status = t(
+                    lang,
+                    "샌드박스 스킬 '{name}'을 모릅니다: pptx·xlsx·docx·pdf이거나 설정 → 스킬에서 Claude에 올린 스킬이어야 합니다.",
+                )
+                .replace("{name}", name);
+                return;
+            }
+        }
+        let prep = match self.prepare_skills(&node) {
+            Ok(prep) => prep,
+            Err(e) => {
+                self.status = format!("{}: {e}", node.title);
+                return;
+            }
+        };
+        let (endpoint, _, _) = self.config.connection_for(Provider::Claude);
+        let client = ClaudeClient::new(
+            endpoint,
+            self.key_for(Provider::Claude),
+            self.node_timeout(&node),
+        )
+        .with_cache(self.config.claude_cache);
+        let mut context = ancestor_context(&node, &self.nodes);
+        context.extend(node.context.iter().cloned());
+        push_feedback(&node, &mut context);
+        let system = prep.system(if node.system.trim().is_empty() {
+            node.mode.system_preset().unwrap_or("").to_string()
+        } else {
+            node.system.clone()
+        });
+        let prompt = feedback_prompt_on(&node, prep.prompt.as_deref().unwrap_or(&node.prompt));
+        let model = self.node_model(&node);
+        let mut req = LlmRequest::new(prompt, context, model.clone())
+            .with_options(node.temperature, node.max_tokens, system)
+            .with_effort(node.effort.map(|e| e.key()));
+        let files = node.attachments.clone();
+        let data = data_job(&node, &self.nodes);
+        let mut uses = prep.uses;
+        uses.extend(
+            node.hosted_skills
+                .iter()
+                .map(|n| crate::skillapp::SkillUse {
+                    name: n.trim().to_string(),
+                    hash: String::new(),
+                    how: crate::skillapp::SkillHow::Hosted,
+                    truncated: false,
+                }),
+        );
+        self.record_skill_uses(node_id, uses);
+        let dir = std::path::PathBuf::from(self.config.file_dir.trim());
+        // A cancel or time-out stops it before it saves files: it went on downloading them
+        // into the file folder while the retry ran the same work again.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let rx = spawn_job(format!("job-hosted-{node_id}"), move || {
+            if let Err(e) = crate::attach::add_to(&mut req, &files) {
+                return JobResult::Error(JobError::Other(e));
+            }
+            if let Err(e) = add_data_analysis(&mut req, &data, &files) {
+                return JobResult::Error(e);
+            }
+            let (out, files) = match client.generate_hosted(&req, &hosted) {
+                Ok(r) => r,
+                Err(e) => return JobResult::Error(JobError::from(e)),
+            };
+            let mut text = out.text;
+            if !files.is_empty() {
+                text.push_str("\n\n[파일]");
+                for id in files {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return JobResult::Error(JobError::Cancelled);
+                    }
+                    let saved = if dir.as_os_str().is_empty() {
+                        Err("파일 노드 폴더가 없어 내려받지 않았습니다".to_string())
+                    } else {
+                        client
+                            .download_file(&id)
+                            .map_err(|e| e.to_string())
+                            .and_then(|(name, bytes)| crate::exec::write_bytes(&dir, &name, &bytes))
+                    };
+                    match saved {
+                        Ok(path) => text.push_str(&format!("\n- {path}")),
+                        Err(e) => text.push_str(&format!("\n- {id}: {e}")),
+                    }
+                }
+            }
+            JobResult::Llm {
+                text,
+                usage: out.usage,
+                model,
+            }
+        });
+        self.pending.insert(
+            node_id,
+            PendingJob {
+                rx,
+                progress: None,
+                started: Instant::now(),
+                // Container work runs longer than a plain answer.
+                timeout: self.node_timeout(&node).saturating_mul(4),
+                kind: JobKind::Generate,
+                cancel: Some(cancel),
+            },
+        );
+        self.status =
+            t(lang, "노드 '{title}' Claude 샌드박스에서 실행 중…").replace("{title}", &node.title);
+    }
+
+    /// Judge: scores the direct inputs against the criteria with a schema-shaped answer.
+    pub(crate) fn spawn_judge(&mut self, node_id: usize) {
+        let lang = self.config.lang;
+        let Some(node) = self.nodes.iter().find(|n| n.id == node_id).cloned() else {
+            return;
+        };
+        let inputs = crate::node::direct_inputs(&node, &self.nodes);
+        // Candidate N is this list's N-th node, whatever finishes while the judge runs.
+        self.judge_candidates
+            .insert(node_id, crate::node::direct_input_ids(&node, &self.nodes));
+        if inputs.is_empty() {
+            self.status = t(
+                lang,
+                "노드 '{title}': 평가할 입력이 없습니다. 답을 낸 노드를 연결하세요.",
+            )
+            .replace("{title}", &node.title);
+            return;
+        }
+        let client = self.node_client(&node);
+        let context: Vec<ContextBlock> = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, doc)| {
+                ContextBlock::new(
+                    crate::exec::judge_label(i + 1, &doc.title),
+                    doc.text.clone(),
+                )
+            })
+            .collect();
+        let model_name = self.node_model(&node);
+        self.note_model(model_name.clone());
+        let req = LlmRequest::new(
+            crate::exec::judge_prompt(&node.prompt, inputs.len()),
+            context,
+            model_name,
+        )
+        .with_options(node.temperature, node.max_tokens, node.system.clone())
+        .with_schema(crate::exec::judge_schema());
+        let limit = crate::llm::with_retry_room(&req, self.node_timeout(&node));
+        let rx = spawn_job(
+            format!("job-judge-{node_id}"),
+            move || match JobResult::from_llm(crate::llm::full_retrying(&*client, &req), &req.model)
+            {
+                JobResult::Llm { text, usage, model } => {
+                    match crate::exec::judge_verdict(&text, &inputs) {
+                        Ok(v) => JobResult::Llm {
+                            text: v.to_output(&inputs),
+                            usage,
+                            model,
+                        },
+                        Err(e) => JobResult::Error(JobError::Parse(e)),
+                    }
+                }
+                other => other,
+            },
+        );
+        self.pending.insert(
+            node_id,
+            PendingJob {
+                rx,
+                progress: None,
+                started: Instant::now(),
+                timeout: limit,
+                kind: JobKind::Generate,
+                cancel: None,
+            },
+        );
+        self.status = t(lang, "노드 '{title}' 평가 중…").replace("{title}", &node.title);
+    }
+
+    /// After a judge finished: below its pass score with tries left, sends the inputs that
+    /// can use feedback back to run again and waits for them. Returns true when it did, so
+    /// the judge does not count as finished yet.
+    pub(crate) fn judge_retry(&mut self, judge_id: usize) -> bool {
+        let lang = self.config.lang;
+        let Some(judge) = self.nodes.iter().find(|n| n.id == judge_id).cloned() else {
+            return false;
+        };
+        if judge.mode != NodeMode::Judge {
+            return false;
+        }
+        let rounds = self.judge_rounds.get(&judge_id).copied().unwrap_or(0);
+        let score = crate::exec::output_score(&judge.output);
+        let pass = f64::from(judge.pass_score);
+        if pass <= 0.0 || score.is_none_or(|s| s >= pass) || rounds >= judge.retries {
+            self.judge_rounds.remove(&judge_id);
+            return false;
+        }
+        // Another round costs as much again: a spent budget takes what it has.
+        if self.batch.queue().contains(&judge_id) && self.budget_spent().is_some() {
+            self.judge_rounds.remove(&judge_id);
+            return false;
+        }
+        let mut sent = Vec::new();
+        let candidates = self
+            .judge_candidates
+            .get(&judge_id)
+            .cloned()
+            .unwrap_or_else(|| crate::node::direct_input_ids(&judge, &self.nodes));
+        let mut climbed = 0;
+        for (i, src) in candidates.into_iter().enumerate() {
+            // Escalation: the next step of its fallback chain answers this round.
+            let step = match self.nodes.iter().find(|n| n.id == src) {
+                Some(n) if judge.escalate && n.mode.calls_provider() => {
+                    let from = self.runctl.cascade.get(&src).copied().unwrap_or(0);
+                    self.next_fallback(n, from)
+                }
+                _ => None,
+            };
+            let Some(node) = self.nodes.iter_mut().find(|n| n.id == src) else {
+                continue;
+            };
+            if !node.enabled || !node.mode.takes_feedback() {
+                continue;
+            }
+            node.feedback = crate::exec::output_feedback(&judge.output, i + 1);
+            if let Some(step) = step {
+                self.runctl.cascade.insert(src, step);
+                climbed += 1;
+            }
+            if let Some(&step) = self.runctl.cascade.get(&src) {
+                self.runctl.fallback.insert(src, step);
+            }
+            // The round it replaces was paid for: the budget keeps counting it, once a new
+            // round really goes (one that did not start keeps its cost where it was).
+            let paid = (
+                node.last_cost.unwrap_or(0.0),
+                node.last_usage
+                    .as_ref()
+                    .map_or(0, crate::runctl::usage_tokens),
+            );
+            let went = if self.slot_free(src) {
+                self.spawn_generate(src);
+                self.pending.contains_key(&src)
+            } else {
+                // Starts when a slot frees, as a retry does.
+                self.runctl.retry.insert(
+                    src,
+                    crate::runctl::RetryWait {
+                        due: Instant::now(),
+                    },
+                );
+                true
+            };
+            if went {
+                sent.push(src);
+                self.runctl.extra_usd += paid.0;
+                self.runctl.extra_tokens += paid.1;
+            }
+        }
+        if sent.is_empty() {
+            self.judge_rounds.remove(&judge_id);
+            return false;
+        }
+        // The judge runs again too: its next answer replaces this round's cost.
+        self.runctl.extra_usd += judge.last_cost.unwrap_or(0.0);
+        self.runctl.extra_tokens += judge
+            .last_usage
+            .as_ref()
+            .map_or(0, crate::runctl::usage_tokens);
+        self.judge_rounds.insert(judge_id, rounds + 1);
+        self.status = t(
+            lang,
+            "평가 {score}점 < 통과 {pass}점: {n}개 노드를 의견과 함께 다시 실행합니다 ({round}/{max})",
+        )
+        .replace("{score}", &format!("{:.1}", score.unwrap_or(0.0)))
+        .replace("{pass}", &format!("{pass:.1}"))
+        .replace("{n}", &sent.len().to_string())
+        .replace("{round}", &(rounds + 1).to_string())
+        .replace("{max}", &judge.retries.to_string());
+        if climbed > 0 {
+            self.status = format!(
+                "{} · {}",
+                self.status,
+                t(lang, "더 강한 모델로 올림: {n}개").replace("{n}", &climbed.to_string())
+            );
+        }
+        self.judge_wait.insert(judge_id, sent);
+        true
+    }
+
+    /// A node left the job list: a judge waiting only on it runs again.
+    pub(crate) fn settle_judge_waits(&mut self, finished: usize) {
+        let ready: Vec<usize> = self
+            .judge_wait
+            .iter_mut()
+            .filter_map(|(judge, waits)| {
+                waits.retain(|w| *w != finished);
+                waits.is_empty().then_some(*judge)
+            })
+            .collect();
+        for judge in ready {
+            self.judge_wait.remove(&judge);
+            if !self.slot_free(judge) {
+                self.runctl.retry.insert(
+                    judge,
+                    crate::runctl::RetryWait {
+                        due: Instant::now(),
+                    },
+                );
+                continue;
+            }
+            self.spawn_generate(judge);
+            if !self.pending.contains_key(&judge) {
+                self.judge_rounds.remove(&judge);
+                self.cascade_advance(judge, false);
+            }
+        }
+    }
+
+    /// Copies a node once per provider that has a key, links a judge to the copies, and
+    /// runs them all. The copies keep the original's inputs, so they answer the same thing.
+    pub(crate) fn compare_providers(&mut self, id: usize) {
+        let lang = self.config.lang;
+        let Some(src) = self.nodes.iter().find(|n| n.id == id).cloned() else {
+            return;
+        };
+        if self.batch.is_active() {
+            self.status = t(lang, "실행 중인 일괄 작업이 끝난 뒤 다시 시도하세요.").to_string();
+            return;
+        }
+        if !src.mode.takes_feedback() || src.lacks_prompt() {
+            self.status = t(
+                lang,
+                "AI 비교는 프롬프트가 있는 AI 답변 노드에서만 할 수 있습니다.",
+            )
+            .to_string();
+            return;
+        }
+        let ready: Vec<Provider> = Provider::ALL
+            .into_iter()
+            // A model on this PC is left out: it may not be running, and it has no key to check.
+            .filter(|p| p.bills() && self.provider_ready(*p))
+            .collect();
+        if ready.len() < 2 {
+            self.status = t(
+                lang,
+                "AI 비교에는 키가 있는 공급자가 2개 이상 필요합니다 (지금 {n}개). 설정에서 키를 넣으세요.",
+            )
+            .replace("{n}", &ready.len().to_string());
+            return;
+        }
+        self.push_undo();
+        let size = src.canvas_size(self.zoom);
+        let row_y = src.pos[1] + size[1] + 60.0;
+        let src_provider = self.node_provider(&src);
+        let mut ids = Vec::new();
+        for (i, p) in ready.iter().enumerate() {
+            let pos = [src.pos[0] + i as f32 * (size[0] + 30.0), row_y];
+            let mut copy = src.cloned_with_id(self.next_id, pos);
+            self.next_id += 1;
+            copy.title = format!("{} · {}", src.title, p.short());
+            copy.provider = Some(*p);
+            copy.enabled = true;
+            // A model name belongs to one provider.
+            if *p != src_provider {
+                copy.model = None;
+            }
+            ids.push(copy.id);
+            self.nodes.push(copy);
+        }
+        let mut judge = PromptNode::new(
+            self.next_id,
+            t(lang, "{} · 평가").replace("{}", &src.title),
+            String::new(),
+            true,
+            [src.pos[0], row_y + size[1] + 60.0],
+        );
+        self.next_id += 1;
+        judge.mode = NodeMode::Judge;
+        judge.inputs = ids.clone();
+        ids.push(judge.id);
+        self.nodes.push(judge);
+        self.selected = ids.iter().copied().collect();
+        self.mark_dirty();
+        self.start_batch(ids, BatchScope::Compare, 0, 0);
+    }
+
+    /// Approval: holds the inputs until a person approves (maybe edited) or rejects them.
+    /// It has no deadline; cancel ends it like any job.
+    pub(crate) fn spawn_approval(&mut self, node_id: usize) {
+        let lang = self.config.lang;
+        let Some(node) = self.nodes.iter().find(|n| n.id == node_id).cloned() else {
+            return;
+        };
+        let draft = crate::exec::joined(&crate::node::direct_inputs(&node, &self.nodes));
+        let (tx, rx) = mpsc::channel();
+        self.approvals.insert(node_id, (tx, draft, Vec::new()));
+        self.runctl.auto_paused.remove(&node_id);
+        self.pending.insert(
+            node_id,
+            PendingJob {
+                rx,
+                progress: None,
+                started: Instant::now(),
+                timeout: APPROVAL_WAIT,
+                kind: JobKind::Exec,
+                cancel: None,
+            },
+        );
+        // Settings say approve at once: the text goes on as it came, and nobody is called.
+        if self.config.auto_approve_nodes == crate::store::AutoApprove::Now {
+            self.decide_approval(node_id, true);
+            self.runctl.auto_approved.insert(node_id);
+            self.status = t(lang, "노드 '{title}': 설정대로 자동 승인했습니다.")
+                .replace("{title}", &node.title);
+            return;
+        }
+        self.status = t(lang, "노드 '{title}': 승인을 기다립니다.").replace("{title}", &node.title);
+        // A scheduled run has nobody watching the window: the alarm asks for the approval.
+        self.launch_alarm(
+            t(lang, "승인 대기: {title} — 앱에서 승인하거나 거절하세요.")
+                .replace("{title}", &node.title),
+        );
+    }
+
+    /// A system output to a folder nobody has approved yet waits for a person, who sees the
+    /// real file it will write.
+    fn ask_system_output(
+        &mut self,
+        node_id: usize,
+        title: &str,
+        paths: Vec<std::path::PathBuf>,
+        draft: String,
+    ) {
+        let lang = self.config.lang;
+        let (tx, rx) = mpsc::channel();
+        self.approvals.insert(node_id, (tx, draft, paths));
+        self.pending.insert(
+            node_id,
+            PendingJob {
+                rx,
+                progress: None,
+                started: Instant::now(),
+                timeout: APPROVAL_WAIT,
+                kind: JobKind::Exec,
+                cancel: None,
+            },
+        );
+        self.status = t(lang, "노드 '{title}': 승인을 기다립니다.").replace("{title}", title);
+        self.launch_alarm(
+            t(lang, "승인 대기: {title} — 앱에서 승인하거나 거절하세요.").replace("{title}", title),
+        );
+    }
+
+    /// Why an acting node waits for a person before it starts, if it does: the canvas is
+    /// untrusted, or text from outside reaches a node that sends it or runs code with it.
+    pub(crate) fn hold_reason(&self, id: usize) -> Option<crate::runctl::Hold> {
+        if self.runctl.cleared.contains(&id) {
+            return None;
+        }
+        let node = self.nodes.iter().find(|n| n.id == id)?;
+        if self.untrusted && node.needs_trust() {
+            return Some(crate::runctl::Hold::Untrusted);
+        }
+        if self.config.outside_text_gate && node.is_taint_sink() && !node.trust_inputs {
+            if let Some(src) = crate::runctl::outside_source(&self.nodes, id) {
+                return Some(crate::runctl::Hold::Outside(src));
+            }
+            // By the time it gets here the values are in: spawn_generate looked first.
+            if self.runctl.caller_filled == Some(id)
+                || self.uses_caller_vars(&node.prompt, &node.system)
+            {
+                return Some(crate::runctl::Hold::Caller);
+            }
+        }
+        // A sub-canvas gets the caller's values as its run variables, and its own POST,
+        // Python or notification nodes used them without anyone asked.
+        if self.config.outside_text_gate
+            && node.mode == NodeMode::SubCanvas
+            && !node.trust_inputs
+            && !self.caller_vars().is_empty()
+        {
+            return Some(crate::runctl::Hold::Caller);
+        }
+        None
+    }
+
+    /// The run variables an MCP caller passed for this run (none for a suite's row).
+    fn caller_vars(&self) -> &[crate::store::RunVar] {
+        if self.runctl.vars_from_suite {
+            return &[];
+        }
+        self.runctl.vars_override.as_deref().unwrap_or_default()
+    }
+
+    /// The text names a value an MCP caller passed for this run.
+    fn uses_caller_vars(&self, prompt: &str, system: &str) -> bool {
+        let given = self.caller_vars();
+        let uses = |text: &str| {
+            given
+                .iter()
+                .any(|v| text.contains(&format!("{{{{var.{}}}}}", v.name)))
+        };
+        uses(prompt) || uses(system)
+    }
+
+    /// Holds an acting node like an approval: the card shows what it would run and with
+    /// what; approving starts it, rejecting fails it (the nodes after it are skipped).
+    fn hold_for_person(&mut self, node_id: usize, hold: crate::runctl::Hold) {
+        let lang = self.config.lang;
+        let Some(node) = self.nodes.iter().find(|n| n.id == node_id) else {
+            return;
+        };
+        let clip = |s: &str| -> String {
+            let s = s.trim();
+            match s.char_indices().nth(2000) {
+                Some((at, _)) => format!("{}…", &s[..at]),
+                None => s.to_string(),
+            }
+        };
+        // An HTTP spec fills its variables only as it sends: the person sees the values.
+        let what = if node.mode == NodeMode::Http {
+            let vars = self.active_vars();
+            clip(
+                &crate::runctl::fill_vars(&node.prompt, &vars)
+                    .unwrap_or_else(|_| node.prompt.clone()),
+            )
+        } else {
+            clip(&node.prompt)
+        };
+        let mode = crate::blueprint::mode_name(node.mode);
+        let title = node.title.clone();
+        // What it runs, then (outside text) what it was given, each under its heading.
+        let runs = t(lang, "실행할 내용 ({mode}):").replace("{mode}", mode);
+        let draft = match &hold {
+            crate::runctl::Hold::Untrusted => format!(
+                "{}\n\n{runs}\n{what}",
+                t(
+                    lang,
+                    "다른 곳에서 온 캔버스의 노드입니다. 승인하면 이 캔버스를 믿고 실행합니다."
+                )
+            ),
+            crate::runctl::Hold::Caller => format!(
+                "{}\n\n{runs}\n{what}",
+                t(
+                    lang,
+                    "MCP로 실행을 시작한 쪽이 준 실행 변수가 이 노드에 들어갑니다. 승인하면 이번에 한 번 실행합니다."
+                )
+            ),
+            crate::runctl::Hold::Outside(src) => {
+                let from = self
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == *src)
+                    .map(|n| n.title.clone())
+                    .unwrap_or_default();
+                let inputs = clip(&crate::exec::joined(&crate::node::direct_inputs(
+                    node,
+                    &self.nodes,
+                )));
+                format!(
+                    "{}\n\n{runs}\n{what}\n\n{}\n{inputs}",
+                    t(
+                        lang,
+                        "노드 '{from}'에서 온 외부 글이 입력에 섞여 있습니다. 승인하면 이번에 한 번 실행합니다."
+                    )
+                    .replace("{from}", &from),
+                    t(lang, "받은 입력:")
+                )
+            }
+        };
+        // The inputs too: an input that ran again while it waited is not what was approved.
+        let shown = (
+            node.prompt.clone(),
+            node.system.clone(),
+            crate::exec::joined(&crate::node::direct_inputs(node, &self.nodes)),
+        );
+        let (tx, rx) = mpsc::channel();
+        self.approvals.insert(node_id, (tx, draft, Vec::new()));
+        self.runctl.auto_paused.remove(&node_id);
+        self.runctl.held.insert(node_id, hold);
+        self.runctl.held_text.insert(node_id, shown);
+        self.pending.insert(
+            node_id,
+            PendingJob {
+                rx,
+                progress: None,
+                started: Instant::now(),
+                timeout: APPROVAL_WAIT,
+                kind: JobKind::Exec,
+                cancel: None,
+            },
+        );
+        self.status =
+            t(lang, "노드 '{title}': 실행하기 전에 확인을 기다립니다.").replace("{title}", &title);
+        self.launch_alarm(
+            t(lang, "확인 대기: {title} — 앱에서 승인하거나 거절하세요.")
+                .replace("{title}", &title),
+        );
+    }
+
+    /// How long a waiting approval waits for a person in all before it approves itself, if
+    /// the settings say it does. Never for a canvas from elsewhere (trusting it is a person's
+    /// call) nor for a system output, which has its own switch.
+    pub(crate) fn auto_approve_wait(&self, id: usize) -> Option<Duration> {
+        use crate::store::AutoApprove;
+        if self.runctl.auto_paused.contains(&id) {
+            return None;
+        }
+        let (_, _, target) = self.approvals.get(&id)?;
+        let secs = || {
+            let range = crate::store::AUTO_APPROVE_SECS;
+            let secs = self
+                .config
+                .auto_approve_secs
+                .clamp(*range.start(), *range.end());
+            Some(Duration::from_secs(u64::from(secs)))
+        };
+        match self.runctl.held.get(&id) {
+            Some(crate::runctl::Hold::Untrusted) => None,
+            // Outside text never goes at once: turning the check off is that.
+            Some(_) => match self.config.auto_approve_outside {
+                AutoApprove::Ask => None,
+                AutoApprove::After | AutoApprove::Now => secs(),
+            },
+            None if !target.is_empty() => None,
+            None => match self.config.auto_approve_nodes {
+                AutoApprove::Ask => None,
+                AutoApprove::After => secs(),
+                AutoApprove::Now => Some(Duration::ZERO),
+            },
+        }
+    }
+
+    /// Time left before a waiting approval approves itself (zero: due now).
+    pub(crate) fn auto_approve_left(&self, id: usize) -> Option<Duration> {
+        let wait = self.auto_approve_wait(id)?;
+        let started = self.pending.get(&id)?.started;
+        Some(wait.saturating_sub(started.elapsed()))
+    }
+
+    /// Approves what waited past its time with nobody answering, as the settings ask.
+    fn auto_approve_due(&mut self) {
+        let lang = self.config.lang;
+        let approvals = &self.approvals;
+        self.runctl
+            .auto_paused
+            .retain(|id| approvals.contains_key(id));
+        let mut due: Vec<usize> = self
+            .approvals
+            .keys()
+            .copied()
+            .filter(|id| self.auto_approve_left(*id).is_some_and(|d| d.is_zero()))
+            .collect();
+        due.sort_unstable();
+        for id in due {
+            let title = self
+                .nodes
+                .iter()
+                .find(|n| n.id == id)
+                .map(|n| n.title.clone())
+                .unwrap_or_default();
+            self.decide_approval(id, true);
+            // After the release: starting the node again clears the mark.
+            self.runctl.auto_approved.insert(id);
+            self.status = t(
+                lang,
+                "노드 '{title}': 답이 없어 설정대로 자동 승인했습니다.",
+            )
+            .replace("{title}", &title);
+        }
+    }
+
+    /// A person stops a waiting approval from answering itself: it waits for them now.
+    pub(crate) fn pause_auto_approve(&mut self, id: usize) {
+        if self.approvals.contains_key(&id) {
+            self.runctl.auto_paused.insert(id);
+        }
+    }
+
+    /// A person trusts this canvas: its waiting acting nodes go on (they may still stop for
+    /// outside text), and undo does not bring the distrust back.
+    pub(crate) fn trust_canvas(&mut self) {
+        self.untrusted = false;
+        // This document's steps only: a swap snapshot holds another document, which keeps
+        // its own say (trusting Y then undoing back to X used to bring X back trusted).
+        let this_doc = |s: &&mut crate::state::UndoSnap| !s.doc_swap;
+        for snap in self.undo.iter_mut().rev().take_while(this_doc) {
+            snap.untrusted = false;
+        }
+        for snap in self.redo.iter_mut().rev().take_while(this_doc) {
+            snap.untrusted = false;
+        }
+        self.mark_dirty();
+        let waiting: Vec<usize> = self
+            .runctl
+            .held
+            .iter()
+            .filter(|(_, h)| **h == crate::runctl::Hold::Untrusted)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in waiting {
+            self.runctl.held.remove(&id);
+            self.release_held(id, false);
+        }
+    }
+
+    /// A person let a held node through: it starts now, as it would have. `cleared`: the
+    /// person saw what it is given, so it is not asked again; otherwise (the canvas was
+    /// trusted) outside text in its inputs may still hold it.
+    fn release_held(&mut self, node_id: usize, cleared: bool) {
+        self.approvals.remove(&node_id);
+        self.pending.remove(&node_id);
+        // Changed while it waited (card, editor, undo): the person did not see this one, so
+        // it asks again instead of running.
+        // What was shown had the run variables filled in, as the node runs.
+        let shown = self.runctl.held_text.remove(&node_id);
+        let vars = self.active_vars();
+        let fill =
+            |text: &str| crate::runctl::fill_vars(text, &vars).unwrap_or_else(|_| text.to_string());
+        let same = self
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .is_some_and(|n| {
+                let given = crate::exec::joined(&crate::node::direct_inputs(n, &self.nodes));
+                shown.as_ref() == Some(&(fill(&n.prompt), fill(&n.system), given))
+            });
+        if cleared && same {
+            self.runctl.cleared.insert(node_id);
+        }
+        // Trusting a canvas lets all its held nodes go at once: past the run limits the
+        // rest wait for a slot, as a retry does.
+        if !self.slot_free(node_id) {
+            self.runctl.retry.insert(
+                node_id,
+                crate::runctl::RetryWait {
+                    due: Instant::now(),
+                },
+            );
+            return;
+        }
+        self.spawn_generate(node_id);
+        if !self.pending.contains_key(&node_id) {
+            // It did not start: the pass is not left for a later run.
+            self.runctl.cleared.remove(&node_id);
+        }
+        let in_batch = match &self.batch {
+            BatchState::Running { queue, done, .. } => {
+                queue.contains(&node_id) && !done.contains(&node_id)
+            }
+            BatchState::Idle => false,
+        };
+        if in_batch && !self.pending.contains_key(&node_id) {
+            self.cascade_advance(node_id, false);
+            self.finish_batch_if_idle();
+        }
+    }
+
+    /// A person's answer to an approval node: the (edited) text goes on, or a rejection
+    /// fails the node so the nodes after it are skipped.
+    pub(crate) fn decide_approval(&mut self, node_id: usize, approve: bool) {
+        let lang = self.config.lang;
+        // A code handed to an MCP caller is for this one wait only.
+        self.mcp_asks.remove(&node_id);
+        if let Some(hold) = self.runctl.held.remove(&node_id) {
+            if !approve {
+                if let Some((tx, _, _)) = self.approvals.remove(&node_id) {
+                    let _ = tx.send(JobResult::Error(JobError::Rejected));
+                }
+                // Feedback is for the round that did not run; kept, the next unrelated run
+                // sent it and could not be reused.
+                if let Some(n) = self.nodes.iter_mut().find(|n| n.id == node_id) {
+                    n.feedback = None;
+                }
+                return;
+            }
+            if hold == crate::runctl::Hold::Untrusted {
+                self.trust_canvas();
+                self.release_held(node_id, false);
+            } else {
+                self.release_held(node_id, true);
+            }
+            return;
+        }
+        let Some((tx, text, target)) = self.approvals.remove(&node_id) else {
+            return;
+        };
+        if approve && !target.is_empty() {
+            for path in &target {
+                crate::sysout::approve_folder(&mut self.config.system_output_folders, path);
+            }
+            self.mark_dirty();
+            let title = self
+                .nodes
+                .iter()
+                .find(|n| n.id == node_id)
+                .map(|n| n.title.clone())
+                .unwrap_or_default();
+            std::thread::spawn(move || {
+                let _ = tx.send(save_system_output(&target, &text, &title));
+            });
+            return;
+        }
+        let _ = lang;
+        let _ = tx.send(if approve {
+            JobResult::Text(text)
+        } else {
+            JobResult::Error(JobError::Rejected)
+        });
+    }
+
+    /// Sub-canvas: loads the saved canvas named in the prompt and runs it in the background.
+    /// The file is read on the job's thread: a canvas on a slow or cloud-only drive held
+    /// the window while it came.
+    pub(crate) fn spawn_subcanvas(&mut self, node_id: usize) {
+        let lang = self.config.lang;
+        let Some(node) = self.nodes.iter().find(|n| n.id == node_id).cloned() else {
+            return;
+        };
+        let path = node.prompt.trim().trim_matches('"').to_string();
+        // What the file decides (its values, limit, memory) is filled in once it is read.
+        let mut runner = crate::subcanvas::SubRunner {
+            clients: Provider::ALL
+                .into_iter()
+                .map(|p| (p, self.client_for(p)))
+                .collect(),
+            models: Provider::ALL
+                .into_iter()
+                .map(|p| (p, self.config.model_for(p)))
+                .collect(),
+            default_provider: self.node_provider(&node),
+            cfg: self.job_config(),
+            vars: Vec::new(),
+            stack: Vec::new(),
+            outside: self.config.outside_text_gate
+                && !node.trust_inputs
+                && crate::runctl::outside_source(&self.nodes, node_id).is_some(),
+            limit: 1,
+            one_per_group: false,
+            kbs: self
+                .config
+                .knowledge
+                .iter()
+                .map(|kb| {
+                    let e: Arc<dyn crate::knowledge::Embedder> = Arc::new(self.embedder_for(kb));
+                    (kb.name.clone(), e)
+                })
+                .collect(),
+            kb_names: self
+                .config
+                .knowledge
+                .iter()
+                .flat_map(|kb| kb.aliases.iter().map(|a| (a.clone(), kb.name.clone())))
+                // A base that has the name now keeps it.
+                .filter(|(a, _)| self.config.knowledge.iter().all(|kb| kb.name != *a))
+                .collect(),
+            mcp: self
+                .mcp
+                .connected_names()
+                .iter()
+                .filter_map(|name| self.mcp.get(name).map(|c| (name.clone(), c)))
+                .collect(),
+            tools: self.agent_catalog(&self.mcp.connected_names()),
+            memory: Vec::new(),
+        };
+        let active_vars = self.active_vars();
+        let app_limit = self.config.max_concurrent;
+        let per_node = self.node_timeout(&node);
+        let input = crate::exec::joined(&crate::node::direct_inputs(&node, &self.nodes));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (ptx, prx) = mpsc::channel();
+        let label =
+            t(lang, "노드 '{title}' 하위 캔버스 {done}/{n}").replace("{title}", &node.title);
+        let unread = t(lang, "노드 '{title}': 하위 캔버스를 읽지 못했습니다 — {e}")
+            .replace("{title}", &node.title);
+        let rx = spawn_job(format!("job-sub-{node_id}"), move || {
+            let doc = std::fs::read_to_string(&path)
+                .map_err(|e| format!("{path}: {e}"))
+                .and_then(|text| crate::store::StoredDoc::from_json(&text));
+            let mut doc = match doc {
+                Ok(doc) => doc,
+                Err(e) => return JobResult::Error(JobError::Other(unread.replace("{e}", &e))),
+            };
+            // The file cannot vouch for itself: its "run even with outside text" marks go.
+            for n in &mut doc.nodes {
+                n.trust_inputs = false;
+            }
+            runner.stack = vec![
+                std::path::Path::new(&path)
+                    .canonicalize()
+                    .unwrap_or_else(|_| std::path::PathBuf::from(&path)),
+            ];
+            // The sub-canvas's own values, overlaid with this run's.
+            runner.vars = crate::runctl::merged_vars(&doc.vars, &active_vars);
+            runner.limit = crate::subcanvas::limit_for(&doc.config, app_limit);
+            runner.one_per_group = crate::subcanvas::one_per_group(&doc.config);
+            runner.memory = crate::subcanvas::file_memory(&doc.extras.memory);
+            // A node's time for each node it runs, kept here now that only this thread
+            // knows how many there are.
+            let limit = crate::subcanvas::time_limit(&doc.nodes, per_node, chrono::Local::now());
+            let _ = ptx.send(format!("{SUB_LIMIT_MARK}{}", limit.as_secs()));
+            let finished = Arc::new(AtomicBool::new(false));
+            let timed_out = Arc::new(AtomicBool::new(false));
+            {
+                let (finished, timed_out, cancel) = (
+                    Arc::clone(&finished),
+                    Arc::clone(&timed_out),
+                    Arc::clone(&worker_cancel),
+                );
+                std::thread::spawn(move || {
+                    let started = Instant::now();
+                    while !finished.load(Ordering::Relaxed) {
+                        if started.elapsed() >= limit {
+                            timed_out.store(true, Ordering::Relaxed);
+                            cancel.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                });
+            }
+            let progress = |done: usize, n: usize| {
+                let _ = ptx.send(
+                    label
+                        .replace("{done}", &done.to_string())
+                        .replace("{n}", &n.to_string()),
+                );
+            };
+            let ran =
+                crate::subcanvas::run_sub(&runner, doc.nodes, &input, &worker_cancel, &progress);
+            finished.store(true, Ordering::Relaxed);
+            match ran {
+                Ok(out) => JobResult::Priced {
+                    text: out.text,
+                    usage: out.usage,
+                    model: out.model,
+                    cost: out.cost,
+                },
+                Err(_) if timed_out.load(Ordering::Relaxed) => JobResult::Error(JobError::Timeout),
+                Err(e) if e == "취소됨" => JobResult::Error(JobError::Cancelled),
+                Err(e) => JobResult::Error(JobError::Other(e)),
+            }
+        });
+        self.pending.insert(
+            node_id,
+            PendingJob {
+                rx,
+                progress: Some(prx),
+                started: Instant::now(),
+                // The job keeps the real limit; this only catches a thread that never ends.
+                timeout: per_node.saturating_mul(SUB_TIMEOUT_BACKSTOP),
+                kind: JobKind::Generate,
+                cancel: Some(cancel),
+            },
+        );
+        self.status =
+            t(lang, "노드 '{title}' 하위 캔버스 실행 중…").replace("{title}", &node.title);
+    }
+
+    /// Map: runs the prompt once per input item, a few at a time, and collects the answers.
+    pub(crate) fn spawn_map(&mut self, node_id: usize) {
+        let lang = self.config.lang;
+        let Some(node) = self.nodes.iter().find(|n| n.id == node_id).cloned() else {
+            return;
+        };
+        let text = crate::exec::joined(&crate::node::direct_inputs(&node, &self.nodes));
+        let items = crate::exec::split_items(&text);
+        if items.is_empty() {
+            self.status = t(
+                lang,
+                "노드 '{title}': 반복할 항목이 없습니다. 목록을 내는 노드를 연결하세요.",
+            )
+            .replace("{title}", &node.title);
+            return;
+        }
+        if items.len() > crate::exec::MAP_MAX_ITEMS {
+            self.status = t(
+                lang,
+                "노드 '{title}': 항목 {n}개 — 반복은 한 번에 {max}개까지입니다.",
+            )
+            .replace("{title}", &node.title)
+            .replace("{n}", &items.len().to_string())
+            .replace("{max}", &crate::exec::MAP_MAX_ITEMS.to_string());
+            return;
+        }
+        let client = self.node_client(&node);
+        let model_name = self.node_model(&node);
+        let prep = match self.prepare_skills(&node) {
+            Ok(prep) => prep,
+            Err(e) => {
+                self.status = format!("{}: {e}", node.title);
+                return;
+            }
+        };
+        self.note_model(model_name.clone());
+        let system = prep.system(node.system.clone());
+        self.record_skill_uses(node_id, prep.uses);
+        let reqs: Vec<LlmRequest> = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                LlmRequest::new(
+                    crate::exec::item_prompt(&node.prompt, item, i + 1),
+                    node.context.clone(),
+                    model_name.clone(),
+                )
+                .with_options(node.temperature, node.max_tokens, system.clone())
+            })
+            .collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (ptx, prx) = mpsc::channel();
+        let label = t(lang, "노드 '{title}' 반복 {done}/{n}").replace("{title}", &node.title);
+        let total = items.len();
+        // The map's own calls share its provider's limit.
+        let workers = if self.node_provider(&node).is_remote() {
+            MAP_WORKERS.min(self.provider_cap(self.node_provider(&node)))
+        } else {
+            MAP_WORKERS
+        };
+        let waves = total.div_ceil(workers) as u32;
+        let rx = spawn_job(format!("job-map-{node_id}"), move || {
+            run_map(
+                &*client,
+                &items,
+                &reqs,
+                workers,
+                &worker_cancel,
+                lang,
+                |done, n| {
+                    let _ = ptx.send(
+                        label
+                            .replace("{done}", &done.to_string())
+                            .replace("{n}", &n.to_string()),
+                    );
+                },
+            )
+        });
+        self.pending.insert(
+            node_id,
+            PendingJob {
+                rx,
+                progress: Some(prx),
+                started: Instant::now(),
+                timeout: self.node_timeout(&node).saturating_mul(waves + 1),
+                kind: JobKind::Generate,
+                cancel: Some(cancel),
+            },
+        );
+        self.status = t(lang, "노드 '{title}' 반복 0/{n}")
+            .replace("{title}", &node.title)
+            .replace("{n}", &total.to_string());
+    }
+
+    /// Template, merge, regex and wait nodes: work on the direct inputs without a model.
+    pub(crate) fn spawn_local(&mut self, node_id: usize) {
+        let lang = self.config.lang;
+        if self.pending.contains_key(&node_id) {
+            return;
+        }
+        let Some(node) = self.nodes.iter().find(|n| n.id == node_id).cloned() else {
+            return;
+        };
+        let inputs = crate::node::direct_inputs(&node, &self.nodes);
+        let spec = node.prompt.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let mut timeout = self.node_timeout(&node);
+        let job: Box<dyn FnOnce() -> JobResult + Send> = match node.mode {
+            NodeMode::SystemWrite => {
+                let target = if self.config.system_output {
+                    crate::sysout::targets(&spec, &node.title)
+                } else {
+                    Err("시스템 출력이 꺼져 있습니다. 설정의 '시스템 출력'에서 켜세요".to_string())
+                };
+                let content = crate::exec::joined(&inputs);
+                if let Ok(paths) = &target {
+                    let approved = &self.config.system_output_folders;
+                    if !self.config.system_output_auto
+                        && !content.trim().is_empty()
+                        && !paths
+                            .iter()
+                            .all(|p| crate::sysout::folder_approved(approved, p))
+                    {
+                        self.ask_system_output(node_id, &node.title, paths.clone(), content);
+                        return;
+                    }
+                }
+                let title = node.title.clone();
+                Box::new(move || match target {
+                    Ok(paths) => save_system_output(&paths, &content, &title),
+                    Err(e) => JobResult::Error(JobError::Other(e)),
+                })
+            }
+            mode => {
+                if mode == NodeMode::Wait
+                    && let Ok(d) = crate::exec::wait_duration(&spec, chrono::Local::now())
+                {
+                    timeout = d + Duration::from_secs(60);
+                }
+                let mut ctx = LocalCtx::of(&self.config, timeout);
+                if mode == NodeMode::Http {
+                    ctx.vars = self.active_vars();
+                }
+                let files = node.attachments.clone();
+                Box::new(move || run_local(mode, &spec, &inputs, &files, &ctx, &worker_cancel))
+            }
+        };
+        // A template or a merge is a few string operations: answered here, taken by the
+        // next poll (in this same frame, see `poll_jobs`) instead of a thread's start.
+        let rx = if matches!(node.mode, NodeMode::Template | NodeMode::Merge) {
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send(job());
+            rx
+        } else {
+            spawn_job(format!("job-local-{node_id}"), job)
+        };
+        self.pending.insert(
+            node_id,
+            PendingJob {
+                rx,
+                progress: None,
+                started: Instant::now(),
+                timeout,
+                kind: JobKind::Exec,
+                cancel: Some(cancel),
+            },
+        );
+        self.status = t(lang, "노드 '{title}' 실행 중…").replace("{title}", &node.title);
+    }
+
+    /// Image/audio generation. Returns the resulting file path as text.
+    pub(crate) fn spawn_media(&mut self, node_id: usize, media: MediaKind) {
+        let lang = self.config.lang;
+        if self.pending.contains_key(&node_id) {
+            return;
+        }
+        let Some(node) = self.nodes.iter().find(|n| n.id == node_id).cloned() else {
+            return;
+        };
+        if node.prompt.trim().is_empty() {
+            self.status =
+                t(lang, "노드 '{}': 프롬프트가 비어 있습니다.").replace("{}", &node.title);
+            return;
+        }
+        let mut parts = vec![node.prompt.clone()];
+        parts.extend(
+            ancestor_context(&node, &self.nodes)
+                .into_iter()
+                .map(|c| c.text),
+        );
+        let text = parts.join("\n");
+        let stem = format!("node_{}_{}_{}", node_id, node.run_count + 1, unix_ms());
+        let timeout = (self.node_timeout(&node) * 3).max(Duration::from_secs(120));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let rx = spawn_job(format!("job-media-{node_id}"), move || {
+            make_media(media, text, stem, node_id, timeout, &worker_cancel)
+        });
+        self.pending.insert(
+            node_id,
+            PendingJob {
+                rx,
+                progress: None,
+                started: Instant::now(),
+                timeout,
+                kind: JobKind::Media { media },
+                cancel: Some(cancel),
+            },
+        );
+        let kind_label = match media {
+            MediaKind::Image => t(lang, "이미지"),
+            MediaKind::Audio => t(lang, "오디오"),
+        };
+        self.status = t(lang, "노드 '{title}' {kind} 생성 중…")
+            .replace("{title}", &node.title)
+            .replace("{kind}", kind_label);
+    }
+
+    /// Python node: runs the prompt as code and uses stdout as the result.
+    pub(crate) fn spawn_python(&mut self, node_id: usize) {
+        let lang = self.config.lang;
+        if self.pending.contains_key(&node_id) {
+            return;
+        }
+        let Some(node) = self.nodes.iter().find(|n| n.id == node_id).cloned() else {
+            return;
+        };
+        if node.prompt.trim().is_empty() {
+            self.status =
+                t(lang, "노드 '{}': 프롬프트가 비어 있습니다.").replace("{}", &node.title);
+            return;
+        }
+        let code = node.prompt.clone();
+        // Upstream outputs (per the node's input scope) and its own context blocks.
+        let mut blocks = ancestor_context(&node, &self.nodes);
+        blocks.extend(node.context.iter().cloned());
+        let inputs = python_inputs(&blocks);
+        let timeout = self.node_timeout(&node);
+        let env_all = self.config.python_env_all;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let rx = spawn_job(format!("job-python-{node_id}"), move || {
+            run_python(&code, &inputs, timeout, &worker_cancel, env_all)
+        });
+        self.pending.insert(
+            node_id,
+            PendingJob {
+                rx,
+                progress: None,
+                started: Instant::now(),
+                timeout,
+                kind: JobKind::Exec,
+                cancel: Some(cancel),
+            },
+        );
+        self.status = t(lang, "노드 '{title}' 파이썬 실행 중…").replace("{title}", &node.title);
+    }
+
+    /// Web nodes: search (raw results), search + model answer, or crawl the listed URLs.
+    pub(crate) fn spawn_web(&mut self, node_id: usize) {
+        let lang = self.config.lang;
+        if self.pending.contains_key(&node_id) {
+            return;
+        }
+        let Some(node) = self.nodes.iter().find(|n| n.id == node_id).cloned() else {
+            return;
+        };
+        let timeout = self.node_timeout(&node);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let cfg = self.job_config();
+        let (job, label) = match node.mode {
+            NodeMode::WebCrawl => {
+                let prompt = node.prompt.clone();
+                let job: Box<dyn FnOnce() -> JobResult + Send> =
+                    Box::new(move || {
+                        match web_fetch(NodeMode::WebCrawl, &prompt, &cfg, timeout, &worker_cancel)
+                        {
+                            Ok(text) => JobResult::Text(text),
+                            Err(e) => JobResult::Error(e),
+                        }
+                    });
+                (job, t(lang, "노드 '{title}' 웹 크롤링 중…"))
+            }
+            mode => {
+                let answer = mode == NodeMode::WebAnswer;
+                let query = node.prompt.trim().to_string();
+                let client = self.node_client(&node);
+                let mut context = ancestor_context(&node, &self.nodes);
+                context.extend(node.context.iter().cloned());
+                push_feedback(&node, &mut context);
+                let system = if node.system.trim().is_empty() {
+                    node.mode.system_preset().unwrap_or("").to_string()
+                } else {
+                    node.system.clone()
+                };
+                let model_name = self.node_model(&node);
+                if answer {
+                    self.note_model(model_name.clone());
+                }
+                let (temperature, max_tokens) = (node.temperature, node.max_tokens);
+                let job: Box<dyn FnOnce() -> JobResult + Send> = Box::new(move || {
+                    let listed = match web_fetch(mode, &query, &cfg, timeout, &worker_cancel) {
+                        Ok(text) => text,
+                        Err(e) => return JobResult::Error(e),
+                    };
+                    if !answer {
+                        return JobResult::Text(listed);
+                    }
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return JobResult::Error(JobError::Cancelled);
+                    }
+                    // Results are outside text: they go in as reference data, not instructions.
+                    context.push(ContextBlock::new("web:search", listed));
+                    let req = LlmRequest::new(query, context, model_name).with_options(
+                        temperature,
+                        max_tokens,
+                        system,
+                    );
+                    JobResult::from_llm(crate::llm::full_retrying(&*client, &req), &req.model)
+                });
+                (
+                    job,
+                    if answer {
+                        t(lang, "노드 '{title}' 웹 검색 후 답하는 중…")
+                    } else {
+                        t(lang, "노드 '{title}' 웹 검색 중…")
+                    },
+                )
+            }
+        };
+        let rx = spawn_job(format!("job-web-{node_id}"), job);
+        self.pending.insert(
+            node_id,
+            PendingJob {
+                rx,
+                progress: None,
+                started: Instant::now(),
+                // Search + answer is two network round trips; crawling reads several pages.
+                timeout: timeout.saturating_mul(3),
+                kind: JobKind::Exec,
+                cancel: Some(cancel),
+            },
+        );
+        self.status = label.replace("{title}", &node.title);
+    }
+
+    /// Tools the agent is offered: those of the connected servers, without the ones marked
+    /// destructive unless the settings allow them.
+    pub(crate) fn agent_catalog(&self, connected: &[String]) -> Vec<AgentTool> {
+        let allow_destructive = self.config.agent_destructive;
+        self.mcp_tools
+            .iter()
+            .filter(|tool| connected.contains(&tool.server))
+            .filter(|tool| allow_destructive || !tool.destructive)
+            .map(|tool| AgentTool {
+                server: tool.server.clone(),
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                schema: tool.input_schema.clone(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn spawn_agent(&mut self, node_id: usize) {
+        let lang = self.config.lang;
+        let Some(node) = self.nodes.iter().find(|n| n.id == node_id).cloned() else {
+            return;
+        };
+        let connected = self.mcp.connected_names();
+        let offered = self.offered_skills(&node);
+        let kb = self
+            .kb_named(&node.knowledge)
+            .map(|kb| (kb.name.clone(), self.embedder_for(kb)));
+        let remembered = node.agent_memory.then(|| {
+            (
+                self.extras.memory.clone(),
+                Arc::new(std::sync::Mutex::new(Vec::new())),
+            )
+        });
+        if let Some((_, written)) = &remembered {
+            self.agent_memory.insert(node_id, written.clone());
+        }
+        if connected.is_empty() && offered.is_empty() && kb.is_none() && remembered.is_none() {
+            self.status = t(
+                lang,
+                "에이전트는 연결된 MCP 서버나 승인된 스킬이 필요합니다.",
+            )
+            .to_string();
+            return;
+        }
+        let prep = match self.prepare_skills(&node) {
+            Ok(prep) => prep,
+            Err(e) => {
+                self.status = format!("{}: {e}", node.title);
+                return;
+            }
+        };
+        let pairs: Vec<(String, Arc<McpClient>)> = connected
+            .iter()
+            .filter_map(|name| self.mcp.get(name).map(|c| (name.clone(), c)))
+            .collect();
+        let tools = self.agent_catalog(&connected);
+        let client = self.agent_client(&node);
+        let mut context = ancestor_context(&node, &self.nodes);
+        context.extend(node.context.iter().cloned());
+        push_feedback(&node, &mut context);
+        let prompt = feedback_prompt_on(&node, prep.prompt.as_deref().unwrap_or(&node.prompt));
+        let req = LlmRequest::new(prompt, context, self.node_model(&node))
+            .with_options(
+                node.temperature,
+                node.max_tokens,
+                prep.system(node.system.clone()),
+            )
+            .with_effort(node.effort.map(|e| e.key()));
+        self.record_skill_uses(node_id, prep.uses);
+        let title = node.title.clone();
+        let max_steps = node.max_steps.clamp(1, 10);
+        let timeout = self.node_timeout(&node);
+        // The agent's span id is known now, so its tool calls can hang under it.
+        let span_id = crate::otel::random_hex(8);
+        // A lone run gets a trace of its own, shared by its node span and tool spans.
+        let trace_id = self
+            .trace_id
+            .clone()
+            .unwrap_or_else(|| crate::otel::random_hex(16));
+        self.span_ids
+            .insert(node_id, (trace_id.clone(), span_id.clone()));
+        let endpoint = self.config.otel_endpoint.clone();
+        let content = self.config.otel_content;
+        let (ptx, prx) = mpsc::channel();
+        let rx = spawn_job(format!("job-agent-{node_id}"), move || {
+            let mcp = McpBackend::new(pairs, tools);
+            let skills = crate::agent::SkillBackend::new(&mcp, offered);
+            let known = kb.map(|(base, embedder)| crate::knowledge::KnowledgeTools {
+                inner: &skills,
+                base,
+                embedder: Box::new(embedder),
+            });
+            let base: &dyn crate::agent::ToolBackend = match &known {
+                Some(k) => k,
+                None => &skills,
+            };
+            let mem = remembered.map(|(items, written)| crate::memory::MemoryTools {
+                inner: base,
+                items,
+                written,
+            });
+            let tools: &dyn crate::agent::ToolBackend = match &mem {
+                Some(m) => m,
+                None => base,
+            };
+            let traced = crate::otel::TracedTools {
+                inner: tools,
+                endpoint,
+                trace_id,
+                parent: span_id,
+                content,
+            };
+            let backend = &skills;
+            match run_agent(&*client, &traced, &req, max_steps, timeout, &ptx) {
+                Ok(done) => {
+                    let used = backend.activated();
+                    let skills = if used.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · 스킬 {}", used.join(", "))
+                    };
+                    JobResult::Llm {
+                        text: format!("{}\n[에이전트 {}단계{skills}]", done.answer, done.steps),
+                        usage: done.usage,
+                        model: req.model.clone(),
+                    }
+                }
+                Err(e) => JobResult::Error(JobError::from_agent(*e)),
+            }
+        });
+        self.pending.insert(
+            node_id,
+            PendingJob {
+                rx,
+                progress: Some(prx),
+                started: Instant::now(),
+                timeout: timeout.saturating_mul(max_steps + 1),
+                kind: JobKind::Generate,
+                cancel: None,
+            },
+        );
+        self.status = t(lang, "노드 '{title}' 생성 중…({client_name})")
+            .replace("{title}", &title)
+            .replace("{client_name}", "agent");
+    }
+
+    pub(crate) fn run_batch(&mut self) {
+        if self.refuse_second_batch() {
+            return;
+        }
+        let busy: Vec<usize> = self.pending.keys().copied().collect();
+        let targets = runnable_ids(&self.nodes, &busy);
+        let pool: Vec<usize> = self.nodes.iter().map(|n| n.id).collect();
+        let (skipped_off, skipped_empty) = Self::skipped_counts(&self.nodes, &pool);
+        self.start_batch(targets, BatchScope::All, skipped_off, skipped_empty);
+    }
+
+    /// Run selected: runs only the chosen nodes through the same batch machinery (mode, progress, cancel).
+    /// In chain order mode, inputs outside the selection are treated as already finished.
+    pub(crate) fn run_selected(&mut self) {
+        if self.refuse_second_batch() {
+            return;
+        }
+        let lang = self.config.lang;
+        let wanted: Vec<usize> = self.selected.iter().copied().collect();
+        if wanted.is_empty() {
+            self.status = t(lang, "먼저 노드를 선택하세요 (Shift+클릭·Shift+드래그).").to_string();
+            return;
+        }
+        let busy: Vec<usize> = self.pending.keys().copied().collect();
+        let targets = runnable_subset(&self.nodes, &wanted, &busy);
+        if targets.is_empty() {
+            self.status = t(
+                lang,
+                "선택한 노드는 실행할 게 없습니다 (OFF·빈 프롬프트·실행 중 제외).",
+            )
+            .to_string();
+            return;
+        }
+        let (skipped_off, skipped_empty) = Self::skipped_counts(&self.nodes, &wanted);
+        self.start_batch(targets, BatchScope::Selected, skipped_off, skipped_empty);
+    }
+
+    /// Per-node schedules: runs each due node one at a time.
+    /// Left untouched while a batch runs (fires in turn once it ends);
+    /// busy, OFF, or empty-prompt nodes are deferred to the next tick.
+    pub(crate) fn tick_node_schedules(&mut self) {
+        if matches!(self.batch, BatchState::Running { .. }) {
+            return;
+        }
+        let now = chrono::Local::now();
+        // Collects only ids and titles first to end borrows before firing.
+        let mut fired: Vec<(usize, String, bool)> = Vec::new();
+        for node in self.nodes.iter_mut() {
+            if !node.sched.enabled {
+                continue;
+            }
+            node.sched.arm(now);
+            if !node.sched.due(now) {
+                continue;
+            }
+            if !node.enabled || node.lacks_prompt() {
+                continue;
+            }
+            if self.pending.contains_key(&node.id) {
+                continue;
+            }
+            if node.sched.fire(now, &node.output) {
+                fired.push((node.id, node.title.clone(), node.sched.with_downstream));
+            }
+        }
+        let lang = self.config.lang;
+        // Those that run the nodes after them go in one batch together.
+        let mut chain: Vec<usize> = Vec::new();
+        let mut chain_titles: Vec<String> = Vec::new();
+        for (id, title, downstream) in fired {
+            if downstream {
+                for d in crate::runctl::downstream(&self.nodes, id) {
+                    if !chain.contains(&d) {
+                        chain.push(d);
+                    }
+                }
+                chain_titles.push(title);
+                continue;
+            }
+            self.spawn_generate(id);
+            if self.pending.contains_key(&id) {
+                self.status = t(lang, "예약 실행: 노드 '{title}'").replace("{title}", &title);
+            }
+        }
+        // Only a start tried now: called every frame, it kept clearing the chain of a run the
+        // estimate held back and alarmed every frame while that offer stood.
+        let mut started = false;
+        if !chain.is_empty() {
+            self.runctl.force_chain = true;
+            let held_before = self.runctl.blocked.is_some();
+            self.runctl.unattended = true;
+            started = self.run_ids(chain);
+            self.runctl.unattended = false;
+            // A batch that already ended inside the start leaves the run mode alone.
+            self.runctl.force_chain = started && self.batch.is_active();
+            // Only a start this call held back: an older one still offered is not news.
+            if !started && !held_before {
+                self.alarm_if_held();
+            }
+        }
+        if started {
+            self.status = t(lang, "예약 실행: 노드 '{title}'와 그 뒤 노드")
+                .replace("{title}", &chain_titles.join("', '"));
+        }
+    }
+
+    /// File-read nodes set to watch their files: a change (size or time) runs the node and
+    /// the nodes after it. Looked at every few seconds; a change during a batch waits for
+    /// its end.
+    pub(crate) fn tick_file_watch(&mut self) {
+        let now = Instant::now();
+        if self
+            .runctl
+            .watch_checked
+            .is_some_and(|at| now.duration_since(at) < crate::runctl::WATCH_EVERY)
+        {
+            return;
+        }
+        self.runctl.watch_checked = Some(now);
+        let watched: Vec<(usize, String)> = self
+            .nodes
+            .iter()
+            .filter(|n| n.watch_files && n.enabled && n.mode == NodeMode::FileRead)
+            .map(|n| (n.id, n.prompt.clone()))
+            .collect();
+        self.runctl
+            .watch
+            .retain(|id, _| watched.iter().any(|(w, _)| w == id));
+        self.runctl
+            .watch_due
+            .retain(|id| watched.iter().any(|(w, _)| w == id));
+        let dir = std::path::PathBuf::from(self.config.file_dir.trim());
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        for (id, spec) in watched {
+            let stamps = crate::runctl::file_stamps(&dir, &spec);
+            // The first look only learns the files: nothing has changed yet. Neither has
+            // anything when the list itself was edited (while it is being typed).
+            if self.runctl.watch_spec.insert(id, spec.clone()).as_ref() != Some(&spec) {
+                self.runctl.watch.insert(id, stamps);
+                continue;
+            }
+            if let Some(old) = self.runctl.watch.insert(id, stamps.clone())
+                && old != stamps
+            {
+                self.runctl.watch_due.insert(id);
+            }
+        }
+        if self.batch.is_active() || self.runctl.watch_due.is_empty() {
+            return;
+        }
+        let due: Vec<usize> = self.runctl.watch_due.drain().collect();
+        let mut wanted = Vec::new();
+        let mut titles = Vec::new();
+        for id in due {
+            if let Some(n) = self.nodes.iter().find(|n| n.id == id) {
+                titles.push(n.title.clone());
+            }
+            for d in crate::runctl::downstream(&self.nodes, id) {
+                if !wanted.contains(&d) {
+                    wanted.push(d);
+                }
+            }
+        }
+        self.runctl.force_chain = true;
+        let held_before = self.runctl.blocked.is_some();
+        self.runctl.unattended = true;
+        let started = self.run_ids(wanted);
+        self.runctl.unattended = false;
+        // A batch that already ended inside the start leaves the run mode alone.
+        self.runctl.force_chain = started && self.batch.is_active();
+        // Only a start this call held back: an older one still offered is not news.
+        if !started && !held_before {
+            self.alarm_if_held();
+        }
+        if started {
+            self.status = t(self.config.lang, "파일이 바뀌어 실행합니다: {titles}")
+                .replace("{titles}", &titles.join(", "));
+        }
+    }
+
+    /// Takes up the run the app went away during: answers it finished stay, the rest runs.
+    /// A node that was acting (writing, sending) when it went away is not run again on its
+    /// own: its result is unknown.
+    pub(crate) fn resume_run(&mut self) {
+        let Some(rec) = self.runctl.resume.take() else {
+            return;
+        };
+        if self.batch.is_active() {
+            self.runctl.resume = Some(rec);
+            self.refuse_second_batch();
+            return;
+        }
+        for done in rec
+            .nodes
+            .iter()
+            .filter(|r| r.ok && rec.done.contains(&r.id))
+        {
+            if let Some(n) = self.nodes.iter_mut().find(|n| n.id == done.id) {
+                // The save may be older than the run's last answers.
+                if n.output.trim().is_empty() || crate::node::is_failed_output(&n.output) {
+                    n.output = done.output.clone();
+                }
+            }
+        }
+        let left: Vec<usize> = rec
+            .queue
+            .iter()
+            .copied()
+            .filter(|id| !rec.done.contains(id))
+            .collect();
+        for id in &rec.running {
+            if self
+                .nodes
+                .iter()
+                .any(|n| n.id == *id && n.has_side_effects() && n.mode != NodeMode::Approve)
+            {
+                self.runctl.unknown.insert(*id);
+            }
+        }
+        // Nodes whose answer is in a batch handed in already wait for that batch.
+        self.runctl.discount = rec.discount;
+        for b in &rec.batches {
+            for id in b.nodes.iter().filter(|id| left.contains(id)) {
+                self.runctl.reattach.insert(*id, b.id.clone());
+                self.runctl.unknown.remove(id);
+            }
+        }
+        // A start held back now is this resume's, not an older offer.
+        self.runctl.blocked = None;
+        if self.run_ids(left) {
+            Self::close_record_on_disk(&rec.id);
+        } else {
+            // Held back by the estimate: "run anyway" gets the batches and unknown nodes
+            // with it (see BlockedStart), and the offer stays for taking up again.
+            if let Some(b) = self.runctl.blocked.as_mut() {
+                b.resumed = Some(rec.id.clone());
+            }
+            self.runctl.unknown.clear();
+            self.runctl.discount = false;
+            self.runctl.reattach.clear();
+            self.runctl.resume = Some(rec);
+        }
+        self.mark_dirty();
+    }
+
+    /// Lets the interrupted run go: it is not offered again.
+    pub(crate) fn drop_resume(&mut self) {
+        if let Some(rec) = self.runctl.resume.take() {
+            Self::close_record_on_disk(&rec.id);
+        }
+    }
+
+    /// Marks a record on disk as stopped, so it is not offered for resuming again.
+    fn close_record_on_disk(id: &str) {
+        let Some(dir) = crate::runctl::runs_dir() else {
+            return;
+        };
+        let path = crate::runctl::record_path(&dir, id);
+        if let Some(mut rec) = crate::runctl::load_record(&path) {
+            rec.state = crate::runctl::RunState::Cancelled;
+            rec.ended.get_or_insert(crate::state::unix_now());
+            if let Ok(json) = serde_json::to_string(&rec) {
+                let _ = std::fs::write(&path, json);
+            }
+        }
+    }
+
+    /// Counts OFF and empty-prompt nodes in the candidate pool. For the start message.
+    fn skipped_counts(nodes: &[PromptNode], pool: &[usize]) -> (usize, usize) {
+        let off = pool
+            .iter()
+            .filter(|id| nodes.iter().any(|n| &n.id == *id && !n.enabled))
+            .count();
+        let empty = pool
+            .iter()
+            .filter(|id| {
+                nodes
+                    .iter()
+                    .any(|n| &n.id == *id && n.enabled && n.lacks_prompt())
+            })
+            .count();
+        (off, empty)
+    }
+
+    /// Batch start body. Run-all and run-selected share mode, progress, and finish handling.
+    pub(crate) fn start_batch(
+        &mut self,
+        targets: Vec<usize>,
+        scope: BatchScope,
+        skipped_off: usize,
+        skipped_empty: usize,
+    ) -> bool {
+        let lang = self.config.lang;
+        // A replay from the record alone calls no model, and an unattended start has no
+        // one to read "no key": its nodes fail one by one and the alarm says so.
+        let offline = self.runctl.replay.as_ref().is_some_and(|r| r.offline);
+        let missing = if offline || self.runctl.unattended {
+            Vec::new()
+        } else {
+            self.missing_keys(&targets)
+        };
+        if !missing.is_empty() {
+            self.key_missing = missing.clone();
+            let names: Vec<&str> = missing.iter().map(|p| p.label(lang)).collect();
+            self.status = t(
+                lang,
+                "API 키가 없어 실행하지 않았습니다: {names}. AI·키 설정에서 키를 넣으세요.",
+            )
+            .replace("{names}", &names.join(", "));
+            self.open_key_settings();
+            return false;
+        }
+        // Under a cost or token limit, a batch whose estimate is already over it does not
+        // start; "run anyway" in the run menu starts it as it was asked.
+        // A replay pays only for what changed, so the whole-canvas estimate would overstate it.
+        let limited = (self.config.budget_usd > 0.0 || self.config.budget_tokens > 0)
+            && self.runctl.replay.is_none();
+        if limited && !std::mem::take(&mut self.runctl.over_ok) {
+            let est = self.estimate_run(&targets);
+            if let Some(why) = est.over(lang, self.config.budget_usd, self.config.budget_tokens) {
+                self.runctl.blocked = Some(crate::runctl::BlockedStart {
+                    targets,
+                    scope,
+                    skipped_off,
+                    skipped_empty,
+                    discount: self.runctl.discount,
+                    chain: self.runctl.force_chain,
+                    reattach: self.runctl.reattach.clone(),
+                    unknown: self.runctl.unknown.clone(),
+                    resumed: None,
+                });
+                self.runctl.estimate = Some(est);
+                self.status = why;
+                return false;
+            }
+        }
+        self.runctl.blocked = None;
+        self.runctl.extra_usd = 0.0;
+        self.runctl.extra_tokens = 0;
+        // Tries counted by runs outside a batch went in no record: this one starts at none.
+        self.runctl.tries_done.clear();
+        // A judge's climb belonged to the last batch: each one starts on its own models.
+        self.runctl.cascade.clear();
+        // Per-mode order: parallel/sequential use canvas order, chain uses topological order.
+        let ordered = match (scope, self.run_mode()) {
+            (BatchScope::Compare, _) | (_, RunMode::Chain) => topo_order(&self.nodes, &targets),
+            _ => targets.clone(),
+        };
+        self.batch = BatchState::Running {
+            queue: ordered.clone(),
+            done: Vec::new(),
+            failed: Vec::new(),
+            scope,
+        };
+        self.trace_id = Some(crate::otel::random_hex(16));
+        self.trace_root = Some((crate::otel::random_hex(8), crate::otel::now_ns()));
+        for n in self.nodes.iter_mut().filter(|n| ordered.contains(&n.id)) {
+            n.reused = false;
+        }
+        let scope_key = match scope {
+            BatchScope::All => "all",
+            BatchScope::Selected => "selected",
+            BatchScope::Compare => "compare",
+        };
+        let vars = self.active_vars();
+        let mut record =
+            crate::runctl::RunRecord::start(self.run_mode(), scope_key, ordered.clone(), &vars);
+        record.discount = self.runctl.discount;
+        record.version = self.save_version();
+        self.runctl.last_run_id = Some(record.id.clone());
+        self.runctl.record = Some(record);
+        self.save_run_record();
+        // Every mode starts what may start now (`launch_ready` knows the mode): parallel all
+        // but what sits under a gate, chain and comparison everything whose inputs are done,
+        // sequential the first ready one.
+        self.launch_ready(None);
+        // Counts only jobs that actually launched (and answers reused at once).
+        let started = ordered
+            .iter()
+            .filter(|id| {
+                self.pending.contains_key(id) || self.nodes.iter().any(|n| n.id == **id && n.reused)
+            })
+            .count();
+        // Finishes immediately instead of stalling when nothing launched (e.g. cyclic links).
+        self.finish_batch_if_idle();
+        // Done already (every answer reused, only instant steps): its own message stays.
+        if !self.batch.is_active() && started > 0 {
+            return true;
+        }
+        let mode_label = self.run_mode().label(lang);
+        let mut msg = t(lang, "{mode_label} {started}개 실행 중 (OFF {skipped_off}개·빈 프롬프트 {skipped_empty}개 제외)")
+            .replace("{mode_label}", mode_label)
+            .replace("{started}", &started.to_string())
+            .replace("{skipped_off}", &skipped_off.to_string())
+            .replace("{skipped_empty}", &skipped_empty.to_string());
+        match scope {
+            BatchScope::Selected => msg = format!("{}: {msg}", t(lang, "선택 실행")),
+            BatchScope::Compare => {
+                msg = t(lang, "AI 비교: {n}개 노드 실행 중").replace("{n}", &started.to_string())
+            }
+            BatchScope::All => {}
+        }
+        self.status = msg;
+        true
+    }
+
+    /// Checks whether a node may run now within the batch.
+    /// Proceeds when every input is either outside the batch or already finished (success or failure alike).
+    /// Nodes waiting on a failed input are skipped and recorded as failed.
+    #[cfg(test)]
+    pub(crate) fn cascade_ready(&self, id: usize) -> bool {
+        self.cascade_ready_in(id, &self.batch_view())
+    }
+
+    /// `cascade_ready` with the pass's lookups.
+    fn cascade_ready_in(&self, id: usize, view: &BatchView) -> bool {
+        let Some(node) = view.node(&self.nodes, id) else {
+            return false;
+        };
+        if node.inputs.is_empty() {
+            return true;
+        }
+        node.inputs.iter().all(|src| {
+            let Some(src_at) = view.queue_at.get(src).copied() else {
+                // An input running on its own: wait for its answer instead of using the old one.
+                return !self.job_running(*src);
+            };
+            // Mutual (bidirectional) edges ignore ordering: they run in canvas order.
+            // A chain run starts ready nodes together, so the later of the pair waits for
+            // the earlier one. The remaining waits form a DAG, so no deadlock occurs.
+            let mutual = view
+                .node(&self.nodes, *src)
+                .is_some_and(|n| n.inputs.contains(&id));
+            if mutual && (!self.chain_run() || Some(src_at) > view.queue_at.get(&id).copied()) {
+                return true;
+            }
+            !self.batch.is_active() || view.done.contains(src)
+        })
+    }
+
+    /// The upstream text `node` is sent ([`ancestor_context`]), with the running readiness
+    /// pass's positions when there is one: built for each node started, the map of the
+    /// whole canvas was most of what starting 5,000 at once cost.
+    pub(crate) fn ancestor_blocks(&self, node: &PromptNode) -> Vec<crate::llm::ContextBlock> {
+        match &self.runctl.pass_pos {
+            Some(pos) => crate::node::ancestor_context_in(node, &|id| {
+                pos.get(&id)
+                    .and_then(|i| self.nodes.get(*i))
+                    .filter(|n| n.id == id)
+                    .or_else(|| self.nodes.iter().find(|n| n.id == id))
+            }),
+            None => ancestor_context(node, &self.nodes),
+        }
+    }
+
+    /// The lookups a readiness pass asks for every queued node, built once per pass: found
+    /// by scanning, each finished node cost the queue times the canvas (0.3 s an answer in a
+    /// parallel run of 5,000, 25 s for one early failure in a chain of 5,000).
+    pub(crate) fn batch_view(&self) -> BatchView {
+        let pos: Arc<HashMap<usize, usize>> = Arc::new(
+            self.nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.id, i))
+                .collect(),
+        );
+        let mut queue_at: HashMap<usize, usize> = HashMap::new();
+        for (i, id) in self.batch.queue().iter().enumerate() {
+            queue_at.entry(*id).or_insert(i);
+        }
+        let done: HashSet<usize> = self.batch.done().iter().copied().collect();
+        // A parallel run waits under a gate only: which queued nodes have one above them.
+        let gated = (self.run_mode() == RunMode::Parallel
+            && self.batch.scope() != BatchScope::Compare)
+            .then(|| crate::runctl::gated_below(&self.nodes, &queue_at));
+        BatchView {
+            pos,
+            queue_at,
+            done,
+            gated,
+        }
+    }
+
+    /// Advances the batch one step: records the finished node in done and runs waiters.
+    /// With `ok=false` also records it in failed, and waiters fed by a failed input
+    /// are skipped as failed without running.
+    pub(crate) fn cascade_advance(&mut self, finished: usize, ok: bool) {
+        let batch = match &mut self.batch {
+            BatchState::Idle => return,
+            BatchState::Running { .. } => &mut self.batch,
+        };
+        // A job outside the batch (a single run during it) must not count as a batch result,
+        // but batch nodes waiting for its answer can start now.
+        if !batch.queue().contains(&finished) {
+            self.launch_ready(Some(finished));
+            self.finish_batch_if_idle();
+            return;
+        }
+        if let BatchState::Running { done, failed, .. } = batch {
+            if !done.contains(&finished) {
+                done.push(finished);
+            }
+            if !ok && !failed.contains(&finished) {
+                failed.push(finished);
+            }
+        }
+        self.record_node(finished);
+        // Skips waiters fed by a failed input and records them as failed, and the nodes after
+        // those (A→B→C with A failed). Only a new failure can block anything: the nodes it
+        // did not skip then were running or waiting to try again, and end on their own.
+        if !ok {
+            for id in self.skip_failed_waiters(finished) {
+                self.record_node(id);
+            }
+        }
+        self.skip_dead_branches();
+        self.launch_ready(Some(finished));
+        self.finish_batch_if_idle();
+    }
+
+    /// Marks the queued nodes a failed input blocks as failed and skipped, then the ones those
+    /// block, and returns them. One walk down from what failed: rescanning the whole queue
+    /// for each node skipped was nodes³ (25 s for one early failure in a chain of 5,000).
+    fn skip_failed_waiters(&mut self, failed_now: usize) -> Vec<usize> {
+        let lang = self.config.lang;
+        let BatchState::Running {
+            queue,
+            done,
+            failed,
+            ..
+        } = &self.batch
+        else {
+            return Vec::new();
+        };
+        // Nothing reads it (a parallel run's refusals, the end of a chain): nothing to walk,
+        // and nothing to build for the walk.
+        if failed.is_empty() || !self.nodes.iter().any(|n| n.inputs.contains(&failed_now)) {
+            return Vec::new();
+        }
+        let queue = queue.clone();
+        let mut failed_set: HashSet<usize> = failed.iter().copied().collect();
+        let mut done_set: HashSet<usize> = done.iter().copied().collect();
+        let pos: HashMap<usize, usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id, i))
+            .collect();
+        let mut readers: HashMap<usize, Vec<usize>> = HashMap::new();
+        for id in &queue {
+            if let Some(n) = pos.get(id).map(|i| &self.nodes[*i]) {
+                for src in &n.inputs {
+                    readers.entry(*src).or_default().push(*id);
+                }
+            }
+        }
+        // A person's "no" is not an error: the nodes after it say so.
+        let mut rejected: HashSet<usize> = self
+            .nodes
+            .iter()
+            .filter(|n| crate::node::is_stopped_by_person(&n.output))
+            .map(|n| n.id)
+            .collect();
+        let mut todo: std::collections::VecDeque<usize> =
+            readers.get(&failed_now).cloned().unwrap_or_default().into();
+        let mut skipped = Vec::new();
+        while let Some(id) = todo.pop_front() {
+            // Finished nodes keep their result: in parallel mode a downstream node may
+            // succeed before its input fails, and re-skipping would also stash "[skipped]"
+            // over the real previous output on every later completion.
+            if done_set.contains(&id)
+                || self.pending.contains_key(&id)
+                || self.judge_wait.contains_key(&id)
+                || self.runctl.retry.contains_key(&id)
+            {
+                continue;
+            }
+            let Some(i) = pos.get(&id).copied() else {
+                continue;
+            };
+            if !self.nodes[i].blocked_by(|src| failed_set.contains(&src)) {
+                continue;
+            }
+            done_set.insert(id);
+            let was_failed = !failed_set.insert(id);
+            if let BatchState::Running { done, failed, .. } = &mut self.batch {
+                done.push(id);
+                if !was_failed {
+                    failed.push(id);
+                }
+            }
+            let node = &mut self.nodes[i];
+            let after_no = node.inputs.iter().any(|src| rejected.contains(src));
+            Self::stash_output(node);
+            node.output = if after_no {
+                t(lang, "[건너뜀] 앞 노드에서 사람이 거절했습니다.").to_string()
+            } else {
+                t(lang, "[건너뜀] 연결된 이전 노드가 실패했습니다.").to_string()
+            };
+            self.status = t(lang, "노드 '{}' 건너뜀 (이전 실패).").replace("{}", &node.title);
+            if crate::node::is_stopped_by_person(&node.output) {
+                rejected.insert(id);
+            }
+            skipped.push(id);
+            if let Some(next) = readers.get(&id) {
+                todo.extend(next.iter().copied());
+            }
+        }
+        skipped
+    }
+
+    /// Batch nodes that refuse to start: another batch is running.
+    fn refuse_second_batch(&mut self) -> bool {
+        if self.batch.is_active() {
+            self.status = t(
+                self.config.lang,
+                "일괄 실행이 이미 진행 중입니다. 끝나거나 멈춘 뒤 다시 실행하세요.",
+            )
+            .to_string();
+            return true;
+        }
+        false
+    }
+
+    /// The mode this batch runs in: the setting, except that a run started by a changed
+    /// file or a schedule "with the nodes after it" follows the links (the nodes after must
+    /// read the new answer), and so does a discount run in sequential mode (one batch per
+    /// node there would take a day each).
+    pub(crate) fn run_mode(&self) -> RunMode {
+        let sequential_discount = self.runctl.discount && self.config.mode == RunMode::Sequential;
+        if self.runctl.force_chain || sequential_discount {
+            RunMode::Chain
+        } else {
+            self.config.mode
+        }
+    }
+
+    /// A chain run: follows the links and starts everything that is ready.
+    fn chain_run(&self) -> bool {
+        self.run_mode() == RunMode::Chain && self.batch.scope() != BatchScope::Compare
+    }
+
+    /// A judge below its pass score sends its inputs back. In a chain run, a node fed by one
+    /// of those inputs waits for the verdict, so it reads the final answer, not a rejected one.
+    /// `judges`: the queued judges not done yet that send work back (`retry_judges`).
+    fn held_for_judge(&self, id: usize, view: &BatchView, judges: &[&PromptNode]) -> bool {
+        if judges.is_empty() || !self.chain_run() {
+            return false;
+        }
+        let Some(node) = view.node(&self.nodes, id) else {
+            return false;
+        };
+        judges
+            .iter()
+            .any(|j| j.id != id && j.inputs.iter().any(|i| node.inputs.contains(i)))
+    }
+
+    /// The queued judges below their pass score that send work back and have not finished
+    /// (once a pass: asked for every ready node, the scan was 16 ms a finished node at 500).
+    fn retry_judges<'a>(&'a self, view: &BatchView) -> Vec<&'a PromptNode> {
+        if !self.chain_run() {
+            return Vec::new();
+        }
+        self.nodes
+            .iter()
+            .filter(|j| j.mode == NodeMode::Judge && j.pass_score > 0.0 && j.retries > 0)
+            .filter(|j| view.queue_at.contains_key(&j.id) && !view.done.contains(&j.id))
+            .collect()
+    }
+
+    /// A memory read waits for this run's writes of the same memory that do not come after
+    /// it: an unlinked read used to run first and find nothing (or last run's text).
+    fn held_for_memory(&self, id: usize, view: &BatchView) -> bool {
+        if !self.batch.is_active() {
+            return false;
+        }
+        let Some(node) = view.node(&self.nodes, id) else {
+            return false;
+        };
+        crate::memory::writes_to_wait_for(node, &self.nodes)
+            .into_iter()
+            .any(|w| view.queue_at.contains_key(&w) && !view.done.contains(&w))
+    }
+
+    /// Batch nodes that may start now, in queue order.
+    fn ready_in(&self, hold: bool, view: &BatchView, only: Option<&[usize]>) -> Vec<usize> {
+        if !self.batch.is_active() {
+            return Vec::new();
+        }
+        let judges = if hold {
+            self.retry_judges(view)
+        } else {
+            Vec::new()
+        };
+        only.unwrap_or(self.batch.queue())
+            .iter()
+            .copied()
+            .filter(|id| {
+                // A judge waiting on the inputs it sent back is started by `settle_judge_waits`;
+                // a node waiting to try again is started by `fire_due_retries`.
+                !view.done.contains(id)
+                    && !self.pending.contains_key(id)
+                    && !self.judge_wait.contains_key(id)
+                    && !self.runctl.retry.contains_key(id)
+                    && self.inputs_ready_in(*id, view)
+                    && !(hold
+                        && (self.held_for_judge(*id, view, &judges)
+                            || self.held_for_memory(*id, view)))
+            })
+            .collect()
+    }
+
+    /// Whether a batch node's inputs let it start. A parallel run does not wait for inputs,
+    /// except at and under a gate (approval, branch, wait, judge): a gate must judge what
+    /// its inputs answered this run, and the nodes after it must see what it decided, or a
+    /// person's approval would be skipped.
+    fn inputs_ready_in(&self, id: usize, view: &BatchView) -> bool {
+        if let Some(gated) = &view.gated {
+            let gate = view
+                .node(&self.nodes, id)
+                .is_some_and(|n| n.waits_for_inputs());
+            if !gate && !gated.contains(&id) {
+                return true;
+            }
+        }
+        self.cascade_ready_in(id, view)
+    }
+
+    /// Calls one provider takes at once: the setting, and at most `LOCAL_CONCURRENT` on this
+    /// PC (one GPU answers one request after another anyway).
+    pub(crate) fn provider_cap(&self, p: Provider) -> usize {
+        let per = self
+            .config
+            .provider_concurrent
+            .clamp(1, crate::store::MAX_CONCURRENT) as usize;
+        if p == Provider::Local {
+            per.min(LOCAL_CONCURRENT)
+        } else {
+            per
+        }
+    }
+
+    /// Whether `id` may take a run slot now: below the batch limit of jobs that go out, and
+    /// below its provider's limit (rate limits are per provider). Local steps, people and
+    /// the offline demo take no slot.
+    pub(crate) fn slot_free(&self, id: usize) -> bool {
+        self.slot_free_in(id, &self.slots_used())
+    }
+
+    /// Whether a node takes a run slot. A discount batch is one request however many nodes
+    /// it holds: no slot either.
+    fn takes_slot(&self, n: &PromptNode) -> bool {
+        n.mode.takes_slot()
+            && !(n.mode.calls_provider() && !self.node_provider(n).is_remote())
+            && !self.runctl.batched.contains(&n.id)
+            && !(self.runctl.discount && self.batchable(n))
+    }
+
+    /// The run slots the jobs hold now, counted once for every node asked about (each
+    /// waiting retry counted every job against every node, twice a frame).
+    fn slots_used(&self) -> SlotsUsed {
+        let by_id: std::collections::HashMap<usize, &PromptNode> =
+            self.nodes.iter().map(|n| (n.id, n)).collect();
+        let mut used = SlotsUsed::default();
+        for k in self.pending.keys() {
+            if let Some(n) = by_id.get(k) {
+                self.count_slot(&mut used, n);
+            }
+        }
+        used
+    }
+
+    /// `slots_used` with a pass's lookups: built for every pass, the map of the whole canvas
+    /// was most of what reusing a chain of 5,000 cost.
+    fn slots_used_in(&self, view: &BatchView) -> SlotsUsed {
+        let mut used = SlotsUsed::default();
+        for k in self.pending.keys() {
+            if let Some(n) = view.node(&self.nodes, *k) {
+                self.count_slot(&mut used, n);
+            }
+        }
+        used
+    }
+
+    /// Adds the slots a running job of `n` holds to `used` (none when it takes none).
+    fn count_slot(&self, used: &mut SlotsUsed, n: &PromptNode) {
+        let k = n.id;
+        if self.runctl.finishing == Some(k)
+            || self.approvals.contains_key(&k)
+            || !self.pending.contains_key(&k)
+            || !self.takes_slot(n)
+        {
+            return;
+        }
+        let provider = n.mode.calls_provider().then(|| self.node_provider(n));
+        // A map makes its calls several at a time on one slot: counted as what it
+        // sends, or four maps were sixteen calls under a limit of four.
+        let weight = if n.mode == NodeMode::Map {
+            MAP_WORKERS
+        } else {
+            1
+        };
+        for _ in 0..weight {
+            used.jobs.push((k, provider));
+        }
+    }
+
+    fn slot_free_in(&self, id: usize, used: &SlotsUsed) -> bool {
+        let Some(node) = self.nodes.iter().find(|n| n.id == id) else {
+            return true;
+        };
+        self.slot_free_for(node, used)
+    }
+
+    fn slot_free_for(&self, node: &PromptNode, used: &SlotsUsed) -> bool {
+        let id = node.id;
+        if !self.takes_slot(node) {
+            return true;
+        }
+        let others = || used.jobs.iter().filter(|(k, _)| *k != id);
+        let cap = self
+            .config
+            .max_concurrent
+            .clamp(1, crate::store::MAX_CONCURRENT) as usize;
+        if others().count() >= cap {
+            return false;
+        }
+        if node.mode.calls_provider() {
+            let provider = self.node_provider(node);
+            // Resting after a rate limit: its own retry is due at the end of the rest.
+            if self
+                .runctl
+                .cooldown
+                .get(&provider)
+                .is_some_and(|until| Instant::now() < *until)
+                && !self.runctl.retry.contains_key(&id)
+                && !self.runctl.attempts.contains_key(&id)
+            {
+                return false;
+            }
+            let same = others().filter(|(_, p)| *p == Some(provider)).count();
+            if same >= self.provider_cap(provider) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Starts the batch nodes that may start, while run slots last. A sequential run starts
+    /// one only when no other queued node is running or waiting to try again (a judge's
+    /// retry keeps it waiting too).
+    /// With "separate groups side by side" the same holds within each group of linked nodes.
+    /// `finished` is the job being reported, still in the job list at this point.
+    pub(crate) fn launch_ready(&mut self, finished: Option<usize>) {
+        // Asked from inside a pass (a node there ended at once): the pass goes round again.
+        if self.runctl.launching {
+            self.runctl.relaunch = true;
+            return;
+        }
+        self.runctl.launching = true;
+        let mut view = self.batch_view();
+        self.runctl.pass_pos = Some(Arc::clone(&view.pos));
+        // After the first pass, only what reads a node that ended in the pass before can
+        // have become ready (unless a sequential turn, a judge or a memory read holds):
+        // a whole pass per ended node was nodes² (3.8 s to reuse a chain of 5,000).
+        let follow =
+            self.batch.scope() == BatchScope::Compare || self.run_mode() != RunMode::Sequential;
+        let follow = follow
+            && !self.nodes.iter().any(|n| {
+                n.mode == NodeMode::MemoryRead
+                    || (n.mode == NodeMode::Judge && n.pass_score > 0.0 && n.retries > 0)
+            });
+        let mut readers: Option<HashMap<usize, Vec<usize>>> = None;
+        let mut only: Option<Vec<usize>> = None;
+        loop {
+            self.runctl.relaunch = false;
+            let before = self.batch.done().len();
+            self.launch_pass(finished, &view, only.take());
+            if !self.runctl.relaunch || !self.batch.is_active() {
+                break;
+            }
+            let done = self.batch.done();
+            if !follow || done.len() < before {
+                view = self.batch_view();
+                self.runctl.pass_pos = Some(Arc::clone(&view.pos));
+                continue;
+            }
+            let ended: Vec<usize> = done[before..].to_vec();
+            view.done.extend(ended.iter().copied());
+            let readers = readers.get_or_insert_with(|| {
+                let mut r: HashMap<usize, Vec<usize>> = HashMap::new();
+                for id in self.batch.queue() {
+                    if let Some(n) = view.node(&self.nodes, *id) {
+                        for src in &n.inputs {
+                            r.entry(*src).or_default().push(*id);
+                        }
+                    }
+                }
+                r
+            });
+            let mut next: Vec<usize> = ended
+                .iter()
+                .filter_map(|e| readers.get(e))
+                .flatten()
+                .copied()
+                .collect();
+            next.sort_by_key(|id| view.queue_at.get(id).copied().unwrap_or(usize::MAX));
+            next.dedup();
+            only = Some(next);
+        }
+        self.runctl.pass_pos = None;
+        self.runctl.launching = false;
+    }
+
+    /// One pass of `launch_ready`: over the whole queue, or over `only` (in queue order).
+    fn launch_pass(&mut self, finished: Option<usize>, view: &BatchView, only: Option<Vec<usize>>) {
+        let groups = self.seq_groups();
+        // Only a sequential run continues one at a time (one per group, with groups).
+        let limit = match (self.batch.scope(), self.run_mode()) {
+            (BatchScope::Compare, _) | (_, RunMode::Parallel | RunMode::Chain) => usize::MAX,
+            _ if groups.is_some() => usize::MAX,
+            _ => 1,
+        };
+        // Asked when it matters only: it goes over the queue.
+        if limit == 1 && self.busy_in_batch(finished, None) {
+            return;
+        }
+        let mut started = 0;
+        // Counted once a pass and kept up as nodes start: counted for every ready node,
+        // each one went over the whole canvas (0.3 s a finished node at 5,000).
+        let mut used = self.slots_used_in(view);
+        // What the run spent so far, added up once a pass: nothing a pass starts can spend
+        // before it ends (a refusal, a reused or replayed answer cost nothing).
+        self.runctl.pass_spent.set(None);
+        self.runctl.in_pass = true;
+        for id in self.ready_in(true, view, only.as_deref()) {
+            if started >= limit || !self.batch.is_active() {
+                break;
+            }
+            // Asked again for each node: a node that ended at once may have started the
+            // next one of its group already.
+            if let Some(g) = &groups
+                && let Some(group) = g.get(&id)
+                && self.busy_in_batch(finished, Some((g, *group)))
+            {
+                continue;
+            }
+            if let Some(node) = view.node(&self.nodes, id)
+                && !self.slot_free_for(node, &used)
+            {
+                continue;
+            }
+            self.launch_in_batch(id);
+            if let Some(node) = view.node(&self.nodes, id) {
+                self.count_slot(&mut used, node);
+            }
+            started += 1;
+        }
+        // Holds wait for a judge that may itself wait on the held node: with nothing running,
+        // release one so the batch cannot stall.
+        if started == 0
+            && !self.busy_in_batch(finished, None)
+            && let Some(id) = self
+                .ready_in(false, &self.batch_view(), None)
+                .into_iter()
+                .find(|id| self.slot_free(*id))
+        {
+            self.launch_in_batch(id);
+        }
+        self.runctl.in_pass = false;
+        self.runctl.pass_spent.set(None);
+        // What this pass queued for a discount batch goes in as one batch.
+        self.flush_batches();
+    }
+
+    /// A sequential run whose separate groups run side by side: the group of each batch
+    /// node (nodes linked to each other in the batch, see `sched::groups`).
+    pub(crate) fn seq_groups(&self) -> Option<std::collections::HashMap<usize, usize>> {
+        if !self.config.seq_groups
+            || self.run_mode() != RunMode::Sequential
+            || self.batch.scope() == BatchScope::Compare
+        {
+            return None;
+        }
+        Some(crate::sched::groups(self.batch.queue(), |id| {
+            self.nodes
+                .iter()
+                .find(|n| n.id == id)
+                .map(|n| n.inputs.clone())
+                .unwrap_or_default()
+        }))
+    }
+
+    /// Whether a batch node other than `finished` runs or waits to try again, or a judge
+    /// waits on its inputs; with `group`, only within that group.
+    fn busy_in_batch(
+        &self,
+        finished: Option<usize>,
+        group: Option<(&std::collections::HashMap<usize, usize>, usize)>,
+    ) -> bool {
+        let mine = |id: &usize| group.is_none_or(|(g, want)| g.get(id) == Some(&want));
+        self.batch.queue().iter().filter(|id| mine(id)).any(|id| {
+            Some(*id) != finished
+                && (self.pending.contains_key(id) || self.runctl.retry.contains_key(id))
+        }) || self
+            .judge_wait
+            .iter()
+            .any(|(judge, waits)| mine(judge) || waits.iter().any(mine))
+    }
+
+    /// A node left without finishing (cancelled, deleted, undone away): judges waiting for it
+    /// give up (as failed in a batch) instead of waiting forever or judging a cancel notice.
+    pub(crate) fn abandon_judge_waits(&mut self, id: usize) {
+        let judges: Vec<usize> = self
+            .judge_wait
+            .iter()
+            .filter(|(j, waits)| **j == id || waits.contains(&id))
+            .map(|(j, _)| *j)
+            .collect();
+        for judge in judges {
+            self.judge_wait.remove(&judge);
+            self.judge_rounds.remove(&judge);
+            self.judge_candidates.remove(&judge);
+            if judge != id && self.batch.queue().contains(&judge) {
+                self.cascade_advance(judge, false);
+            }
+        }
+    }
+
+    /// Leaves out batch nodes no live link leads to: every input in the batch is finished
+    /// and each was itself left out or is a branch that picked another way. Repeats so the
+    /// whole dead path goes. These are not failures: output cleared, counted as done only.
+    fn skip_dead_branches(&mut self) {
+        let lang = self.config.lang;
+        // A link goes dead only out of a branch, a skipped node or an "on error" link: a
+        // canvas with none of them has nothing to leave out.
+        if !self
+            .nodes
+            .iter()
+            .any(|n| n.branch_skipped || n.mode == NodeMode::Branch || !n.error_inputs.is_empty())
+        {
+            return;
+        }
+        loop {
+            // Looked up by set and map: by scan this was the queue times the canvas for
+            // every finished node.
+            let view = self.batch_view();
+            if !self.batch.is_active() {
+                return;
+            }
+            let dead: Vec<usize> = self
+                .batch
+                .queue()
+                .iter()
+                .copied()
+                .filter(|id| !view.done.contains(id) && !self.pending.contains_key(id))
+                .filter(|id| !self.judge_wait.contains_key(id))
+                .filter(|id| !self.runctl.retry.contains_key(id))
+                .filter(|id| {
+                    let Some(node) = view.node(&self.nodes, *id) else {
+                        return false;
+                    };
+                    let ins: Vec<&PromptNode> = node
+                        .inputs
+                        .iter()
+                        .filter(|src| view.queue_at.contains_key(src))
+                        .filter_map(|src| view.node(&self.nodes, *src))
+                        .collect();
+                    !ins.is_empty()
+                        && ins.iter().all(|src| view.done.contains(&src.id))
+                        && ins
+                            .iter()
+                            .all(|src| src.branch_skipped || !node.edge_active(src))
+                })
+                .collect();
+            if dead.is_empty() {
+                return;
+            }
+            for id in dead {
+                if let BatchState::Running { done, .. } = &mut self.batch {
+                    done.push(id);
+                }
+                if let Some(node) = view
+                    .pos
+                    .get(&id)
+                    .copied()
+                    .filter(|i| self.nodes.get(*i).is_some_and(|n| n.id == id))
+                    .map(|i| &mut self.nodes[i])
+                {
+                    Self::stash_output(node);
+                    node.branch_skipped = true;
+                    self.status = t(lang, "노드 '{}': 선택되지 않은 가지라 건너뜁니다.")
+                        .replace("{}", &node.title);
+                }
+                self.record_node(id);
+            }
+        }
+    }
+
+    /// Starts one batch node. A node that cannot start (e.g. an agent with no MCP server
+    /// connected) is recorded as failed at once, so the batch moves on to the next node
+    /// instead of seeing no pending job and ending as "complete".
+    fn launch_in_batch(&mut self, id: usize) {
+        let already_done = match &self.batch {
+            BatchState::Idle => return,
+            BatchState::Running { done, .. } => done.contains(&id),
+        };
+        if already_done || self.pending.contains_key(&id) || self.runctl.retry.contains_key(&id) {
+            return;
+        }
+        if self.runctl.unknown.remove(&id) {
+            let text = t(
+                self.config.lang,
+                "[오류] 앱이 이 노드를 실행하던 중에 꺼져 결과를 모릅니다. 확인한 뒤 직접 실행하세요.",
+            );
+            self.fail_node(id, text.to_string());
+            return;
+        }
+        if let Some(key) = self.replay_key(id) {
+            self.runctl.keys.insert(id, key);
+        }
+        if let Some(replayed) = self.try_replay(id) {
+            if replayed {
+                self.cascade_advance(id, true);
+            }
+            return;
+        }
+        if self.try_reuse(id) {
+            self.cascade_advance(id, true);
+            return;
+        }
+        if let Some(why) = self.over_budget(id) {
+            self.fail_node(id, why);
+            return;
+        }
+        self.spawn_generate(id);
+        if !self.pending.contains_key(&id) {
+            self.fail_unstarted(id);
+        }
+    }
+
+    /// A node `spawn_generate` could not start (no sub-canvas file, no approved skill, no
+    /// tools…): only the status said why, and the card kept its last good answer, which
+    /// the run record then stored as this run's answer. The reason becomes its output.
+    fn fail_unstarted(&mut self, id: usize) {
+        let finished = match &self.batch {
+            BatchState::Running { done, .. } => done.contains(&id),
+            BatchState::Idle => false,
+        };
+        if finished {
+            return;
+        }
+        // It wrote its own error already (a missing run variable): wrapped again, the card
+        // said "[error] title: [error] …" and its real last answer was pushed out.
+        if self.runctl.failed_on_start == Some(id) {
+            self.runctl.failed_on_start = None;
+            self.cascade_advance(id, false);
+            return;
+        }
+        let why = t(self.config.lang, "[오류] {e}").replace("{e}", &self.status);
+        self.fail_node(id, why);
+    }
+
+    // ── Retries, reuse, budget, records ─────────────────────────
+
+    /// Variable values a run uses now: the canvas's, overlaid with this batch's own.
+    pub(crate) fn active_vars(&self) -> Vec<crate::store::RunVar> {
+        match &self.runctl.vars_override {
+            Some(over) => crate::runctl::merged_vars(&self.vars, over),
+            None => self.vars.clone(),
+        }
+    }
+
+    /// After a passing failure with tries left: waits a while and runs the node again
+    /// (still the same step of the batch). Returns true when it will.
+    pub(crate) fn schedule_retry(&mut self, id: usize, e: &JobError) -> bool {
+        let lang = self.config.lang;
+        let Some(node) = self.nodes.iter().find(|n| n.id == id) else {
+            return false;
+        };
+        let used = self.runctl.attempts.get(&id).copied().unwrap_or(0);
+        // A rate limit is no fault of the request: two more tries than for other errors.
+        let throttled = e.retry_after().is_some();
+        let limit = node.retry_limit() + if throttled { THROTTLE_EXTRA_TRIES } else { 0 };
+        if !e.is_retryable() || used >= limit {
+            return false;
+        }
+        let attempt = used + 1;
+        if matches!(e, JobError::Timeout) {
+            *self.runctl.stretched.entry(id).or_insert(0) += 1;
+        }
+        let seed = (unix_ms() as u64) ^ (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let wait = crate::runctl::retry_delay(attempt, e.retry_after(), seed);
+        self.status = t(
+            lang,
+            "노드 '{title}': {e} — {secs}초 뒤 다시 시도합니다 ({n}/{max})",
+        )
+        .replace("{title}", &node.title)
+        .replace("{e}", &e.display(lang))
+        .replace("{secs}", &wait.as_secs().max(1).to_string())
+        .replace("{n}", &attempt.to_string())
+        .replace("{max}", &limit.to_string());
+        if throttled && node.mode.calls_provider() {
+            let provider = self.node_provider(node);
+            let until = Instant::now() + wait;
+            let at = self.runctl.cooldown.entry(provider).or_insert(until);
+            *at = (*at).max(until);
+        }
+        self.runctl.attempts.insert(id, attempt);
+        self.runctl.retry.insert(
+            id,
+            crate::runctl::RetryWait {
+                due: Instant::now() + wait,
+            },
+        );
+        true
+    }
+
+    /// Starts the nodes whose retry wait is over. One that cannot start ends its step as
+    /// failed.
+    pub(crate) fn fire_due_retries(&mut self) {
+        let now = Instant::now();
+        let due: Vec<usize> = self
+            .runctl
+            .retry
+            .iter()
+            .filter(|(_, w)| w.due <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        // Counted again only after a retry starts (it takes a slot).
+        let mut used: Option<SlotsUsed> = None;
+        for id in due {
+            let gone = !self.nodes.iter().any(|n| n.id == id);
+            if !gone {
+                let counted = used.get_or_insert_with(|| self.slots_used());
+                if !self.slot_free_in(id, counted) {
+                    continue;
+                }
+            }
+            used = None;
+            self.runctl.retry.remove(&id);
+            if gone {
+                // Redo brings the node back under the same id.
+                self.runctl.attempts.remove(&id);
+                self.runctl.stretched.remove(&id);
+                self.runctl.carried.remove(&id);
+                continue;
+            }
+            self.spawn_generate(id);
+            if !self.pending.contains_key(&id) {
+                self.end_attempts(id, false);
+                self.fail_unstarted(id);
+                self.settle_judge_waits(id);
+            }
+        }
+    }
+
+    /// Time until the next retry, so the frame loop wakes up for it.
+    /// Retries already due wait for a free run slot, and a finishing job (which repaints)
+    /// frees it: waking for them every 20 ms only spun.
+    pub(crate) fn next_retry_in(&self) -> Option<Duration> {
+        let now = Instant::now();
+        // A retry already due that can start counts as now: added while a job's result was
+        // handled (after this frame's retries fired), it waited for the next input event.
+        // One waiting for a run slot is no wake-up time (it woke the window every 20 ms):
+        // the job that frees the slot wakes it.
+        let mut used = None;
+        self.runctl
+            .retry
+            .iter()
+            .filter_map(|(id, w)| {
+                if w.due > now {
+                    Some(w.due - now)
+                } else {
+                    let used = used.get_or_insert_with(|| self.slots_used());
+                    self.slot_free_in(*id, used).then_some(Duration::ZERO)
+                }
+            })
+            .min()
+    }
+
+    /// The node's run ended for good: its tries are forgotten, and on success the
+    /// fingerprint of what it was given becomes its own.
+    fn end_attempts(&mut self, id: usize, ok: bool) {
+        // Kept for the run record, written after this (it said 0 tries every time).
+        if let Some(n) = self.runctl.attempts.remove(&id) {
+            self.runctl.tries_done.insert(id, n);
+        }
+        self.runctl.stretched.remove(&id);
+        let fp = self.runctl.fingerprints.remove(&id);
+        let answered_by = self.nodes.iter().find(|n| n.id == id).and_then(|n| {
+            self.active_fallback(n).map(|_| {
+                format!(
+                    "{} · {}",
+                    self.node_provider(n).label(crate::i18n::Lang::En),
+                    self.node_model(n)
+                )
+            })
+        });
+        self.runctl.fallback.remove(&id);
+        self.keep_agent_memory(id, ok);
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+            node.last_fingerprint = if ok { fp } else { None };
+            node.answered_by = if ok { answered_by } else { None };
+        }
+    }
+
+    /// What a run of `id` is given, hashed: mode, prompt and instructions (variables filled),
+    /// provider and model with their options, the inputs as they would be sent, attached
+    /// files (size and change time) and skills (by approval). None for modes whose answer
+    /// can change on its own.
+    pub(crate) fn node_fingerprint(&self, id: usize) -> Option<String> {
+        let node = self.nodes.iter().find(|n| n.id == id)?;
+        if !node.mode.reusable() || node.feedback.is_some() {
+            return None;
+        }
+        let vars = self.active_vars();
+        let fill = |s: &str| crate::runctl::fill_vars(s, &vars).unwrap_or_else(|_| s.to_string());
+        let direct: Vec<(String, String)> = crate::node::direct_inputs(node, &self.nodes)
+            .into_iter()
+            .map(|d| (d.title, d.text))
+            .collect();
+        let chain: Vec<(String, String)> = self
+            .ancestor_blocks(node)
+            .into_iter()
+            .chain(node.context.iter().cloned())
+            .map(|c| (c.source, c.text))
+            .collect();
+        let files: Vec<String> = node
+            .attachments
+            .iter()
+            .map(|p| crate::runctl::FileStamp::of(std::path::Path::new(p)).key())
+            .collect();
+        let skills: Vec<String> = self
+            .config
+            .skill_approvals
+            .iter()
+            .filter(|a| node.skills.contains(&a.name))
+            .map(|a| format!("{}|{}", a.name, a.hash))
+            .collect();
+        let images: Vec<Option<String>> = std::iter::once(node)
+            .chain(
+                node.inputs
+                    .iter()
+                    .filter_map(|i| self.nodes.iter().find(|n| n.id == *i)),
+            )
+            .map(|n| n.image_path.clone())
+            .collect();
+        let value = serde_json::json!({
+            "v": 1,
+            "mode": crate::blueprint::mode_name(node.mode),
+            "prompt": fill(&node.prompt),
+            "system": fill(&node.system),
+            "provider": self.node_provider(node).short(),
+            "model": self.node_model(node),
+            "temperature": node.temperature,
+            "max_tokens": node.max_tokens,
+            "effort": node.effort.map(|e| e.key()),
+            "scope": format!("{:?}", node.input_scope),
+            "fail": format!("{:?}", node.on_input_failed),
+            "direct": direct,
+            "chain": chain,
+            "files": files,
+            "skills": skills,
+            "hosted": node.hosted_skills,
+            "images": if node.see_images { images } else { Vec::new() },
+            "deepseek_thinking": self.config.deepseek_thinking,
+            "gemini_thinking": self.config.gemini_thinking,
+        });
+        Some(crate::runctl::fingerprint(&value))
+    }
+
+    /// "Reuse unchanged": a batch node given exactly what its last good answer was given
+    /// keeps that answer instead of calling again.
+    fn try_reuse(&mut self, id: usize) -> bool {
+        if !self.config.reuse_unchanged || self.batch.scope() == BatchScope::Compare {
+            return false;
+        }
+        let Some(fp) = self.node_fingerprint(id) else {
+            return false;
+        };
+        let lang = self.config.lang;
+        let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) else {
+            return false;
+        };
+        let good = !node.output.trim().is_empty() && !crate::node::is_failed_output(&node.output);
+        if !good || node.last_fingerprint.as_deref() != Some(fp.as_str()) {
+            return false;
+        }
+        node.reused = true;
+        self.status =
+            t(lang, "노드 '{}': 바뀐 것이 없어 지난 답을 다시 씁니다.").replace("{}", &node.title);
+        true
+    }
+
+    /// What this batch has spent so far (USD of priced calls, tokens); reused answers are
+    /// free.
+    fn batch_spent(&self) -> (f64, u64) {
+        if let Some(spent) = self.runctl.pass_spent.get() {
+            return spent;
+        }
+        let spent = self.batch_spent_now();
+        if self.runctl.in_pass {
+            self.runctl.pass_spent.set(Some(spent));
+        }
+        spent
+    }
+
+    fn batch_spent_now(&self) -> (f64, u64) {
+        let BatchState::Running { queue, done, .. } = &self.batch else {
+            return (0.0, 0);
+        };
+        // By set: asked for every node that starts, the scan was nodes² each time (8 s to
+        // start 5,000 at once).
+        let done: HashSet<usize> = done.iter().copied().collect();
+        let queue: HashSet<usize> = queue.iter().copied().collect();
+        let ran = self
+            .nodes
+            .iter()
+            .filter(|n| queue.contains(&n.id) && done.contains(&n.id) && !n.reused);
+        let extra = (self.runctl.extra_usd, self.runctl.extra_tokens);
+        ran.fold(extra, |(cost, tokens), n| {
+            (
+                cost + n.last_cost.unwrap_or(0.0),
+                tokens + n.last_usage.as_ref().map_or(0, crate::runctl::usage_tokens),
+            )
+        })
+    }
+
+    /// The reason this batch may not start more paid work, when its budget is spent.
+    pub(crate) fn budget_spent(&self) -> Option<String> {
+        let lang = self.config.lang;
+        let cfg = &self.config;
+        // No limit: nothing to add up.
+        if cfg.budget_usd <= 0.0 && cfg.budget_tokens == 0 {
+            return None;
+        }
+        let (cost, tokens) = self.batch_spent();
+        if cfg.budget_usd > 0.0 && cost >= cfg.budget_usd {
+            return Some(
+                t(
+                    lang,
+                    "[건너뜀] 이번 실행의 비용 상한(${cap})에 닿았습니다 (사용 ${spent}).",
+                )
+                .replace("{cap}", &format!("{:.2}", cfg.budget_usd))
+                .replace("{spent}", &format!("{cost:.4}")),
+            );
+        }
+        if cfg.budget_tokens > 0 && tokens >= cfg.budget_tokens {
+            return Some(
+                t(
+                    lang,
+                    "[건너뜀] 이번 실행의 토큰 상한({cap})에 닿았습니다 (사용 {spent}).",
+                )
+                .replace("{cap}", &cfg.budget_tokens.to_string())
+                .replace("{spent}", &tokens.to_string()),
+            );
+        }
+        None
+    }
+
+    /// What a batch over `ids` will roughly cost, without asking anyone: input from the
+    /// text each paid node is sent (and the expected answers of the paid nodes before it),
+    /// output from what the node answered in earlier runs.
+    pub(crate) fn estimate_run(&self, ids: &[usize]) -> crate::estimate::Estimate {
+        use crate::estimate::{Estimate, NodeGuess, OUTPUT_GUESS, past_output, rough_tokens};
+        let records = crate::runctl::runs_dir()
+            .map(|d| crate::runctl::list_record_heads(&d, 30))
+            .unwrap_or_default();
+        let now = chrono::Utc::now();
+        let mut est = Estimate::default();
+        // Tokens each node hands on: what a paid one is expected to answer, what the others
+        // hold now (a local step passes its inputs on).
+        let mut hands_on: std::collections::HashMap<usize, u64> = Default::default();
+        // Found by id: scanned, every step of every node's walk up its ancestors went over
+        // the canvas (3.4 s at 5,000, on the window's thread).
+        let by_id = crate::node::index_by_id(&self.nodes);
+        for id in topo_order(&self.nodes, ids) {
+            let Some(node) = by_id.get(&id).copied() else {
+                continue;
+            };
+            let holds = |src: &PromptNode| {
+                hands_on
+                    .get(&src.id)
+                    .copied()
+                    .unwrap_or_else(|| rough_tokens(&src.output))
+            };
+            let given: u64 = node
+                .inputs
+                .iter()
+                .filter_map(|src| by_id.get(src).copied())
+                .map(holds)
+                .sum();
+            // What the node is sent: its upstream text as the request builds it (up to 16
+            // earlier answers in a chain), not only the direct inputs. A 500-node chain was
+            // estimated 18-72 times too low and the budget stopped it halfway.
+            let sent: u64 =
+                crate::node::context_sources_in(node, &|id| by_id.get(&id).copied(), &|n| {
+                    hands_on.get(&n.id).is_some_and(|t| *t > 0) || !n.output.trim().is_empty()
+                })
+                .into_iter()
+                .map(holds)
+                .sum();
+            let paid = node.mode.calls_provider() && self.node_provider(node).bills();
+            // Answered already: a resumed node in a batch handed in, or one "run only what
+            // changed" will reuse.
+            let free = self.runctl.reattach.contains_key(&id)
+                || (self.config.reuse_unchanged
+                    && node.mode.reusable()
+                    && !node.output.trim().is_empty()
+                    && !crate::node::is_failed_output(&node.output)
+                    && node.last_fingerprint.is_some()
+                    && node.last_fingerprint == self.node_fingerprint(id));
+            if !paid || free {
+                let now_holds = rough_tokens(&node.output);
+                let passes = if node.mode.is_local() { given } else { 0 };
+                hands_on.insert(id, now_holds.max(passes));
+                continue;
+            }
+            let calls = if node.mode == NodeMode::Map {
+                if node.inputs.iter().any(|src| ids.contains(src)) {
+                    est.unknown_items += 1;
+                    1
+                } else {
+                    let items = crate::exec::split_items(&crate::exec::joined(
+                        &crate::node::direct_inputs(node, &self.nodes),
+                    ));
+                    (items.len() as u64).max(1)
+                }
+            } else {
+                1
+            };
+            let per_call = past_output(&records, id, &node.title);
+            let output = per_call.unwrap_or(OUTPUT_GUESS) * calls;
+            let own = rough_tokens(&node.prompt)
+                + rough_tokens(&node.system)
+                + attached_tokens(&node.attachments);
+            let mut guess = NodeGuess {
+                id,
+                model: self.node_model(node),
+                calls,
+                input: own * calls + sent.max(given),
+                output,
+                counted: false,
+                from_records: per_call.is_some(),
+                usd: None,
+            }
+            .priced(now);
+            if self.runctl.discount && self.batchable(node) {
+                guess.usd = guess.usd.map(|c| c * BATCH_PRICE);
+            }
+            est.nodes.push(guess);
+            hands_on.insert(id, output);
+        }
+        est
+    }
+
+    /// The run menu's estimate for every node that is on: shown at once from the text, then
+    /// Claude nodes' input is counted by Claude itself (free) in the background.
+    pub(crate) fn spawn_estimate(&mut self) {
+        let ids: Vec<usize> = self
+            .nodes
+            .iter()
+            .filter(|n| n.enabled)
+            .map(|n| n.id)
+            .collect();
+        let est = self.estimate_run(&ids);
+        let mut asks = Vec::new();
+        for guess in est.nodes.iter().filter(|g| g.calls == 1) {
+            let Some(node) = self.nodes.iter().find(|n| n.id == guess.id) else {
+                continue;
+            };
+            if self.node_provider(node) != Provider::Claude {
+                continue;
+            }
+            let mut context = ancestor_context(node, &self.nodes);
+            context.extend(node.context.iter().cloned());
+            let system = if node.system.trim().is_empty() {
+                node.mode.system_preset().unwrap_or("").to_string()
+            } else {
+                node.system.clone()
+            };
+            let req = LlmRequest::new(node.prompt.clone(), context, guess.model.clone())
+                .with_options(node.temperature, node.max_tokens, system);
+            asks.push((guess.id, self.node_client(node), req));
+        }
+        self.runctl.estimate = Some(est);
+        self.runctl.estimate_job = None;
+        if asks.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let counted: Vec<(usize, u64)> = asks
+                .into_iter()
+                .filter_map(|(id, client, req)| match client.count_tokens(&req) {
+                    Some(Ok(n)) => Some((id, n)),
+                    _ => None,
+                })
+                .collect();
+            let _ = tx.send(counted);
+        });
+        self.runctl.estimate_job = Some(rx);
+    }
+
+    /// Takes in the provider's counts once they came. The count leaves attachments out, so
+    /// their guessed share is kept on top.
+    pub(crate) fn poll_estimate(&mut self) {
+        let Some(rx) = &self.runctl.estimate_job else {
+            return;
+        };
+        let counted = match rx.try_recv() {
+            Ok(counted) => counted,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
+        };
+        self.runctl.estimate_job = None;
+        let now = chrono::Utc::now();
+        for (id, n) in counted {
+            let attached = self
+                .nodes
+                .iter()
+                .find(|node| node.id == id)
+                .map_or(0, |node| attached_tokens(&node.attachments));
+            let discounted = self.runctl.discount
+                && self
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == id)
+                    .is_some_and(|node| self.batchable(node));
+            let Some(est) = self.runctl.estimate.as_mut() else {
+                return;
+            };
+            if let Some(g) = est.nodes.iter_mut().find(|g| g.id == id) {
+                g.input = n + attached;
+                g.counted = true;
+                *g = g.clone().priced(now);
+                if discounted {
+                    g.usd = g.usd.map(|c| c * BATCH_PRICE);
+                }
+            }
+        }
+    }
+
+    /// A run nobody watches (a schedule, a changed file) that the estimate held back: the
+    /// alarm says so, as the window may be closed.
+    pub(crate) fn alarm_if_held(&mut self) {
+        if self.runctl.blocked.is_some() {
+            let why = self.status.clone();
+            self.launch_alarm(why);
+        }
+    }
+
+    /// Starts the batch the estimate held back, as it was asked.
+    pub(crate) fn run_anyway(&mut self) {
+        let Some(b) = self.runctl.blocked.take() else {
+            return;
+        };
+        self.runctl.over_ok = true;
+        self.runctl.discount = b.discount;
+        self.runctl.force_chain = b.chain;
+        self.runctl.reattach = b.reattach;
+        self.runctl.unknown = b.unknown;
+        if self.start_batch(b.targets, b.scope, b.skipped_off, b.skipped_empty) {
+            if let Some(id) = b.resumed {
+                if self.runctl.resume.as_ref().is_some_and(|r| r.id == id) {
+                    self.runctl.resume = None;
+                }
+                Self::close_record_on_disk(&id);
+            }
+        } else {
+            self.runctl.discount = false;
+            self.runctl.force_chain = false;
+            self.runctl.reattach.clear();
+            self.runctl.unknown.clear();
+        }
+        self.runctl.over_ok = false;
+    }
+
+    /// What a node is given when it starts, hashed, for replaying a record: the reuse
+    /// fingerprint where the node has one, otherwise its mode, settings, prompt (variables
+    /// filled) and inputs. A node that writes or sends is replayed too: a replay is for
+    /// testing and showing, where it must not act again.
+    pub(crate) fn replay_key(&self, id: usize) -> Option<String> {
+        if let Some(fp) = self.node_fingerprint(id) {
+            return Some(fp);
+        }
+        let node = self.nodes.iter().find(|n| n.id == id)?;
+        let vars = self.active_vars();
+        let fill = |s: &str| crate::runctl::fill_vars(s, &vars).unwrap_or_else(|_| s.to_string());
+        let given: Vec<String> = crate::node::direct_inputs(node, &self.nodes)
+            .into_iter()
+            .map(|d| d.text)
+            .collect();
+        let stamps = |paths: &mut dyn Iterator<Item = std::path::PathBuf>| -> Vec<String> {
+            paths
+                .map(|p| crate::runctl::FileStamp::of(&p).key())
+                .collect()
+        };
+        let attached = stamps(&mut node.attachments.iter().map(std::path::PathBuf::from));
+        // A file node's answer is its files: a changed file is a different answer.
+        let read = if node.mode == NodeMode::FileRead {
+            let dir = std::path::Path::new(self.config.file_dir.trim());
+            crate::runctl::file_stamps(dir, &fill(&node.prompt))
+                .into_iter()
+                .map(|f| f.key())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(crate::runctl::fingerprint(&serde_json::json!({
+            "mode": crate::blueprint::mode_name(node.mode),
+            "prompt": fill(&node.prompt),
+            "system": fill(&node.system),
+            "provider": self.node_provider(node).label(Lang::En),
+            "model": self.node_model(node),
+            "temperature": node.temperature,
+            "max_tokens": node.max_tokens,
+            "attachments": attached,
+            "files": read,
+            "inputs": given,
+        })))
+    }
+
+    /// During a replay: Some(true) when the record had this node's answer for what it is
+    /// given now (it is put back), Some(false) when it had none and the replay is offline
+    /// (the node failed), None to run it for real.
+    fn try_replay(&mut self, id: usize) -> Option<bool> {
+        let lang = self.config.lang;
+        let replay = self.runctl.replay.as_ref()?;
+        let key = self.runctl.keys.get(&id)?;
+        let hit = replay
+            .record
+            .nodes
+            .iter()
+            .find(|r| r.id == id && r.ok && r.key.as_ref() == Some(key))
+            // Cut at the record's limit: not the whole answer.
+            .filter(|r| r.output.chars().count() < crate::runctl::RECORD_OUTPUT_MAX)
+            .map(|r| r.output.clone());
+        match hit {
+            Some(output) => {
+                let node = self.nodes.iter_mut().find(|n| n.id == id)?;
+                Self::stash_output(node);
+                node.output = output;
+                node.reused = true;
+                node.last_usage = None;
+                node.last_cost = None;
+                self.status =
+                    t(lang, "노드 '{}': 녹화된 답을 다시 씁니다.").replace("{}", &node.title);
+                self.mark_dirty();
+                Some(true)
+            }
+            None if replay.offline => {
+                let text = t(
+                    lang,
+                    "[오류] 녹화에 이 입력의 답이 없어 실행하지 않았습니다 (녹화만 쓰는 재생).",
+                );
+                self.fail_node(id, text.to_string());
+                Some(false)
+            }
+            None => None,
+        }
+    }
+
+    /// Runs every node that is on, answering from `rec` where nothing changed since: what
+    /// changed runs for real (or, `offline`, fails).
+    pub(crate) fn replay_run(&mut self, rec: crate::runctl::RunRecord, offline: bool) {
+        if self.batch.is_active() {
+            return;
+        }
+        self.runctl.replay = Some(crate::runctl::Replay {
+            record: rec,
+            offline,
+        });
+        self.run_batch();
+        if !self.batch.is_active() && self.runctl.replay.is_some() {
+            // Nothing started (or it all ended at once and was cleared already).
+            self.runctl.replay = None;
+        }
+    }
+
+    /// Whether a node can go to a discount batch: a Claude answer of the plain kind (no
+    /// files, images, skills or tools; nothing streamed or post-processed).
+    pub(crate) fn batchable(&self, node: &PromptNode) -> bool {
+        self.node_provider(node) == Provider::Claude
+            && node.mode.calls_provider()
+            && !matches!(
+                node.mode,
+                NodeMode::Agent
+                    | NodeMode::Image
+                    | NodeMode::Audio
+                    | NodeMode::Judge
+                    | NodeMode::Map
+                    | NodeMode::SubCanvas
+                    | NodeMode::Extract
+                    | NodeMode::AiSearch
+                    | NodeMode::WebAnswer
+                    | NodeMode::DataAnswer
+            )
+            && node.hosted_skills.is_empty()
+            && node.skills.is_empty()
+            && node.attachments.is_empty()
+            && !node.see_images
+    }
+
+    /// Queues a node for the discount batch handed in at the end of this pass. It waits like
+    /// any job; the answer arrives when the whole batch has ended.
+    fn queue_for_batch(&mut self, node_id: usize) {
+        let lang = self.config.lang;
+        let Some(node) = self.nodes.iter().find(|n| n.id == node_id) else {
+            return;
+        };
+        let mut context = ancestor_context(node, &self.nodes);
+        context.extend(node.context.iter().cloned());
+        push_feedback(node, &mut context);
+        let system = if node.system.trim().is_empty() {
+            node.mode.system_preset().unwrap_or("").to_string()
+        } else {
+            node.system.clone()
+        };
+        let model = self.node_model(node);
+        let req = LlmRequest::new(
+            feedback_prompt_on(node, &node.prompt),
+            context,
+            model.clone(),
+        )
+        .with_options(node.temperature, node.max_tokens, system)
+        .with_effort(node.effort.map(|e| e.key()));
+        let title = node.title.clone();
+        self.note_model(model);
+        let (tx, rx) = mpsc::channel();
+        let (ptx, prx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.pending.insert(
+            node_id,
+            PendingJob {
+                rx,
+                progress: Some(prx),
+                started: Instant::now(),
+                timeout: BATCH_WAIT,
+                kind: JobKind::Generate,
+                cancel: Some(Arc::clone(&cancel)),
+            },
+        );
+        self.runctl.batched.insert(node_id);
+        self.runctl.to_batch.push(crate::runctl::BatchSlot {
+            id: node_id,
+            req,
+            tx,
+            progress: ptx,
+            cancel,
+        });
+        self.status = t(
+            lang,
+            "노드 '{title}': 할인 일괄 처리에 넣었습니다 (최대 24시간).",
+        )
+        .replace("{title}", &title);
+    }
+
+    /// Hands the queued discount nodes in, one batch per pass (a resumed node rejoins the
+    /// batch it was already in).
+    fn flush_batches(&mut self) {
+        if self.runctl.to_batch.is_empty() {
+            return;
+        }
+        let slots = std::mem::take(&mut self.runctl.to_batch);
+        let mut groups: Vec<(Option<String>, Vec<crate::runctl::BatchSlot>)> = Vec::new();
+        for slot in slots {
+            let joins = self.runctl.reattach.remove(&slot.id);
+            match groups.iter_mut().find(|(g, _)| *g == joins) {
+                Some((_, list)) => list.push(slot),
+                None => groups.push((joins, vec![slot])),
+            }
+        }
+        let (endpoint, _, _) = self.config.connection_for(Provider::Claude);
+        let key = self.key_for(Provider::Claude);
+        for (existing, slots) in groups {
+            let client =
+                crate::llm::ClaudeClient::new(endpoint.clone(), key.clone(), self.timeout())
+                    .with_cache(self.config.claude_cache);
+            let log = Arc::clone(&self.runctl.batch_log);
+            let lang = self.config.lang;
+            std::thread::Builder::new()
+                .name("job-claude-batch".to_string())
+                .spawn(move || run_claude_batch(&client, existing, slots, &log, lang))
+                .ok();
+        }
+    }
+
+    /// Puts the batches the threads handed in into the run record.
+    fn take_batch_log(&mut self) {
+        let handed: Vec<crate::runctl::RecordBatch> = match self.runctl.batch_log.lock() {
+            Ok(mut log) => std::mem::take(&mut *log),
+            Err(_) => return,
+        };
+        if handed.is_empty() {
+            return;
+        }
+        if let Some(record) = self.runctl.record.as_mut() {
+            record.batches.extend(handed);
+            self.save_run_record();
+        }
+    }
+
+    /// Runs every node that is on, its Claude answers through the Message Batches API at
+    /// half the price. Each step of links waits for its batch (up to a day), so a canvas
+    /// with approvals, branches, waits or judges is refused.
+    pub(crate) fn run_discounted(&mut self) {
+        let lang = self.config.lang;
+        if self.batch.is_active() {
+            self.refuse_second_batch();
+            return;
+        }
+        let on: Vec<&PromptNode> = self.nodes.iter().filter(|n| n.enabled).collect();
+        if on.iter().any(|n| n.mode.is_gate()) {
+            self.status = t(
+                lang,
+                "승인·분기·대기·평가 노드가 있는 캔버스는 할인 실행을 할 수 없습니다 (단계마다 최대 24시간이 걸립니다).",
+            )
+            .to_string();
+            return;
+        }
+        if !on.iter().any(|n| self.batchable(n)) {
+            self.status = t(
+                lang,
+                "할인 실행할 Claude 노드가 없습니다 (첨부·이미지·스킬이 없는 Claude AI 답변 노드만 일괄 처리됩니다).",
+            )
+            .to_string();
+            return;
+        }
+        // Each level of links is one batch after the other, each up to a day: a 500-node
+        // chain was 500 batches in a row. Asked again before a deep one starts.
+        let enabled: Vec<PromptNode> = on.iter().map(|n| (*n).clone()).collect();
+        let levels = crate::node::flow_depths(&enabled)
+            .values()
+            .copied()
+            .max()
+            .map_or(1, |d| d + 1);
+        if levels > DISCOUNT_DEEP_LEVELS
+            && !self
+                .runctl
+                .discount_armed
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(6))
+        {
+            self.runctl.discount_armed = Some(Instant::now());
+            self.status = t(
+                lang,
+                "연결이 {n}단이라 할인 실행은 묶음 {n}개를 차례로 보냅니다 (묶음마다 최대 24시간). 그래도 하려면 한 번 더 누르세요.",
+            )
+            .replace("{n}", &levels.to_string());
+            return;
+        }
+        self.runctl.discount_armed = None;
+        self.runctl.discount = true;
+        self.run_batch();
+        if !self.batch.is_active() {
+            self.runctl.discount = false;
+        } else if levels > 1 {
+            self.status = format!(
+                "{} · {}",
+                self.status,
+                t(lang, "연결 {n}단: 묶음 {n}개를 차례로 보냅니다")
+                    .replace("{n}", &levels.to_string())
+            );
+        }
+    }
+
+    /// `budget_spent`, for a node that would spend (local steps cost nothing).
+    fn over_budget(&self, id: usize) -> Option<String> {
+        let node = self.nodes.iter().find(|n| n.id == id)?;
+        if !node.mode.takes_slot() {
+            return None;
+        }
+        self.budget_spent()
+    }
+
+    /// Writes the record now, or (within a second of the last write) once that second is
+    /// up: see `flush_run_record`.
+    pub(crate) fn save_run_record_soon(&mut self) {
+        let recent = self
+            .runctl
+            .record_written
+            .is_some_and(|at| at.elapsed() < RECORD_EVERY);
+        if recent {
+            self.runctl.record_pending = true;
+        } else {
+            self.save_run_record();
+        }
+    }
+
+    /// A record change held back by `save_run_record_soon`, written once its second is up.
+    pub(crate) fn flush_run_record(&mut self, force: bool) {
+        let due = self
+            .runctl
+            .record_written
+            .is_none_or(|at| at.elapsed() >= RECORD_EVERY);
+        if self.runctl.record_pending && (force || due) {
+            self.save_run_record();
+        }
+    }
+
+    /// Writes the running batch's record (start, every finished node, the end).
+    pub(crate) fn save_run_record(&mut self) {
+        self.runctl.record_pending = false;
+        self.runctl.record_written = Some(Instant::now());
+        if self.config.keep_runs == 0 {
+            return;
+        }
+        let Some(dir) = crate::runctl::runs_dir() else {
+            return;
+        };
+        let Some(record) = self.runctl.record.as_mut() else {
+            return;
+        };
+        if let BatchState::Running {
+            queue,
+            done,
+            failed,
+            ..
+        } = &self.batch
+        {
+            record.queue = queue.clone();
+            record.done = done.clone();
+            record.failed = failed.clone();
+        }
+        record.running = record
+            .queue
+            .iter()
+            .copied()
+            .filter(|id| {
+                (self.pending.contains_key(id) && !self.approvals.contains_key(id))
+                    || self.runctl.retry.contains_key(id)
+            })
+            .collect();
+        record.extra = (self.runctl.extra_usd, self.runctl.extra_tokens);
+        let path = crate::runctl::record_path(&dir, &record.id);
+        if let Ok(json) = serde_json::to_string(record) {
+            self.runctl.write(path, json);
+        }
+    }
+
+    /// One node of the running batch finished (ran, failed, was skipped or reused).
+    fn record_node(&mut self, id: usize) {
+        let tries = self
+            .runctl
+            .attempts
+            .get(&id)
+            .copied()
+            .or_else(|| self.runctl.tries_done.remove(&id))
+            .unwrap_or(0);
+        let Some(node) = self.nodes.iter().find(|n| n.id == id) else {
+            return;
+        };
+        let mut entry = crate::runctl::RunNode::of(node, tries);
+        entry.key = self.runctl.keys.remove(&id);
+        let Some(record) = self.runctl.record.as_mut() else {
+            return;
+        };
+        if !record.queue.contains(&id) {
+            return;
+        }
+        record.put(entry);
+        self.save_run_record_soon();
+    }
+
+    /// Closes the running batch's record and keeps only the newest ones.
+    pub(crate) fn end_run_record(&mut self, state: crate::runctl::RunState) {
+        self.close_trace(state);
+        if self.runctl.record.is_none() {
+            return;
+        }
+        if let Some(record) = self.runctl.record.as_mut() {
+            record.state = state;
+            if state != crate::runctl::RunState::Interrupted {
+                record.ended = Some(crate::state::unix_now());
+            }
+        }
+        self.save_run_record();
+        if state != crate::runctl::RunState::Interrupted {
+            self.runctl.finished = self.runctl.record.take();
+        }
+        if let Some(dir) = crate::runctl::runs_dir()
+            && self.config.keep_runs > 0
+        {
+            crate::runctl::prune(&dir, self.config.keep_runs as usize);
+        }
+        self.runctl.history = None;
+    }
+
+    /// Sends the run span of the batch that just ended (once).
+    fn close_trace(&mut self, state: crate::runctl::RunState) {
+        let Some((span_id, start_ns)) = self.trace_root.take() else {
+            return;
+        };
+        let (Some(trace_id), false) = (
+            self.trace_id.clone(),
+            self.config.otel_endpoint.trim().is_empty(),
+        ) else {
+            return;
+        };
+        let record = self.runctl.record.as_ref();
+        let run = crate::otel::RunSpan {
+            trace_id,
+            span_id,
+            start_ns,
+            run_id: record.map(|r| r.id.clone()).unwrap_or_default(),
+            scope: record.map(|r| r.scope.clone()).unwrap_or_default(),
+            nodes: record.map_or(0, |r| r.nodes.len()),
+            failed: record.map_or(0, |r| r.nodes.iter().filter(|n| !n.ok).count()),
+            stopped: match state {
+                crate::runctl::RunState::Cancelled => Some("cancelled"),
+                crate::runctl::RunState::Interrupted => Some("interrupted"),
+                _ => None,
+            },
+        };
+        crate::otel::send(&self.config.otel_endpoint, crate::otel::run_body(&run));
+    }
+
+    /// Runs `wanted` (those that can run) as a "selected" batch with the current mode.
+    pub(crate) fn run_ids(&mut self, wanted: Vec<usize>) -> bool {
+        if self.refuse_second_batch() {
+            return false;
+        }
+        let lang = self.config.lang;
+        let busy: Vec<usize> = self.pending.keys().copied().collect();
+        let targets = runnable_subset(&self.nodes, &wanted, &busy);
+        if targets.is_empty() {
+            self.status = t(
+                lang,
+                "실행할 노드가 없습니다 (OFF·빈 프롬프트·실행 중 제외).",
+            )
+            .to_string();
+            return false;
+        }
+        let (off, empty) = Self::skipped_counts(&self.nodes, &wanted);
+        self.start_batch(targets, BatchScope::Selected, off, empty)
+    }
+
+    /// Runs `id` and every node after it.
+    pub(crate) fn run_from(&mut self, id: usize) -> bool {
+        let wanted = crate::runctl::downstream(&self.nodes, id);
+        self.run_ids(wanted)
+    }
+
+    /// Runs every node before `id`, then `id`.
+    pub(crate) fn run_up_to(&mut self, id: usize) -> bool {
+        let wanted = crate::runctl::upstream(&self.nodes, id);
+        self.run_ids(wanted)
+    }
+
+    /// Runs again the nodes the last batch did not finish well: failed, skipped after a
+    /// failure, or stopped.
+    pub(crate) fn run_failed_again(&mut self) -> bool {
+        let lang = self.config.lang;
+        let wanted: Vec<usize> = self
+            .runctl
+            .last_batch
+            .as_ref()
+            .map(|b| b.failed.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| self.nodes.iter().any(|n| n.id == *id))
+            .collect();
+        if wanted.is_empty() {
+            self.status = t(lang, "다시 실행할 실패 노드가 없습니다.").to_string();
+            return false;
+        }
+        self.run_ids(wanted)
+    }
+
+    /// Ends a batch node as failed with `text` as its output, without running it.
+    fn fail_node(&mut self, id: usize, text: String) {
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+            Self::stash_output(node);
+            self.status = format!("{}: {text}", node.title);
+            node.output = text;
+            self.mark_dirty();
+        }
+        self.cascade_advance(id, false);
+    }
+
+    /// Finishes the batch when empty. Called whenever a job leaves.
+    /// Also called from poll so the batch never stalls when a tool job finishes last.
+    /// How long the longest rate-limit rest still runs, if any does.
+    pub(crate) fn cooldown_left(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.runctl
+            .cooldown
+            .values()
+            .filter(|until| **until > now)
+            .map(|until| *until - now)
+            .max()
+    }
+
+    pub(crate) fn finish_batch_if_idle(&mut self) {
+        let lang = self.config.lang;
+        if !matches!(self.batch, BatchState::Running { .. }) {
+            return;
+        }
+        // Inside a readiness pass the pass is not over: whoever started it checks once it
+        // is (asked here, the nodes the pass was about to start looked stranded).
+        if self.runctl.launching {
+            return;
+        }
+        // A node run on its own that waits for a person (up to a year) is not this batch's:
+        // waiting for it kept the batch "running", and schedules, file watching, MCP runs and
+        // suites were refused until someone answered.
+        let busy = {
+            let queue = self.batch.queue();
+            self.pending
+                .iter()
+                .any(|(id, job)| queue.contains(id) || job.timeout < APPROVAL_WAIT)
+        };
+        if !busy && self.runctl.retry.is_empty() {
+            // Nodes of this batch that neither ran nor failed: they waited on a job outside
+            // it (a tool call on the node before, an approval run alone). Started now if
+            // they can; otherwise they did not run, and say so, so "run the failed ones
+            // again" takes them. The batch used to end as complete without them.
+            let stranded: Vec<usize> = match &self.batch {
+                BatchState::Running {
+                    queue,
+                    done,
+                    failed,
+                    ..
+                } => queue
+                    .iter()
+                    .filter(|id| !done.contains(id) && !failed.contains(id))
+                    .copied()
+                    .collect(),
+                BatchState::Idle => Vec::new(),
+            };
+            // Resting after a rate limit, they are not stranded: they start when it ends.
+            if !stranded.is_empty() && self.cooldown_left().is_some() {
+                return;
+            }
+            if !stranded.is_empty() {
+                self.launch_ready(None);
+                if stranded.iter().any(|id| self.pending.contains_key(id))
+                    || !self.runctl.retry.is_empty()
+                {
+                    return;
+                }
+                let why = t(
+                    lang,
+                    "[오류] 실행되지 않았습니다: 기다리던 앞 노드가 이 실행 밖의 작업이었습니다. 다시 실행하세요.",
+                )
+                .to_string();
+                for id in stranded {
+                    let open = matches!(
+                        &self.batch,
+                        BatchState::Running { done, failed, .. }
+                            if !done.contains(&id) && !failed.contains(&id)
+                    );
+                    if open {
+                        self.fail_node(id, why.clone());
+                    }
+                }
+                // Failing them may have ended the batch already.
+                if !matches!(self.batch, BatchState::Running { .. }) {
+                    return;
+                }
+            }
+            let scope = self.batch.scope();
+            let queue = self.batch.queue().to_vec();
+            let failed_ids = match &self.batch {
+                BatchState::Running { failed, .. } => failed.clone(),
+                BatchState::Idle => Vec::new(),
+            };
+            // A person's rejection (and what it stopped) is counted apart from errors.
+            let output_of = |id: &usize| {
+                self.nodes
+                    .iter()
+                    .find(|n| n.id == *id)
+                    .map_or("", |n| n.output.as_str())
+            };
+            let by_person = failed_ids
+                .iter()
+                .filter(|id| crate::node::is_stopped_by_person(output_of(id)))
+                .count();
+            let rejected = failed_ids
+                .iter()
+                .filter(|id| crate::node::is_rejected_output(output_of(id)))
+                .count();
+            let failed = failed_ids.len() - by_person;
+            self.runctl.last_batch = Some(crate::runctl::LastBatch::ended(
+                queue.clone(),
+                failed_ids,
+                &self.nodes,
+                self.runctl.last_batch.as_ref(),
+            ));
+            self.end_run_record(crate::runctl::RunState::Done);
+            self.runctl.vars_override = None;
+            self.runctl.vars_from_suite = false;
+            self.runctl.discount = false;
+            self.runctl.reattach.clear();
+            self.runctl.unknown.clear();
+            self.runctl.force_chain = false;
+            let replayed = self.runctl.replay.take().is_some();
+            self.batch = BatchState::Idle;
+            self.trace_id = None;
+            let (ok_key, fail_key) = match scope {
+                BatchScope::All => (
+                    "전체 실행 완료. 전체 결과 버튼으로 모아보세요.",
+                    "전체 실행 완료 (실패 {failed}개). 전체 결과 버튼으로 모아보세요.",
+                ),
+                BatchScope::Selected => (
+                    "선택 실행 완료. 전체 결과 버튼으로 모아보세요.",
+                    "선택 실행 완료 (실패 {failed}개). 전체 결과 버튼으로 모아보세요.",
+                ),
+                BatchScope::Compare => (
+                    "AI 비교 완료. 평가 노드에서 점수를 보세요.",
+                    "AI 비교 완료 (실패 {failed}개). 평가 노드에서 점수를 보세요.",
+                ),
+            };
+            self.status = if failed > 0 {
+                t(lang, fail_key).replace("{failed}", &failed.to_string())
+            } else {
+                t(lang, ok_key).to_string()
+            };
+            if rejected > 0 {
+                let note = t(lang, "거절 {n}개").replace("{n}", &rejected.to_string());
+                self.status = format!("{} · {note}", self.status);
+            }
+            let reused = self
+                .nodes
+                .iter()
+                .filter(|n| n.reused && queue.contains(&n.id))
+                .count();
+            if reused > 0 {
+                let note = if replayed {
+                    t(lang, "녹화에서 재생 {n}개")
+                } else {
+                    t(lang, "재사용 {n}개")
+                }
+                .replace("{n}", &reused.to_string());
+                self.status = format!("{} · {note}", self.status);
+            }
+            if let Some(spent) = usage_summary(lang, &self.nodes, &queue) {
+                self.status = format!("{} · {spent}", self.status);
+            }
+            if let Some(ab) = self.finish_skill_ab() {
+                self.skill_report = ab.clone();
+                self.status = format!("{} · {ab}", self.status);
+            }
+            // Batch completion alarm: summary + the head of the combined results.
+            // Only this batch's nodes: a "run selected" alarm must not carry unrelated old outputs.
+            let ran: Vec<PromptNode> = self
+                .nodes
+                .iter()
+                .filter(|n| queue.contains(&n.id))
+                .cloned()
+                .collect();
+            let body = crate::alarm::cap_text(&combined_results(&ran), 1200);
+            self.launch_alarm(format!("{}\n\n{}", self.status, body));
+            // Not for a replay (shown as costing nothing) or a suite's row.
+            if scope != BatchScope::Compare && !replayed && self.suite_drive.is_none() {
+                self.auto_live_ai(&ran);
+            }
+        }
+    }
+
+    pub(crate) fn poll_jobs(&mut self) {
+        self.flush_run_record(false);
+        let lang = self.config.lang;
+        // Flushes agent progress first. Fixes the order so the completion message comes later
+        // and is never overwritten by a stale progress message.
+        let mut latest: Option<String> = None;
+        for job in self.pending.values_mut() {
+            if let Some(prx) = &job.progress {
+                while let Ok(msg) = prx.try_recv() {
+                    if let Some(secs) = msg
+                        .strip_prefix(SUB_LIMIT_MARK)
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        // Its own watch cancels it at the limit; this is for a thread
+                        // that does not stop then.
+                        let past = Duration::from_secs(secs).saturating_mul(2) + BACKSTOP_SLACK;
+                        job.timeout = job.timeout.max(past);
+                        continue;
+                    }
+                    latest = Some(msg);
+                }
+            }
+        }
+        if let Some(msg) = latest {
+            self.status = msg;
+        }
+        self.fire_due_retries();
+        // Before the jobs are read: an approval answered here is taken in this same pass.
+        self.auto_approve_due();
+        // Steps that answer at once (a template, a merge) are taken again in this same frame
+        // while they keep coming, for a few milliseconds: taken one a frame, a chain of
+        // 5,000 of them took minutes.
+        let frame_start = Instant::now();
+        loop {
+            let ids: Vec<usize> = self.pending.keys().copied().collect();
+            // The answers taken here start what they free in one readiness pass after them:
+            // a pass for each of 5,000 answers that came together held one frame for 15 s.
+            let outer = std::mem::replace(&mut self.runctl.launching, true);
+            let mut took = false;
+            for id in ids {
+                let done = self.poll_one(id);
+                if done {
+                    took = true;
+                    self.pending.remove(&id);
+                    self.streams.remove(&id);
+                    // A node that will try again has not answered: its judge keeps waiting.
+                    if !self.runctl.retry.contains_key(&id) {
+                        self.settle_judge_waits(id);
+                    }
+                }
+            }
+            self.runctl.launching = outer;
+            if !outer && std::mem::take(&mut self.runctl.relaunch) {
+                self.launch_ready(None);
+            }
+            if outer
+                || !took
+                || !self.batch.is_active()
+                || frame_start.elapsed() >= INSTANT_STEPS_PER_FRAME
+            {
+                break;
+            }
+        }
+        // A retry fired above may have queued a discount node.
+        self.flush_batches();
+        self.take_batch_log();
+        // Finishes so the batch never stalls when a tool job finishes last.
+        self.finish_batch_if_idle();
+        self.poll_mcp();
+        // Also polls the connection test job.
+        if let Some(job) = self.test_job.take() {
+            match job.rx.try_recv() {
+                Ok(JobResult::Text(_) | JobResult::Llm { .. } | JobResult::Priced { .. }) => {
+                    self.test_status = t(lang, "연결 성공: 모델이 응답했습니다.").to_string();
+                }
+                Ok(JobResult::Error(e)) => {
+                    self.test_status = t(lang, "연결 실패: {e}").replace("{e}", &e.display(lang));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if job.started.elapsed() > job.timeout {
+                        self.test_status = t(lang, "연결 실패: 시간 초과").to_string();
+                    } else {
+                        self.test_job = Some(job);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.test_status = t(lang, "연결 실패: 작업이 중단됨").to_string();
+                }
+            }
+        }
+        // Also polls the alarm delivery job.
+        if self.alarm_job.is_none()
+            && let Some(next) = self.alarm_queue.pop_front()
+        {
+            self.launch_alarm(next);
+        }
+        if let Some(job) = self.alarm_job.take() {
+            match job.rx.try_recv() {
+                Ok(
+                    JobResult::Text(sent)
+                    | JobResult::Llm { text: sent, .. }
+                    | JobResult::Priced { text: sent, .. },
+                ) => {
+                    self.alarm_status = t(lang, "알람 전송됨: {sent}").replace("{sent}", &sent);
+                }
+                Ok(JobResult::Error(e)) => {
+                    self.alarm_status = t(lang, "알람 실패: {e}").replace("{e}", &e.display(lang));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if job.started.elapsed() > job.timeout {
+                        self.alarm_status = t(lang, "알람 실패: 시간 초과").to_string();
+                    } else {
+                        self.alarm_job = Some(job);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.alarm_status = t(lang, "알람 실패: 작업이 중단됨").to_string();
+                }
+            }
+        }
+        self.poll_skill_job();
+        self.poll_live_ai();
+        self.poll_mcp_skill_fetch();
+        // Also polls the blueprint planning job.
+        if let Some(job) = self.blueprint_job.take() {
+            match job.rx.try_recv() {
+                Ok(
+                    JobResult::Text(text)
+                    | JobResult::Llm { text, .. }
+                    | JobResult::Priced { text, .. },
+                ) if self.blueprint_batch.is_some() => {
+                    if let Some(batch) = self.blueprint_batch.take() {
+                        self.take_blueprint_part(batch, &text);
+                    }
+                }
+                Ok(
+                    JobResult::Text(text)
+                    | JobResult::Llm { text, .. }
+                    | JobResult::Priced { text, .. },
+                ) => {
+                    self.take_blueprint_answer(&text);
+                }
+                // A network error, a time out or a dropped job gets the same one retry as an
+                // unusable answer (a long plan built in parts is not thrown away on one).
+                Ok(JobResult::Error(e)) => self.blueprint_failed(e.display(lang)),
+                Err(mpsc::TryRecvError::Empty) => {
+                    if job.started.elapsed() > job.timeout {
+                        self.blueprint_failed(t(lang, "시간 초과").to_string());
+                    } else {
+                        self.blueprint_job = Some(job);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.blueprint_failed(t(lang, "작업이 중단됨").to_string());
+                }
+            }
+        }
+    }
+
+    /// Sends one node run to the OpenTelemetry collector, when one is set.
+    pub(crate) fn trace_node(
+        &mut self,
+        id: usize,
+        model: Option<String>,
+        usage: Option<crate::llm::Usage>,
+        elapsed: impl Into<f64>,
+        error: Option<String>,
+    ) {
+        let span_id = self.span_ids.remove(&id);
+        if self.config.otel_endpoint.trim().is_empty() {
+            return;
+        }
+        let Some(node) = self.nodes.iter().find(|n| n.id == id) else {
+            return;
+        };
+        let (trace_id, span_id) = match span_id {
+            Some((t, s)) => (t, s),
+            None => (
+                self.trace_id
+                    .clone()
+                    .unwrap_or_else(|| crate::otel::random_hex(16)),
+                crate::otel::random_hex(8),
+            ),
+        };
+        let span = crate::otel::NodeSpan {
+            trace_id,
+            span_id,
+            parent: self.trace_root.as_ref().map(|(s, _)| s.clone()),
+            agent: node.mode == NodeMode::Agent,
+            node_id: id,
+            title: node.title.clone(),
+            mode: crate::blueprint::mode_name(node.mode),
+            model,
+            provider: self.node_provider(node),
+            usage,
+            elapsed: Duration::from_secs_f64(elapsed.into().max(0.0)),
+            error,
+            skills: node
+                .last_skills
+                .iter()
+                .map(|u| format!("{}@{}", u.name, u.hash))
+                .collect(),
+        };
+        crate::otel::export(&self.config.otel_endpoint, span);
+    }
+
+    /// Stashes one generation of output before overwriting and stamps the completion time.
+    /// The usage of the stashed run goes with it: whatever replaces the output sets its own.
+    pub(crate) fn stash_output(node: &mut PromptNode) {
+        if !node.output.is_empty() {
+            node.prev_output = Some(std::mem::take(&mut node.output));
+        }
+        node.last_done = Some(crate::state::unix_now());
+        node.last_usage = None;
+        node.last_cost = None;
+        node.branch_skipped = false;
+        node.reused = false;
+    }
+
+    /// Polls one job. Returns true when finished.
+    /// While its result is handled the job is still listed as pending (the caller removes
+    /// it): `finishing` tells the scheduler not to count it as running, or the node it
+    /// frees a slot for, or the one waiting for its answer, would not start.
+    pub(crate) fn poll_one(&mut self, id: usize) -> bool {
+        let before = self.runctl.finishing.replace(id);
+        let done = self.poll_one_job(id);
+        self.runctl.finishing = before;
+        done
+    }
+
+    /// Whether a job is running (listed and not the one being finished now).
+    pub(crate) fn job_running(&self, id: usize) -> bool {
+        self.pending.contains_key(&id) && self.runctl.finishing != Some(id)
+    }
+
+    fn poll_one_job(&mut self, id: usize) -> bool {
+        let lang = self.config.lang;
+        // Fast path: this runs every frame, so it only borrows without cloning.
+        // Clones kind only when actual handling (completion/timeout) is needed.
+        let (timed_out, elapsed, result) = match self.pending.get(&id) {
+            None => return true,
+            Some(job) => {
+                let span = job.started.elapsed();
+                // Receives before judging the timeout: a result that lands in the same frame
+                // as the deadline is kept instead of being reported as a timeout.
+                match job.rx.try_recv() {
+                    Ok(r) => (false, span.as_secs_f32(), Some(r)),
+                    Err(mpsc::TryRecvError::Empty) if span <= job.timeout => return false,
+                    Err(mpsc::TryRecvError::Empty) => (true, span.as_secs_f32(), None),
+                    Err(mpsc::TryRecvError::Disconnected) => (
+                        false,
+                        span.as_secs_f32(),
+                        Some(JobResult::Error(JobError::Other(
+                            t(lang, "작업 중단됨").to_string(),
+                        ))),
+                    ),
+                }
+            }
+        };
+        // Actual handling starts here: drops the borrow and clones only kind.
+        let Some(kind) = self.pending.get(&id).map(|job| job.kind.clone()) else {
+            return true;
+        };
+        if timed_out {
+            // A discount node that timed out is not a discount node any more: its next
+            // normal run was priced at half and skipped the run limits.
+            self.runctl.batched.remove(&id);
+            if matches!(
+                kind,
+                JobKind::Generate | JobKind::Media { .. } | JobKind::Exec
+            ) && self.schedule_retry(id, &JobError::Timeout)
+            {
+                return true;
+            }
+            self.judge_rounds.remove(&id);
+            self.judge_candidates.remove(&id);
+            self.end_attempts(id, false);
+            if matches!(
+                kind,
+                JobKind::Generate | JobKind::Media { .. } | JobKind::Exec
+            ) {
+                self.trace_node(
+                    id,
+                    None,
+                    None,
+                    elapsed,
+                    Some(JobError::Timeout.display(lang)),
+                );
+            }
+            match kind {
+                JobKind::Generate | JobKind::Media { .. } | JobKind::Exec => {
+                    if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+                        Self::stash_output(node);
+                        node.output =
+                            t(lang, "[오류] {e}").replace("{e}", &JobError::Timeout.display(lang));
+                        node.last_secs = Some(elapsed);
+                    }
+                }
+                JobKind::Tool { .. } => {
+                    // A manual tool call is not a batch step: like its normal result, it must not advance the batch.
+                    self.status = JobError::Timeout.display(lang);
+                    return true;
+                }
+                JobKind::ConnTest | JobKind::Blueprint => {}
+            }
+            self.cascade_advance(id, false);
+            return true;
+        }
+        // A timeout already returned true above, so a result must exist here.
+        let Some(result) = result else {
+            return true;
+        };
+        // A model answer is handled as text; its usage is priced and kept on the node (a
+        // discount batch at half the price).
+        let half = self.runctl.batched.remove(&id);
+        let result = match result {
+            JobResult::Llm { text, usage, model } if text.ends_with(crate::llm::GEMINI_CUT) => {
+                let kept = text.trim_end_matches(crate::llm::GEMINI_CUT).trim_end();
+                JobResult::Llm {
+                    text: format!("{kept}\n\n{}", t(lang, crate::llm::GEMINI_CUT)),
+                    usage,
+                    model,
+                }
+            }
+            other => other,
+        };
+        let (result, metered, llm_model) = match result {
+            JobResult::Llm { text, usage, model } => (
+                JobResult::Text(text),
+                usage.map(|u| {
+                    let cost = crate::pricing::cost(&model, &u, chrono::Utc::now())
+                        .map(|c| if half { c * BATCH_PRICE } else { c });
+                    (u, cost)
+                }),
+                Some(model),
+            ),
+            JobResult::Priced {
+                text,
+                usage,
+                model,
+                cost,
+            } => (
+                JobResult::Text(text),
+                usage.map(|u| (u, cost.map(|c| if half { c * BATCH_PRICE } else { c }))),
+                Some(model),
+            ),
+            // Failed after billed calls: priced and kept, and the error goes on as itself.
+            JobResult::Error(JobError::Spent(inner, mut u)) => {
+                // The call it failed on can have been billed too (thinking used up
+                // max_tokens): its tokens are in the error, not in the steps before it.
+                if let JobError::NoAnswer(_, Some(last)) = inner.as_ref() {
+                    u.add(last);
+                }
+                let model = self
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| self.node_model(n))
+                    .unwrap_or_default();
+                let cost = crate::pricing::cost(&model, &u, chrono::Utc::now())
+                    .map(|c| if half { c * BATCH_PRICE } else { c });
+                (JobResult::Error(*inner), Some((u, cost)), Some(model))
+            }
+            // No answer, but the tokens were billed: priced and kept like an answer's.
+            JobResult::Error(JobError::NoAnswer(msg, Some(u))) => {
+                let model = self
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| self.node_model(n))
+                    .unwrap_or_default();
+                let cost = crate::pricing::cost(&model, &u, chrono::Utc::now())
+                    .map(|c| if half { c * BATCH_PRICE } else { c });
+                (
+                    JobResult::Error(JobError::NoAnswer(msg, Some(u))),
+                    Some((u, cost)),
+                    Some(model),
+                )
+            }
+            other => (other, None, None),
+        };
+        if matches!(
+            kind,
+            JobKind::Generate | JobKind::Exec | JobKind::Media { .. }
+        ) {
+            let error = match &result {
+                JobResult::Error(e) => Some(e.display(lang)),
+                _ => None,
+            };
+            self.trace_node(id, llm_model, metered.map(|(u, _)| u), elapsed, error);
+        }
+        // Earlier tries of this run are paid for as well.
+        let metered = crate::runctl::add_spend(self.runctl.carried.remove(&id), metered);
+        match (kind, result) {
+            (JobKind::Generate | JobKind::Exec, JobResult::Text(text)) => {
+                self.end_attempts(id, true);
+                let vars = self.active_vars();
+                if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+                    if node.mode == NodeMode::Branch {
+                        // The rules as the job read them, with this run's values in: read
+                        // as written, `score >= {{var.t}}` chose another branch than the job.
+                        let rules = crate::runctl::fill_vars(&node.prompt, &vars)
+                            .unwrap_or_else(|_| node.prompt.clone());
+                        node.branch_taken = crate::exec::choose_branch(&rules, &text).ok();
+                    }
+                    Self::stash_output(node);
+                    node.output = text;
+                    node.record_run();
+                    node.last_secs = Some(elapsed);
+                    node.last_usage = metered.map(|(u, _)| u);
+                    node.last_cost = metered.and_then(|(_, c)| c);
+                    self.status = t(lang, "노드 '{}' 실행 완료.").replace("{}", &node.title);
+                    self.mark_dirty();
+                }
+                if !self.judge_retry(id) {
+                    self.cascade_advance(id, true);
+                }
+            }
+            (JobKind::Media { media }, JobResult::Text(path)) => {
+                self.end_attempts(id, true);
+                if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+                    Self::stash_output(node);
+                    match media {
+                        MediaKind::Image => {
+                            node.image_path = Some(path.clone());
+                            node.output =
+                                t(lang, "[이미지 저장됨] {path}").replace("{path}", &path);
+                        }
+                        MediaKind::Audio => {
+                            node.audio_path = Some(path.clone());
+                            node.output =
+                                t(lang, "[오디오 저장됨] {path}").replace("{path}", &path);
+                        }
+                    }
+                    node.record_run();
+                    node.last_secs = Some(elapsed);
+                    self.status = t(lang, "노드 '{}' 실행 완료.").replace("{}", &node.title);
+                    self.mark_dirty();
+                }
+                self.cascade_advance(id, true);
+            }
+            (JobKind::Generate | JobKind::Media { .. } | JobKind::Exec, JobResult::Error(e)) => {
+                if self.schedule_retry(id, &e) || self.schedule_fallback(id, &e) {
+                    if let Some(spent) = metered {
+                        self.runctl.carried.insert(id, spent);
+                    }
+                    return true;
+                }
+                let tries = self.runctl.attempts.get(&id).copied().unwrap_or(0);
+                self.end_attempts(id, false);
+                // A judge that failed does not keep counting tries for the next run.
+                self.judge_rounds.remove(&id);
+                self.judge_candidates.remove(&id);
+                let retry_hint = if e.is_retryable() {
+                    t(lang, " 다시 실행해 보세요.").to_string()
+                } else {
+                    String::new()
+                };
+                let after = if tries > 0 {
+                    t(lang, " (자동 재시도 {n}회 뒤)").replace("{n}", &tries.to_string())
+                } else {
+                    String::new()
+                };
+                if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+                    Self::stash_output(node);
+                    node.output = if matches!(e, JobError::Rejected) {
+                        t(lang, "[거절됨] {e}").replace("{e}", &e.display(lang))
+                    } else {
+                        t(lang, "[오류] {e}{hint}")
+                            .replace("{e}", &e.display(lang))
+                            .replace("{hint}", &format!("{after}{retry_hint}"))
+                    };
+                    node.last_secs = Some(elapsed);
+                    if let Some((u, cost)) = metered {
+                        node.last_usage = Some(u);
+                        node.last_cost = cost;
+                    }
+                    self.status = t(lang, "노드 '{}' 실행 실패.").replace("{}", &node.title);
+                    self.mark_dirty();
+                }
+                self.cascade_advance(id, false);
+            }
+            (JobKind::Tool { server, tool }, JobResult::Text(text)) => {
+                if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+                    node.context
+                        .push(ContextBlock::new(format!("mcp:{server}/{tool}"), text));
+                    self.status = t(lang, "도구 '{tool}' 결과를 컨텍스트에 추가했습니다.")
+                        .replace("{tool}", &tool);
+                    self.mark_dirty();
+                }
+            }
+            (JobKind::Tool { tool, .. }, JobResult::Error(e)) => {
+                self.status = t(lang, "도구 '{tool}' 호출 실패: {e}")
+                    .replace("{tool}", &tool)
+                    .replace("{e}", &e.display(lang));
+            }
+            (JobKind::ConnTest | JobKind::Blueprint, _) => {}
+            // Model answers were turned into text above.
+            (_, JobResult::Llm { .. } | JobResult::Priced { .. }) => {}
+        }
+        true
+    }
+
+    // ── Canvas MCP server ───────────────────────────────────
+
+    /// Starts, restarts or stops the canvas server to match the settings, then answers
+    /// the tool calls that came in.
+    pub(crate) fn serve_canvas(&mut self, ctx: &eframe::egui::Context) {
+        let want = self.config.mcp_serve;
+        let port = self.config.mcp_serve_port;
+        let stale = self
+            .canvas_server
+            .as_ref()
+            .is_some_and(|s| port != 0 && s.port != port);
+        if !want || stale {
+            self.canvas_server = None;
+        }
+        if want && self.canvas_server.is_none() && self.canvas_server_error.is_empty() {
+            if self.config.mcp_serve_token.is_empty() {
+                self.config.mcp_serve_token = crate::mcpserve::new_token();
+                self.mark_dirty();
+            }
+            let wake_ctx = ctx.clone();
+            match crate::mcpserve::start(port, self.config.mcp_serve_token.clone(), move || {
+                wake_ctx.request_repaint()
+            }) {
+                Ok(server) => self.canvas_server = Some(server),
+                Err(e) => self.canvas_server_error = e,
+            }
+        }
+        if !want {
+            self.canvas_server_error.clear();
+        }
+        self.pump_canvas_calls();
+    }
+
+    /// Answers the queued canvas tool calls.
+    pub(crate) fn pump_canvas_calls(&mut self) {
+        let Some(server) = &self.canvas_server else {
+            return;
+        };
+        let calls: Vec<crate::mcpserve::CanvasCall> = server.calls.try_iter().collect();
+        for call in calls {
+            let out = self.canvas_tool(&call.tool, &call.args);
+            let _ = call.reply.send(out);
+        }
+    }
+
+    pub(crate) fn canvas_tool(
+        &mut self,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Result<String, String> {
+        let status = |app: &App, n: &PromptNode| {
+            if app.pending.contains_key(&n.id) {
+                "running"
+            } else if n.output.is_empty() {
+                "empty"
+            } else if crate::node::is_error_output(&n.output) {
+                "error"
+            } else {
+                "done"
+            }
+        };
+        let node_id = || {
+            args.get("id")
+                .and_then(serde_json::Value::as_u64)
+                .map(|id| id as usize)
+                .ok_or_else(|| "argument 'id' (integer) is required".to_string())
+        };
+        match tool {
+            "canvas_list_nodes" => {
+                let list: Vec<serde_json::Value> = self
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        serde_json::json!({
+                            "id": n.id,
+                            "title": n.title,
+                            "mode": crate::blueprint::mode_name(n.mode),
+                            "enabled": n.enabled,
+                            "status": status(self, n),
+                        })
+                    })
+                    .collect();
+                serde_json::to_string_pretty(&list).map_err(|e| e.to_string())
+            }
+            "canvas_get_output" => {
+                let id = node_id()?;
+                let n = self
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .ok_or_else(|| format!("no node with id {id}"))?;
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "id": n.id,
+                    "title": n.title,
+                    "prompt": n.prompt,
+                    "status": status(self, n),
+                    "output": n.output,
+                }))
+                .map_err(|e| e.to_string())
+            }
+            "canvas_run_node" => {
+                let id = node_id()?;
+                if !self.nodes.iter().any(|n| n.id == id) {
+                    return Err(format!("no node with id {id}"));
+                }
+                if self.pending.contains_key(&id) {
+                    return Err(format!("node {id} is already running"));
+                }
+                if args.get("downstream").and_then(serde_json::Value::as_bool) == Some(true) {
+                    return self.mcp_start_run(args, Some(id));
+                }
+                self.spawn_generate(id);
+                if self.pending.contains_key(&id) {
+                    Ok(format!(
+                        "node {id} started; read it with canvas_get_output when its status is done"
+                    ))
+                } else {
+                    Err(self.status.clone())
+                }
+            }
+            "canvas_run" => {
+                let from = args
+                    .get("from")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|id| id as usize);
+                if let Some(id) = from
+                    && !self.nodes.iter().any(|n| n.id == id)
+                {
+                    return Err(format!("no node with id {id}"));
+                }
+                self.mcp_start_run(args, from)
+            }
+            "canvas_get_run" => {
+                let id = args
+                    .get("run_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| self.runctl.last_run_id.clone())
+                    .ok_or_else(|| "no run yet: start one with canvas_run".to_string())?;
+                let asks = self.mcp_ask_list(&id);
+                let mut report = self.run_report(&id)?;
+                if !asks.is_empty() {
+                    report["asks"] = asks.into();
+                }
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+            }
+            // Reached from a waiting canvas_run whose caller answered an approval.
+            "approval/answer" => self.mcp_answer_approval(args),
+            "skills/list" | "skills/get" | "resources/list" | "resources/read" => {
+                self.ensure_skills();
+                self.serve_skill_method(tool, args)
+            }
+            other => Err(format!("unknown tool: {other}")),
+        }
+    }
+
+    /// Approval nodes of the running batch `run_id` its MCP caller may answer, each with a
+    /// one-time code the answer must bring back. Only plain approval nodes, and only when
+    /// the settings allow it: a node held for outside text or a system output is answered
+    /// in this app.
+    fn mcp_ask_list(&mut self, run_id: &str) -> Vec<serde_json::Value> {
+        if !self.config.mcp_approvals {
+            self.mcp_asks.clear();
+            return Vec::new();
+        }
+        let approvals = &self.approvals;
+        self.mcp_asks.retain(|id, _| approvals.contains_key(id));
+        if self.runctl.record.as_ref().is_none_or(|r| r.id != run_id) {
+            return Vec::new();
+        }
+        let mut ids: Vec<usize> = self
+            .approvals
+            .iter()
+            .filter(|(id, (_, _, target))| {
+                target.is_empty()
+                    && !self.runctl.held.contains_key(id)
+                    && self
+                        .nodes
+                        .iter()
+                        .any(|n| n.id == **id && n.mode == NodeMode::Approve)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        let mut asks = Vec::new();
+        for id in ids {
+            let Some(node) = self.nodes.iter().find(|n| n.id == id) else {
+                continue;
+            };
+            let (title, note) = (node.title.clone(), node.prompt.clone());
+            let text: String = self.approvals[&id].1.chars().take(2000).collect();
+            let code = self
+                .mcp_asks
+                .entry(id)
+                .or_insert_with(crate::mcpserve::new_token)
+                .clone();
+            asks.push(serde_json::json!({
+                "node": id,
+                "title": title,
+                "note": note,
+                "text": text,
+                "code": code,
+            }));
+        }
+        asks
+    }
+
+    /// An MCP caller's person answered an approval it was asked about.
+    fn mcp_answer_approval(&mut self, args: &serde_json::Value) -> Result<String, String> {
+        let lang = self.config.lang;
+        if !self.config.mcp_approvals {
+            return Err("answering approvals over MCP is off in the app's settings".to_string());
+        }
+        let (Some(node), Some(code), Some(approve)) = (
+            args["node"].as_u64().map(|n| n as usize),
+            args["code"].as_str(),
+            args["approve"].as_bool(),
+        ) else {
+            return Err("'node', 'code' and 'approve' are required".to_string());
+        };
+        let asked = self
+            .mcp_asks
+            .get(&node)
+            .is_some_and(|c| crate::mcpserve::same_token(c, code));
+        if !asked || !self.approvals.contains_key(&node) || self.runctl.held.contains_key(&node) {
+            return Err(
+                "this approval is no longer waiting (answered in the app, or the run ended)"
+                    .to_string(),
+            );
+        }
+        let title = self
+            .nodes
+            .iter()
+            .find(|n| n.id == node)
+            .map(|n| n.title.clone())
+            .unwrap_or_default();
+        self.decide_approval(node, approve);
+        self.status = if approve {
+            t(lang, "노드 '{title}': MCP로 부른 쪽에서 승인했습니다")
+        } else {
+            t(lang, "노드 '{title}': MCP로 부른 쪽에서 거절했습니다")
+        }
+        .replace("{title}", &title);
+        Ok(serde_json::json!({
+            "node": node,
+            "decision": if approve { "approved" } else { "rejected" },
+        })
+        .to_string())
+    }
+
+    /// Starts a batch for a canvas MCP call: the whole canvas, or `from` and the nodes after
+    /// it, with the call's variable values for this run only.
+    fn mcp_start_run(
+        &mut self,
+        args: &serde_json::Value,
+        from: Option<usize>,
+    ) -> Result<String, String> {
+        let key = args["idempotency_key"].as_str().map(str::to_string);
+        if let Some(k) = &key
+            && let Some((_, run)) = self.hook_keys.iter().find(|(seen, _)| seen == k)
+        {
+            return Ok(serde_json::json!({"run_id": run, "status": "duplicate"}).to_string());
+        }
+        if self.batch.is_active() {
+            return Err(
+                "a run is already going: read it with canvas_get_run and start again after it"
+                    .to_string(),
+            );
+        }
+        let mut over = Vec::new();
+        if let Some(vars) = args.get("vars") {
+            let map = vars
+                .as_object()
+                .ok_or_else(|| "'vars' must be an object of name: value".to_string())?;
+            for (name, value) in map {
+                if !crate::runctl::valid_var_name(name) {
+                    return Err(format!("'{name}' is not a usable variable name"));
+                }
+                over.push(crate::store::RunVar {
+                    name: name.clone(),
+                    value: value
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| value.to_string()),
+                });
+            }
+        }
+        // A caller's values are never a suite row's, whatever a suite left behind.
+        self.runctl.vars_from_suite = false;
+        self.runctl.vars_override = (!over.is_empty()).then_some(over);
+        let before = self.runctl.last_run_id.clone();
+        match from {
+            Some(id) => {
+                self.run_from(id);
+            }
+            None => self.run_batch(),
+        }
+        let started = self
+            .runctl
+            .last_run_id
+            .clone()
+            .filter(|id| Some(id) != before.as_ref());
+        if let (Some(k), Some(id)) = (key, started.clone()) {
+            self.hook_keys.push_back((k, id));
+            while self.hook_keys.len() > HOOK_KEYS {
+                self.hook_keys.pop_front();
+            }
+        }
+        match started {
+            Some(id) => {
+                let state = if self.batch.is_active() {
+                    "running"
+                } else {
+                    "done"
+                };
+                Ok(serde_json::json!({"run_id": id, "status": state}).to_string())
+            }
+            None => {
+                self.runctl.vars_override = None;
+                self.runctl.vars_from_suite = false;
+                // The caller got the reason; "run anyway" in the menu would run it without
+                // the caller's values.
+                self.runctl.blocked = None;
+                Err(self.status.clone())
+            }
+        }
+    }
+
+    /// A run's state for `canvas_get_run`: the running batch live, an earlier one from its
+    /// record.
+    pub(crate) fn run_report(&self, id: &str) -> Result<serde_json::Value, String> {
+        const OUT: usize = 4000;
+        let cut = |s: &str| s.chars().take(OUT).collect::<String>();
+        if let Some(rec) = self.runctl.record.as_ref().filter(|r| r.id == id) {
+            let waiting = rec.queue.iter().any(|q| self.approvals.contains_key(q));
+            let nodes: Vec<serde_json::Value> = rec
+                .queue
+                .iter()
+                .filter_map(|q| self.nodes.iter().find(|n| n.id == *q))
+                .map(|n| {
+                    let finished = matches!(
+                        &self.batch,
+                        BatchState::Running { done, .. } if done.contains(&n.id)
+                    );
+                    let state = if self.approvals.contains_key(&n.id) {
+                        "waiting_approval"
+                    } else if self.pending.contains_key(&n.id) {
+                        "running"
+                    } else if self.runctl.retry.contains_key(&n.id) {
+                        "retrying"
+                    } else if !finished {
+                        "waiting"
+                    } else if crate::node::is_failed_output(&n.output) {
+                        "failed"
+                    } else if n.branch_skipped {
+                        "branch_skipped"
+                    } else if n.reused {
+                        "reused"
+                    } else {
+                        "done"
+                    };
+                    serde_json::json!({"id": n.id, "title": n.title, "status": state, "output": cut(&n.output)})
+                })
+                .collect();
+            let (cost, tokens) = self.batch_spent();
+            return Ok(serde_json::json!({
+                "run_id": id,
+                "status": if waiting { "waiting_approval" } else { "running" },
+                "nodes": nodes,
+                "cost_usd": cost,
+                "tokens": tokens,
+            }));
+        }
+        // Just ended: its last write may still be on its way to the disk.
+        let kept = self
+            .runctl
+            .finished
+            .as_ref()
+            .filter(|r| r.id == id)
+            .cloned();
+        let dir = crate::runctl::runs_dir().ok_or("no folder for run records")?;
+        let rec = kept
+            .or_else(|| crate::runctl::load_record(&crate::runctl::record_path(&dir, id)))
+            .ok_or_else(|| {
+                if self.config.keep_runs == 0 {
+                    "run records are off in settings, so only the running batch can be read"
+                        .to_string()
+                } else {
+                    format!("no run with id {id}")
+                }
+            })?;
+        let (cost, tokens) = rec.spent();
+        let state = match rec.state {
+            crate::runctl::RunState::Done => "done",
+            crate::runctl::RunState::Cancelled => "cancelled",
+            crate::runctl::RunState::Interrupted | crate::runctl::RunState::Running => {
+                "interrupted"
+            }
+        };
+        let nodes: Vec<serde_json::Value> = rec
+            .nodes
+            .iter()
+            .map(|n| {
+                serde_json::json!({
+                    "id": n.id,
+                    "title": n.title,
+                    "status": if n.ok { "done" } else { "failed" },
+                    "reused": n.reused,
+                    "output": cut(&n.output),
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "run_id": rec.id,
+            "status": state,
+            "nodes": nodes,
+            "cost_usd": cost,
+            "tokens": tokens,
+        }))
+    }
+
+    // ── MCP ─────────────────────────────────────────────────
+
+    pub(crate) fn mcp_timeout(&self) -> Duration {
+        let _lang = self.config.lang;
+        Duration::from_secs(30)
+    }
+
+    pub(crate) fn mcp_connect(&mut self, name: &str) {
+        let lang = self.config.lang;
+        if self.mcp_connecting.contains_key(name) || self.mcp.is_connected(name) {
+            return;
+        }
+        let Some(cfg) = self.servers.iter().find(|s| s.name == name).cloned() else {
+            return;
+        };
+        let timeout = self.mcp_timeout();
+        let asker = self.asks.tx.clone();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(format!("mcp-connect-{name}"))
+            .spawn(move || {
+                let result = McpClient::connect(&cfg, timeout).map(|client| {
+                    // Its questions reach the person through the app's window.
+                    client.set_asker(asker);
+                    let tools = client.list_tools(timeout);
+                    // Skills are listed, not read: their files load only after approval.
+                    let _ = client.load_skills(timeout);
+                    let cancelled = client.cancel_left_tasks(timeout);
+                    (Arc::new(client), tools, cancelled)
+                });
+                // A dropped receiver (server removed meanwhile) drops the client: server killed.
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                self.mcp_connecting.insert(name.to_string(), rx);
+                self.mcp_errors.remove(name);
+                self.mcp_status = t(lang, "MCP '{name}' 연결 중…").replace("{name}", name);
+            }
+            Err(e) => self.mcp_connect_failed(name, &McpError::Spawn(e.to_string())),
+        }
+    }
+
+    fn mcp_connect_failed(&mut self, name: &str, e: &McpError) {
+        let lang = self.config.lang;
+        let msg = t(lang, "MCP '{name}' 연결 실패: {e}")
+            .replace("{name}", name)
+            .replace("{e}", &e.display(lang));
+        self.mcp_status = msg.clone();
+        self.mcp_errors.insert(name.to_string(), msg);
+    }
+
+    /// Lands finished connects and tool-list refreshes. Called every frame from `poll_jobs`.
+    pub(crate) fn poll_mcp(&mut self) {
+        let lang = self.config.lang;
+        let names: Vec<String> = self.mcp_connecting.keys().cloned().collect();
+        for name in names {
+            let got = match self.mcp_connecting[&name].try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(McpError::Io("연결 작업이 중단됨".to_string()))
+                }
+            };
+            self.mcp_connecting.remove(&name);
+            // Deleted while connecting: dropping the client here stops the server.
+            if !self.servers.iter().any(|s| s.name == name) {
+                continue;
+            }
+            match got {
+                Ok((client, tools, cancelled)) => {
+                    self.mcp_skills
+                        .retain(|s| s.origin != crate::skills::Origin::Mcp(name.clone()));
+                    self.mcp_skills.extend(
+                        client
+                            .skill_entries()
+                            .iter()
+                            .filter_map(|e| crate::skills::from_mcp_entry(&name, e)),
+                    );
+                    self.mcp.insert(name.clone(), client);
+                    self.mcp_errors.remove(&name);
+                    self.mcp_tools.retain(|t| t.server != name);
+                    match tools {
+                        Ok(tools) => {
+                            self.mcp_tools.extend(tools);
+                            sort_tools(&mut self.mcp_tools);
+                            self.mcp_status =
+                                t(lang, "MCP '{name}' 연결됨.").replace("{name}", &name);
+                            if cancelled > 0 {
+                                self.mcp_status = format!(
+                                    "{} {}",
+                                    self.mcp_status,
+                                    t(lang, "앱이 닫힐 때 남은 작업 {n}개를 취소했습니다.")
+                                        .replace("{n}", &cancelled.to_string())
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            self.mcp_status = t(lang, "도구 목록 실패({name}): {e}")
+                                .replace("{name}", &name)
+                                .replace("{e}", &e.display(lang));
+                        }
+                    }
+                }
+                Err(e) => self.mcp_connect_failed(&name, &e),
+            }
+        }
+        if let Some(rx) = &self.tools_job {
+            let got = match rx.try_recv() {
+                Ok(refresh) => Some(refresh),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => None,
+            };
+            self.tools_job = None;
+            let Some((asked, tools, failures)) = got else {
+                return;
+            };
+            // Replaces only the servers this refresh covered; one connected meanwhile keeps
+            // the tools its own connect brought, and a disconnected one stays out.
+            self.mcp_tools.retain(|t| !asked.contains(&t.server));
+            let mcp = &self.mcp;
+            self.mcp_tools
+                .extend(tools.into_iter().filter(|t| mcp.is_connected(&t.server)));
+            sort_tools(&mut self.mcp_tools);
+            self.mcp_status = match failures.first() {
+                Some((name, e)) => t(lang, "도구 목록 실패({name}): {e}")
+                    .replace("{name}", name)
+                    .replace("{e}", e),
+                None => t(lang, "도구 목록을 새로 불러왔습니다.").to_string(),
+            };
+        }
+    }
+
+    /// Drops the tools of servers that are no longer connected (no I/O).
+    pub(crate) fn prune_tools(&mut self) {
+        let mcp = &self.mcp;
+        self.mcp_tools.retain(|t| mcp.is_connected(&t.server));
+        self.mcp_skills.retain(|s| match &s.origin {
+            crate::skills::Origin::Mcp(server) => mcp.is_connected(server),
+            _ => true,
+        });
+    }
+
+    /// Re-fetches every connected server's tool list on a worker thread.
+    pub(crate) fn refresh_tools(&mut self) {
+        let lang = self.config.lang;
+        self.prune_tools();
+        if self.tools_job.is_some() {
+            return;
+        }
+        let clients: Vec<(String, Arc<McpClient>)> = self
+            .mcp
+            .connected_names()
+            .into_iter()
+            .filter_map(|name| self.mcp.get(&name).map(|c| (name, c)))
+            .collect();
+        if clients.is_empty() {
+            return;
+        }
+        let timeout = self.mcp_timeout();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("mcp-tools".to_string())
+            .spawn(move || {
+                let mut asked = Vec::new();
+                let mut all = Vec::new();
+                let mut failures = Vec::new();
+                for (name, client) in clients {
+                    match client.list_tools(timeout) {
+                        Ok(tools) => all.extend(tools),
+                        Err(e) => failures.push((name.clone(), e.display(lang))),
+                    }
+                    asked.push(name);
+                }
+                let _ = tx.send((asked, all, failures));
+            });
+        if spawned.is_ok() {
+            self.tools_job = Some(rx);
+            self.mcp_status = t(lang, "도구 목록을 불러오는 중…").to_string();
+        }
+    }
+
+    /// Starts a tool call and returns success (no per-language string branching).
+    pub(crate) fn spawn_tool_call(
+        &mut self,
+        node_id: usize,
+        server: String,
+        tool: String,
+        args: String,
+    ) -> bool {
+        let lang = self.config.lang;
+        if self.pending.contains_key(&node_id) {
+            self.status = t(lang, "이미 실행 중인 작업이 있습니다.").to_string();
+            return false;
+        }
+        let parsed: serde_json::Value = match serde_json::from_str::<serde_json::Value>(&args) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                self.status = t(lang, "도구 인자는 JSON 객체여야 합니다. 예: {}").to_string();
+                return false;
+            }
+        };
+        let Some(client) = self.mcp.get(&server) else {
+            self.status =
+                t(lang, "MCP '{server}'에 연결되어 있지 않습니다.").replace("{server}", &server);
+            return false;
+        };
+        let timeout = self.mcp_timeout();
+        let tool_for_thread = tool.clone();
+        let rx = spawn_job(
+            format!("job-tool-{server}/{tool_for_thread}"),
+            move || match client.call_tool(&tool_for_thread, parsed, timeout) {
+                Ok(text) => JobResult::Text(text),
+                Err(e) => JobResult::Error(JobError::from(e)),
+            },
+        );
+        self.pending.insert(
+            node_id,
+            PendingJob {
+                rx,
+                progress: None,
+                started: Instant::now(),
+                timeout,
+                kind: JobKind::Tool { server, tool },
+                cancel: None,
+            },
+        );
+        self.status = t(lang, "도구 호출 중…").to_string();
+        true
+    }
+
+    pub(crate) fn spawn_conn_test(&mut self) {
+        let lang = self.config.lang;
+        if self.test_job.is_some() {
+            return;
+        }
+        let client = self.build_client();
+        let req = LlmRequest::new(
+            "Reply with exactly: OK".to_string(),
+            vec![],
+            self.config.model.clone(),
+        );
+        let rx = spawn_job("job-conn-test".to_string(), move || {
+            match client.generate(&req) {
+                Ok(text) => JobResult::Text(text),
+                Err(e) => JobResult::Error(JobError::from(e)),
+            }
+        });
+        self.test_job = Some(PendingJob {
+            rx,
+            progress: None,
+            started: Instant::now(),
+            timeout: self.timeout(),
+            kind: JobKind::ConnTest,
+            cancel: None,
+        });
+        self.test_status = t(lang, "연결 테스트 중…").to_string();
+    }
+
+    /// What a plan may use here: the modes the current settings can run, and (when
+    /// extending the canvas) the selected nodes.
+    pub(crate) fn plan_env(&self) -> crate::blueprint::PlanEnv {
+        let mut unavailable = Vec::new();
+        if self.servers.is_empty() {
+            unavailable.push((NodeMode::Agent, "no MCP server is set up"));
+        }
+        if self.config.file_dir.trim().is_empty() {
+            unavailable.push((NodeMode::FileRead, "no allowed folder is set"));
+            unavailable.push((NodeMode::FileWrite, "no allowed folder is set"));
+        }
+        if !self.config.alarm.any_ready() {
+            unavailable.push((NodeMode::Notify, "no alarm channel is set up"));
+        }
+        let existing = if self.blueprint_extend {
+            self.nodes
+                .iter()
+                .filter(|n| self.selected.contains(&n.id))
+                .map(|n| crate::blueprint::ExistingNode {
+                    id: n.id,
+                    title: n.title.clone(),
+                    mode: n.mode,
+                    gist: n
+                        .prompt
+                        .chars()
+                        .take(100)
+                        .collect::<String>()
+                        .replace('\n', " "),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        crate::blueprint::PlanEnv {
+            unavailable,
+            existing,
+        }
+    }
+
+    /// System instructions for a plan under `env`, plus the skills a node may attach
+    /// (approved, plain instructions, meant for models).
+    fn blueprint_system(
+        &self,
+        env: &crate::blueprint::PlanEnv,
+        extra: &str,
+    ) -> (String, Vec<String>) {
+        let names: Vec<String> = self
+            .all_skills()
+            .filter(|s| s.offered_to_models() && self.skill_approved(s))
+            .map(|s| s.name.clone())
+            .collect();
+        let mut system = crate::blueprint::plan_system_prompt_for(env);
+        if !names.is_empty() {
+            let listing: Vec<String> = self
+                .all_skills()
+                .filter(|s| names.contains(&s.name))
+                .map(|s| {
+                    format!(
+                        "- {}: {}",
+                        s.name,
+                        s.description.chars().take(300).collect::<String>()
+                    )
+                })
+                .collect();
+            system.push_str(&format!(
+                "\n- skills: a node may list up to 4 of these skills when its job matches (else []):\n{}",
+                listing.join("\n")
+            ));
+        }
+        system.push_str(extra);
+        (system, names)
+    }
+
+    /// Why no planning request can start now (another one runs, Mock, ...), if so.
+    fn blueprint_blocked(&self) -> Option<&'static str> {
+        let lang = self.config.lang;
+        if self.blueprint_job.is_some() {
+            return Some(t(lang, "이미 생성 중입니다."));
+        }
+        if self.config.provider == Provider::Mock {
+            return Some(t(
+                lang,
+                "Mock에서는 블루프린트를 만들 수 없습니다. 실제 API(Meta·Claude·Gemini·DeepSeek·OpenAI)를 선택하세요.",
+            ));
+        }
+        None
+    }
+
+    /// Sends a blueprint planning request to the background. The plan comes back as a
+    /// preview to check before it goes on the canvas (a preview already open stays until
+    /// the new plan arrives). Mock cannot plan.
+    pub(crate) fn spawn_blueprint(&mut self) {
+        let lang = self.config.lang;
+        // Taken first: a plan that does not start must not leave it for the next one.
+        let extra = std::mem::take(&mut self.blueprint_extra);
+        if let Some(why) = self.blueprint_blocked() {
+            self.blueprint_status = why.to_string();
+            return;
+        }
+        let desc = self.blueprint_text.trim().to_string();
+        if desc.is_empty() {
+            self.blueprint_status = t(lang, "블루프린트 설명을 입력하세요.").to_string();
+            return;
+        }
+        self.remember_blueprint_desc(&desc);
+        let env = self.plan_env();
+        let (system, skills) = self.blueprint_system(&env, &extra);
+        match self.blueprint_count {
+            // More than one response holds: ask for it in parts.
+            Some(total) if total > crate::blueprint::BATCH_NODES => {
+                self.blueprint_last = None;
+                let mut batch = crate::blueprint::BlueprintBatch {
+                    desc,
+                    system,
+                    skills,
+                    env,
+                    total,
+                    title: String::new(),
+                    done: Vec::new(),
+                    warnings: Vec::new(),
+                    want: 0,
+                    retried: false,
+                    last_error: None,
+                };
+                self.send_blueprint_part(&mut batch);
+                self.blueprint_batch = Some(batch);
+            }
+            count => {
+                self.blueprint_batch = None;
+                let prompt = crate::blueprint::plan_request(&desc, count);
+                let max_tokens = crate::blueprint::plan_max_tokens(count);
+                self.send_blueprint_request(
+                    prompt.clone(),
+                    system.clone(),
+                    &skills,
+                    max_tokens,
+                    &env,
+                );
+                self.blueprint_last = Some(crate::state::BlueprintRequest {
+                    desc,
+                    prompt,
+                    system,
+                    skills,
+                    max_tokens,
+                    env,
+                    retried: false,
+                });
+                self.blueprint_status = t(lang, "블루프린트 생성 중…").to_string();
+            }
+        }
+    }
+
+    /// Keeps a description among the recent ones (newest first, ten at most).
+    fn remember_blueprint_desc(&mut self, desc: &str) {
+        let history = &mut self.config.blueprint_history;
+        history.retain(|d| d != desc);
+        history.insert(0, desc.to_string());
+        history.truncate(10);
+        self.dirty = true;
+    }
+
+    /// Asks the model to change the previewed plan as the person describes. The plan goes
+    /// out with the same instructions it was made under (skill rules included).
+    pub(crate) fn spawn_blueprint_revise(&mut self) {
+        let lang = self.config.lang;
+        if let Some(why) = self.blueprint_blocked() {
+            self.blueprint_status = why.to_string();
+            return;
+        }
+        let feedback = self.blueprint_feedback.trim().to_string();
+        if feedback.is_empty() {
+            self.blueprint_status = t(lang, "고칠 내용을 입력하세요.").to_string();
+            return;
+        }
+        let Some(preview) = &self.blueprint_preview else {
+            return;
+        };
+        let plan = crate::blueprint::keep_only(&preview.plan, &preview.keep);
+        let desc = preview.desc.clone();
+        let (env, system, skills) = (
+            preview.env.clone(),
+            preview.system.clone(),
+            preview.skills.clone(),
+        );
+        let prompt = crate::blueprint::revise_request(&desc, &plan, &feedback);
+        let max_tokens = crate::blueprint::revise_max_tokens(plan.nodes.len());
+        self.blueprint_batch = None;
+        self.send_blueprint_request(prompt.clone(), system.clone(), &skills, max_tokens, &env);
+        self.blueprint_last = Some(crate::state::BlueprintRequest {
+            desc,
+            prompt,
+            system,
+            skills,
+            max_tokens,
+            env,
+            retried: false,
+        });
+        self.blueprint_feedback.clear();
+        self.blueprint_status = t(lang, "계획을 고치는 중…").to_string();
+    }
+
+    /// Starts one planning request in the background.
+    fn send_blueprint_request(
+        &mut self,
+        prompt: String,
+        system: String,
+        skills: &[String],
+        max_tokens: u32,
+        env: &crate::blueprint::PlanEnv,
+    ) {
+        let client = self.build_client();
+        let req = LlmRequest::new(prompt, vec![], self.config.model.clone())
+            .with_options(Some(0.2), Some(max_tokens), system)
+            .with_schema(crate::blueprint::plan_schema(skills, env));
+        let rx = spawn_job("job-blueprint".to_string(), move || {
+            match client.generate(&req) {
+                Ok(text) => JobResult::Text(text),
+                Err(e) => JobResult::Error(JobError::from(e)),
+            }
+        });
+        self.blueprint_job = Some(PendingJob {
+            rx,
+            progress: None,
+            started: Instant::now(),
+            timeout: self.timeout(),
+            kind: JobKind::Blueprint,
+            cancel: None,
+        });
+    }
+
+    /// Asks for the next part of a plan built in parts (again, with the reason and more
+    /// room, after an answer that could not be used).
+    fn send_blueprint_part(&mut self, batch: &mut crate::blueprint::BlueprintBatch) {
+        let lang = self.config.lang;
+        let retry = batch.last_error.take();
+        let (text, want) = crate::blueprint::batch_request(
+            &batch.desc,
+            batch.total,
+            &batch.done,
+            retry.as_deref(),
+        );
+        batch.want = want;
+        let mut max_tokens = crate::blueprint::plan_max_tokens(Some(want));
+        if retry.is_some() {
+            max_tokens = crate::blueprint::retry_max_tokens(max_tokens);
+        }
+        let system = batch.system.clone();
+        let skills = batch.skills.clone();
+        let env = batch.env.clone();
+        self.send_blueprint_request(text, system, &skills, max_tokens, &env);
+        let (parts, part) = batch.progress();
+        self.blueprint_status = t(
+            lang,
+            "블루프린트 생성 중… ({part}/{parts}번째 묶음, {done}/{total}개 완료)",
+        )
+        .replace("{part}", &part.to_string())
+        .replace("{parts}", &parts.to_string())
+        .replace("{done}", &batch.done.len().to_string())
+        .replace("{total}", &batch.total.to_string());
+    }
+
+    /// Stops a planning request (and any parts still to come). Creates nothing.
+    pub(crate) fn cancel_blueprint(&mut self) {
+        let lang = self.config.lang;
+        let job = self.blueprint_job.take();
+        let batch = self.blueprint_batch.take();
+        self.blueprint_last = None;
+        if job.is_some() || batch.is_some() {
+            self.blueprint_status = t(lang, "블루프린트 생성을 취소했습니다.").to_string();
+        }
+    }
+
+    /// A planning request that failed (network, server, time out, or an unusable answer):
+    /// asked once more with the reason; a second failure ends it, creating nothing.
+    pub(crate) fn blueprint_failed(&mut self, why: String) {
+        let lang = self.config.lang;
+        if let Some(mut batch) = self.blueprint_batch.take() {
+            if !batch.retried {
+                batch.retried = true;
+                batch.last_error = Some(why);
+                self.send_blueprint_part(&mut batch);
+                self.blueprint_batch = Some(batch);
+            } else if !batch.done.is_empty() {
+                // The parts that came back were paid for: shown to check and add, with
+                // where it stopped. A 500-node plan failing at part 49 threw away 480 nodes.
+                let (done, total) = (batch.done.len(), batch.total);
+                batch.warnings.insert(
+                    0,
+                    t(
+                        lang,
+                        "{done}/{total}개까지만 만들었습니다 (다음 묶음이 두 번 실패: {e}). 나머지는 더 만들어 달라고 다시 요청하세요.",
+                    )
+                    .replace("{done}", &done.to_string())
+                    .replace("{total}", &total.to_string())
+                    .replace("{e}", &translated(lang, &why)),
+                );
+                let (desc, env) = (batch.desc.clone(), batch.env.clone());
+                let (system, skills) = (batch.system.clone(), batch.skills.clone());
+                self.show_blueprint_preview(desc, batch.finish(), env, system, skills);
+            } else {
+                self.blueprint_status = t(
+                    lang,
+                    "블루프린트 해석 실패 ({done}/{total}개에서 멈춤, 만든 노드 없음): {e}",
+                )
+                .replace("{done}", &batch.done.len().to_string())
+                .replace("{total}", &batch.total.to_string())
+                .replace("{e}", &translated(lang, &why));
+            }
+            return;
+        }
+        match self.blueprint_last.take() {
+            Some(mut req) if !req.retried => {
+                req.retried = true;
+                let prompt = crate::blueprint::retry_request(&req.prompt, &why);
+                let max_tokens = crate::blueprint::retry_max_tokens(req.max_tokens);
+                self.send_blueprint_request(
+                    prompt,
+                    req.system.clone(),
+                    &req.skills,
+                    max_tokens,
+                    &req.env,
+                );
+                self.blueprint_status = t(lang, "답을 읽지 못해 한 번 더 요청하는 중… ({e})")
+                    .replace("{e}", &translated(lang, &why));
+                self.blueprint_last = Some(req);
+            }
+            _ => {
+                self.blueprint_status =
+                    t(lang, "블루프린트 실패: {e}").replace("{e}", &translated(lang, &why));
+            }
+        }
+    }
+
+    /// A single request's answer: the plan goes to the preview, or an unusable answer is
+    /// asked for once more, with the reason.
+    pub(crate) fn take_blueprint_answer(&mut self, text: &str) {
+        let Some(req) = self.blueprint_last.take() else {
+            return;
+        };
+        match crate::blueprint::parse_plan_with(text, &req.env) {
+            Ok(plan) => {
+                self.show_blueprint_preview(req.desc, plan, req.env, req.system, req.skills)
+            }
+            Err(e) => {
+                self.blueprint_last = Some(req);
+                self.blueprint_failed(e);
+            }
+        }
+    }
+
+    /// A finished part of a plan built in parts: keep its nodes, then ask for the next part
+    /// or show the whole plan. A part that fails twice ends the build, creating nothing.
+    pub(crate) fn take_blueprint_part(
+        &mut self,
+        mut batch: crate::blueprint::BlueprintBatch,
+        text: &str,
+    ) {
+        let parsed = crate::blueprint::parse_batch(
+            text,
+            batch.done.len(),
+            batch.want,
+            &batch.env,
+            &mut batch.warnings,
+        );
+        match parsed {
+            Ok((title, part)) => {
+                if batch.title.is_empty() {
+                    batch.title = title;
+                }
+                batch.done.extend(part);
+                batch.retried = false;
+                if batch.done.len() >= batch.total {
+                    let (desc, env) = (batch.desc.clone(), batch.env.clone());
+                    let (system, skills) = (batch.system.clone(), batch.skills.clone());
+                    self.show_blueprint_preview(desc, batch.finish(), env, system, skills);
+                } else {
+                    self.send_blueprint_part(&mut batch);
+                    self.blueprint_batch = Some(batch);
+                }
+            }
+            Err(e) => {
+                self.blueprint_batch = Some(batch);
+                self.blueprint_failed(e);
+            }
+        }
+    }
+
+    /// Shows a finished plan for checking before it goes on the canvas. `system` and
+    /// `skills` are what it was planned under (a revision asks under the same).
+    pub(crate) fn show_blueprint_preview(
+        &mut self,
+        desc: String,
+        plan: crate::blueprint::BlueprintPlan,
+        env: crate::blueprint::PlanEnv,
+        system: String,
+        skills: Vec<String>,
+    ) {
+        let lang = self.config.lang;
+        let (n, w) = (plan.nodes.len(), plan.warnings.len());
+        self.blueprint_status = if w == 0 {
+            t(
+                lang,
+                "{n}개 노드 계획을 만들었습니다. 확인한 뒤 캔버스에 추가하세요.",
+            )
+            .replace("{n}", &n.to_string())
+        } else {
+            t(
+                lang,
+                "{n}개 노드 계획을 만들었습니다 (확인할 점 {w}개). 확인한 뒤 캔버스에 추가하세요.",
+            )
+            .replace("{n}", &n.to_string())
+            .replace("{w}", &w.to_string())
+        };
+        self.blueprint_preview = Some(crate::state::BlueprintPreview {
+            desc,
+            keep: vec![true; n],
+            plan,
+            env,
+            system,
+            skills,
+        });
+        self.blueprint_open = true;
+    }
+
+    /// Adds the previewed plan (the nodes kept) to the canvas, and runs it when asked.
+    /// Not while a request runs: its answer would replace the preview with a second copy.
+    pub(crate) fn add_blueprint_preview(&mut self) -> usize {
+        let lang = self.config.lang;
+        if self.blueprint_job.is_some() {
+            return 0;
+        }
+        let Some(preview) = self.blueprint_preview.take() else {
+            return 0;
+        };
+        let plan = crate::blueprint::keep_only(&preview.plan, &preview.keep);
+        let (n, skipped) = self.apply_blueprint_counting(plan);
+        self.blueprint_status =
+            t(lang, "{n}개 노드를 만들었습니다.").replace("{n}", &n.to_string());
+        if skipped > 0 {
+            self.blueprint_status.push(' ');
+            self.blueprint_status.push_str(
+                &t(lang, "순환이 생기는 캔버스 연결 {n}개는 건너뛰었습니다.")
+                    .replace("{n}", &skipped.to_string()),
+            );
+        }
+        self.status = self.blueprint_status.clone();
+        if n > 0 && self.blueprint_run_after {
+            self.run_selected();
+        }
+        n
+    }
+
+    /// `apply_blueprint_counting` without the count of skipped canvas links.
+    #[cfg(test)]
+    pub(crate) fn apply_blueprint(&mut self, plan: crate::blueprint::BlueprintPlan) -> usize {
+        self.apply_blueprint_counting(plan).0
+    }
+
+    /// Lays a checked plan onto the canvas. Returns the nodes created and the canvas links
+    /// skipped because they would close a loop.
+    /// The cards follow the flow left to right, as one block placed where nothing sits:
+    /// right of the canvas nodes it connects to, else at the view center. With grouping on,
+    /// a frame named after the plan goes around them.
+    pub(crate) fn apply_blueprint_counting(
+        &mut self,
+        plan: crate::blueprint::BlueprintPlan,
+    ) -> (usize, usize) {
+        let lang = self.config.lang;
+        if plan.nodes.is_empty() {
+            return (0, 0);
+        }
+        self.push_undo();
+        let zoom = self.zoom;
+        let z = zoom.max(0.001);
+        let layout = crate::blueprint::flow_layout(&plan);
+        let card = [330.0_f32, 470.0_f32];
+        let block = [
+            layout.iter().map(|p| p[0]).fold(0.0, f32::max) + card[0],
+            layout.iter().map(|p| p[1]).fold(0.0, f32::max) + card[1],
+        ];
+        let linked: Vec<[f32; 4]> = self
+            .nodes
+            .iter()
+            .filter(|n| {
+                plan.nodes
+                    .iter()
+                    .any(|s| s.existing_inputs.contains(&n.id) || s.feeds.contains(&n.id))
+            })
+            .map(|n| {
+                let s = n.canvas_size(zoom);
+                [n.pos[0], n.pos[1], n.pos[0] + s[0], n.pos[1] + s[1]]
+            })
+            .collect();
+        let want = if linked.is_empty() {
+            match self.central_rect {
+                Some(r) => [
+                    (r[0] + r[2]) / 2.0 / z - self.canvas[0] / z - 160.0,
+                    (r[1] + r[3]) / 2.0 / z - self.canvas[1] / z - 200.0,
+                ],
+                None => [0.0, 0.0],
+            }
+        } else {
+            [
+                linked.iter().map(|r| r[2]).fold(f32::MIN, f32::max) + 80.0,
+                linked.iter().map(|r| r[1]).fold(f32::MAX, f32::min),
+            ]
+        };
+        let taken: Vec<[f32; 4]> = self
+            .nodes
+            .iter()
+            .map(|n| {
+                let s = n.canvas_size(zoom);
+                [n.pos[0], n.pos[1], n.pos[0] + s[0], n.pos[1] + s[1]]
+            })
+            .collect();
+        let origin = find_free_spot(want, block, &taken, 16.0);
+        let mut ids = Vec::with_capacity(plan.nodes.len());
+        for (i, spec) in plan.nodes.iter().enumerate() {
+            let id = self.next_id;
+            self.next_id += 1;
+            let pos = [origin[0] + layout[i][0], origin[1] + layout[i][1]];
+            let mut node = PromptNode::new(id, spec.title.clone(), spec.prompt.clone(), true, pos);
+            node.mode = spec.mode;
+            node.system = spec.system.clone();
+            node.model = spec.model.clone();
+            node.temperature = spec.temperature;
+            node.max_tokens = spec.max_tokens;
+            // A planned canvas runs first with no memory: a read of nothing goes on.
+            node.memory_optional = spec.mode == NodeMode::MemoryRead;
+            node.memo = spec.memo.clone();
+            node.skills = spec
+                .skills
+                .iter()
+                .filter(|name| self.node_skill(name).is_ok())
+                .cloned()
+                .collect();
+            self.nodes.push(node);
+            ids.push(id);
+        }
+        // Input links: converts plan indexes to real ids. Only earlier nodes are referenced, so no cycles.
+        for (i, spec) in plan.nodes.iter().enumerate() {
+            let dst = ids[i];
+            for &src_idx in &spec.inputs {
+                let src = ids[src_idx];
+                let from_branch = plan.nodes[src_idx].mode == NodeMode::Branch;
+                if let Some(node) = self.nodes.iter_mut().find(|n| n.id == dst) {
+                    node.add_input(src);
+                    if let (true, Some(b)) = (from_branch, &spec.branch) {
+                        node.input_branch.insert(src, b.clone());
+                    }
+                }
+            }
+        }
+        // Links to the canvas nodes it extends. A new node reading A and feeding B takes the
+        // place of an A→B link (inserted between them) and keeps that link's branch, so what
+        // A's branch gated stays gated. A link that would close any loop is skipped.
+        let mut skipped = 0;
+        for (i, spec) in plan.nodes.iter().enumerate() {
+            let new = ids[i];
+            for &e in &spec.existing_inputs {
+                let is_branch = self
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == e)
+                    .map(|n| n.mode == NodeMode::Branch);
+                let Some(is_branch) = is_branch else {
+                    continue;
+                };
+                // The branch this new node runs on: its own, else the one of the link it
+                // replaces.
+                let inherited = spec.feeds.iter().find_map(|f| {
+                    self.nodes
+                        .iter()
+                        .find(|n| n.id == *f)
+                        .and_then(|n| n.input_branch.get(&e).cloned())
+                });
+                if let Some(node) = self.nodes.iter_mut().find(|n| n.id == new) {
+                    node.add_input(e);
+                    if is_branch && let Some(b) = spec.branch.clone().or(inherited) {
+                        node.input_branch.insert(e, b);
+                    }
+                }
+            }
+            for &f in &spec.feeds {
+                if !self.nodes.iter().any(|n| n.id == f) {
+                    continue;
+                }
+                if crate::node::creates_cycle(&self.nodes, f, new) {
+                    skipped += 1;
+                    continue;
+                }
+                if let Some(target) = self.nodes.iter_mut().find(|n| n.id == f) {
+                    target.add_input(new);
+                    for e in &spec.existing_inputs {
+                        target.remove_input(*e);
+                    }
+                }
+            }
+        }
+        if self.blueprint_group && ids.len() > 1 {
+            let cards: Vec<([f32; 2], [f32; 2])> = ids
+                .iter()
+                .filter_map(|id| self.nodes.iter().find(|n| n.id == *id))
+                .map(|n| (n.pos, [320.0, 420.0]))
+                .collect();
+            if let Some(rect) = crate::node::group_bounds(&cards) {
+                let gid = self.groups.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+                let title = if plan.title.trim().is_empty() {
+                    t(lang, "블루프린트").to_string()
+                } else {
+                    plan.title.clone()
+                };
+                self.groups.push(crate::node::CanvasGroup {
+                    id: gid,
+                    title,
+                    rect,
+                    color: crate::node::GROUP_COLORS[(gid - 1) % crate::node::GROUP_COLORS.len()],
+                });
+            }
+        }
+        self.selected = ids.iter().copied().collect();
+        self.mark_dirty();
+        (ids.len(), skipped)
+    }
+
+    /// Loads plan JSON (a built-in plan, a saved one, or a file) into the preview. Needs no
+    /// model, so it works offline and with Mock too. Not while a request runs (its answer
+    /// would replace what was loaded).
+    pub(crate) fn load_blueprint_json(&mut self, name: &str, json: &str) {
+        let lang = self.config.lang;
+        if self.blueprint_job.is_some() {
+            self.blueprint_status = t(lang, "이미 생성 중입니다.").to_string();
+            return;
+        }
+        let env = self.plan_env();
+        match crate::blueprint::parse_plan_with(json, &env) {
+            Ok(plan) => {
+                let (system, skills) = self.blueprint_system(&env, "");
+                self.show_blueprint_preview(name.to_string(), plan, env, system, skills)
+            }
+            Err(e) => {
+                self.blueprint_status = t(lang, "불러오지 못했습니다: {e}").replace("{e}", &e);
+            }
+        }
+    }
+
+    /// Saved plans, read from disk the first time they are needed.
+    pub(crate) fn blueprint_library(&mut self) -> &mut Vec<crate::blueprint::SavedBlueprint> {
+        self.blueprint_lib
+            .get_or_insert_with(crate::blueprint::load_library)
+    }
+
+    /// The previewed plan as saved or exported: the nodes kept, no links to this canvas.
+    fn preview_for_keeping(&self) -> Option<crate::blueprint::BlueprintPlan> {
+        let preview = self.blueprint_preview.as_ref()?;
+        let plan = crate::blueprint::keep_only(&preview.plan, &preview.keep);
+        Some(crate::blueprint::without_canvas_links(&plan))
+    }
+
+    /// Saves the previewed plan (the nodes kept) to the library under the name typed (else
+    /// its title). A plan of the same name is replaced.
+    pub(crate) fn save_blueprint_preview(&mut self) {
+        let lang = self.config.lang;
+        let Some(plan) = self.preview_for_keeping() else {
+            return;
+        };
+        let name = match self.blueprint_save_name.trim() {
+            "" if plan.title.trim().is_empty() => t(lang, "블루프린트").to_string(),
+            "" => plan.title.trim().to_string(),
+            n => n.to_string(),
+        };
+        let json = crate::blueprint::plan_to_json(&plan);
+        let lib = self.blueprint_library();
+        lib.retain(|s| s.name != name);
+        lib.push(crate::blueprint::SavedBlueprint {
+            name: name.clone(),
+            plan: json,
+        });
+        let result = crate::blueprint::save_library(lib);
+        self.blueprint_status = match result {
+            Ok(()) => t(lang, "라이브러리에 저장했습니다: {name}").replace("{name}", &name),
+            Err(e) => t(lang, "저장하지 못했습니다: {e}").replace("{e}", &e),
+        };
+        self.blueprint_save_name.clear();
+    }
+
+    /// Removes a saved plan from the library.
+    pub(crate) fn delete_saved_blueprint(&mut self, name: &str) {
+        let lang = self.config.lang;
+        let lib = self.blueprint_library();
+        lib.retain(|s| s.name != name);
+        if let Err(e) = crate::blueprint::save_library(lib) {
+            self.blueprint_status = t(lang, "저장하지 못했습니다: {e}").replace("{e}", &e);
+        }
+    }
+
+    /// Writes the previewed plan to a JSON file the person picks.
+    pub(crate) fn export_blueprint_preview(&mut self) {
+        let lang = self.config.lang;
+        let Some(plan) = self.preview_for_keeping() else {
+            return;
+        };
+        let name = format!("{}.json", crate::blueprint::file_name_for(&plan.title));
+        self.file_dialogs
+            .ask(crate::filedialog::FileFor::ExportBlueprint(name), lang);
+    }
+
+    pub(crate) fn write_blueprint_preview(&mut self, path: &std::path::Path) {
+        let lang = self.config.lang;
+        let Some(plan) = self.preview_for_keeping() else {
+            return;
+        };
+        self.blueprint_status = match std::fs::write(path, crate::blueprint::plan_to_json(&plan)) {
+            Ok(()) => t(lang, "파일로 내보냈습니다: {path}")
+                .replace("{path}", &path.display().to_string()),
+            Err(e) => t(lang, "저장하지 못했습니다: {e}").replace("{e}", &e.to_string()),
+        };
+    }
+
+    /// Loads plan JSON from a file the person picks into the preview.
+    pub(crate) fn import_blueprint_file(&mut self) {
+        self.file_dialogs.ask(
+            crate::filedialog::FileFor::ImportBlueprint,
+            self.config.lang,
+        );
+    }
+
+    pub(crate) fn load_blueprint_file(&mut self, path: &std::path::Path) {
+        let lang = self.config.lang;
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.load_blueprint_json(&name, &text);
+            }
+            Err(e) => {
+                self.blueprint_status =
+                    t(lang, "불러오지 못했습니다: {e}").replace("{e}", &e.to_string());
+            }
+        }
+    }
+
+    /// Sends the result alarm in the background. Silently skips when no channel is ready.
+    pub(crate) fn launch_alarm(&mut self, text: String) {
+        let lang = self.config.lang;
+        let cfg = self.config.alarm.clone();
+        if !cfg.any_ready() {
+            return;
+        }
+        if self.alarm_job.is_some() {
+            // A second batch (or a node schedule) finishing during a slow send used to lose
+            // its alarm. Keep a few; the oldest go first when the queue overflows.
+            if self.alarm_queue.len() >= ALARM_QUEUE_MAX {
+                self.alarm_queue.pop_front();
+            }
+            self.alarm_queue.push_back(text);
+            return;
+        }
+        let rx = spawn_job(
+            "job-alarm".to_string(),
+            move || match crate::alarm::send_all(&cfg, &text) {
+                Ok(sent) => JobResult::Text(sent),
+                Err(e) => JobResult::Error(JobError::Other(e)),
+            },
+        );
+        self.alarm_job = Some(PendingJob {
+            rx,
+            progress: None,
+            started: Instant::now(),
+            timeout: Duration::from_secs(90),
+            kind: JobKind::ConnTest,
+            cancel: None,
+        });
+        self.alarm_status = t(lang, "알람 전송 중…").to_string();
+    }
+
+    /// For the settings test button. Records the reason in status when no channel is ready.
+    pub(crate) fn send_alarm_test(&mut self) {
+        let lang = self.config.lang;
+        if !self.config.alarm.any_ready() {
+            self.alarm_status = t(
+                lang,
+                "켜진 알람 채널이 없습니다. 채널을 켜고 값을 입력하세요.",
+            )
+            .to_string();
+            return;
+        }
+        self.launch_alarm(t(lang, "Symphony Canvas 테스트 알람입니다.").to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// E7, E10, E13 (2026-11-25).
+    #[test]
+    fn retries_wake_tries_are_recorded_and_a_timed_out_discount_node_is_plain_again() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+        app.nodes.clear();
+        app.add_node("n".to_string(), "p".to_string(), true);
+        let id = app.nodes[0].id;
+        // E7: a retry already due asks for a frame now, not at the next input.
+        app.runctl.retry.insert(
+            id,
+            crate::runctl::RetryWait {
+                due: Instant::now() - Duration::from_secs(1),
+            },
+        );
+        assert_eq!(app.next_retry_in(), Some(Duration::ZERO));
+        app.runctl.retry.clear();
+        // E10: the tries survive the end of the run until its record is written.
+        app.runctl.attempts.insert(id, 2);
+        app.end_attempts(id, true);
+        assert_eq!(app.runctl.tries_done.get(&id), Some(&2));
+        // E13: a discount node that timed out is no longer one.
+        app.nodes[0].auto_retries = Some(0);
+        app.runctl.batched.insert(id);
+        let (_tx, rx) = mpsc::channel();
+        app.pending.insert(
+            id,
+            PendingJob {
+                rx,
+                progress: None,
+                started: Instant::now() - Duration::from_secs(5),
+                timeout: Duration::from_secs(1),
+                kind: JobKind::Generate,
+                cancel: None,
+            },
+        );
+        app.poll_one(id);
+        assert!(!app.runctl.batched.contains(&id), "still priced at half");
+    }
+
+    #[test]
+    fn fixed_job_errors_read_in_the_ui_language() {
+        let e = JobError::Other("프롬프트가 비어 있습니다".to_string());
+        assert_eq!(e.display(Lang::En), "The prompt is empty");
+        assert_eq!(e.display(Lang::Ko), "프롬프트가 비어 있습니다");
+    }
+
+    #[test]
+    fn job_errors_with_values_read_in_the_ui_language() {
+        let mcp = JobError::Mcp("응답 JSON 오류: eof".to_string());
+        assert_eq!(mcp.display(Lang::En), "MCP error: Response JSON error: eof");
+        let other = JobError::Other("저장 실패: disk full".to_string());
+        assert_eq!(other.display(Lang::En), "Save failed: disk full");
+        let net = JobError::Network("주소 오류: bad".to_string());
+        assert!(net.display(Lang::En).contains("Address error: bad"));
+        let parse = JobError::Parse("응답에 텍스트가 없습니다".to_string());
+        assert!(parse.display(Lang::En).contains("The response has no text"));
+    }
+
+    /// Runs code through the real interpreter; None when no Python is installed here.
+    fn py(code: &str, cancel: &AtomicBool) -> Option<JobResult> {
+        py_with(code, "[]", cancel)
+    }
+
+    fn py_with(code: &str, inputs: &str, cancel: &AtomicBool) -> Option<JobResult> {
+        match run_python(code, inputs, Duration::from_secs(60), cancel, false) {
+            JobResult::Error(JobError::Other(e)) if e.starts_with("파이썬을 찾을 수 없습니다") =>
+            {
+                eprintln!("python not installed; skipping");
+                None
+            }
+            r => Some(r),
+        }
+    }
+
+    /// Upstream outputs reach the script as INPUT / INPUTS, even after `from __future__`.
+    #[test]
+    fn python_sees_its_inputs() {
+        let inputs = r#"[{"title":"A","text":"첫째"},{"title":"B","text":"둘째"}]"#;
+        let code = "from __future__ import annotations\nprint(len(INPUTS), INPUTS[1]['title'])\nprint(INPUT.replace(chr(10), '|'))";
+        let Some(result) = py_with(code, inputs, &AtomicBool::new(false)) else {
+            return;
+        };
+        match result {
+            JobResult::Text(t) => assert_eq!(t.replace("\r\n", "\n"), "2 B\n첫째||둘째"),
+            JobResult::Error(e) => panic!("python failed: {e:?}"),
+            JobResult::Llm { .. } | JobResult::Priced { .. } => panic!("python is not a model"),
+        }
+    }
+
+    /// A cancelled media job saves nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_cancelled_media_job_saves_nothing() {
+        let stopped = AtomicBool::new(true);
+        let stem = format!("cancelled_{}", std::process::id());
+        let got = make_media(
+            MediaKind::Audio,
+            "안녕하세요".to_string(),
+            stem.clone(),
+            1,
+            Duration::from_secs(1),
+            &stopped,
+        );
+        assert!(matches!(got, JobResult::Error(JobError::Cancelled)));
+    }
+
+    #[test]
+    fn prelude_goes_after_future_imports_and_comments() {
+        let code =
+            with_py_prelude("# -*- coding: utf-8 -*-\nfrom __future__ import annotations\nx = 1");
+        let lines: Vec<&str> = code.lines().collect();
+        assert_eq!(lines[0], "# -*- coding: utf-8 -*-");
+        assert!(lines[1].starts_with("from __future__"));
+        assert!(lines[2].starts_with("import json as _sc_j"));
+        assert_eq!(lines[3], "x = 1");
+    }
+
+    /// A script that leaves a worker behind (here ping, holding the output pipe) used to keep
+    /// the run waiting until that worker ended; the process tree ends it with the script.
+    #[cfg(windows)]
+    #[test]
+    fn python_leftover_child_does_not_hold_the_run_open() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let r = py(
+                "import subprocess\nsubprocess.Popen(['ping', '-n', '60', '127.0.0.1'])\nprint('started')",
+                &AtomicBool::new(false),
+            );
+            let _ = tx.send(r);
+        });
+        match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(None) => {}
+            Ok(Some(JobResult::Text(t))) => assert!(t.contains("started"), "{t}"),
+            Ok(Some(JobResult::Error(e))) => panic!("python failed: {e:?}"),
+            Ok(Some(JobResult::Llm { .. } | JobResult::Priced { .. })) => {
+                panic!("python is not a model")
+            }
+            Err(_) => panic!("run waited for the leftover child"),
+        }
+    }
+
+    #[test]
+    fn python_output_is_utf8_on_windows_pipes() {
+        let Some(result) = py("print('한글 ✓')", &AtomicBool::new(false)) else {
+            return;
+        };
+        match result {
+            JobResult::Text(t) => assert_eq!(t, "한글 ✓"),
+            JobResult::Error(e) => panic!("python failed: {e:?}"),
+            JobResult::Llm { .. } | JobResult::Priced { .. } => panic!("python is not a model"),
+        }
+    }
+
+    #[test]
+    fn python_code_longer_than_the_command_line_limit_runs() {
+        // ~40K characters: over Windows' 32,767-character command-line limit for `-c`.
+        let code = format!("x = '{}'\nprint(len(x))", "a".repeat(40_000));
+        let Some(result) = py(&code, &AtomicBool::new(false)) else {
+            return;
+        };
+        match result {
+            JobResult::Text(t) => assert_eq!(t, "40000"),
+            JobResult::Error(e) => panic!("python failed: {e:?}"),
+            JobResult::Llm { .. } | JobResult::Priced { .. } => panic!("python is not a model"),
+        }
+    }
+
+    #[test]
+    fn cancelling_stops_the_python_process() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        let result = py("import time\ntime.sleep(30)", &cancel);
+        stopper.join().unwrap();
+        let Some(result) = result else {
+            return;
+        };
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "took {:?}",
+            start.elapsed()
+        );
+        assert!(matches!(result, JobResult::Error(JobError::Cancelled)));
+    }
+
+    /// Dropping the pending job (cancel, undo, timeout) raises its cancel flag.
+    #[test]
+    fn dropping_a_pending_job_raises_its_cancel_flag() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = mpsc::channel();
+        drop(PendingJob {
+            rx,
+            progress: None,
+            started: Instant::now(),
+            timeout: Duration::from_secs(1),
+            kind: JobKind::Exec,
+            cancel: Some(Arc::clone(&flag)),
+        });
+        assert!(flag.load(Ordering::Relaxed));
+    }
+
+    /// Judge feedback rides with the previous answer as reference data and asks for a
+    /// revision; without feedback the prompt is untouched.
+    #[test]
+    fn feedback_goes_in_as_reference_data_with_a_revision_ask() {
+        let mut node = PromptNode::new(1, "a".to_string(), "시를 써".to_string(), true, [0.0, 0.0]);
+        node.output = "옛 답".to_string();
+        let mut ctx = Vec::new();
+        push_feedback(&node, &mut ctx);
+        assert!(ctx.is_empty());
+        assert_eq!(feedback_prompt(&node), "시를 써");
+        node.feedback = Some("Score 3/10. 비유가 없다".to_string());
+        push_feedback(&node, &mut ctx);
+        assert_eq!(ctx[0].source, "judge:previous-answer");
+        assert_eq!(ctx[0].text, "옛 답");
+        assert_eq!(ctx[1].source, "judge:feedback");
+        let p = feedback_prompt(&node);
+        assert!(p.starts_with("시를 써") && p.contains("improved"), "{p}");
+    }
+
+    /// Map runs every item (in input order, even when they finish out of order), and a
+    /// raised cancel flag stops it before the remaining calls.
+    #[test]
+    fn map_runs_each_item_and_stops_on_cancel() {
+        /// Echoes the prompt; earlier items take longer, so they finish last.
+        struct SlowFirst {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl LlmClient for SlowFirst {
+            fn name(&self) -> &str {
+                "slow-first"
+            }
+            fn generate(&self, req: &LlmRequest) -> Result<String, crate::llm::LlmError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let n: u64 = req.prompt.split(' ').next().unwrap().parse().unwrap();
+                std::thread::sleep(Duration::from_millis((7 - n) * 15));
+                Ok(format!("답 {}", req.prompt))
+            }
+        }
+        let client = SlowFirst {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let items: Vec<String> = (1..=6).map(|i| format!("항목{i}")).collect();
+        let reqs: Vec<LlmRequest> = items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                LlmRequest::new(
+                    crate::exec::item_prompt("{{index}} {{item}}", it, i + 1),
+                    vec![],
+                    "mock".to_string(),
+                )
+            })
+            .collect();
+        let seen = std::sync::Mutex::new(Vec::new());
+        let cancel = AtomicBool::new(false);
+        let JobResult::Llm { text, model, .. } = run_map(
+            &client,
+            &items,
+            &reqs,
+            MAP_WORKERS,
+            &cancel,
+            Lang::Ko,
+            |d, n| seen.lock().unwrap().push((d, n)),
+        ) else {
+            panic!("map failed");
+        };
+        assert_eq!(model, "mock");
+        // Each section holds its own item's answer, whatever order they finished in.
+        let want: Vec<String> = (1..=6)
+            .map(|i| format!("### {i}. 항목{i}\n답 {i} 항목{i}"))
+            .collect();
+        assert_eq!(text, want.join("\n\n"));
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort();
+        assert_eq!(seen, (1..=6).map(|d| (d, 6)).collect::<Vec<_>>());
+        assert_eq!(client.calls.load(Ordering::Relaxed), 6);
+        cancel.store(true, Ordering::Relaxed);
+        let r = run_map(
+            &client,
+            &items,
+            &reqs,
+            MAP_WORKERS,
+            &cancel,
+            Lang::Ko,
+            |_, _| {},
+        );
+        assert!(matches!(r, JobResult::Error(JobError::Cancelled)));
+        assert_eq!(
+            client.calls.load(Ordering::Relaxed),
+            6,
+            "ran calls after cancel"
+        );
+    }
+
+    /// E4 (2026-11-25): every item refused the same way: the map's error is that error, so
+    /// it is retried or falls back like any node (as text it did neither).
+    #[test]
+    fn a_map_where_every_item_failed_keeps_the_error() {
+        struct Throttled;
+        impl LlmClient for Throttled {
+            fn name(&self) -> &str {
+                "throttled"
+            }
+            fn generate(&self, _req: &LlmRequest) -> Result<String, LlmError> {
+                Err(LlmError::Throttled(429, "slow down".to_string(), 3))
+            }
+        }
+        let items: Vec<String> = vec!["a".into(), "b".into()];
+        let reqs: Vec<LlmRequest> = items
+            .iter()
+            .map(|i| LlmRequest::new(i.clone(), vec![], "m".to_string()))
+            .collect();
+        let r = run_map(
+            &Throttled,
+            &items,
+            &reqs,
+            2,
+            &AtomicBool::new(false),
+            Lang::Ko,
+            |_, _| {},
+        );
+        let JobResult::Error(e) = r else {
+            panic!("all failed");
+        };
+        assert!(
+            matches!(e, JobError::Throttled(429, _, 3)),
+            "{}",
+            e.display(Lang::Ko)
+        );
+        assert!(e.is_retryable() && e.falls_back());
+    }
+
+    #[test]
+    fn spawn_job_delivers_result() {
+        let rx = spawn_job("test-job".to_string(), || JobResult::Text("hi".to_string()));
+        let got = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(got, JobResult::Text(s) if s == "hi"));
+    }
+    /// Python keeps what it needs to start, not keys from the shell.
+    #[test]
+    fn python_keeps_only_the_environment_it_needs() {
+        for keep in [
+            "PATH",
+            "SystemRoot",
+            "TEMP",
+            "PYTHONPATH",
+            "VIRTUAL_ENV",
+            "APPDATA",
+        ] {
+            assert!(python_keeps_env(keep), "{keep}");
+        }
+        for drop in [
+            "ANTHROPIC_API_KEY",
+            "SYMPHONY_TOKEN",
+            "GITHUB_TOKEN",
+            "PYTHON_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "MY_VAR",
+        ] {
+            assert!(!python_keeps_env(drop), "{drop}");
+        }
+    }
+
+    /// A value only the app's environment holds does not reach the script unless every
+    /// variable is passed on; the script still starts and writes UTF-8 either way.
+    #[test]
+    fn python_does_not_see_the_shell_keys() {
+        // Tests run on many threads: each name here is read by this test only, and the
+        // Windows environment calls take a lock, so no other thread sees it half-written.
+        unsafe { std::env::set_var("SYMPHONY_T1_PROBE_KEY", "숨은값") };
+        let code = "import os\nprint(os.environ.get('SYMPHONY_T1_PROBE_KEY', '없음'))";
+        let cancel = AtomicBool::new(false);
+        let Some(got) = py(code, &cancel) else {
+            return;
+        };
+        assert!(matches!(&got, JobResult::Text(s) if s.trim() == "없음"));
+        let all = run_python(code, "[]", Duration::from_secs(60), &cancel, true);
+        assert!(matches!(&all, JobResult::Text(s) if s.trim() == "숨은값"));
+        // Tests run on many threads: each name here is read by this test only, and the
+        // Windows environment calls take a lock, so no other thread sees it half-written.
+        unsafe { std::env::remove_var("SYMPHONY_T1_PROBE_KEY") };
+    }
+    /// B5: an answer the batch API should not give stops the batch at once.
+    #[test]
+    fn lasting_batch_errors_are_told_apart() {
+        assert!(batch_error_lasts(&LlmError::BadResponse("x".into())));
+        assert!(batch_error_lasts(&LlmError::MissingKey));
+        assert!(batch_error_lasts(&LlmError::Api(401, "x".into())));
+        assert!(!batch_error_lasts(&LlmError::Api(429, "x".into())));
+        assert!(!batch_error_lasts(&LlmError::Api(503, "x".into())));
+        assert!(!batch_error_lasts(&LlmError::Timeout));
+        assert!(!batch_error_lasts(&LlmError::Transport("x".into())));
+    }
+}

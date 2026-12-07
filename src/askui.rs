@@ -1,0 +1,344 @@
+//! Questions MCP servers ask the person in the middle of a tool call (elicitation): a form
+//! built from the server's flat schema, or a page to open. Each question names the server
+//! asking; the person can send, decline or cancel. Nothing is sent before they press a
+//! button, and a page is opened only when they choose to.
+
+use std::collections::VecDeque;
+use std::sync::mpsc;
+
+use eframe::egui;
+
+use crate::i18n::t;
+use crate::mcp::{InputAnswer, InputAsk};
+use crate::state::App;
+use crate::theme::subtle;
+
+#[cfg(test)]
+use crate::teststubs::open;
+
+/// The questions waiting and the form being filled.
+pub(crate) struct Asks {
+    pub tx: mpsc::Sender<InputAsk>,
+    rx: mpsc::Receiver<InputAsk>,
+    pub queue: VecDeque<InputAsk>,
+    /// Values typed into the current form, by property.
+    pub form: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Default for Asks {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            queue: VecDeque::new(),
+            form: serde_json::Map::new(),
+        }
+    }
+}
+
+/// The values of a form, checked against its schema: required fields filled, numbers
+/// that parse, values among the choices. Err names what is wrong.
+pub(crate) fn form_content(
+    schema: &serde_json::Value,
+    form: &serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let mut out = serde_json::Map::new();
+    let props = schema["properties"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|r| r.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    for (name, p) in &props {
+        let raw = form
+            .get(name)
+            .cloned()
+            .or_else(|| p.get("default").cloned());
+        let value = match (p["type"].as_str().unwrap_or("string"), raw) {
+            (_, None) => None,
+            ("boolean", Some(v)) => Some(serde_json::Value::Bool(v.as_bool().unwrap_or(false))),
+            ("number" | "integer", Some(v)) => {
+                let text = v
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.to_string());
+                if text.trim().is_empty() {
+                    None
+                } else {
+                    let n: f64 = text
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("'{name}': 숫자가 아닙니다"))?;
+                    if p["type"] == "integer" && n.fract() != 0.0 {
+                        return Err(format!("'{name}': 정수여야 합니다"));
+                    }
+                    if p["minimum"].as_f64().is_some_and(|m| n < m)
+                        || p["maximum"].as_f64().is_some_and(|m| n > m)
+                    {
+                        return Err(format!("'{name}': 범위 밖입니다"));
+                    }
+                    Some(if p["type"] == "integer" {
+                        serde_json::json!(n as i64)
+                    } else {
+                        serde_json::json!(n)
+                    })
+                }
+            }
+            ("array", Some(v)) => Some(v),
+            (_, Some(v)) => {
+                let s = v
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.to_string());
+                (!s.is_empty()).then_some(serde_json::Value::String(s))
+            }
+        };
+        if let Some(v) = &value
+            && let Some(choices) = choices_of(p)
+            && let Some(s) = v.as_str()
+            && !choices.iter().any(|(c, _)| c == s)
+        {
+            return Err(format!("'{name}': 고를 수 있는 값이 아닙니다"));
+        }
+        match value {
+            Some(v) => {
+                out.insert(name.clone(), v);
+            }
+            None if required.contains(&name.as_str()) => {
+                return Err(format!("'{name}'을(를) 채우세요"));
+            }
+            None => {}
+        }
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+/// The choices of a single-select property: `enum`, or `oneOf` of `const`/`title`.
+fn choices_of(p: &serde_json::Value) -> Option<Vec<(String, String)>> {
+    if let Some(e) = p["enum"].as_array() {
+        return Some(
+            e.iter()
+                .filter_map(|x| x.as_str())
+                .map(|x| (x.to_string(), x.to_string()))
+                .collect(),
+        );
+    }
+    p["oneOf"].as_array().map(|o| {
+        o.iter()
+            .filter_map(|x| {
+                let c = x["const"].as_str()?;
+                Some((c.to_string(), x["title"].as_str().unwrap_or(c).to_string()))
+            })
+            .collect()
+    })
+}
+
+impl App {
+    /// Takes new questions off the channel (every frame).
+    pub(crate) fn poll_asks(&mut self) {
+        let lang = self.config.lang;
+        while let Ok(ask) = self.asks.rx.try_recv() {
+            self.status = t(lang, "MCP '{server}'가 묻습니다 — 창에서 답하세요.")
+                .replace("{server}", &ask.server);
+            self.asks.queue.push_back(ask);
+        }
+    }
+
+    fn answer_ask(&mut self, answer: InputAnswer) {
+        if let Some(ask) = self.asks.queue.pop_front() {
+            let _ = ask.reply.send(answer);
+        }
+        self.asks.form.clear();
+    }
+
+    /// The first waiting question, as a window.
+    pub(crate) fn render_ask_window(&mut self, ctx: &egui::Context) {
+        let lang = self.config.lang;
+        let Some(ask) = self.asks.queue.front() else {
+            return;
+        };
+        let server = ask.server.clone();
+        let params = ask.params.clone();
+        let url_mode = params["mode"] == "url";
+        let mut answer = None;
+        let mut problem = None;
+        // Above the cards: hidden behind one, the server's tool call waited unseen.
+        self.stage_modal_rect(ctx, "mcp-ask");
+        egui::Window::new(t(lang, "MCP 서버의 질문"))
+            .id(egui::Id::unique("mcp-ask"))
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new(
+                    t(lang, "'{server}' 서버가 묻습니다").replace("{server}", &server),
+                ).strong());
+                if let Some(m) = params["message"].as_str() {
+                    ui.add(egui::Label::new(m).wrap());
+                }
+                if self.asks.queue.len() > 1 {
+                    ui.label(subtle(
+                        t(lang, "기다리는 질문 {n}개 더").replace("{n}", &(self.asks.queue.len() - 1).to_string()),
+                    ));
+                }
+                ui.separator();
+                if url_mode {
+                    let url = params["url"].as_str().unwrap_or("");
+                    ui.label(t(lang, "이 페이지에서 진행하라고 합니다:"));
+                    ui.add(egui::Label::new(egui::RichText::new(url).monospace()).wrap());
+                    ui.horizontal(|ui| {
+                        // Only a web page, and only when the person asks for it.
+                        let web = url.starts_with("https://") || url.starts_with("http://");
+                        if ui
+                            .add_enabled(web, egui::Button::new(t(lang, "페이지 열기")))
+                            .clicked()
+                        {
+                            let _ = open::that(url);
+                        }
+                        if ui.button(t(lang, "다 했습니다")).clicked() {
+                            answer = Some(InputAnswer::Accept(serde_json::Value::Null));
+                        }
+                    });
+                } else {
+                    ui.label(subtle(t(
+                        lang,
+                        "비밀번호·API 키·카드 번호는 여기에 넣지 마세요 (서버는 그런 것을 이 양식으로 물으면 안 됩니다).",
+                    )));
+                    let schema = &params["requestedSchema"];
+                    let props = schema["properties"].as_object().cloned().unwrap_or_default();
+                    let required: Vec<String> = schema["required"]
+                        .as_array()
+                        .map(|r| r.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    for (name, p) in &props {
+                        let title = p["title"].as_str().unwrap_or(name);
+                        let star = if required.contains(name) { " *" } else { "" };
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{title}{star}"));
+                            let entry = self
+                                .asks
+                                .form
+                                .entry(name.clone())
+                                .or_insert_with(|| p.get("default").cloned().unwrap_or(serde_json::Value::Null));
+                            if p["type"] == "boolean" {
+                                let mut b = entry.as_bool().unwrap_or(false);
+                                if ui.checkbox(&mut b, "").changed() {
+                                    *entry = serde_json::Value::Bool(b);
+                                }
+                            } else if let Some(choices) = choices_of(p) {
+                                let cur = entry.as_str().unwrap_or("").to_string();
+                                let shown = choices
+                                    .iter()
+                                    .find(|(c, _)| *c == cur)
+                                    .map(|(_, t)| t.clone())
+                                    .unwrap_or_default();
+                                egui::ComboBox::from_id_salt(("ask-choice", name.as_str()))
+                                    .selected_text(shown)
+                                    .show_ui(ui, |ui| {
+                                        for (c, label) in &choices {
+                                            if ui.selectable_label(cur == *c, label).clicked() {
+                                                *entry = serde_json::Value::String(c.clone());
+                                            }
+                                        }
+                                    });
+                            } else {
+                                let mut text = entry
+                                    .as_str()
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| if entry.is_null() { String::new() } else { entry.to_string() });
+                                if ui
+                                    .add(egui::TextEdit::singleline(&mut text).desired_width(220.0))
+                                    .changed()
+                                {
+                                    *entry = serde_json::Value::String(text);
+                                }
+                            }
+                        });
+                        if let Some(d) = p["description"].as_str() {
+                            ui.label(subtle(d));
+                        }
+                    }
+                    if ui.button(t(lang, "보내기")).clicked() {
+                        match form_content(schema, &self.asks.form) {
+                            Ok(v) => answer = Some(InputAnswer::Accept(v)),
+                            Err(e) => problem = Some(e),
+                        }
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.button(t(lang, "거절")).clicked() {
+                        answer = Some(InputAnswer::Decline);
+                    }
+                    if ui.button(t(lang, "취소")).clicked() {
+                        answer = Some(InputAnswer::Cancel);
+                    }
+                });
+            });
+        if let Some(e) = problem {
+            self.status = crate::i18n::translated(lang, &e);
+        }
+        if let Some(a) = answer {
+            self.answer_ask(a);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The form's checks read in English too (they were Korean in the English window).
+    #[test]
+    fn the_form_checks_are_in_english_too() {
+        use crate::i18n::{Lang, translated};
+        for (ko, en) in [
+            ("'나이': 숫자가 아닙니다", "'나이': not a number"),
+            ("'n': 정수여야 합니다", "'n': must be a whole number"),
+            ("'n': 범위 밖입니다", "'n': out of range"),
+            (
+                "'색': 고를 수 있는 값이 아닙니다",
+                "'색': not one of the choices",
+            ),
+            ("'이름'을(를) 채우세요", "Fill in '이름'"),
+        ] {
+            assert_eq!(translated(Lang::En, ko), en);
+        }
+    }
+
+    use super::*;
+
+    #[test]
+    fn forms_follow_the_flat_schema() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "age": {"type": "integer", "minimum": 0},
+                "ok": {"type": "boolean", "default": true},
+                "size": {"type": "string", "oneOf": [{"const": "s", "title": "작게"}, {"const": "l", "title": "크게"}]},
+            },
+            "required": ["name", "age"],
+        });
+        let mut form = serde_json::Map::new();
+        assert!(
+            form_content(&schema, &form)
+                .unwrap_err()
+                .contains("채우세요")
+        );
+        form.insert("name".into(), "루카".into());
+        form.insert("age".into(), "3.5".into());
+        assert!(form_content(&schema, &form).unwrap_err().contains("정수"));
+        form.insert("age".into(), "-1".into());
+        assert!(form_content(&schema, &form).unwrap_err().contains("범위"));
+        form.insert("age".into(), "7".into());
+        form.insert("size".into(), "x".into());
+        assert!(form_content(&schema, &form).is_err(), "not a choice");
+        form.insert("size".into(), "l".into());
+        let v = form_content(&schema, &form).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"name": "루카", "age": 7, "ok": true, "size": "l"})
+        );
+    }
+}

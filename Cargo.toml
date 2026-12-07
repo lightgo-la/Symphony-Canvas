@@ -1,0 +1,66 @@
+[package]
+name = "prompt_canvas_gui"
+version = "0.2.0"
+edition = "2024"
+description = "노드식 다중 프롬프트 캔버스 데스크톱 앱 (Claude·OpenAI·Gemini·DeepSeek·Meta·Ollama, MCP 서버·클라이언트)"
+license = "Apache-2.0"
+repository = "https://github.com/lightgo-la/Symphony-Canvas"
+authors = ["Prompt Canvas Contributors"]
+
+[dependencies]
+chrono = "0.4.45"
+directories = "6.0.0"
+# glow: the wgpu backend of eframe 0.37 does not build offline here (wgpu-hal / gpu-allocator
+# mismatch); glow renders the same on Windows. clipboard and links are features now: without
+# them copy, paste and open_url go quiet.
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard", "links", "x11", "wayland", "persistence"] }
+# The icon glyphs (☰ ⚙ ▶ …) moved behind this feature; without it they draw as boxes.
+egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
+encoding_rs = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+open = "5.4.5"
+pdf-extract = "0.12.1"
+regex = "1.12.3"
+reqwest = { version = "0.13", features = ["blocking", "json"] }
+rfd = "0.18"
+raw-window-handle = "0.6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Skill file manifests (approval is bound to every file's SHA-256).
+sha2 = "0.11"
+# Installed-font names; the same parser egui draws with, so a font that passes here loads there.
+skrifa = "0.44"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[profile.dev]
+# Fast iteration: shorter link times, keep incremental compilation.
+debug = 1
+incremental = true
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
+
+[profile.fast]
+# Optimization measurement: release-grade optimization, fast build without LTO.
+# cargo run --profile fast
+inherits = "release"
+lto = false
+codegen-units = 16
+panic = "unwind"
+strip = false
+debug = 1
+
+[target.'cfg(windows)'.dependencies]
+# Job Objects: end an MCP server's / Python script's whole process tree with it.
+# Cryptography: DPAPI for the keys saved in the settings file.
+# Com, Shell: the real Desktop and Startup folders for the system output node.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell"] }
+# Audio nodes: the voices installed in Windows. The version accesskit already brings in.
+windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Media_Core", "Media_SpeechSynthesis", "Storage_Streams"] }
+
+[build-dependencies]
+winresource = "0.1.34"
