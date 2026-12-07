@@ -15957,8 +15957,8 @@ for line in sys.stdin:
         for name in ["bad", "good", "skip", "avail", "always", "onerr"] {
             app.add_node(name.to_string(), "p".to_string(), true);
         }
-        for i in 2..5 {
-            app.nodes[i].inputs = vec![1, 2];
+        for node in &mut app.nodes[2..5] {
+            node.inputs = vec![1, 2];
         }
         app.nodes[3].on_input_failed = FailPolicy::Available;
         app.nodes[4].on_input_failed = FailPolicy::Always;
