@@ -1,6 +1,6 @@
 name: Release
 
-# A tag `v1.2.3` builds both downloads and puts them on a draft release; publishing it is
+# A tag `v1.2.3` builds the downloads and puts them on a draft release; publishing it is
 # done by hand.
 on:
   push:
@@ -99,9 +99,77 @@ jobs:
           path: SymphonyCanvas-*.zip
           if-no-files-found: error
 
+  # On the oldest Ubuntu it is for: the app needs that one's glibc or a newer one.
+  linux:
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - name: Build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates cmake curl dpkg-dev git pkg-config
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          bash packaging/linux/deb.sh target/release/prompt_canvas_gui dist
+          dpkg-deb -I dist/*.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.deb
+          if-no-files-found: error
+
+  # Installs the package on a bare Ubuntu, starts the app and takes a picture of its window.
+  linux-start:
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["22.04", "24.04", "26.04"]
+    runs-on: ubuntu-latest
+    container: ubuntu:${{ matrix.ubuntu }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+      - name: Start the app
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ./SymphonyCanvas-*.deb
+          apt-get install -y --no-install-recommends \
+            desktop-file-utils imagemagick x11-utils xdotool xvfb
+          desktop-file-validate /usr/share/applications/symphony-canvas.desktop
+          useradd -m user
+          cat > /tmp/start.sh <<'END'
+          set -e
+          export DISPLAY=:9
+          Xvfb :9 -screen 0 1600x900x24 &
+          sleep 3
+          symphony-canvas &
+          app=$!
+          sleep 20
+          import -window root /tmp/shot.png
+          kill -0 $app
+          xprop -id "$(xdotool search --name 'Symphony Canvas' | head -1)" WM_CLASS | grep symphony-canvas
+          END
+          su user -c 'bash /tmp/start.sh'
+          cp /tmp/shot.png shot.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: start-ubuntu-${{ matrix.ubuntu }}
+          path: shot.png
+
   draft:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos-start, windows]
+    needs: [macos-start, windows, linux-start]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -109,7 +177,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: "{macos,windows}"
+          pattern: "{macos,windows,linux}"
           merge-multiple: true
           path: dist
       - name: Draft release

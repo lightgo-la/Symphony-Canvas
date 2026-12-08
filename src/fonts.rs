@@ -3,6 +3,7 @@
 //! Uses the runtime environment's system fonts instead of bundling font files in the repo.
 //! Windows: probes Malgun Gothic (malgun.ttf), then Noto Sans CJK, in order.
 //! macOS: Apple SD Gothic Neo, which every Mac has.
+//! Linux: Noto Sans CJK (Ubuntu's own Korean font), then Nanum Gothic.
 
 use eframe::egui::{Context, FontData, FontDefinitions, FontFamily, FontId, TextStyle};
 
@@ -101,8 +102,97 @@ fn apple_gothic(weight: f32) -> Option<FontData> {
     Some(font)
 }
 
-/// The bold face of the Korean font (Malgun Gothic, Apple SD Gothic Neo), when the system
-/// has it.
+/// The Korean fonts of Linux, best first: name, regular and bold file below a font folder.
+/// Distributions put the same file in different places.
+#[cfg(target_os = "linux")]
+const LINUX_FONTS: [(&str, &str, &str); 9] = [
+    // Ubuntu, Debian
+    (
+        "Noto Sans CJK KR",
+        "opentype/noto/NotoSansCJK-Regular.ttc",
+        "opentype/noto/NotoSansCJK-Bold.ttc",
+    ),
+    // Arch
+    (
+        "Noto Sans CJK KR",
+        "noto-cjk/NotoSansCJK-Regular.ttc",
+        "noto-cjk/NotoSansCJK-Bold.ttc",
+    ),
+    // Fedora
+    (
+        "Noto Sans CJK KR",
+        "google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+        "google-noto-sans-cjk-fonts/NotoSansCJK-Bold.ttc",
+    ),
+    (
+        "Noto Sans CJK KR",
+        "NotoSansCJK-Regular.ttc",
+        "NotoSansCJK-Bold.ttc",
+    ),
+    (
+        "Noto Sans KR",
+        "NotoSansKR-Regular.otf",
+        "NotoSansKR-Bold.otf",
+    ),
+    (
+        "Noto Sans KR",
+        "NotoSansKR-Regular.ttf",
+        "NotoSansKR-Bold.ttf",
+    ),
+    (
+        "Noto Sans KR",
+        "NotoSansCJKkr-Regular.otf",
+        "NotoSansCJKkr-Bold.otf",
+    ),
+    (
+        "Nanum Gothic",
+        "truetype/nanum/NanumGothic.ttf",
+        "truetype/nanum/NanumGothicBold.ttf",
+    ),
+    ("Nanum Gothic", "NanumGothic.ttf", "NanumGothicBold.ttf"),
+];
+
+/// The first of `LINUX_FONTS` installed. The bold face is that of the same font.
+#[cfg(target_os = "linux")]
+fn linux_korean(bold: bool) -> Option<(String, FontData)> {
+    use skrifa::MetadataProvider as _;
+    let dirs = crate::memofont::font_dirs();
+    LINUX_FONTS.iter().find_map(|(label, regular, heavy)| {
+        dirs.iter().find_map(|dir| {
+            let bytes = std::fs::read(dir.join(regular)).ok()?;
+            let bytes = if bold {
+                std::fs::read(dir.join(heavy)).ok()?
+            } else {
+                bytes
+            };
+            let count = match skrifa::raw::FileRef::new(&bytes).ok()? {
+                skrifa::raw::FileRef::Collection(faces) => faces.len(),
+                skrifa::raw::FileRef::Font(_) => 1,
+            };
+            // The collection holds the same letters as Japan, Korea and China draw them.
+            let hangul = |i: &u32| {
+                skrifa::FontRef::from_index(&bytes, *i)
+                    .is_ok_and(|face| face.charmap().map('가').is_some())
+            };
+            let korean = |i: &u32| {
+                skrifa::FontRef::from_index(&bytes, *i).is_ok_and(|face| {
+                    face.localized_strings(skrifa::string::StringId::FAMILY_NAME)
+                        .any(|name| name.to_string().starts_with("Noto Sans CJK KR"))
+                })
+            };
+            let index = (0..count)
+                .filter(hangul)
+                .find(korean)
+                .or_else(|| (0..count).find(hangul))?;
+            let mut font = FontData::from_owned(bytes);
+            font.index = index;
+            Some((label.to_string(), font))
+        })
+    })
+}
+
+/// The bold face of the Korean font (Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK), when
+/// the system has it.
 fn find_bold_font() -> Option<FontData> {
     #[cfg(target_os = "windows")]
     {
@@ -116,7 +206,11 @@ fn find_bold_font() -> Option<FontData> {
     {
         apple_gothic(700.0)
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_korean(true).map(|(_, font)| font)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         None
     }
@@ -126,6 +220,10 @@ fn find_system_font() -> Option<(String, FontData)> {
     #[cfg(target_os = "macos")]
     if let Some(font) = apple_gothic(400.0) {
         return Some(("Apple SD Gothic Neo".to_string(), font));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(found) = linux_korean(false) {
+        return Some(found);
     }
     let candidates: Vec<(String, std::path::PathBuf)> = {
         let mut list = Vec::new();
@@ -152,9 +250,7 @@ fn find_system_font() -> Option<(String, FontData)> {
                         .into_owned()
                 },
             ),
-            #[cfg(target_os = "linux")]
-            "/usr/share/fonts".to_string(),
-            #[cfg(target_os = "macos")]
+            #[cfg(not(target_os = "windows"))]
             "/System/Library/Fonts".to_string(),
         ] {
             if dir.is_empty() {
@@ -228,11 +324,14 @@ mod tests {
     /// proportional text. "AI ▾" and the small "✕" buttons were boxes on the real screen:
     /// only the monospace font (Hack) has them, and the headless tests never paint glyphs.
     #[test]
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn every_character_of_the_app_has_a_glyph() {
         let fonts = chain();
         let korean = if cfg!(windows) {
             "맑은고딕"
+        } else if cfg!(target_os = "linux") {
+            // Ubuntu's package fonts-noto-cjk.
+            "Noto Sans CJK KR"
         } else {
             "Apple SD Gothic Neo"
         };

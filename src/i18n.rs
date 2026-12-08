@@ -412,8 +412,8 @@ const EN_RUNTIME: &[(&str, &str)] = &[
     ("PDF 만들기 시간이 초과됐습니다", "Making the PDF timed out"),
     ("PDF 만들기 실패: {e}", "Could not make the PDF: {e}"),
     (
-        "PDF 만들기 실패: Edge가 파일을 만들지 못했습니다",
-        "Could not make the PDF: Edge produced no file",
+        "PDF 만들기 실패: 브라우저가 파일을 만들지 못했습니다",
+        "Could not make the PDF: the browser produced no file",
     ),
     ("파일 만들기 실패: {e}", "Could not make the file: {e}"),
     (
@@ -672,8 +672,12 @@ const EN_RUNTIME: &[(&str, &str)] = &[
         "The speech is too long. Split the text",
     ),
     (
-        "오디오 노드는 Windows와 macOS에서만 쓸 수 있습니다",
-        "Audio nodes work on Windows and macOS only",
+        "오디오 노드는 Windows, macOS, Linux에서만 쓸 수 있습니다",
+        "Audio nodes work on Windows, macOS and Linux only",
+    ),
+    (
+        "음성 합성에는 espeak-ng가 필요합니다. 터미널에서 sudo apt install espeak-ng로 설치하세요",
+        "Speech needs espeak-ng. Install it in a terminal: sudo apt install espeak-ng",
     ),
     (
         "입력 파일을 쓰지 못했습니다: {e}",
@@ -4146,12 +4150,16 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("언어·테마", "Language and theme"),
     ("응답 제한 시간", "Response time limit"),
     (
-        "저장된 키는 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인)해 설정 파일에 보관합니다.",
-        "A saved key is kept in the settings file, encrypted for this PC's user account (Windows DPAPI, macOS Keychain).",
+        "저장된 키는 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인, Linux 키링)해 설정 파일에 보관합니다.",
+        "A saved key is kept in the settings file, encrypted for this PC's user account (Windows DPAPI, macOS Keychain, Linux keyring).",
     ),
     (
-        "알람 토큰은 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인)해 보관합니다. 주소·번호는 평문입니다.",
-        "Alarm tokens are kept encrypted for this PC's user account (Windows DPAPI, macOS Keychain). Addresses and numbers are plain text.",
+        "이 PC에서 키링을 쓸 수 없어 키를 저장하지 못합니다. 이번 실행에서만 씁니다. GNOME 키링(gnome-keyring)을 설치하거나 잠금을 푼 뒤 앱을 다시 여세요.",
+        "This PC's keyring cannot be used, so keys are not saved and last for this run only. Install or unlock GNOME Keyring (gnome-keyring), then open the app again.",
+    ),
+    (
+        "알람 토큰은 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인, Linux 키링)해 보관합니다. 주소·번호는 평문입니다.",
+        "Alarm tokens are kept encrypted for this PC's user account (Windows DPAPI, macOS Keychain, Linux keyring). Addresses and numbers are plain text.",
     ),
     ("▶ 할인 실행 −50%", "▶ Discount run −50%"),
     ("기록·평가 ▼", "History and evals ▼"),

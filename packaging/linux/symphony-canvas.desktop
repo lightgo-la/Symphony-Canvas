@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Symphony Canvas
+GenericName=AI Workflow Canvas
+Comment=Node canvas for multi-provider AI prompts, agents and documents
+Comment[ko]=여러 AI 프롬프트·에이전트·문서를 노드로 잇는 캔버스
+Exec=symphony-canvas
+Icon=symphony-canvas
+Terminal=false
+Categories=Office;
+Keywords=AI;LLM;prompt;agent;MCP;canvas;workflow;프롬프트;에이전트;캔버스;
+StartupWMClass=symphony-canvas

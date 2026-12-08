@@ -654,7 +654,7 @@ fn load_face(path: &Path, index: u32) -> Option<FontData> {
     Some(data)
 }
 
-fn font_dirs() -> Vec<PathBuf> {
+pub(crate) fn font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     #[cfg(target_os = "windows")]
     {
@@ -667,7 +667,15 @@ fn font_dirs() -> Vec<PathBuf> {
         }
     }
     #[cfg(target_os = "linux")]
-    dirs.push(PathBuf::from("/usr/share/fonts"));
+    {
+        dirs.push(PathBuf::from("/usr/share/fonts"));
+        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        // Fonts installed for this user only.
+        if let Some(user) = directories::UserDirs::new() {
+            dirs.extend(user.font_dir().map(Path::to_path_buf));
+            dirs.push(user.home_dir().join(".fonts"));
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         dirs.push(PathBuf::from("/System/Library/Fonts"));

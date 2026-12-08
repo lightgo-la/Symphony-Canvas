@@ -57,7 +57,8 @@ const BLOCKED_EXTENSIONS: &[&str] = &[
     "desktopthemepack",
 ];
 
-/// Files macOS would run on open, or that install or link to something that runs.
+/// Files macOS or a Linux desktop would run on open, or that install or link to something
+/// that runs.
 #[cfg(not(windows))]
 const BLOCKED_HERE: &[&str] = &[
     "command",
@@ -91,6 +92,19 @@ const BLOCKED_HERE: &[&str] = &[
     "dylib",
     "so",
     "desktop",
+    "run",
+    "bin",
+    "appimage",
+    "deb",
+    "rpm",
+    "snap",
+    "flatpak",
+    "flatpakref",
+    "flatpakrepo",
+    "service",
+    "timer",
+    "socket",
+    "path",
 ];
 #[cfg(windows)]
 const BLOCKED_HERE: &[&str] = &[];
@@ -154,12 +168,19 @@ fn real_known_folders() -> KnownFolders {
             downloads: known_folder(&FOLDERID_Downloads).unwrap_or_else(|| home.join("Downloads")),
         }
     }
+    // On a Linux desktop these have the names of its language (`~/바탕화면`), which
+    // `user-dirs.dirs` keeps.
     #[cfg(not(windows))]
     {
+        let dirs = directories::UserDirs::new();
+        let or = |found: Option<&Path>, name: &str| {
+            found.map_or_else(|| home.join(name), Path::to_path_buf)
+        };
+        let dirs = dirs.as_ref();
         KnownFolders {
-            desktop: home.join("Desktop"),
-            documents: home.join("Documents"),
-            downloads: home.join("Downloads"),
+            desktop: or(dirs.and_then(|d| d.desktop_dir()), "Desktop"),
+            documents: or(dirs.and_then(|d| d.document_dir()), "Documents"),
+            downloads: or(dirs.and_then(|d| d.download_dir()), "Downloads"),
         }
     }
 }
@@ -190,7 +211,22 @@ fn known_folders() -> KnownFolders {
 
 /// Folders whose contents run at sign-in.
 fn real_startup_folders() -> Vec<PathBuf> {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    let folders = {
+        let config = directories::BaseDirs::new().map_or_else(
+            || home().join(".config"),
+            |dirs| dirs.config_dir().to_path_buf(),
+        );
+        vec![
+            config.join("autostart"),
+            config.join("autostart-scripts"),
+            config.join("systemd"),
+            config.join("environment.d"),
+            config.join("plasma-workspace"),
+            PathBuf::from("/etc"),
+        ]
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
     let folders = vec![
         home().join("Library/LaunchAgents"),
         PathBuf::from("/Library/LaunchAgents"),
@@ -856,10 +892,19 @@ mod tests {
         // Read only: nothing is written to any of these.
         let real = real_known_folders();
         for path in [&real.desktop, &real.documents] {
-            assert!(path.is_absolute() && path.is_dir(), "{}", path.display());
+            assert!(path.is_absolute(), "{}", path.display());
+            // A Linux without a desktop (a server, the CI) has none of them.
+            #[cfg(not(target_os = "linux"))]
+            assert!(path.is_dir(), "{}", path.display());
         }
         let startup = real_startup_folders();
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        assert!(
+            startup.iter().any(|f| f.ends_with("autostart"))
+                && startup.iter().all(|f| f.is_absolute()),
+            "{startup:?}"
+        );
+        #[cfg(not(any(windows, target_os = "linux")))]
         assert!(startup.contains(&real.desktop.with_file_name("Library").join("LaunchAgents")));
         #[cfg(windows)]
         let appdata = PathBuf::from(std::env::var("APPDATA").unwrap());
@@ -972,7 +1017,17 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn full_paths_start_at_the_root_or_home_folder() {
-        for name in ["run.command", "x.sh", "a.PLIST", "evil.app", "l.webloc"] {
+        for name in [
+            "run.command",
+            "x.sh",
+            "a.PLIST",
+            "evil.app",
+            "l.webloc",
+            "a.AppImage",
+            "a.deb",
+            "x.desktop",
+            "a.service",
+        ] {
             let err = target(&format!("바탕화면/{name}")).unwrap_err();
             assert!(err.contains("실행될 수 있는"), "{name}: {err}");
         }

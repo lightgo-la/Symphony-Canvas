@@ -10,13 +10,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
+        os: [windows-latest, macos-15, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - name: Korean font and speech of Ubuntu
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            fonts-noto-cjk espeak-ng gnome-keyring dbus
       - name: Format
         run: cargo fmt --check
       - name: Clippy
@@ -30,3 +36,12 @@ jobs:
         run: |
           cargo test -- --ignored --nocapture live_keychain
           env -u LANG -u LC_ALL cargo test -- --ignored --nocapture live_speech
+      - name: Keyring, speech and Chromium of Ubuntu
+        if: runner.os == 'Linux' && !cancelled()
+        run: |
+          env -u LANG -u LC_ALL cargo test -- --ignored --nocapture live_speech
+          dbus-run-session -- bash -ec '
+            printf test | gnome-keyring-daemon --unlock --components=secrets
+            cargo test -- --ignored --nocapture live_keyring'
+          sudo snap install chromium
+          cargo test -- --ignored --nocapture live_snap

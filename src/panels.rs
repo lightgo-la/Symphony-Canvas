@@ -905,8 +905,17 @@ impl App {
                 )));
                 ui.label(subtle(t(
                     lang,
-                    "저장된 키는 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인)해 설정 파일에 보관합니다.",
+                    "저장된 키는 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인, Linux 키링)해 설정 파일에 보관합니다.",
                 )));
+                if self.config.remember_key && !crate::secret::can_save() {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        t(
+                            lang,
+                            "이 PC에서 키링을 쓸 수 없어 키를 저장하지 못합니다. 이번 실행에서만 씁니다. GNOME 키링(gnome-keyring)을 설치하거나 잠금을 푼 뒤 앱을 다시 여세요.",
+                        ),
+                    );
+                }
                 let (env_text, _) = Self::key_status_text(lang, provider.key_env());
                 ui.horizontal(|ui| {
                     ui.label(subtle(env_text));
@@ -1309,7 +1318,7 @@ impl App {
         });
         ui.label(subtle(t(
             lang,
-            "알람 토큰은 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인)해 보관합니다. 주소·번호는 평문입니다.",
+            "알람 토큰은 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인, Linux 키링)해 보관합니다. 주소·번호는 평문입니다.",
         )));
         ui.horizontal(|ui| {
             if theme_button(
@@ -2293,6 +2302,8 @@ mod tests {
             "Steven G. Kargl",
             "The Rust Project Developers",
             "LLVM Exceptions to the Apache 2.0 License",
+            "GNU LESSER GENERAL PUBLIC LICENSE",
+            "wayland-client v0.31.15",
         ] {
             assert!(
                 notices.contains(required),

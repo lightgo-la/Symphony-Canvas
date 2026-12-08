@@ -7764,7 +7764,7 @@ mod tests {
     }
 
     /// A cancelled media job saves nothing.
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_cancelled_media_job_saves_nothing() {
         let stopped = AtomicBool::new(true);

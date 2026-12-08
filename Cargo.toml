@@ -1,6 +1,6 @@
 [package]
 name = "prompt_canvas_gui"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "노드식 다중 프롬프트 캔버스 데스크톱 앱 (Claude·OpenAI·Gemini·DeepSeek·Meta·Ollama, MCP 서버·클라이언트)"
 license = "Apache-2.0"
@@ -71,6 +71,12 @@ libc = "0.2"
 # reqwest's TLS.
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 security-framework = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Saved keys: AES-256-GCM with a key kept in the desktop's keyring, reached over D-Bus. Both
+# already come in with reqwest's TLS and the screen-reader support.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+zbus = "5"
 
 [build-dependencies]
 winresource = "0.1.34"

@@ -19,8 +19,8 @@
 - **48가지 노드 실행 모드 & 블루프린트:** 자연어 한 문단으로 대규모 파이프라인을 자동 설계·배치하며, 조건 분기(`Branch`), 반복(`Map`), 심사(`Judge`), 사람 승인(`Approve`), 하위 캔버스(`SubCanvas`), 파이썬 실행, 데이터 통계 프로파일링을 제공합니다.
 - **양방향 MCP & 에이전트 스킬 (`SKILL.md`):** 로컬(`stdio`) 및 원격(`Streamable HTTP`) MCP 서버 호출뿐 아니라 **캔버스 자체를 로컬 MCP 서버 및 웹훅(`/hook`)으로 노출**해 Claude Code 등 외부 에이전트에서 캔버스를 제어할 수 있습니다. SHA-256 매니페스트 승인 기반 `SKILL.md`, 스킬 A/B 벤치마크, 초안 자동 생성을 지원합니다.
 - **로컬 하이브리드 RAG·기억·실시간 팩트체크:** 내 문서 폴더(`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, 코드/텍스트)를 로컬 색인해 의미+키워드 결합 검색으로 답변하고, 결과물에 대해 웹 근거 기반 주장별 팩트체크·교차 검증·오류 진단을 수행합니다.
-- **네이티브 문서 생성 & 보안 신뢰 경계:** 마크다운/표 출력을 실제 **Word(`.docx`), Excel(`.xlsx`), PowerPoint(`.pptx`), 한글(`.hwpx`), PDF, HTML, RTF**로 바로 내보내며, 외부 입력 오염 추적(Taint Tracking) 승인 게이트와 OS 사용자별 키 암호화(Windows DPAPI · macOS 키체인)·프로세스 트리 격리를 기본 탑재했습니다.
-- **지원 OS:** Windows 10/11 (64비트), macOS 11 이상 (Apple Silicon·Intel 공용).
+- **네이티브 문서 생성 & 보안 신뢰 경계:** 마크다운/표 출력을 실제 **Word(`.docx`), Excel(`.xlsx`), PowerPoint(`.pptx`), 한글(`.hwpx`), PDF, HTML, RTF**로 바로 내보내며, 외부 입력 오염 추적(Taint Tracking) 승인 게이트와 OS 사용자별 키 암호화(Windows DPAPI · macOS 키체인 · Linux 키링)·프로세스 트리 격리를 기본 탑재했습니다.
+- **지원 OS:** Windows 10/11 (64비트), macOS 11 이상 (Apple Silicon·Intel 공용), Ubuntu 22.04 이상 (64비트).
 - **라이선스:** `Apache-2.0` ([LICENSE](LICENSE), [NOTICE](NOTICE), 제3자 및 내장 폰트 고지 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) / 앱 내 **정보 → 오픈소스 라이선스 고지** 탑재).
 
 </details>
@@ -39,7 +39,7 @@
 - **📚 Local Hybrid RAG, Canvas Memory & Grounded Live AI:** Index local folders (`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, Markdown, code) for hybrid semantic + lexical retrieval; persist cross-run key-value `Canvas Memory`; run web- and memory-grounded **Fact Checks**, **Dual-AI Cross-Checks**, **Executive Reports**, **Error Diagnoses**, and **Run-to-Run Diffs** on live outputs.
 - **📄 Native Office, Hanword (`.hwpx`) & PDF Generation:** Convert markdown, tables, or JSON directly into styled **Word (`.docx`)**, **Excel (`.xlsx`)**, **PowerPoint (`.pptx`)**, **Korean Hanword (`.hwpx`, KS X 6101)**, **PDF**, **HTML** (CSP-locked), **RTF**, **CSV/TSV**, and **JSON**, complete with a visual **Report Designer**.
 - **🧪 Local Evaluation Suites, Semantic Versioning & FinOps:** Run dataset-driven regression suites (`{{var.column}}` bindings, deterministic assertions + LLM judge grading), compare run-semantic canvas snapshots, estimate batch token costs upfront, enforce hard USD budget caps, submit 50%-off provider Batch API jobs, and configure escalating model fallback chains.
-- **🛡️ Taint-Tracked Security & Accessibility:** **Windows DPAPI** or the **macOS Keychain** encrypts saved secrets per OS user (or keep keys strictly in volatile RAM); untrusted canvases and external web/file inputs are **taint-tracked** and pause for explicit human approval before any side-effect node (`Http`, `Notify`, `FileWrite`, `SystemWrite`, `Python`); child processes end with their whole tree (**Windows Job Objects**, process groups on macOS); **34 themes**, **KO/EN bilingual UI**, and **AccessKit** screen-reader support come built in.
+- **🛡️ Taint-Tracked Security & Accessibility:** **Windows DPAPI**, the **macOS Keychain** or the **Linux keyring** encrypts saved secrets per OS user (or keep keys strictly in volatile RAM); untrusted canvases and external web/file inputs are **taint-tracked** and pause for explicit human approval before any side-effect node (`Http`, `Notify`, `FileWrite`, `SystemWrite`, `Python`); child processes end with their whole tree (**Windows Job Objects**, process groups on macOS and Linux); **34 themes**, **KO/EN bilingual UI**, and **AccessKit** screen-reader support come built in.
 
 ---
 
@@ -69,11 +69,11 @@ flowchart LR
 ### Security & Reliability Guarantees
 | Layer | Protection Mechanism |
 |---|---|
-| **Credential Storage (`secret.rs`, `store.rs`)** | Session API keys stay in volatile RAM by default. Optional on-disk persistence encrypts keys and tokens for the signed-in user: with **DPAPI** on Windows, and on macOS with AES-256-GCM under a random key held in the login **Keychain**. Canvas exports (`for_sharing`) strip all credentials and tokens automatically. |
+| **Credential Storage (`secret.rs`, `store.rs`)** | Session API keys stay in volatile RAM by default. Optional on-disk persistence encrypts keys and tokens for the signed-in user: with **DPAPI** on Windows, and on macOS and Linux with AES-256-GCM under a random key held in the login **Keychain** or the desktop's **keyring** (GNOME Keyring, KWallet). Canvas exports (`for_sharing`) strip all credentials and tokens automatically. |
 | **Taint Tracking & Side-Effect Gates (`run.rs`, `sysout.rs`)** | Imported canvases start untrusted, and data fetched from web pages, webhooks, or external files is marked tainted. Tainted data cannot trigger `Http`, `Notify`, `FileWrite`, `SystemWrite`, or `Python` side effects without explicit human approval showing the exact destination/payload. |
 | **Skill Integrity (`skills.rs`)** | `SKILL.md` approvals are cryptographically bound to the SHA-256 digest and byte size of every file in the skill folder. Bundled scripts never execute silently on the host PC. |
 | **Network & SSRF Hardening (`web.rs`, `http.rs`, `mcpserve.rs`)** | Custom DNS resolution blocks loopback, private, link-local, and reserved IPs across redirects (preventing DNS rebinding). Keyed search requests only preserve headers on same-origin redirects. The crawler obeys `robots.txt`. |
-| **Fault & Process Isolation (`pdftext.rs`, `proctree.rs`)** | Damaged PDFs are parsed in a sandboxed `--pdf-text` child process with memory/time limits so parser panics never crash the GUI. Every spawned MCP server or Python process tree is attached to a Windows **Job Object** (on macOS, a process group of its own) and terminated as a whole on cancel or disconnect. |
+| **Fault & Process Isolation (`pdftext.rs`, `proctree.rs`)** | Damaged PDFs are parsed in a sandboxed `--pdf-text` child process with memory/time limits so parser panics never crash the GUI. Every spawned MCP server or Python process tree is attached to a Windows **Job Object** (on macOS and Linux, a process group of its own) and terminated as a whole on cancel or disconnect. |
 
 ---
 
@@ -81,7 +81,7 @@ flowchart LR
 
 | Category | Node Modes | Description |
 |---|---|---|
-| **Core & Multimodal (5)** | `Normal`, `Agent`, `Image`, `Audio`, `Python` | Direct LLM generation (with multimodal image/document attachments), multi-step MCP/Skill tool-calling agents, image generation, offline speech audio (`.wav`) through the voices installed in Windows or macOS, and environment-sanitized Python execution (`INPUT` / `INPUTS`). |
+| **Core & Multimodal (5)** | `Normal`, `Agent`, `Image`, `Audio`, `Python` | Direct LLM generation (with multimodal image/document attachments), multi-step MCP/Skill tool-calling agents, image generation, offline speech audio (`.wav`) through the voices installed in Windows or macOS, or eSpeak NG on Linux, and environment-sanitized Python execution (`INPUT` / `INPUTS`). |
 | **Flow Control & Composition (7)** | `Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`, `Extract` | Rule/regex/JSON-threshold conditional routing, list/JSON-array fan-out (`{{item}}`), criteria scoring with automatic feedback retries & model escalation, human-in-the-loop edit/approval checkpoints, timed delays, nested saved-canvas execution, and schema-enforced JSON extraction. |
 | **Deterministic & Local Data (5)** | `DataProfile`, `DataAnswer`, `Template`, `Merge`, `Regex` | Zero-hallucination local statistical profiling of CSV/TSV/XLSX/JSON tables (distributions, outliers, correlations, group totals) with optional LLM interpretation, `{{placeholder}}` templating, titled section merging, and regex match/replace. |
 | **Files, System & Integrations (5)** | `FileRead`, `FileWrite`, `SystemWrite`, `Http`, `Notify` | Scoped workspace file I/O (never silently overwrites), user-approved native shell folder export (`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, `.html`, `.rtf`, `.csv`, `.json`, etc.), templated HTTP requests (`{{env:VAR}}` secrets), and Telegram/Discord/WhatsApp dispatches. |
@@ -117,10 +117,10 @@ cargo run --release
 ```
 
 ### Option B — Prebuilt Release for Windows
-Download `SymphonyCanvas-v0.2.1-windows-x64.zip` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), unzip it and run `SymphonyCanvas.exe` (Windows 10/11, 64-bit; nothing to install). The exe is not code-signed, so Windows SmartScreen may warn about an unknown publisher on first start; compare the zip's SHA-256 with the one in the release notes before running it.
+Download `SymphonyCanvas-v0.2.2-windows-x64.zip` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), unzip it and run `SymphonyCanvas.exe` (Windows 10/11, 64-bit; nothing to install). The exe is not code-signed, so Windows SmartScreen may warn about an unknown publisher on first start; compare the zip's SHA-256 with the one in the release notes before running it.
 
 ### Option C — Prebuilt Release for macOS
-Download `SymphonyCanvas-v0.2.1-macos-universal.dmg` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), open it and drag **Symphony Canvas** to **Applications** (macOS 11 or later, Apple silicon and Intel).
+Download `SymphonyCanvas-v0.2.2-macos-universal.dmg` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), open it and drag **Symphony Canvas** to **Applications** (macOS 11 or later, Apple silicon and Intel).
 
 The app is **not notarized by Apple**, so macOS blocks its first start. Compare the SHA-256 with the one in the release notes (`shasum -a 256 <file>`), then try to open the app once and choose **System Settings → Privacy & Security → Open Anyway**. On macOS 14 and earlier, Control-click the app and choose **Open**.
 
@@ -128,6 +128,20 @@ The app is **not notarized by Apple**, so macOS blocks its first start. Compare 
 - The first time you save a key, macOS keeps its encryption key in your login Keychain. After an update it may ask for permission again: if you deny it, the saved keys are not read and have to be entered again.
 - `npx`, `uvx` and Python are found in the usual places (Homebrew, `/usr/local/bin`, `~/.local/bin`, …). For others, such as `nvm`, give the MCP server the full path of its command.
 - PDF export needs Edge, Chrome, Brave or Chromium in **Applications**.
+
+### Option D — Prebuilt Release for Ubuntu
+Download `SymphonyCanvas-v0.2.2-ubuntu-amd64.deb` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases) (Ubuntu 22.04 or later, 64-bit Intel/AMD), compare its SHA-256 with the one in the release notes (`sha256sum <file>`) and install it:
+
+```bash
+sudo apt install ./SymphonyCanvas-v0.2.2-ubuntu-amd64.deb
+```
+
+Start **Symphony Canvas** from the app menu or with `symphony-canvas`. `sudo apt remove symphony-canvas` takes it off again.
+
+- Saved keys are encrypted with a key in your keyring (GNOME Keyring, KWallet). With automatic login the keyring asks for its password: if you close that window, the saved keys are not read and have to be entered again. Without a keyring, keys last for the running app only.
+- Audio nodes speak with eSpeak NG, which is installed with the package.
+- `npx`, `uvx` and Python are found in the usual places (`/usr/local/bin`, `~/.local/bin`, `~/.cargo/bin`, …). For others, such as `nvm`, give the MCP server the full path of its command.
+- PDF export needs Edge, Chrome, Brave or Chromium (`sudo snap install chromium`).
 
 When passing the package on, keep `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.txt` alongside the executable (third-party notices are also embedded directly in **About → Third-Party Notices**).
 
@@ -205,12 +219,12 @@ src/
 ├── reportdesign.rs  Customizable visual themes & typography for exported AI reports
 ├── reportview.rs    Structured table renderer & document exporter for Live AI reports
 ├── sysout.rs        User-approved system folder writer (OneDrive/KnownFolder aware)
-├── media.rs         Image generation & offline speech synthesis (Windows, macOS)
+├── media.rs         Image generation & offline speech synthesis (Windows, macOS, Linux)
 ├── nodeimage.rs     Off-thread image decoding & GPU texture upload cache
 ├── alarm.rs         Non-blocking Telegram, Discord & WhatsApp completion notifications
 ├── share.rs         Email, social & clipboard sharing helpers
 ├── otel.rs          OpenTelemetry GenAI semantic-convention OTLP/HTTP span exporter
-├── secret.rs        Per-user credential encryption (Windows DPAPI, macOS Keychain)
+├── secret.rs        Per-user credential encryption (Windows DPAPI, macOS Keychain, Linux keyring)
 ├── store.rs         JSON autosave/restore & credential-stripped sharing export
 ├── proctree.rs      Child-process tree lifecycle (Windows Job Objects, process groups)
 ├── filedialog.rs    Non-blocking threaded native file/folder dialogs
@@ -229,11 +243,11 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete KO/EN translation key coverage, Windows and macOS font glyph coverage, and **1,073 automated tests** (including **40,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete KO/EN translation key coverage, Windows, macOS and Ubuntu font glyph coverage, and **1,075 automated tests** (including **40,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (1,073 unit + usability + QC tests)
+cargo t                                  # Full test suite (1,075 unit + usability + QC tests)
 cargo t -- qc_                           # Run 30k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check

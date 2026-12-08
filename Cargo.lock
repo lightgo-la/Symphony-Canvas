@@ -3123,7 +3123,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "prompt_canvas_gui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aws-lc-rs",
  "chrono",
@@ -3148,6 +3148,7 @@ dependencies = [
  "windows",
  "windows-sys 0.61.2",
  "winresource",
+ "zbus",
  "zip",
 ]
 

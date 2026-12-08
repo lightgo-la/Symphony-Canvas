@@ -1172,11 +1172,17 @@ fn rtf(text: &str) -> String {
     out
 }
 
-fn edge_path() -> Option<std::path::PathBuf> {
+/// The installed browsers that print headless, best first.
+fn browsers() -> Vec<std::path::PathBuf> {
     let bases: Vec<std::path::PathBuf> = if cfg!(windows) {
         ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"]
             .iter()
             .filter_map(std::env::var_os)
+            .map(std::path::PathBuf::from)
+            .collect()
+    } else if cfg!(target_os = "linux") {
+        ["/usr/bin", "/usr/local/bin", "/snap/bin"]
+            .iter()
             .map(std::path::PathBuf::from)
             .collect()
     } else {
@@ -1186,16 +1192,25 @@ fn edge_path() -> Option<std::path::PathBuf> {
             .chain(home.map(|h| h.join("Applications")))
             .collect()
     };
-    first_browser(&bases, |p| p.is_file())
+    browsers_in(&bases, |p| p.is_file())
 }
 
-/// The first browser that prints headless found under `bases`: Edge first (every Windows
+/// The browsers that print headless found under `bases`: Edge first (every Windows
 /// has it), then the others that print the same way (a PC without Edge had no PDF at all).
-fn first_browser(
+fn browsers_in(
     bases: &[std::path::PathBuf],
     exists: impl Fn(&std::path::Path) -> bool,
-) -> Option<std::path::PathBuf> {
-    #[cfg(not(windows))]
+) -> Vec<std::path::PathBuf> {
+    // Not `chromium-browser`: on Ubuntu that is a script that offers to install the snap.
+    #[cfg(target_os = "linux")]
+    const BROWSERS: [&str; 5] = [
+        "microsoft-edge",
+        "google-chrome",
+        "brave-browser",
+        "brave",
+        "chromium",
+    ];
+    #[cfg(not(any(windows, target_os = "linux")))]
     const BROWSERS: [&str; 4] = [
         "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
         "Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -1209,12 +1224,25 @@ fn first_browser(
         r"BraveSoftware\Brave-Browser\Application\brave.exe",
         r"Chromium\Application\chrome.exe",
     ];
-    BROWSERS.iter().find_map(|browser| {
-        bases
-            .iter()
-            .map(|base| base.join(browser))
-            .find(|p| exists(p))
-    })
+    BROWSERS
+        .iter()
+        .filter_map(|browser| {
+            bases
+                .iter()
+                .map(|base| base.join(browser))
+                .find(|p| exists(p))
+        })
+        .collect()
+}
+
+/// The folder a browser gets its page in and puts the PDF and its profile. A snap has a
+/// `/tmp` of its own and sees nothing hidden in the home folder, so it printed nothing from
+/// the usual place: it gets the folder that is its own.
+fn print_base(browser: &Path, home: Option<&std::ffi::OsStr>) -> std::path::PathBuf {
+    match (browser.strip_prefix("/snap/bin"), home) {
+        (Ok(name), Some(home)) => Path::new(home).join("snap").join(name).join("common"),
+        _ => std::env::temp_dir(),
+    }
 }
 
 /// Prints the page with headless Edge, in its own throwaway profile. HTML the model wrote
@@ -1225,17 +1253,38 @@ fn pdf(text: &str, title: &str) -> Result<Vec<u8>, String> {
 
 /// A page of the app's own making printed to PDF by headless Edge.
 pub(crate) fn pdf_from_html(page: &str) -> Result<Vec<u8>, String> {
+    first_pdf(&browsers(), |browser| pdf_by(browser, page))
+}
+
+/// The PDF of the first browser that makes one: an installed browser may not start at all
+/// (Edge on an Ubuntu 24.04 whose AppArmor keeps its sandbox from working). One that took
+/// the whole time limit ends it.
+fn first_pdf(
+    browsers: &[std::path::PathBuf],
+    print: impl Fn(&Path) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let mut result = Err(NO_BROWSER.to_string());
+    for browser in browsers {
+        result = print(browser);
+        if !matches!(&result, Err(e) if e == NO_FILE) {
+            break;
+        }
+    }
+    result
+}
+
+fn pdf_by(browser: &Path, page: &str) -> Result<Vec<u8>, String> {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let edge = edge_path().ok_or(NO_BROWSER)?;
+    let base = print_base(browser, std::env::var_os("HOME").as_deref());
     let once = || {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = base.join(format!(
             "pc_pdf_{}_{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).map_err(|e| format!("PDF 만들기 실패: {e}"))?;
-        let result = print_pdf(&edge, &dir, page);
+        let result = print_pdf(browser, &dir, page);
         let _ = std::fs::remove_dir_all(&dir);
         result
     };
@@ -1247,7 +1296,7 @@ pub(crate) fn pdf_from_html(page: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-const NO_FILE: &str = "PDF 만들기 실패: Edge가 파일을 만들지 못했습니다";
+const NO_FILE: &str = "PDF 만들기 실패: 브라우저가 파일을 만들지 못했습니다";
 const NO_BROWSER: &str = "PDF를 만들려면 Microsoft Edge나 Chrome이 필요합니다. 웹 페이지(.html)로 저장한 뒤 브라우저에서 PDF로 인쇄하세요";
 
 fn pdf_page(text: &str, title: &str) -> String {
@@ -1325,20 +1374,75 @@ mod tests {
         let chrome = r"C:\PF86\Google\Chrome\Application\chrome.exe";
         let brave = r"C:\Local\BraveSoftware\Brave-Browser\Application\brave.exe";
         assert_eq!(
-            first_browser(&bases, with(&[chrome, edge])),
-            Some(PathBuf::from(edge)),
+            browsers_in(&bases, with(&[chrome, edge])),
+            [PathBuf::from(edge), PathBuf::from(chrome)],
             "Edge first"
         );
         assert_eq!(
-            first_browser(&bases, with(&[brave, chrome])),
-            Some(PathBuf::from(chrome))
+            browsers_in(&bases, with(&[brave, chrome])),
+            [PathBuf::from(chrome), PathBuf::from(brave)]
         );
         assert_eq!(
-            first_browser(&bases, with(&[brave])),
-            Some(PathBuf::from(brave)),
+            browsers_in(&bases, with(&[brave])),
+            [PathBuf::from(brave)],
             "in the user's own folder too"
         );
-        assert_eq!(first_browser(&bases, with(&[])), None);
+        assert!(browsers_in(&bases, with(&[])).is_empty());
+    }
+
+    /// A browser that cannot start leaves the printing to the next one.
+    #[test]
+    fn the_next_browser_prints_when_one_makes_no_file() {
+        let list = ["edge", "chrome", "brave"].map(std::path::PathBuf::from);
+        let tried = std::cell::RefCell::new(Vec::new());
+        let run = |answers: [Result<Vec<u8>, String>; 3]| {
+            tried.borrow_mut().clear();
+            first_pdf(&list, |b| {
+                let mut tried = tried.borrow_mut();
+                tried.push(b.display().to_string());
+                answers[tried.len() - 1].clone()
+            })
+        };
+        let none = || Err(NO_FILE.to_string());
+        assert_eq!(run([none(), Ok(vec![1]), Ok(vec![2])]), Ok(vec![1]));
+        assert_eq!(*tried.borrow(), ["edge", "chrome"]);
+        assert_eq!(run([none(), none(), none()]), none());
+        assert_eq!(tried.borrow().len(), 3);
+        // Any other failure is the answer: the next browser would not do better.
+        let late = || Err("late".to_string());
+        assert_eq!(run([late(), Ok(vec![1]), Ok(vec![2])]), late());
+        assert_eq!(tried.borrow().len(), 1);
+        assert_eq!(first_pdf(&[], |_| Ok(vec![])), Err(NO_BROWSER.to_string()));
+    }
+
+    /// The Chromium of Ubuntu, a snap: sudo snap install chromium
+    /// cargo test -- --ignored live_snap
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn live_snap_chromium_prints() {
+        let pdf = pdf_by(Path::new("/snap/bin/chromium"), &pdf_page(DOC, "회의록")).unwrap();
+        assert!(pdf.len() > 1_000, "{}", pdf.len());
+    }
+
+    /// A snap cannot read the temp folder: its page goes into its own folder at home.
+    #[test]
+    fn a_snap_browser_prints_from_its_own_folder() {
+        let home = std::ffi::OsStr::new("/home/a");
+        assert_eq!(
+            print_base(Path::new("/snap/bin/chromium"), Some(home)),
+            Path::new("/home/a/snap/chromium/common")
+        );
+        for browser in ["/usr/bin/google-chrome", "/snap/other/chromium"] {
+            assert_eq!(
+                print_base(Path::new(browser), Some(home)),
+                std::env::temp_dir()
+            );
+        }
+        assert_eq!(
+            print_base(Path::new("/snap/bin/chromium"), None),
+            std::env::temp_dir()
+        );
     }
 
     /// 2026-12-01 A5: a `#` or `%` in the folder is encoded in the page's address, so
@@ -1660,7 +1764,7 @@ mod tests {
     /// Runs the real Edge when this PC has one.
     #[test]
     fn pdf_is_printed_by_edge() {
-        if edge_path().is_none() {
+        if browsers().is_empty() {
             return;
         }
         let bytes = made("a.pdf", DOC);

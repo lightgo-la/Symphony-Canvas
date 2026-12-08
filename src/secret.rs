@@ -9,15 +9,21 @@
 //! On macOS they are encrypted with AES-256-GCM under a random key that only the login
 //! Keychain holds (`keychain:` prefix). When the Keychain says no, the value is not written
 //! at all: the settings window promises that a saved key is encrypted.
+//!
+//! On Linux the same, with the key in the desktop's keyring (`keyring:` prefix): GNOME
+//! Keyring, KWallet or another that answers as `org.freedesktop.secrets` on the session bus.
 
 /// Prefix of a value encrypted on this system: the prefix + hex of the blob.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const PREFIX: &str = DPAPI;
 #[cfg(target_os = "macos")]
 const PREFIX: &str = KEYCHAIN;
+#[cfg(target_os = "linux")]
+const PREFIX: &str = KEYRING;
 
 const DPAPI: &str = "dpapi:";
 const KEYCHAIN: &str = "keychain:";
+const KEYRING: &str = "keyring:";
 
 /// Extra entropy: another program running as the same user cannot decrypt the values
 /// without knowing it.
@@ -36,15 +42,21 @@ pub mod serde_secret {
     }
 }
 
-/// The stored form of `plain`. Empty stays empty; on a system without either way to encrypt
-/// (Linux) the value is kept as is.
+/// Whether a secret can be saved here at all. On Linux the keyring may ask for its password,
+/// so this is for when one is about to be saved anyway.
+pub fn can_save() -> bool {
+    !cfg!(target_os = "linux") || !protect("probe").is_empty()
+}
+
+/// The stored form of `plain`. Empty stays empty; on a system without any way to encrypt
+/// (neither Windows, macOS nor Linux) the value is kept as is.
 pub fn protect(plain: &str) -> String {
     if plain.is_empty() {
         return String::new();
     }
     match os_protect(plain.as_bytes()) {
         Some(blob) => format!("{PREFIX}{}", hex(&blob)),
-        None if cfg!(target_os = "macos") => String::new(),
+        None if cfg!(any(target_os = "macos", target_os = "linux")) => String::new(),
         None => plain.to_string(),
     }
 }
@@ -53,7 +65,9 @@ pub fn protect(plain: &str) -> String {
 pub fn unprotect(stored: &str) -> String {
     let Some(rest) = stored.strip_prefix(PREFIX) else {
         // Another system's blob is not a key.
-        let foreign = stored.starts_with(DPAPI) || stored.starts_with(KEYCHAIN);
+        let foreign = [DPAPI, KEYCHAIN, KEYRING]
+            .iter()
+            .any(|p| stored.starts_with(p));
         return if foreign {
             String::new()
         } else {
@@ -152,18 +166,18 @@ fn os_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
     (ok != 0).then(|| take_blob(out))
 }
 
+/// The settings' encryption key in the login Keychain.
 #[cfg(target_os = "macos")]
 mod keychain {
-    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+    use super::sealed::KEY_LEN;
     use security_framework::passwords::{get_generic_password, set_generic_password};
 
-    const KEY_LEN: usize = 32;
     /// `errSecItemNotFound`: there is no such item yet.
     const NOT_FOUND: i32 = -25300;
 
     /// The key under `service` in the login Keychain, made on first use. Only a missing item
     /// is made: after a refusal the one there must stay, or every saved value is lost.
-    pub(super) fn key_in_keychain(service: &str) -> Option<[u8; KEY_LEN]> {
+    pub(super) fn key(service: &str) -> Option<[u8; KEY_LEN]> {
         const ACCOUNT: &str = "settings-key";
         match get_generic_password(service, ACCOUNT) {
             Ok(bytes) => bytes.try_into().ok(),
@@ -179,16 +193,196 @@ mod keychain {
             }
         }
     }
+}
+
+/// The settings' encryption key in the desktop's keyring, over the Secret Service API:
+/// https://specifications.freedesktop.org/secret-service/latest/
+#[cfg(target_os = "linux")]
+mod keyring {
+    use super::sealed::KEY_LEN;
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use zbus::blocking::{Connection, Proxy, connection};
+    use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+
+    /// Session, parameters, value and content type of a secret on the bus.
+    type Secret = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
+
+    const BUS: &str = "org.freedesktop.secrets";
+    const ROOT: &str = "/org/freedesktop/secrets";
+    /// How long a call may take that asks the user nothing.
+    const CALL: Duration = Duration::from_secs(10);
+    /// How long the keyring's password window may stay open.
+    const ANSWER: Duration = Duration::from_secs(180);
+
+    /// The key under `service` in the keyring, made on first use. Only a missing item is
+    /// made: after a refusal the one there must stay, or every saved value is lost.
+    pub(super) fn key(service: &str) -> Option<[u8; KEY_LEN]> {
+        // On a thread of its own: a password window nobody answers must not hold the app.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let service = service.to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(Keyring::open().and_then(|k| k.key(&service)));
+        });
+        match rx.recv_timeout(ANSWER) {
+            Ok(Ok(key)) => Some(key),
+            Ok(Err(e)) => {
+                eprintln!("Keyring: {e}");
+                None
+            }
+            Err(_) => {
+                eprintln!("Keyring: no answer");
+                None
+            }
+        }
+    }
+
+    fn other(text: &str) -> zbus::Error {
+        zbus::Error::Failure(text.to_string())
+    }
+
+    struct Keyring {
+        bus: Connection,
+        session: OwnedObjectPath,
+    }
+
+    impl Keyring {
+        fn open() -> zbus::Result<Self> {
+            let bus = connection::Builder::session()?
+                .method_timeout(CALL)
+                .build()?;
+            // "plain": the bus is this user's own, and whoever can listen on it can ask the
+            // keyring itself.
+            let (_, session): (OwnedValue, OwnedObjectPath) =
+                Self::proxy(&bus, ROOT, "Service")?
+                    .call("OpenSession", &("plain", Value::from("")))?;
+            Ok(Self { bus, session })
+        }
+
+        fn proxy<'a>(bus: &Connection, path: &'a str, what: &str) -> zbus::Result<Proxy<'a>> {
+            Proxy::new(bus, BUS, path, format!("org.freedesktop.Secret.{what}"))
+        }
+
+        fn service(&self) -> zbus::Result<Proxy<'static>> {
+            Self::proxy(&self.bus, ROOT, "Service")
+        }
+
+        fn key(&self, service: &str) -> zbus::Result<[u8; KEY_LEN]> {
+            let names = HashMap::from([("application", service), ("item", "settings-key")]);
+            let (open, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
+                self.service()?.call("SearchItems", &(&names,))?;
+            let item = match (open.into_iter().next(), locked.into_iter().next()) {
+                (Some(item), _) => Some(item),
+                (None, Some(item)) => {
+                    self.unlock(&item)?;
+                    Some(item)
+                }
+                (None, None) => None,
+            };
+            if let Some(item) = item {
+                let secret: Secret =
+                    Self::proxy(&self.bus, &item, "Item")?.call("GetSecret", &(&self.session,))?;
+                return std::str::from_utf8(&secret.2)
+                    .ok()
+                    .and_then(super::unhex)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or_else(|| other("the saved item is not a key"));
+            }
+            let mut key = [0u8; KEY_LEN];
+            aws_lc_rs::rand::fill(&mut key).map_err(|_| other("no random numbers"))?;
+            let collection = self.collection()?;
+            let about = HashMap::from([
+                (
+                    "org.freedesktop.Secret.Item.Label",
+                    Value::from(format!("{service} settings key")),
+                ),
+                ("org.freedesktop.Secret.Item.Attributes", Value::from(names)),
+            ]);
+            let secret: Secret = (
+                self.session.clone(),
+                Vec::new(),
+                super::hex(&key).into_bytes(),
+                "text/plain".to_string(),
+            );
+            let (item, prompt): (OwnedObjectPath, OwnedObjectPath) =
+                Self::proxy(&self.bus, &collection, "Collection")?
+                    .call("CreateItem", &(about, secret, true))?;
+            if item.as_str() == "/" {
+                self.ask(&prompt)?;
+            }
+            Ok(key)
+        }
+
+        /// The keyring new items go to, unlocked. A user who never had one is asked to make
+        /// it.
+        fn collection(&self) -> zbus::Result<OwnedObjectPath> {
+            let service = self.service()?;
+            let path: OwnedObjectPath = service.call("ReadAlias", &("default",))?;
+            if path.as_str() != "/" {
+                self.unlock(&path)?;
+                return Ok(path);
+            }
+            let about = HashMap::from([(
+                "org.freedesktop.Secret.Collection.Label",
+                Value::from("Login"),
+            )]);
+            let (made, prompt): (OwnedObjectPath, OwnedObjectPath) =
+                service.call("CreateCollection", &(about, "default"))?;
+            if made.as_str() != "/" {
+                return Ok(made);
+            }
+            OwnedObjectPath::try_from(self.ask(&prompt)?).map_err(Into::into)
+        }
+
+        fn unlock(&self, object: &OwnedObjectPath) -> zbus::Result<()> {
+            let (open, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) = self
+                .service()?
+                .call("Unlock", &(vec![ObjectPath::from(object)],))?;
+            if !open.contains(object) {
+                self.ask(&prompt)?;
+            }
+            Ok(())
+        }
+
+        /// Shows the keyring's own window (its password, a new keyring) and waits for it.
+        fn ask(&self, prompt: &OwnedObjectPath) -> zbus::Result<OwnedValue> {
+            if prompt.as_str() == "/" {
+                return Err(other("refused"));
+            }
+            let proxy = Self::proxy(&self.bus, prompt, "Prompt")?;
+            // Before the window opens, so that its answer is not missed.
+            let mut answers = proxy.receive_signal("Completed")?;
+            let () = proxy.call("Prompt", &("",))?;
+            let answer = answers.next().ok_or_else(|| other("no answer"))?;
+            let (dismissed, result): (bool, OwnedValue) = answer.body().deserialize()?;
+            if dismissed {
+                return Err(other("the password window was closed"));
+            }
+            Ok(result)
+        }
+    }
+}
+
+/// AES-256-GCM under the key the Keychain or the keyring holds.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod sealed {
+    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+
+    pub(super) const KEY_LEN: usize = 32;
 
     /// Asked once per run: every save encrypts, and a refusal must not ask again each time.
     fn key() -> Option<LessSafeKey> {
-        // Tests never touch the user's Keychain.
+        // Tests never touch the user's Keychain or keyring.
         #[cfg(test)]
         let bytes = Some([7u8; KEY_LEN]);
         #[cfg(not(test))]
         let bytes = {
             static KEY: std::sync::OnceLock<Option<[u8; KEY_LEN]>> = std::sync::OnceLock::new();
-            *KEY.get_or_init(|| key_in_keychain("Symphony Canvas"))
+            #[cfg(target_os = "macos")]
+            use super::keychain::key;
+            #[cfg(target_os = "linux")]
+            use super::keyring::key;
+            *KEY.get_or_init(|| key("Symphony Canvas"))
         };
         Some(LessSafeKey::new(
             UnboundKey::new(&AES_256_GCM, &bytes?).ok()?,
@@ -226,15 +420,15 @@ mod keychain {
     }
 }
 
-#[cfg(target_os = "macos")]
-use keychain::{open as os_unprotect, seal as os_protect};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use sealed::{open as os_unprotect, seal as os_protect};
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn os_protect(_plain: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn os_unprotect(_blob: &[u8]) -> Option<Vec<u8>> {
     None
 }
@@ -246,7 +440,7 @@ mod tests {
     #[test]
     fn secrets_are_encrypted_and_read_back() {
         let stored = protect("sk-secret-123");
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             assert!(stored.starts_with(PREFIX), "{stored}");
             assert!(!stored.contains("sk-secret"));
@@ -266,6 +460,8 @@ mod tests {
         assert_eq!(unprotect("keychain:zz"), "");
         assert_eq!(unprotect("keychain:0102"), "");
         assert_eq!(unprotect(&format!("keychain:{}", "00".repeat(40))), "");
+        assert_eq!(unprotect("keyring:zz"), "");
+        assert_eq!(unprotect(&format!("keyring:{}", "00".repeat(40))), "");
         let stored = protect("abc");
         if stored.starts_with(PREFIX) {
             // Flip the last byte: the blob no longer verifies.
@@ -283,10 +479,25 @@ mod tests {
     #[ignore]
     fn live_keychain() {
         let service = format!("Symphony Canvas test {}", std::process::id());
-        let made = keychain::key_in_keychain(&service).expect("made");
+        let made = keychain::key(&service).expect("made");
         assert_ne!(made, [0; 32]);
-        let again = keychain::key_in_keychain(&service).expect("read back");
+        let again = keychain::key(&service).expect("read back");
         assert_eq!(made, again, "kept, not made anew");
         security_framework::passwords::delete_generic_password(&service, "settings-key").unwrap();
+    }
+
+    /// The real keyring of the session (an item of the test's own stays in it: run it in a
+    /// session made for it, as the CI does).
+    /// cargo test -- --ignored live_keyring
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn live_keyring() {
+        let service = format!("Symphony Canvas test {}", std::process::id());
+        let made = keyring::key(&service).expect("made");
+        assert_ne!(made, [0; 32]);
+        let again = keyring::key(&service).expect("read back");
+        assert_eq!(made, again, "kept, not made anew");
+        assert_ne!(keyring::key(&format!("{service} 2")), Some(made));
     }
 }

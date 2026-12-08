@@ -175,6 +175,70 @@ pub(crate) fn speak(
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, JobError> {
     use std::process::{Command, Stdio};
+
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(JobError::Cancelled);
+    }
+    // An app started from the Finder has no LANG, and `say` reads files by it.
+    let say = || {
+        let mut cmd = Command::new("/usr/bin/say");
+        cmd.env("LC_ALL", "en_US.UTF-8").stdin(Stdio::null());
+        cmd
+    };
+    let list = say()
+        .args(["-v", "?"])
+        .output()
+        .map_err(|e| JobError::Other(format!("음성 합성 실패: {e}")))?;
+    let voices = say_voices(&String::from_utf8_lossy(&list.stdout));
+    let langs: Vec<String> = voices.iter().map(|(_, tag)| tag.clone()).collect();
+    let voice = pick_voice(&langs, detect_lang(text)).map_err(JobError::Other)?;
+    speak_to_file(text, timeout, cancel, |input, output| {
+        let mut cmd = say();
+        if let Some(i) = voice {
+            cmd.arg("-v").arg(&voices[i].0);
+        }
+        cmd.arg("-f")
+            .arg(input)
+            .arg("-o")
+            .arg(output)
+            .args(["--file-format=WAVE", "--data-format=LEI16@22050"]);
+        cmd
+    })
+}
+
+/// Reads `text` out with eSpeak NG, which has both languages in one package. The answer is a
+/// WAV file's bytes.
+#[cfg(target_os = "linux")]
+pub(crate) fn speak(
+    text: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, JobError> {
+    let voice = if detect_lang(text) == "ko" {
+        "ko"
+    } else {
+        "en-us"
+    };
+    speak_to_file(text, timeout, cancel, |input, output| {
+        let mut cmd = std::process::Command::new("espeak-ng");
+        // -b 1: the text is UTF-8, whatever the locale says.
+        cmd.args(["-b", "1", "-v", voice, "-f"])
+            .arg(input)
+            .arg("-w")
+            .arg(output);
+        cmd
+    })
+}
+
+/// Runs the speech program `command` makes for a text file and a WAV file, and reads that.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn speak_to_file(
+    text: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    command: impl FnOnce(&std::path::Path, &std::path::Path) -> std::process::Command,
+) -> Result<Vec<u8>, JobError> {
+    use std::process::Stdio;
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -191,17 +255,6 @@ pub(crate) fn speak(
     if cancel.load(Ordering::Relaxed) {
         return Err(JobError::Cancelled);
     }
-    // An app started from the Finder has no LANG, and `say` reads files by it.
-    let say = || {
-        let mut cmd = Command::new("/usr/bin/say");
-        cmd.env("LC_ALL", "en_US.UTF-8").stdin(Stdio::null());
-        cmd
-    };
-    let list = say().args(["-v", "?"]).output().map_err(failed)?;
-    let voices = say_voices(&String::from_utf8_lossy(&list.stdout));
-    let langs: Vec<String> = voices.iter().map(|(_, tag)| tag.clone()).collect();
-    let voice = pick_voice(&langs, detect_lang(text)).map_err(JobError::Other)?;
-
     let dir = Folder(std::env::temp_dir().join(format!(
         "pc_say_{}_{}",
         std::process::id(),
@@ -210,18 +263,20 @@ pub(crate) fn speak(
     std::fs::create_dir_all(&dir.0).map_err(failed)?;
     let (input, output) = (dir.0.join("text.txt"), dir.0.join("speech.wav"));
     std::fs::write(&input, text).map_err(failed)?;
-    let mut cmd = say();
-    if let Some(i) = voice {
-        cmd.arg("-v").arg(&voices[i].0);
-    }
-    cmd.arg("-f")
-        .arg(&input)
-        .arg("-o")
-        .arg(&output)
-        .args(["--file-format=WAVE", "--data-format=LEI16@22050"])
+    let mut cmd = command(&input, &output);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let (mut child, _tree) = crate::proctree::spawn_in_tree(&mut cmd, 0).map_err(failed)?;
+    let (mut child, _tree) = crate::proctree::spawn_in_tree(&mut cmd, 0).map_err(|e| {
+        if cfg!(target_os = "linux") && e.kind() == std::io::ErrorKind::NotFound {
+            JobError::Other(
+                "음성 합성에는 espeak-ng가 필요합니다. 터미널에서 sudo apt install espeak-ng로 설치하세요"
+                    .to_string(),
+            )
+        } else {
+            failed(e)
+        }
+    })?;
     let status = loop {
         if let Some(status) = child.try_wait().map_err(failed)? {
             break status;
@@ -248,14 +303,14 @@ pub(crate) fn speak(
     Ok(wav)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) fn speak(
     _text: &str,
     _timeout: Duration,
     _cancel: &AtomicBool,
 ) -> Result<Vec<u8>, JobError> {
     Err(JobError::Other(
-        "오디오 노드는 Windows와 macOS에서만 쓸 수 있습니다".to_string(),
+        "오디오 노드는 Windows, macOS, Linux에서만 쓸 수 있습니다".to_string(),
     ))
 }
 
@@ -369,7 +424,7 @@ mod tests {
 
     /// Real speech with the voices of this PC (no network).
     /// cargo test -- --ignored live_speech
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     #[test]
     #[ignore]
     fn live_speech() {

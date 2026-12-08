@@ -1300,27 +1300,33 @@ impl App {
                                 let prev_mode = self.config.mode;
                                 // The mode's explanation on hover: it took four lines here.
                                 let mode_hint = self.config.mode.hint(lang);
-                                egui::ComboBox::new("run-mode", t(lang, "실행 모드"))
-                                    .selected_text(self.config.mode.label(lang))
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.config.mode,
-                                            RunMode::Parallel,
-                                            RunMode::Parallel.label(lang),
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.config.mode,
-                                            RunMode::Sequential,
-                                            RunMode::Sequential.label(lang),
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.config.mode,
-                                            RunMode::Chain,
-                                            RunMode::Chain.label(lang),
-                                        );
-                                    })
-                                    .response
-                                    .on_hover_text(mode_hint);
+                                // The name goes below when it does not fit beside the list: in a
+                                // wide font it was broken into one letter per line.
+                                ui.horizontal_wrapped(|ui| {
+                                    let list = egui::ComboBox::from_id_salt("run-mode")
+                                        .selected_text(self.config.mode.label(lang))
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.config.mode,
+                                                RunMode::Parallel,
+                                                RunMode::Parallel.label(lang),
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.config.mode,
+                                                RunMode::Sequential,
+                                                RunMode::Sequential.label(lang),
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.config.mode,
+                                                RunMode::Chain,
+                                                RunMode::Chain.label(lang),
+                                            );
+                                        })
+                                        .response
+                                        .on_hover_text(mode_hint);
+                                    let name = ui.label(t(lang, "실행 모드"));
+                                    list.labelled_by(name.id);
+                                });
                                 if self.config.mode == RunMode::Sequential
                                     && ui
                                         .checkbox(
