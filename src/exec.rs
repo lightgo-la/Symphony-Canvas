@@ -351,6 +351,13 @@ pub fn safe_path(dir: &std::path::Path, rel: &str) -> Result<std::path::PathBuf,
     if rel.is_empty() {
         return Err("파일 이름이 비어 있습니다".to_string());
     }
+    // A canvas made on Windows writes folders with a backslash, which elsewhere is a letter
+    // of the name.
+    let rel = &if cfg!(windows) {
+        rel.to_string()
+    } else {
+        rel.replace('\\', "/")
+    };
     let rel_path = std::path::Path::new(rel);
     if !rel_path
         .components()

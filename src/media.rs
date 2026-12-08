@@ -1,7 +1,8 @@
 //! Image and speech audio generation, without an API key.
 //!
 //! - Images: pollinations.ai (prompt → PNG)
-//! - Audio: the speech voices installed in Windows (text → WAV); nothing leaves the PC
+//! - Audio: the speech voices installed in Windows or macOS (text → WAV); nothing leaves
+//!   the PC
 
 use crate::run::JobError;
 use std::sync::atomic::AtomicBool;
@@ -56,14 +57,17 @@ pub fn image_url(prompt: &str, seed: u32) -> String {
 }
 
 /// Which installed voice reads `lang`, by the voices' language tags ("ko-KR"). `None` is the
-/// Windows default voice. Only a Korean voice can read Hangul (others skip it without a
+/// system's default voice. Only a Korean voice can read Hangul (others skip it without a
 /// word), so Korean text without one is an error.
+#[cfg(any(windows, target_os = "macos", test))]
 fn pick_voice(langs: &[String], lang: &str) -> Result<Option<usize>, String> {
     if langs.is_empty() {
-        return Err(
+        return Err(if cfg!(target_os = "macos") {
+            "설치된 macOS 음성이 없습니다. 시스템 설정 > 손쉬운 사용의 음성 항목에서 추가하세요"
+        } else {
             "설치된 Windows 음성이 없습니다. Windows 설정 > 시간 및 언어 > 음성에서 추가하세요"
-                .to_string(),
-        );
+        }
+        .to_string());
     }
     let hit = langs.iter().position(|tag| {
         tag.split('-')
@@ -71,10 +75,12 @@ fn pick_voice(langs: &[String], lang: &str) -> Result<Option<usize>, String> {
             .is_some_and(|l| l.eq_ignore_ascii_case(lang))
     });
     if hit.is_none() && lang == "ko" {
-        return Err(
+        return Err(if cfg!(target_os = "macos") {
+            "한국어 macOS 음성이 없습니다. 시스템 설정 > 손쉬운 사용의 음성 항목에서 추가하세요"
+        } else {
             "한국어 Windows 음성이 없습니다. Windows 설정 > 시간 및 언어 > 음성에서 추가하세요"
-                .to_string(),
-        );
+        }
+        .to_string());
     }
     Ok(hit)
 }
@@ -141,14 +147,115 @@ pub(crate) fn speak(
     Ok(wav)
 }
 
-#[cfg(not(windows))]
+/// The voices `say -v ?` lists, as (name, language tag). A name can hold spaces and
+/// parentheses: `Eddy (Korean (South Korea)) ko_KR    # 안녕하세요.`
+#[cfg(any(target_os = "macos", test))]
+fn say_voices(list: &str) -> Vec<(String, String)> {
+    let mut voices: Vec<(String, String)> = list
+        .lines()
+        .filter_map(|line| {
+            let (name, tag) = line
+                .split_once('#')
+                .map_or(line, |(voice, _sample)| voice)
+                .trim()
+                .rsplit_once(char::is_whitespace)?;
+            Some((name.trim().to_string(), tag.replace('_', "-")))
+        })
+        .collect();
+    // The first English one by name is a novelty voice (Albert): the plain ones go first.
+    voices.sort_by_key(|(name, _)| !matches!(name.as_str(), "Samantha" | "Yuna"));
+    voices
+}
+
+/// Reads `text` out with a voice installed in macOS. The answer is a WAV file's bytes.
+#[cfg(target_os = "macos")]
+pub(crate) fn speak(
+    text: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, JobError> {
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    /// Removes the folder however the run ends.
+    struct Folder(std::path::PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let failed = |e: std::io::Error| JobError::Other(format!("음성 합성 실패: {e}"));
+    let started = std::time::Instant::now();
+    if cancel.load(Ordering::Relaxed) {
+        return Err(JobError::Cancelled);
+    }
+    // An app started from the Finder has no LANG, and `say` reads files by it.
+    let say = || {
+        let mut cmd = Command::new("/usr/bin/say");
+        cmd.env("LC_ALL", "en_US.UTF-8").stdin(Stdio::null());
+        cmd
+    };
+    let list = say().args(["-v", "?"]).output().map_err(failed)?;
+    let voices = say_voices(&String::from_utf8_lossy(&list.stdout));
+    let langs: Vec<String> = voices.iter().map(|(_, tag)| tag.clone()).collect();
+    let voice = pick_voice(&langs, detect_lang(text)).map_err(JobError::Other)?;
+
+    let dir = Folder(std::env::temp_dir().join(format!(
+        "pc_say_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )));
+    std::fs::create_dir_all(&dir.0).map_err(failed)?;
+    let (input, output) = (dir.0.join("text.txt"), dir.0.join("speech.wav"));
+    std::fs::write(&input, text).map_err(failed)?;
+    let mut cmd = say();
+    if let Some(i) = voice {
+        cmd.arg("-v").arg(&voices[i].0);
+    }
+    cmd.arg("-f")
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .args(["--file-format=WAVE", "--data-format=LEI16@22050"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let (mut child, _tree) = crate::proctree::spawn_in_tree(&mut cmd, 0).map_err(failed)?;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(failed)? {
+            break status;
+        }
+        let stop = if cancel.load(Ordering::Relaxed) {
+            JobError::Cancelled
+        } else if started.elapsed() >= timeout {
+            JobError::Timeout
+        } else {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(stop);
+    };
+    if !status.success() {
+        return Err(failed(std::io::Error::other(status.to_string())));
+    }
+    let wav = std::fs::read(&output).map_err(failed)?;
+    if wav.is_empty() {
+        return Err(JobError::Other("빈 응답".to_string()));
+    }
+    Ok(wav)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn speak(
     _text: &str,
     _timeout: Duration,
     _cancel: &AtomicBool,
 ) -> Result<Vec<u8>, JobError> {
     Err(JobError::Other(
-        "오디오 노드는 Windows에서만 쓸 수 있습니다".to_string(),
+        "오디오 노드는 Windows와 macOS에서만 쓸 수 있습니다".to_string(),
     ))
 }
 
@@ -241,9 +348,28 @@ mod tests {
         assert!(pick_voice(&[], "en").is_err());
     }
 
+    #[test]
+    fn the_voices_say_lists_are_read() {
+        let list = "Albert              en_US    # Hello! My name is Albert.\n\
+                    Eddy (Korean (South Korea)) ko_KR    # 안녕하세요. #1\n\
+                    Samantha            en_US    # Hello! My name is Samantha.\n\
+                    Yuna                ko_KR    # 안녕하세요. 제 이름은 유나입니다.\n";
+        let voices = say_voices(list);
+        let names: Vec<&str> = voices.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Samantha", "Yuna", "Albert", "Eddy (Korean (South Korea))"]
+        );
+        let tags: Vec<String> = voices.iter().map(|(_, t)| t.clone()).collect();
+        assert_eq!(tags, ["en-US", "ko-KR", "en-US", "ko-KR"]);
+        assert_eq!(pick_voice(&tags, "en"), Ok(Some(0)));
+        assert_eq!(pick_voice(&tags, "ko"), Ok(Some(1)));
+        assert!(say_voices("").is_empty());
+    }
+
     /// Real speech with the voices of this PC (no network).
     /// cargo test -- --ignored live_speech
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     #[ignore]
     fn live_speech() {

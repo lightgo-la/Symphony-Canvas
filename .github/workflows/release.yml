@@ -1,0 +1,124 @@
+name: Release
+
+# A tag `v1.2.3` builds both downloads and puts them on a draft release; publishing it is
+# done by hand.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  # The version THIRD_PARTY_NOTICES.txt was written for.
+  RUST_VERSION: 1.98.1
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Build for both processors
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          lipo -create -output SymphonyCanvas \
+            target/aarch64-apple-darwin/release/prompt_canvas_gui \
+            target/x86_64-apple-darwin/release/prompt_canvas_gui
+          lipo -info SymphonyCanvas
+      - name: App and disk image
+        run: |
+          bash packaging/macos/bundle.sh SymphonyCanvas dist
+          rm -rf dist/stage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  # Installs the app from the disk image on each kind of Mac, starts it the way the Finder
+  # does and takes a picture of its window.
+  macos-start:
+    needs: macos
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
+      - name: Start the app
+        run: |
+          hdiutil attach -mountpoint /tmp/sc -nobrowse ./*.dmg
+          ls -la /tmp/sc
+          cp -R "/tmp/sc/Symphony Canvas.app" /Applications/
+          hdiutil detach /tmp/sc
+          codesign --verify --strict "/Applications/Symphony Canvas.app"
+          otool -L "/Applications/Symphony Canvas.app/Contents/MacOS/SymphonyCanvas"
+          open "/Applications/Symphony Canvas.app" --stdout /tmp/out.txt --stderr /tmp/err.txt
+          sleep 25
+          screencapture -x shot.png || true
+          cat /tmp/out.txt /tmp/err.txt || true
+          ps aux | grep -i '[S]ymphonyCanvas'
+          ls ~/Library/Logs/DiagnosticReports/ || true
+          test -z "$(ls ~/Library/Logs/DiagnosticReports/ 2>/dev/null | grep -i symphony)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: start-${{ matrix.os }}
+          path: shot.png
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - run: cargo build --release --locked
+      - name: Zip
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          mkdir dist
+          cp target/release/prompt_canvas_gui.exe dist/SymphonyCanvas.exe
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES.txt dist/
+          cd dist
+          7z a -tzip "../SymphonyCanvas-v$version-windows-x64.zip" ./*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: SymphonyCanvas-*.zip
+          if-no-files-found: error
+
+  draft:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos-start, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "{macos,windows}"
+          merge-multiple: true
+          path: dist
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          cd dist
+          sha256sum SymphonyCanvas-* | tee SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Symphony Canvas $GITHUB_REF_NAME" --notes "Draft" \
+            SymphonyCanvas-* SHA256SUMS.txt

@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>ko</string>
+	</array>
+	<key>CFBundleName</key>
+	<string>Symphony Canvas</string>
+	<key>CFBundleDisplayName</key>
+	<string>Symphony Canvas</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.lightgo-la.symphony-canvas</string>
+	<key>CFBundleExecutable</key>
+	<string>SymphonyCanvas</string>
+	<key>CFBundleIconFile</key>
+	<string>app</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.productivity</string>
+	<!-- Schedules and long runs go on while the window is hidden. -->
+	<key>LSAppNapIsDisabled</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright (c) 2026 yhlee. Licensed under Apache-2.0.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Opens the files you attach and saves results where you ask.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Opens the files you attach and saves results where you ask.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Opens the files you attach and saves results where you ask.</string>
+</dict>
+</plist>

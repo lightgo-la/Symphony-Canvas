@@ -660,6 +660,8 @@ pub(crate) fn python_keeps_env(name: &str) -> bool {
         "HOMEDRIVE",
         "HOMEPATH",
         "HOME",
+        "USER",
+        "TMPDIR",
         "USERNAME",
         "COMPUTERNAME",
         "APPDATA",
@@ -7762,7 +7764,7 @@ mod tests {
     }
 
     /// A cancelled media job saves nothing.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_cancelled_media_job_saves_nothing() {
         let stopped = AtomicBool::new(true);

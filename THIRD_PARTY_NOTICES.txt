@@ -34,7 +34,7 @@ DUAL / MULTI-LICENSE ELECTIONS & SOURCE CODE AVAILABILITY
 ================================================================================
 SECTION 1. EMBEDDED FONTS (via epaint_default_fonts v0.37.0)
 ================================================================================
-Note: OS Korean fonts (such as Malgun Gothic) are NOT bundled or redistributed
+Note: OS Korean fonts (Malgun Gothic, Apple SD Gothic Neo) are NOT bundled or redistributed
 with Symphony Canvas; they are loaded dynamically from the user's operating
 system at runtime. Only the five epaint/egui default UI/icon/emoji fonts below
 are embedded in the application binary:
@@ -1020,7 +1020,7 @@ have been licensed under extremely permissive terms.
 --------------------------------------------------------------------------------
 Symphony Canvas is built with the Rust toolchain, and the compiled program contains
 parts of the Rust Standard Library (https://github.com/rust-lang/rust). Versions below
-are those of Rust 1.98.1 for x86_64-pc-windows-msvc.
+are those of Rust 1.98.1.
 
 The Rust Standard Library (core, alloc, std, std_detect, panic_abort, unwind)
   License: MIT OR Apache-2.0
@@ -1039,6 +1039,39 @@ cfg-if v1.0.4
 rustc-demangle v0.1.27
   License: MIT/Apache-2.0
   Notice:  Copyright (c) 2014 Alex Crichton
+
+In the macOS build also (used by std to print a backtrace):
+
+libc v0.2.185
+  License: MIT OR Apache-2.0
+  Notice:  Copyright (c) The Rust Project Developers
+
+addr2line v0.25.1
+  License: Apache-2.0 OR MIT
+  Notice:  Copyright (c) 2016-2018 The gimli Developers
+
+gimli v0.32.3
+  License: MIT OR Apache-2.0
+  Notice:  Copyright (c) 2015 The Rust Project Developers
+
+object v0.37.3
+  License: Apache-2.0 OR MIT
+  Notice:  Copyright (c) 2015 The Gimli Developers
+
+miniz_oxide v0.8.9
+  License: MIT OR Zlib OR Apache-2.0
+  Notice:  Copyright 2013-2014 RAD Game Tools and Valve Software
+  Notice:  Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
+  Notice:  Copyright (c) 2017 Frommi
+  Notice:  Copyright (c) 2017-2024 oyvindln
+
+adler2 v2.0.1
+  License: 0BSD OR MIT OR Apache-2.0
+  Notice:  Copyright (C) Jonas Schievink <jonasschievink@gmail.com>
+
+memchr v2.7.6
+  License: Unlicense OR MIT
+  Notice:  Copyright (c) 2015 Andrew Gallant
 
 The MIT, Apache-2.0 and Unicode-3.0 texts are in Section 4. The compiler-builtins
 license follows in full; its libm part carries the notices of Section 2.7.
@@ -2656,6 +2689,201 @@ SECTION 3. COMPLETE THIRD-PARTY RUST CRATE INVENTORY (258 PACKAGES)
   License: MIT OR Apache-2.0 OR Zlib
   Source:  https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg
   Notice:  Copyright (c) zune-image developers
+
+================================================================================
+SECTION 3B. ADDITIONAL RUST CRATES IN THE MACOS BUILD (36 PACKAGES)
+================================================================================
+The macOS app contains these besides the packages of Section 3 (except those that are
+for Windows only).
+
+* accesskit_macos v0.27.2
+  License: MIT OR Apache-2.0
+  Source:  https://github.com/AccessKit/accesskit
+  Authors: The AccessKit contributors
+
+* bitflags v1.3.2
+  License: MIT/Apache-2.0
+  Source:  https://github.com/bitflags/bitflags
+  Notice:  Copyright (c) 2014 The Rust Project Developers
+
+* block2 v0.5.1
+  License: MIT
+  Source:  https://github.com/madsmtm/objc2
+  Notice:  Copyright 2026 Mads Marquart
+  Authors: Steven Sheldon, Mads Marquart <mads@marquart.dk>
+
+* block2 v0.6.2
+  License: MIT
+  Source:  https://github.com/madsmtm/objc2
+  Notice:  Copyright 2026 Mads Marquart
+  Authors: Mads Marquart <mads@marquart.dk>
+
+* cgl v0.3.2
+  License: MIT / Apache-2.0
+  Source:  https://github.com/servo/cgl-rs
+  Notice:  Copyright (c) 2012-2013 Mozilla Foundation
+
+* core-foundation v0.10.1
+  License: MIT OR Apache-2.0
+  Source:  https://github.com/servo/core-foundation-rs
+  Notice:  Copyright (c) 2012-2013 Mozilla Foundation
+
+* core-foundation v0.9.4
+  License: MIT OR Apache-2.0
+  Source:  https://github.com/servo/core-foundation-rs
+  Notice:  Copyright (c) 2012-2013 Mozilla Foundation
+
+* core-foundation-sys v0.8.7
+  License: MIT OR Apache-2.0
+  Source:  https://github.com/servo/core-foundation-rs
+  Notice:  Copyright (c) 2012-2013 Mozilla Foundation
+
+* core-graphics v0.23.2
+  License: MIT OR Apache-2.0
+  Source:  https://github.com/servo/core-foundation-rs
+  Notice:  Copyright (c) 2012-2013 Mozilla Foundation
+
+* core-graphics-types v0.1.3
+  License: MIT OR Apache-2.0
+  Source:  https://github.com/servo/core-foundation-rs
+  Notice:  Copyright (c) 2012-2013 Mozilla Foundation
+
+* dispatch v0.2.0
+  License: MIT
+  Source:  http://github.com/SSheldon/rust-dispatch
+  Authors: Steven Sheldon
+
+* dispatch2 v0.3.1
+  License: Zlib OR Apache-2.0 OR MIT
+  Source:  https://github.com/madsmtm/objc2
+  Notice:  Copyright 2026 Mads Marquart
+  Authors: Mads Marquart <mads@marquart.dk>, Mary <mary@mary.zone>
+
+* fax v0.2.7
+  License: MIT
+  Source:  https://github.com/pdf-rs/fax
+  Notice:  Copyright © 2021 The pdf-rs contributers.
+
+* foreign-types v0.5.0
+  License: MIT/Apache-2.0
+  Source:  https://github.com/sfackler/foreign-types
+  Notice:  Copyright (c) 2017 The foreign-types Developers
+
+* foreign-types-macros v0.2.4
+  License: MIT/Apache-2.0
+  Source:  https://github.com/sfackler/foreign-types
+  Notice:  Copyright (c) 2017 The foreign-types Developers
+
+* foreign-types-shared v0.3.1
+  License: MIT/Apache-2.0
+  Source:  https://github.com/sfackler/foreign-types
+  Notice:  Copyright (c) 2017 The foreign-types Developers
+
+* half v2.7.1
+  License: MIT OR Apache-2.0
+  Source:  https://github.com/VoidStarKat/half-rs
+  Authors: Kathryn Long <squeeself@gmail.com>
+
+* iana-time-zone v0.1.65
+  License: MIT OR Apache-2.0
+  Source:  https://github.com/strawlab/iana-time-zone
+  Notice:  Copyright 2020 Andrew Straw
+  Notice:  Copyright (c) 2020 Andrew D. Straw
+
+* nix v0.31.3
+  License: MIT
+  Source:  https://github.com/nix-rust/nix
+  Notice:  Copyright (c) 2015 Carl Lerche + nix-rust Authors
+
+* objc-sys v0.3.5
+  License: MIT
+  Source:  https://github.com/madsmtm/objc2
+  Notice:  Copyright 2026 Mads Marquart
+  Authors: Mads Marquart <mads@marquart.dk>
+
+* objc2 v0.5.3
+  License: MIT
+  Source:  https://github.com/madsmtm/objc2
+  Notice:  Copyright 2026 Mads Marquart
+  Authors: Steven Sheldon, Mads Marquart <mads@marquart.dk>
+
+* objc2 v0.6.5
+  License: MIT
+  Source:  https://github.com/madsmtm/objc2
+  Notice:  Copyright 2026 Mads Marquart
+  Authors: Mads Marquart <mads@marquart.dk>
+
+* objc2-app-kit v0.2.2
+  License: MIT
+  Source:  https://github.com/madsmtm/objc2
+  Notice:  Copyright 2026 Mads Marquart
+
+* objc2-app-kit v0.3.2
+  License: Zlib OR Apache-2.0 OR MIT
+  Source:  https://github.com/madsmtm/objc2
+  Notice:  Copyright 2026 Mads Marquart
+
+* objc2-core-foundation v0.3.2
+  License: Zlib OR Apache-2.0 OR MIT
+  Source:  https://github.com/madsmtm/objc2
+  Notice:  Copyright 2026 Mads Marquart
+
+* objc2-core-graphics v0.3.2
+  License: Zlib OR Apache-2.0 OR MIT
+  Source:  https://github.com/madsmtm/objc2
+  Notice:  Copyright 2026 Mads Marquart
+
+* objc2-encode v4.1.0
+  License: MIT
+  Source:  https://github.com/madsmtm/objc2
+  Notice:  Copyright 2026 Mads Marquart
+  Authors: Mads Marquart <mads@marquart.dk>
+
+* objc2-foundation v0.2.2
+  License: MIT
+  Source:  https://github.com/madsmtm/objc2
+  Notice:  Copyright 2026 Mads Marquart
+
+* objc2-foundation v0.3.2
+  License: MIT
+  Source:  https://github.com/madsmtm/objc2
+  Notice:  Copyright 2026 Mads Marquart
+
+* objc2-uniform-type-identifiers v0.3.2
+  License: Zlib OR Apache-2.0 OR MIT
+  Source:  https://github.com/madsmtm/objc2
+  Notice:  Copyright 2026 Mads Marquart
+
+* security-framework v3.7.0
+  License: MIT OR Apache-2.0
+  Source:  https://github.com/kornelski/rust-security-framework
+  Notice:  Copyright (c) 2015 Steven Fackler
+
+* security-framework-sys v2.17.0
+  License: MIT OR Apache-2.0
+  Source:  https://github.com/kornelski/rust-security-framework
+  Notice:  Copyright (c) 2015 Steven Fackler
+
+* system-configuration v0.7.0
+  License: MIT OR Apache-2.0
+  Source:  https://github.com/mullvad/system-configuration-rs
+  Notice:  Copyright (c) 2024 Mullvad VPN AB
+
+* system-configuration-sys v0.6.0
+  License: MIT OR Apache-2.0
+  Source:  https://github.com/mullvad/system-configuration-rs
+  Notice:  Copyright (c) 2024 Mullvad VPN AB
+
+* tiff v0.11.3
+  License: MIT
+  Source:  https://github.com/image-rs/image-tiff
+  Notice:  Copyright (c) 2018 PistonDevelopers
+
+* zerocopy-derive v0.8.63
+  License: BSD-2-Clause OR Apache-2.0 OR MIT
+  Source:  https://github.com/google/zerocopy
+  Notice:  Copyright 2023 The Fuchsia Authors
+  Notice:  Copyright 2019 The Fuchsia Authors.
 
 ================================================================================
 SECTION 4. FULL STANDARD LICENSE TEXTS

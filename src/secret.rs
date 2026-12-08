@@ -5,9 +5,19 @@
 //! `dpapi:` prefix is an older plain-text save and is read as is; the next save encrypts it.
 //! A value that cannot be decrypted (another user's or another PC's file) reads as empty,
 //! so the app asks for the key again instead of sending garbage.
+//!
+//! On macOS they are encrypted with AES-256-GCM under a random key that only the login
+//! Keychain holds (`keychain:` prefix). When the Keychain says no, the value is not written
+//! at all: the settings window promises that a saved key is encrypted.
 
-/// Prefix of an encrypted value: `dpapi:` + hex of the DPAPI blob.
-const PREFIX: &str = "dpapi:";
+/// Prefix of a value encrypted on this system: the prefix + hex of the blob.
+#[cfg(not(target_os = "macos"))]
+const PREFIX: &str = DPAPI;
+#[cfg(target_os = "macos")]
+const PREFIX: &str = KEYCHAIN;
+
+const DPAPI: &str = "dpapi:";
+const KEYCHAIN: &str = "keychain:";
 
 /// Extra entropy: another program running as the same user cannot decrypt the values
 /// without knowing it.
@@ -26,13 +36,15 @@ pub mod serde_secret {
     }
 }
 
-/// The stored form of `plain`. Empty stays empty; without DPAPI the value is kept as is.
+/// The stored form of `plain`. Empty stays empty; on a system without either way to encrypt
+/// (Linux) the value is kept as is.
 pub fn protect(plain: &str) -> String {
     if plain.is_empty() {
         return String::new();
     }
-    match dpapi_protect(plain.as_bytes()) {
+    match os_protect(plain.as_bytes()) {
         Some(blob) => format!("{PREFIX}{}", hex(&blob)),
+        None if cfg!(target_os = "macos") => String::new(),
         None => plain.to_string(),
     }
 }
@@ -40,10 +52,16 @@ pub fn protect(plain: &str) -> String {
 /// The plain value of a stored one ("" when it cannot be decrypted).
 pub fn unprotect(stored: &str) -> String {
     let Some(rest) = stored.strip_prefix(PREFIX) else {
-        return stored.to_string();
+        // Another system's blob is not a key.
+        let foreign = stored.starts_with(DPAPI) || stored.starts_with(KEYCHAIN);
+        return if foreign {
+            String::new()
+        } else {
+            stored.to_string()
+        };
     };
     unhex(rest)
-        .and_then(|blob| dpapi_unprotect(&blob))
+        .and_then(|blob| os_unprotect(&blob))
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .unwrap_or_default()
 }
@@ -83,7 +101,7 @@ fn take_blob(out: windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB
 }
 
 #[cfg(windows)]
-fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
+fn os_protect(plain: &[u8]) -> Option<Vec<u8>> {
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
     };
@@ -109,7 +127,7 @@ fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
+fn os_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
     };
@@ -119,7 +137,7 @@ fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
         cbData: 0,
         pbData: std::ptr::null_mut(),
     };
-    // SAFETY: as in `dpapi_protect`.
+    // SAFETY: as in `os_protect`.
     let ok = unsafe {
         CryptUnprotectData(
             &input,
@@ -134,13 +152,90 @@ fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
     (ok != 0).then(|| take_blob(out))
 }
 
-#[cfg(not(windows))]
-fn dpapi_protect(_plain: &[u8]) -> Option<Vec<u8>> {
+#[cfg(target_os = "macos")]
+mod keychain {
+    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+    use security_framework::passwords::{get_generic_password, set_generic_password};
+
+    const KEY_LEN: usize = 32;
+    /// `errSecItemNotFound`: there is no such item yet.
+    const NOT_FOUND: i32 = -25300;
+
+    /// The key under `service` in the login Keychain, made on first use. Only a missing item
+    /// is made: after a refusal the one there must stay, or every saved value is lost.
+    pub(super) fn key_in_keychain(service: &str) -> Option<[u8; KEY_LEN]> {
+        const ACCOUNT: &str = "settings-key";
+        match get_generic_password(service, ACCOUNT) {
+            Ok(bytes) => bytes.try_into().ok(),
+            Err(e) if e.code() == NOT_FOUND => {
+                let mut key = [0u8; KEY_LEN];
+                aws_lc_rs::rand::fill(&mut key).ok()?;
+                set_generic_password(service, ACCOUNT, &key).ok()?;
+                Some(key)
+            }
+            Err(e) => {
+                eprintln!("Keychain: {e}");
+                None
+            }
+        }
+    }
+
+    /// Asked once per run: every save encrypts, and a refusal must not ask again each time.
+    fn key() -> Option<LessSafeKey> {
+        // Tests never touch the user's Keychain.
+        #[cfg(test)]
+        let bytes = Some([7u8; KEY_LEN]);
+        #[cfg(not(test))]
+        let bytes = {
+            static KEY: std::sync::OnceLock<Option<[u8; KEY_LEN]>> = std::sync::OnceLock::new();
+            *KEY.get_or_init(|| key_in_keychain("Symphony Canvas"))
+        };
+        Some(LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, &bytes?).ok()?,
+        ))
+    }
+
+    /// Nonce, then the sealed text with its tag.
+    pub(super) fn seal(plain: &[u8]) -> Option<Vec<u8>> {
+        let mut nonce = [0u8; NONCE_LEN];
+        aws_lc_rs::rand::fill(&mut nonce).ok()?;
+        let mut sealed = plain.to_vec();
+        key()?
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::empty(),
+                &mut sealed,
+            )
+            .ok()?;
+        let mut out = nonce.to_vec();
+        out.append(&mut sealed);
+        Some(out)
+    }
+
+    pub(super) fn open(blob: &[u8]) -> Option<Vec<u8>> {
+        let (nonce, sealed) = blob.split_at_checked(NONCE_LEN)?;
+        let mut text = sealed.to_vec();
+        let plain = key()?
+            .open_in_place(
+                Nonce::try_assume_unique_for_key(nonce).ok()?,
+                Aad::empty(),
+                &mut text,
+            )
+            .ok()?;
+        Some(plain.to_vec())
+    }
+}
+
+#[cfg(target_os = "macos")]
+use keychain::{open as os_unprotect, seal as os_protect};
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn os_protect(_plain: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-#[cfg(not(windows))]
-fn dpapi_unprotect(_blob: &[u8]) -> Option<Vec<u8>> {
+#[cfg(not(any(windows, target_os = "macos")))]
+fn os_unprotect(_blob: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
@@ -151,11 +246,11 @@ mod tests {
     #[test]
     fn secrets_are_encrypted_and_read_back() {
         let stored = protect("sk-secret-123");
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             assert!(stored.starts_with(PREFIX), "{stored}");
             assert!(!stored.contains("sk-secret"));
-            // Same plain text, different blob each time (DPAPI salts it).
+            // Same plain text, different blob each time (DPAPI's salt, the nonce).
             assert_ne!(stored, protect("sk-secret-123"));
         }
         assert_eq!(unprotect(&stored), "sk-secret-123");
@@ -168,6 +263,9 @@ mod tests {
     fn foreign_or_damaged_values_read_as_empty() {
         assert_eq!(unprotect("dpapi:zz"), "");
         assert_eq!(unprotect("dpapi:0102"), "");
+        assert_eq!(unprotect("keychain:zz"), "");
+        assert_eq!(unprotect("keychain:0102"), "");
+        assert_eq!(unprotect(&format!("keychain:{}", "00".repeat(40))), "");
         let stored = protect("abc");
         if stored.starts_with(PREFIX) {
             // Flip the last byte: the blob no longer verifies.
@@ -176,5 +274,19 @@ mod tests {
             damaged.push(if last == '0' { '1' } else { '0' });
             assert_eq!(unprotect(&damaged), "");
         }
+    }
+
+    /// The real login Keychain, under a name of its own that is removed again.
+    /// cargo test -- --ignored live_keychain
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn live_keychain() {
+        let service = format!("Symphony Canvas test {}", std::process::id());
+        let made = keychain::key_in_keychain(&service).expect("made");
+        assert_ne!(made, [0; 32]);
+        let again = keychain::key_in_keychain(&service).expect("read back");
+        assert_eq!(made, again, "kept, not made anew");
+        security_framework::passwords::delete_generic_password(&service, "settings-key").unwrap();
     }
 }

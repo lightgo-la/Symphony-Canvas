@@ -143,7 +143,7 @@ impl MemoFonts {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "windows"))]
     pub(crate) fn has_catalog(&self) -> bool {
         self.catalog.is_some()
     }
@@ -672,6 +672,10 @@ fn font_dirs() -> Vec<PathBuf> {
     {
         dirs.push(PathBuf::from("/System/Library/Fonts"));
         dirs.push(PathBuf::from("/Library/Fonts"));
+        // Fonts installed for this user only.
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(Path::new(&home).join("Library/Fonts"));
+        }
     }
     dirs
 }

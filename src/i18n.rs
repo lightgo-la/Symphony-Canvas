@@ -442,7 +442,7 @@ const EN_RUNTIME: &[(&str, &str)] = &[
     ),
     (
         "'{}': 실행될 수 있는 파일 형식이라 저장할 수 없습니다",
-        "'{}': a file type Windows can run cannot be saved",
+        "'{}': a file type that can run cannot be saved",
     ),
     (
         "'{}': 시작프로그램 폴더에는 저장할 수 없습니다",
@@ -660,12 +660,20 @@ const EN_RUNTIME: &[(&str, &str)] = &[
         "No Korean Windows voice is installed. Add one in Windows Settings > Time & language > Speech",
     ),
     (
+        "설치된 macOS 음성이 없습니다. 시스템 설정 > 손쉬운 사용의 음성 항목에서 추가하세요",
+        "No macOS voice is installed. Add one in System Settings > Accessibility, under its speech settings",
+    ),
+    (
+        "한국어 macOS 음성이 없습니다. 시스템 설정 > 손쉬운 사용의 음성 항목에서 추가하세요",
+        "No Korean macOS voice is installed. Add one in System Settings > Accessibility, under its speech settings",
+    ),
+    (
         "음성이 너무 깁니다. 글을 나눠 주세요",
         "The speech is too long. Split the text",
     ),
     (
-        "오디오 노드는 Windows에서만 쓸 수 있습니다",
-        "Audio nodes work on Windows only",
+        "오디오 노드는 Windows와 macOS에서만 쓸 수 있습니다",
+        "Audio nodes work on Windows and macOS only",
     ),
     (
         "입력 파일을 쓰지 못했습니다: {e}",
@@ -2948,7 +2956,7 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("MCP 서버 (stdio·HTTP)", "MCP servers (stdio·HTTP)"),
     (
         "명령 대신 https:// 주소를 넣으면 원격 서버(Streamable HTTP)로 연결합니다. 토큰은 이 PC 사용자 암호화로 저장되고 내보내기에서 빠집니다.",
-        "Put an https:// address instead of a command to reach a remote server (Streamable HTTP). Tokens are saved encrypted for this Windows user and left out of exports.",
+        "Put an https:// address instead of a command to reach a remote server (Streamable HTTP). Tokens are saved encrypted for this PC's user and left out of exports.",
     ),
     (
         "에이전트가 파괴적 도구도 쓰게 허용",
@@ -4138,12 +4146,12 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("언어·테마", "Language and theme"),
     ("응답 제한 시간", "Response time limit"),
     (
-        "저장된 키는 이 PC의 사용자 계정으로 암호화(DPAPI)해 설정 파일에 보관합니다.",
-        "A saved key is kept in the settings file, encrypted for this PC's user account (DPAPI).",
+        "저장된 키는 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인)해 설정 파일에 보관합니다.",
+        "A saved key is kept in the settings file, encrypted for this PC's user account (Windows DPAPI, macOS Keychain).",
     ),
     (
-        "알람 토큰은 이 PC의 사용자 계정으로 암호화(DPAPI)해 보관합니다. 주소·번호는 평문입니다.",
-        "Alarm tokens are kept encrypted for this PC's user account (DPAPI). Addresses and numbers are plain text.",
+        "알람 토큰은 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인)해 보관합니다. 주소·번호는 평문입니다.",
+        "Alarm tokens are kept encrypted for this PC's user account (Windows DPAPI, macOS Keychain). Addresses and numbers are plain text.",
     ),
     ("▶ 할인 실행 −50%", "▶ Discount run −50%"),
     ("기록·평가 ▼", "History and evals ▼"),

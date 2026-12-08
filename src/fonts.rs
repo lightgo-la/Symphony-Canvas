@@ -2,6 +2,7 @@
 //!
 //! Uses the runtime environment's system fonts instead of bundling font files in the repo.
 //! Windows: probes Malgun Gothic (malgun.ttf), then Noto Sans CJK, in order.
+//! macOS: Apple SD Gothic Neo, which every Mac has.
 
 use eframe::egui::{Context, FontData, FontDefinitions, FontFamily, FontId, TextStyle};
 
@@ -10,10 +11,10 @@ pub fn install(ctx: &Context) -> String {
     let found = find_system_font();
     let mut fonts = FontDefinitions::default();
     let name = match found {
-        Some((label, bytes)) => {
+        Some((label, font)) => {
             fonts
                 .font_data
-                .insert("app-korean".to_string(), FontData::from_owned(bytes).into());
+                .insert("app-korean".to_string(), font.into());
             fonts
                 .families
                 .entry(FontFamily::Proportional)
@@ -37,11 +38,10 @@ pub fn install(ctx: &Context) -> String {
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    if let Some(bytes) = find_bold_font() {
-        fonts.font_data.insert(
-            "app-korean-bold".to_string(),
-            FontData::from_owned(bytes).into(),
-        );
+    if let Some(font) = find_bold_font() {
+        fonts
+            .font_data
+            .insert("app-korean-bold".to_string(), font.into());
         bold.insert(0, "app-korean-bold".to_string());
     }
     fonts
@@ -78,23 +78,55 @@ pub fn install(ctx: &Context) -> String {
     name
 }
 
-/// Malgun Gothic Bold, when the system has it.
-fn find_bold_font() -> Option<Vec<u8>> {
+/// Apple SD Gothic Neo in `weight` (400 regular, 700 bold). One file holds every weight, some
+/// 40 MB of it, so it is read once and both faces point into it.
+#[cfg(target_os = "macos")]
+fn apple_gothic(weight: f32) -> Option<FontData> {
+    use skrifa::MetadataProvider as _;
+    static FILE: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        std::fs::read("/System/Library/Fonts/AppleSDGothicNeo.ttc").unwrap_or_default()
+    });
+    let bytes: &'static [u8] = &FILE;
+    let count = match skrifa::raw::FileRef::new(bytes).ok()? {
+        skrifa::raw::FileRef::Collection(faces) => faces.len(),
+        skrifa::raw::FileRef::Font(_) => 1,
+    };
+    let index = (0..count).find(|i| {
+        skrifa::FontRef::from_index(bytes, *i).is_ok_and(|face| {
+            face.attributes().weight.value() == weight && face.charmap().map('가').is_some()
+        })
+    })?;
+    let mut font = FontData::from_static(bytes);
+    font.index = index;
+    Some(font)
+}
+
+/// The bold face of the Korean font (Malgun Gothic, Apple SD Gothic Neo), when the system
+/// has it.
+fn find_bold_font() -> Option<FontData> {
     #[cfg(target_os = "windows")]
     {
         let windir = std::env::var("WINDIR").ok()?;
         let path = std::path::Path::new(&windir)
             .join("Fonts")
             .join("malgunbd.ttf");
-        std::fs::read(path).ok()
+        std::fs::read(path).ok().map(FontData::from_owned)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        apple_gothic(700.0)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         None
     }
 }
 
-fn find_system_font() -> Option<(String, Vec<u8>)> {
+fn find_system_font() -> Option<(String, FontData)> {
+    #[cfg(target_os = "macos")]
+    if let Some(font) = apple_gothic(400.0) {
+        return Some(("Apple SD Gothic Neo".to_string(), font));
+    }
     let candidates: Vec<(String, std::path::PathBuf)> = {
         let mut list = Vec::new();
         #[cfg(target_os = "windows")]
@@ -145,7 +177,7 @@ fn find_system_font() -> Option<(String, Vec<u8>)> {
         if let Ok(bytes) = std::fs::read(&path)
             && !bytes.is_empty()
         {
-            return Some((label, bytes));
+            return Some((label, FontData::from_owned(bytes)));
         }
     }
     None
@@ -161,8 +193,8 @@ mod tests {
     fn chain() -> Vec<(String, Vec<u8>, u32)> {
         let defs = FontDefinitions::default();
         let mut out = Vec::new();
-        if let Some((label, bytes)) = find_system_font() {
-            out.push((label, bytes, 0));
+        if let Some((label, font)) = find_system_font() {
+            out.push((label, (*font.font).as_ref().to_vec(), font.index));
         }
         for name in &defs.families[&FontFamily::Proportional] {
             let data = &defs.font_data[name];
@@ -196,10 +228,16 @@ mod tests {
     /// proportional text. "AI ▾" and the small "✕" buttons were boxes on the real screen:
     /// only the monospace font (Hack) has them, and the headless tests never paint glyphs.
     #[test]
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn every_character_of_the_app_has_a_glyph() {
         let fonts = chain();
-        assert_eq!(fonts[0].0, "맑은고딕", "the Korean font comes first");
+        let korean = if cfg!(windows) {
+            "맑은고딕"
+        } else {
+            "Apple SD Gothic Neo"
+        };
+        assert_eq!(fonts[0].0, korean, "the Korean font comes first");
+        assert!(find_bold_font().is_some(), "and has a bold face");
         // The check itself: a monospace-only glyph is not covered, a Korean one is.
         assert!(!covered(&fonts, '\u{25BE}') && covered(&fonts, '\u{25BC}'));
         assert!(covered(&fonts, '가') && covered(&fonts, '×'));

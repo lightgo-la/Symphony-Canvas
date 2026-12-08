@@ -905,7 +905,7 @@ impl App {
                 )));
                 ui.label(subtle(t(
                     lang,
-                    "저장된 키는 이 PC의 사용자 계정으로 암호화(DPAPI)해 설정 파일에 보관합니다.",
+                    "저장된 키는 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인)해 설정 파일에 보관합니다.",
                 )));
                 let (env_text, _) = Self::key_status_text(lang, provider.key_env());
                 ui.horizontal(|ui| {
@@ -1309,7 +1309,7 @@ impl App {
         });
         ui.label(subtle(t(
             lang,
-            "알람 토큰은 이 PC의 사용자 계정으로 암호화(DPAPI)해 보관합니다. 주소·번호는 평문입니다.",
+            "알람 토큰은 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인)해 보관합니다. 주소·번호는 평문입니다.",
         )));
         ui.horizontal(|ui| {
             if theme_button(

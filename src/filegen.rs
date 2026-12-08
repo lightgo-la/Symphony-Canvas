@@ -1173,11 +1173,19 @@ fn rtf(text: &str) -> String {
 }
 
 fn edge_path() -> Option<std::path::PathBuf> {
-    let bases: Vec<std::path::PathBuf> = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .map(std::path::PathBuf::from)
-        .collect();
+    let bases: Vec<std::path::PathBuf> = if cfg!(windows) {
+        ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(std::path::PathBuf::from)
+            .collect()
+    } else {
+        // The user's own Applications folder too.
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        std::iter::once(std::path::PathBuf::from("/Applications"))
+            .chain(home.map(|h| h.join("Applications")))
+            .collect()
+    };
     first_browser(&bases, |p| p.is_file())
 }
 
@@ -1187,6 +1195,14 @@ fn first_browser(
     bases: &[std::path::PathBuf],
     exists: impl Fn(&std::path::Path) -> bool,
 ) -> Option<std::path::PathBuf> {
+    #[cfg(not(windows))]
+    const BROWSERS: [&str; 4] = [
+        "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "Google Chrome.app/Contents/MacOS/Google Chrome",
+        "Brave Browser.app/Contents/MacOS/Brave Browser",
+        "Chromium.app/Contents/MacOS/Chromium",
+    ];
+    #[cfg(windows)]
     const BROWSERS: [&str; 4] = [
         r"Microsoft\Edge\Application\msedge.exe",
         r"Google\Chrome\Application\chrome.exe",
@@ -1297,6 +1313,7 @@ mod tests {
 
     /// 2026-12-01 G12: Edge prints when it is there; without it Chrome, Brave or Chromium
     /// do, wherever they are installed; with none there is no browser.
+    #[cfg(windows)]
     #[test]
     fn a_pdf_needs_edge_or_another_browser_that_prints() {
         use std::path::{Path, PathBuf};

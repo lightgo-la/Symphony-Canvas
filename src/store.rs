@@ -1367,7 +1367,7 @@ mod tests {
 
     /// Every saved secret is encrypted in the file (none appears in plain text) and comes
     /// back intact; a settings file from before encryption still loads its plain keys.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn saved_secrets_are_not_plain_text_in_the_file() {
         let mut cfg = AppConfig {

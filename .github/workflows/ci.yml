@@ -2,11 +2,16 @@ name: CI
 
 on:
   push:
+    branches: ["**"]
   pull_request:
 
 jobs:
   check:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -17,6 +22,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
-        run: cargo test
+        run: cargo test --no-fail-fast
       - name: Release build
         run: cargo build --release
+      - name: Keychain and speech of the Mac
+        if: runner.os == 'macOS' && !cancelled()
+        run: |
+          cargo test -- --ignored --nocapture live_keychain
+          env -u LANG -u LC_ALL cargo test -- --ignored --nocapture live_speech

@@ -4,6 +4,9 @@
 //! its own workers leave those running after a disconnect or cancel. On Windows the child goes
 //! into a Job Object with kill-on-close, so dropping the handle ends the whole tree
 //! (also when the app itself exits, since the OS closes the handle then).
+//!
+//! Elsewhere the child leads a process group of its own, and dropping the handle kills the
+//! group. Nothing does that when the app itself is killed.
 
 use std::process::{Child, Command};
 
@@ -38,6 +41,9 @@ pub(crate) fn spawn_in_tree(
     cmd: &mut Command,
     _flags: u32,
 ) -> std::io::Result<(Child, Option<ProcessTree>)> {
+    use std::os::unix::process::CommandExt as _;
+    // 0: a new group, led by the child.
+    cmd.process_group(0);
     let child = cmd.spawn()?;
     let tree = ProcessTree::attach(&child);
     Ok((child, tree))
@@ -83,15 +89,19 @@ fn resume(pid: u32) -> bool {
 pub(crate) struct ProcessTree {
     #[cfg(windows)]
     job: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(not(windows))]
+    group: libc::pid_t,
 }
 
 // The job handle is a kernel handle, usable from any thread.
+#[cfg(windows)]
 unsafe impl Send for ProcessTree {}
+#[cfg(windows)]
 unsafe impl Sync for ProcessTree {}
 
 impl ProcessTree {
-    /// Puts `child` in a new kill-on-close job. None when that is not possible (non-Windows,
-    /// or the OS refused); the caller then still kills the child itself.
+    /// Puts `child` in a new kill-on-close job. None when the OS refused; the caller then
+    /// still kills the child itself.
     #[cfg(windows)]
     pub(crate) fn attach(child: &Child) -> Option<Self> {
         use std::os::windows::io::AsRawHandle as _;
@@ -124,9 +134,14 @@ impl ProcessTree {
         }
     }
 
+    /// The group `child` leads. None when it leads none: its group would be the app's own.
     #[cfg(not(windows))]
-    pub(crate) fn attach(_child: &Child) -> Option<Self> {
-        None
+    fn attach(child: &Child) -> Option<Self> {
+        let pid = libc::pid_t::try_from(child.id()).ok().filter(|p| *p > 1)?;
+        // SAFETY: a plain query about a process id. The child is not waited for yet, so the
+        // id is still its own.
+        let leads = unsafe { libc::getpgid(pid) } == pid;
+        leads.then_some(Self { group: pid })
     }
 }
 
@@ -137,6 +152,65 @@ impl Drop for ProcessTree {
         unsafe {
             windows_sys::Win32::Foundation::CloseHandle(self.job);
         }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        // SAFETY: signals the group made for this child (an id over 1, never the app's own
+        // group). With nobody left in it this does nothing.
+        unsafe {
+            libc::kill(-self.group, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod unix_tests {
+    use super::*;
+    use std::io::Read as _;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    /// The shell starts sleep as a grandchild that shares the stdout pipe. Killing the shell
+    /// alone leaves the pipe open for a minute; dropping the tree must end it at once.
+    #[test]
+    fn dropping_the_tree_ends_grandchildren() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 60 & echo ready; wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let (mut child, tree) = spawn_in_tree(&mut cmd, 0).unwrap();
+        assert!(tree.is_some(), "in a group of its own");
+        let mut out = child.stdout.take().unwrap();
+        let mut first = [0u8; 6];
+        out.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"ready\n");
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(tree);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut rest = Vec::new();
+            let _ = out.read_to_end(&mut rest);
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "grandchild still alive"
+        );
+    }
+
+    /// A child in the app's own group is never taken for a tree: dropping that would kill
+    /// the app.
+    #[test]
+    fn a_child_in_our_own_group_is_no_tree() {
+        let mut child = Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        assert!(ProcessTree::attach(&child).is_none());
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 

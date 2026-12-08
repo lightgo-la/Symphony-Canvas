@@ -3743,7 +3743,7 @@ impl App {
                 // Ctrl+wheel and pinch go through the smooth-zoom path (app.rs).
                 // Over in-card scroll areas, keep content scrolling alive;
                 // never zoom over overlays such as modals or the minimap.
-                let ctrl = ctx.input(|i| i.modifiers.ctrl);
+                let ctrl = crate::app::ctrl_or_cmd(ctx);
                 let wheel = ui.input(crate::theme::raw_wheel_y);
                 // An open combo list (e.g. the 23 node modes) scrolls with the wheel itself.
                 if wheel != 0.0

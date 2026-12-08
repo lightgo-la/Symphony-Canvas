@@ -35,6 +35,11 @@ fn key_once(ctx: &egui::Context, key: egui::Key) -> bool {
     })
 }
 
+/// Ctrl, or ⌘ on a Mac.
+pub(crate) fn ctrl_or_cmd(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.modifiers.ctrl || i.modifiers.command)
+}
+
 impl eframe::App for App {
     /// Also runs while the window is minimized or hidden (no ui pass then): jobs, schedules,
     /// the canvas server and saving must not stop with the window.
@@ -438,7 +443,7 @@ impl App {
             self.esc_armed = None;
         }
         // Saving works while typing too: it is the only way the document file gets the text.
-        if ctx.input(|i| i.modifiers.ctrl) && key_once(ctx, egui::Key::S) {
+        if ctrl_or_cmd(ctx) && key_once(ctx, egui::Key::S) {
             if ctx.input(|i| i.modifiers.shift) {
                 self.ask_save_as();
             } else {
@@ -462,7 +467,7 @@ impl App {
             if canvas_keys && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::G)) {
                 self.group_selected();
             }
-            let ctrl = ctx.input(|i| i.modifiers.ctrl);
+            let ctrl = ctrl_or_cmd(ctx);
             if canvas_keys && ctrl && key_once(ctx, egui::Key::Enter) {
                 self.run_batch();
             }

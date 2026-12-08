@@ -57,6 +57,44 @@ const BLOCKED_EXTENSIONS: &[&str] = &[
     "desktopthemepack",
 ];
 
+/// Files macOS would run on open, or that install or link to something that runs.
+#[cfg(not(windows))]
+const BLOCKED_HERE: &[&str] = &[
+    "command",
+    "tool",
+    "app",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "csh",
+    "ksh",
+    "terminal",
+    "workflow",
+    "action",
+    "scpt",
+    "scptd",
+    "applescript",
+    "osax",
+    "pkg",
+    "mpkg",
+    "dmg",
+    "plist",
+    "mobileconfig",
+    "webloc",
+    "inetloc",
+    "fileloc",
+    "shortcut",
+    "prefpane",
+    "saver",
+    "bundle",
+    "dylib",
+    "so",
+    "desktop",
+];
+#[cfg(windows)]
+const BLOCKED_HERE: &[&str] = &[];
+
 /// Names Explorer reads on its own when it shows the folder they are in.
 const BLOCKED_NAMES: &[&str] = &["desktop.ini", "autorun.inf"];
 
@@ -97,10 +135,14 @@ fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     }
 }
 
-fn real_known_folders() -> KnownFolders {
-    let home = std::env::var_os("USERPROFILE")
+fn home() -> PathBuf {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn real_known_folders() -> KnownFolders {
+    let home = home();
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::Shell::{
@@ -148,6 +190,15 @@ fn known_folders() -> KnownFolders {
 
 /// Folders whose contents run at sign-in.
 fn real_startup_folders() -> Vec<PathBuf> {
+    #[cfg(not(windows))]
+    let folders = vec![
+        home().join("Library/LaunchAgents"),
+        PathBuf::from("/Library/LaunchAgents"),
+        PathBuf::from("/Library/LaunchDaemons"),
+        PathBuf::from("/Library/StartupItems"),
+        home().join(".config/autostart"),
+    ];
+    #[cfg(windows)]
     let mut folders = Vec::new();
     #[cfg(windows)]
     {
@@ -255,6 +306,15 @@ fn check_parts(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A path written with `\`, as this system writes it.
+fn native(text: &str) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(text)
+    } else {
+        PathBuf::from(text.replace('\\', "/"))
+    }
+}
+
 /// A location as written in the node. A network path is refused before anything looks at it:
 /// even resolving one would send this PC's sign-in to that server.
 fn spelled(raw: &str, folders: &KnownFolders) -> Result<PathBuf, String> {
@@ -268,11 +328,14 @@ fn spelled(raw: &str, folders: &KnownFolders) -> Result<PathBuf, String> {
     if text.starts_with(r"\\") || text.starts_with(r"\??\") {
         return Err(format!("'{text}': 네트워크·장치 경로는 쓸 수 없습니다"));
     }
-    if text.starts_with('\\') {
+    // Only Windows has drives: elsewhere a full path starts at the root.
+    let rooted = text.starts_with('\\');
+    if rooted && cfg!(windows) {
         return Err(format!("'{text}': 드라이브부터 전체 경로를 쓰세요"));
     }
     let bytes = text.as_bytes();
-    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let drive =
+        cfg!(windows) && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     if drive && bytes.get(2) != Some(&b'\\') {
         return Err(format!("'{text}': 드라이브부터 전체 경로를 쓰세요"));
     }
@@ -281,8 +344,13 @@ fn spelled(raw: &str, folders: &KnownFolders) -> Result<PathBuf, String> {
         return Err(format!("'{text}': 경로에 ':'를 쓸 수 없습니다"));
     }
     check_parts(rest)?;
-    if drive {
-        return Ok(real_path(Path::new(&text)));
+    if drive || rooted {
+        return Ok(real_path(&native(&text)));
+    }
+    if !cfg!(windows)
+        && let Some(rest) = text.strip_prefix(r"~\")
+    {
+        return Ok(real_path(&home().join(native(rest))));
     }
     let (head, tail) = text.split_once('\\').unwrap_or((&text, ""));
     let base = match head.to_lowercase().as_str() {
@@ -293,8 +361,8 @@ fn spelled(raw: &str, folders: &KnownFolders) -> Result<PathBuf, String> {
     };
     Ok(real_path(&match base {
         Some(_) if tail.is_empty() => return Err("저장 위치에 파일 이름이 없습니다".to_string()),
-        Some(base) => base.join(tail),
-        None => folders.desktop.join(&text),
+        Some(base) => base.join(native(tail)),
+        None => folders.desktop.join(native(&text)),
     }))
 }
 
@@ -303,7 +371,10 @@ pub fn target(raw: &str) -> Result<PathBuf, String> {
     let path = spelled(raw, &known_folders())?;
     // No extension at all is refused too: a Git hook (`.git/hooks/pre-commit`) has none.
     let blocked = match path.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) => BLOCKED_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()),
+        Some(ext) => {
+            let ext = ext.to_ascii_lowercase();
+            BLOCKED_EXTENSIONS.contains(&ext.as_str()) || BLOCKED_HERE.contains(&ext.as_str())
+        }
         // A folder has none either; it gets its own answer below.
         None => !path.is_dir(),
     } || path
@@ -556,9 +627,12 @@ fn clean_name(name: &str) -> String {
     kept.trim().trim_end_matches(['.', ' ']).to_string()
 }
 
-/// A drive or network path. A network one must reach [`spelled`], which refuses it, rather
-/// than lose its slashes and become a file name.
+/// A drive or network path (on macOS one from the root or home folder). A network one must
+/// reach [`spelled`], which refuses it, rather than lose its slashes and become a file name.
 fn is_full_path(word: &str) -> bool {
+    if !cfg!(windows) && (word.starts_with("~/") || word.len() > 1 && word.starts_with('/')) {
+        return true;
+    }
     let bytes = word.as_bytes();
     (bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
         || word.starts_with(r"\\")
@@ -784,8 +858,12 @@ mod tests {
         for path in [&real.desktop, &real.documents] {
             assert!(path.is_absolute() && path.is_dir(), "{}", path.display());
         }
-        let appdata = PathBuf::from(std::env::var("APPDATA").unwrap());
         let startup = real_startup_folders();
+        #[cfg(not(windows))]
+        assert!(startup.contains(&real.desktop.with_file_name("Library").join("LaunchAgents")));
+        #[cfg(windows)]
+        let appdata = PathBuf::from(std::env::var("APPDATA").unwrap());
+        #[cfg(windows)]
         assert!(
             startup.iter().any(|f| lower(f)
                 == lower(&appdata.join(r"Microsoft\Windows\Start Menu\Programs\Startup"))),
@@ -834,19 +912,22 @@ mod tests {
             ("바탕화면", "파일 이름"),
             ("바탕화면/", "파일 이름"),
             (r"C:\x\", "파일 이름"),
+            ("바탕화면/nul.txt", "장치"),
+            ("바탕화면/COM1", "장치"),
+            ("바탕화면/끝점.", "끝에"),
             (r"\\server\share\a.txt", "네트워크"),
             ("//server/share/a.txt", "네트워크"),
             (r"\\?\C:\a.txt", "네트워크"),
             (r"\\.\PhysicalDrive0", "네트워크"),
             (r"\??\C:\a.txt", "네트워크"),
+            #[cfg(windows)]
             (r"\Windows\a.txt", "드라이브"),
+            #[cfg(windows)]
             ("C:relative.txt", "드라이브"),
+            #[cfg(windows)]
             ("C:", "드라이브"),
             (r"C:\a.txt:stream", "':'"),
             ("바탕화면/a.txt:stream", "':'"),
-            ("바탕화면/nul.txt", "장치"),
-            ("바탕화면/COM1", "장치"),
-            ("바탕화면/끝점.", "끝에"),
         ] {
             let err = target(raw).unwrap_err();
             assert!(err.contains(why), "{raw}: {err}");
@@ -888,6 +969,26 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn full_paths_start_at_the_root_or_home_folder() {
+        for name in ["run.command", "x.sh", "a.PLIST", "evil.app", "l.webloc"] {
+            let err = target(&format!("바탕화면/{name}")).unwrap_err();
+            assert!(err.contains("실행될 수 있는"), "{name}: {err}");
+        }
+        // Folders below a shell folder are folders, not a name with a backslash in it.
+        let nested = target(r"바탕화면\a\b.txt").unwrap();
+        assert_eq!(nested.file_name().unwrap(), "b.txt");
+        assert_eq!(nested.parent().unwrap().file_name().unwrap(), "a");
+        assert_eq!(
+            target("~/pc_never_made/a.txt").unwrap(),
+            real_path(&home()).join("pc_never_made/a.txt")
+        );
+        let full = std::env::temp_dir().join("pc_never_made/보고서.docx");
+        let said = format!("{}로 저장해줘", full.display());
+        assert_eq!(targets(&said, "t").unwrap(), [real_path(&full)]);
+    }
+
     /// Another spelling of the (stand-in) Startup folder is the same folder.
     #[test]
     fn every_spelling_of_a_startup_folder_is_refused() {
@@ -898,12 +999,15 @@ mod tests {
         let name = folder.file_name().unwrap().to_str().unwrap().to_string();
         let parent = folder.parent().unwrap().display().to_string();
         let junction = work.join("to_startup");
+        #[cfg(windows)]
         let made = std::process::Command::new("cmd")
             .args(["/d", "/c", "mklink", "/J"])
             .arg(&junction)
             .arg(&folder)
             .output()
             .is_ok_and(|out| out.status.success());
+        #[cfg(not(windows))]
+        let made = std::os::unix::fs::symlink(&folder, &junction).is_ok();
         assert!(made, "no junction");
         for path in [
             format!(r"{}\a.txt", folder.display()),
@@ -1145,13 +1249,13 @@ mod tests {
     #[test]
     fn approval_covers_one_folder() {
         let mut approved = Vec::new();
-        let file = Path::new(r"C:\Out\a.txt");
-        assert!(!folder_approved(&approved, file));
-        approve_folder(&mut approved, file);
-        approve_folder(&mut approved, Path::new(r"C:\OUT\b.txt"));
-        assert_eq!(approved, vec![r"C:\Out".to_string()]);
-        assert!(folder_approved(&approved, Path::new(r"c:\out\other.md")));
-        assert!(!folder_approved(&approved, Path::new(r"C:\Out\sub\a.txt")));
-        assert!(!folder_approved(&approved, Path::new(r"C:\Out2\a.txt")));
+        let file = native(r"C:\Out\a.txt");
+        assert!(!folder_approved(&approved, &file));
+        approve_folder(&mut approved, &file);
+        approve_folder(&mut approved, &native(r"C:\OUT\b.txt"));
+        assert_eq!(approved, vec![native(r"C:\Out").display().to_string()]);
+        assert!(folder_approved(&approved, &native(r"c:\out\other.md")));
+        assert!(!folder_approved(&approved, &native(r"C:\Out\sub\a.txt")));
+        assert!(!folder_approved(&approved, &native(r"C:\Out2\a.txt")));
     }
 }
