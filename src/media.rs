@@ -410,19 +410,31 @@ mod tests {
     #[test]
     fn the_install_hint_names_the_package_manager_of_this_linux() {
         for (os, want) in [
-            ("NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian", "sudo apt install espeak-ng"),
+            (
+                "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian",
+                "sudo apt install espeak-ng",
+            ),
             ("ID=debian", "sudo apt install espeak-ng"),
             (
                 "NAME=\"Rocky Linux\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"",
                 "sudo dnf install espeak-ng",
             ),
-            ("ID=\"almalinux\"\nID_LIKE=\"rhel centos fedora\"", "sudo dnf install espeak-ng"),
-            ("ID=\"rhel\"\nID_LIKE=\"fedora\"", "sudo dnf install espeak-ng"),
+            (
+                "ID=\"almalinux\"\nID_LIKE=\"rhel centos fedora\"",
+                "sudo dnf install espeak-ng",
+            ),
+            (
+                "ID=\"rhel\"\nID_LIKE=\"fedora\"",
+                "sudo dnf install espeak-ng",
+            ),
             ("ID=fedora", "sudo dnf install espeak-ng"),
             ("NAME=\"Alpine Linux\"\nID=alpine", "sudo apk add espeak-ng"),
             ("NAME=\"Arch Linux\"\nID=arch", "sudo pacman -S espeak-ng"),
             ("ID=manjaro\nID_LIKE=arch", "sudo pacman -S espeak-ng"),
-            ("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"", "sudo zypper install espeak-ng"),
+            (
+                "ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"",
+                "sudo zypper install espeak-ng",
+            ),
             // ID_LIKE alone must not be read as ID, nor the other way round.
             ("ID_LIKE=arch\nID=endeavouros", "sudo pacman -S espeak-ng"),
             ("", "sudo apt install espeak-ng"),

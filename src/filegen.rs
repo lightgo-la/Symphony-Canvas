@@ -1411,7 +1411,10 @@ mod tests {
         );
         assert!(browsers_in(&bases, with(&["/usr/bin/chromium-browser"])).is_empty());
         assert_eq!(
-            browsers_in(&bases, with(&["/usr/bin/chromium", "/usr/bin/google-chrome"])),
+            browsers_in(
+                &bases,
+                with(&["/usr/bin/chromium", "/usr/bin/google-chrome"])
+            ),
             ["/usr/bin/google-chrome", "/usr/bin/chromium"].map(PathBuf::from)
         );
         assert_eq!(
