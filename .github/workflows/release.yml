@@ -270,7 +270,12 @@ jobs:
   # needs that one's glibc or a newer one.
   rhel:
     runs-on: ubuntu-latest
-    container: rockylinux/rockylinux:9
+    container:
+      image: rockylinux/rockylinux:9
+      # The image sets no PATH, so once a step added Rust's folder to it, that folder was
+      # all there was and the next step found no bash.
+      env:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     steps:
       - name: Build tools
         run: dnf -y install gcc gcc-c++ make cmake git perl pkgconf-pkg-config rpm-build
