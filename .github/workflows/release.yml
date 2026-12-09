@@ -129,6 +129,8 @@ jobs:
             New-Item -ItemType Directory try | Out-Null
             Copy-Item $exe, "$mesa\opengl32.dll", "$mesa\libgallium_wgl.dll" try\
             $exe = (Resolve-Path try\SymphonyCanvas.exe).Path
+            # Left to choose, Mesa takes its Direct3D 12 driver, which needs more files.
+            $env:GALLIUM_DRIVER = 'llvmpipe'
           }
           $app = Start-Process $exe -PassThru
           Start-Sleep 20
