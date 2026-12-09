@@ -379,7 +379,8 @@ jobs:
         run: |
           dnf -y install ./SymphonyCanvas-*.rpm
           rpm -q google-noto-sans-cjk-fonts google-noto-sans-cjk-vf-fonts espeak-ng || true
-          dnf -y install desktop-file-utils weston
+          # The container image has no su (util-linux); a Fedora desktop always has.
+          dnf -y install desktop-file-utils weston util-linux
           desktop-file-validate /usr/share/applications/symphony-canvas.desktop
           useradd -m user
           su user -c "bash packaging/linux/start-check.sh wayland /tmp/shot.png"
