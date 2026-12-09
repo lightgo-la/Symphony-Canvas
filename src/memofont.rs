@@ -934,13 +934,29 @@ mod tests {
     #[test]
     fn a_collection_lists_each_family_and_bold_files_none() {
         let fonts = Path::new(&std::env::var("WINDIR").unwrap()).join("Fonts");
-        let gulim = fonts.join("gulim.ttc");
-        let faces = faces_in(&std::fs::read(&gulim).unwrap(), &gulim);
-        assert!(faces.iter().any(|f| f.name == "Gulim" && f.index == 0));
-        assert!(
-            faces.iter().any(|f| f.name == "Dotum" && f.index > 0),
-            "{faces:?}"
-        );
+        // Gulim is in the optional Korean supplemental fonts, which a PC (and the ARM64
+        // Windows of CI) may not have; Cambria's collection comes with every Windows.
+        let mut read = 0;
+        for (file, first, second) in [
+            ("gulim.ttc", "Gulim", "Dotum"),
+            ("cambria.ttc", "Cambria", "Cambria Math"),
+        ] {
+            let path = fonts.join(file);
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            read += 1;
+            let faces = faces_in(&bytes, &path);
+            assert!(
+                faces.iter().any(|f| f.name == first && f.index == 0),
+                "{faces:?}"
+            );
+            assert!(
+                faces.iter().any(|f| f.name == second && f.index > 0),
+                "{faces:?}"
+            );
+        }
+        assert!(read > 0, "no font collection in {}", fonts.display());
         let bold = fonts.join("malgunbd.ttf");
         assert!(faces_in(&std::fs::read(&bold).unwrap(), &bold).is_empty());
         // A symbol map only: no letters, though skrifa's charmap finds 'A' at U+F041.
