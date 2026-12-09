@@ -83,12 +83,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # GitHub's Windows has no OpenGL. The x64 exe draws with Mesa's software OpenGL
+          # put beside a copy of it; there is none for ARM64, where the app must get as far
+          # as saying that it found no OpenGL.
           - os: windows-latest
             arch: x64
             machine: "8664"
+            mesa: x64
           - os: windows-11-arm
             arch: arm64
             machine: "AA64"
+            mesa: ""
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -116,6 +121,15 @@ jobs:
           "Machine: $machine"
           if ($machine -ne '${{ matrix.machine }}') { throw "built for machine $machine" }
           if ([Text.Encoding]::ASCII.GetString($bytes) -match '(?i)vcruntime140') { throw 'needs VCRUNTIME140.dll' }
+          $mesa = '${{ matrix.mesa }}'
+          if ($mesa) {
+            $url = 'https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z'
+            Invoke-WebRequest $url -OutFile mesa.7z
+            & "$env:SystemRoot\System32\tar.exe" -xf mesa.7z "$mesa/opengl32.dll" "$mesa/libgallium_wgl.dll"
+            New-Item -ItemType Directory try | Out-Null
+            Copy-Item $exe, "$mesa\opengl32.dll", "$mesa\libgallium_wgl.dll" try\
+            $exe = (Resolve-Path try\SymphonyCanvas.exe).Path
+          }
           $app = Start-Process $exe -PassThru
           Start-Sleep 20
           if ($app.HasExited) { throw "the app ended with $($app.ExitCode)" }
@@ -153,7 +167,10 @@ jobs:
             $p = $_ -split '\|'; $size = $p[2] -split 'x'
             $p[0] -ne '#32770' -and $p[1] -eq 'Symphony Canvas' -and [int]$size[0] -ge 800
           }
-          if (-not $own) { throw 'no app window' }
+          $message = $windows | Where-Object { $_ -like '#32770|Symphony Canvas|*' }
+          if ($own) { 'The app window is open.' }
+          elseif (-not $mesa -and $message) { 'No OpenGL here: the app says so.' }
+          else { throw 'no app window' }
           try {
             Add-Type -AssemblyName System.Windows.Forms, System.Drawing
             $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
