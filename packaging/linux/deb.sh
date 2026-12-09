@@ -13,22 +13,7 @@ glibc=$(objdump -T "$binary" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
-install -Dm755 "$binary" "$stage/usr/bin/symphony-canvas"
-install -Dm644 "$root/packaging/linux/symphony-canvas.desktop" \
-  "$stage/usr/share/applications/symphony-canvas.desktop"
-install -Dm644 "$root/packaging/linux/symphony-canvas.png" \
-  "$stage/usr/share/icons/hicolor/256x256/apps/symphony-canvas.png"
-install -Dm644 "$root/assets/icon.png" \
-  "$stage/usr/share/icons/hicolor/64x64/apps/symphony-canvas.png"
-doc="$stage/usr/share/doc/symphony-canvas"
-install -d "$doc"
-install -m644 "$root/LICENSE" "$root/NOTICE" "$root/THIRD_PARTY_NOTICES.txt" "$doc/"
-cat > "$doc/copyright" <<END
-Symphony Canvas, https://github.com/lightgo-la/Symphony-Canvas
-Copyright 2026 yhlee. Licensed under the Apache License, Version 2.0: see LICENSE and
-NOTICE in this folder. THIRD_PARTY_NOTICES.txt has the notices of everything it contains.
-END
-chmod -R u=rwX,go=rX "$stage"
+bash "$root/packaging/linux/stage.sh" "$binary" "$stage"
 
 mkdir -p "$stage/DEBIAN"
 # Most of the libraries are opened by name at start, so no tool finds them in the binary.

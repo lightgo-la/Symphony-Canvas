@@ -20,7 +20,7 @@
 - **양방향 MCP & 에이전트 스킬 (`SKILL.md`):** 로컬(`stdio`) 및 원격(`Streamable HTTP`) MCP 서버 호출뿐 아니라 **캔버스 자체를 로컬 MCP 서버 및 웹훅(`/hook`)으로 노출**해 Claude Code 등 외부 에이전트에서 캔버스를 제어할 수 있습니다. SHA-256 매니페스트 승인 기반 `SKILL.md`, 스킬 A/B 벤치마크, 초안 자동 생성을 지원합니다.
 - **로컬 하이브리드 RAG·기억·실시간 팩트체크:** 내 문서 폴더(`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, 코드/텍스트)를 로컬 색인해 의미+키워드 결합 검색으로 답변하고, 결과물에 대해 웹 근거 기반 주장별 팩트체크·교차 검증·오류 진단을 수행합니다.
 - **네이티브 문서 생성 & 보안 신뢰 경계:** 마크다운/표 출력을 실제 **Word(`.docx`), Excel(`.xlsx`), PowerPoint(`.pptx`), 한글(`.hwpx`), PDF, HTML, RTF**로 바로 내보내며, 외부 입력 오염 추적(Taint Tracking) 승인 게이트와 OS 사용자별 키 암호화(Windows DPAPI · macOS 키체인 · Linux 키링)·프로세스 트리 격리를 기본 탑재했습니다.
-- **지원 OS:** Windows 10/11 (64비트, x64·ARM64), macOS 11 이상 (Apple Silicon·Intel 공용), Ubuntu 22.04 이상 (64비트).
+- **지원 OS:** Windows 10/11 (64비트, x64·ARM64), macOS 11 이상 (Apple Silicon·Intel 공용), Linux 64비트: Ubuntu 22.04 이상, RHEL 9 이상(Rocky·AlmaLinux), Alpine 3.22 이상, Arch.
 - **라이선스:** `Apache-2.0` ([LICENSE](LICENSE), [NOTICE](NOTICE), 제3자 및 내장 폰트 고지 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) / 앱 내 **정보 → 오픈소스 라이선스 고지** 탑재).
 
 </details>
@@ -129,19 +129,23 @@ The app is **not notarized by Apple**, so macOS blocks its first start. Compare 
 - `npx`, `uvx` and Python are found in the usual places (Homebrew, `/usr/local/bin`, `~/.local/bin`, …). For others, such as `nvm`, give the MCP server the full path of its command.
 - PDF export needs Edge, Chrome, Brave or Chromium in **Applications**.
 
-### Option D — Prebuilt Release for Ubuntu
-Download `SymphonyCanvas-v0.2.3-ubuntu-amd64.deb` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases) (Ubuntu 22.04 or later, 64-bit Intel/AMD), compare its SHA-256 with the one in the release notes (`sha256sum <file>`) and install it:
+### Option D — Prebuilt Release for Linux
+For 64-bit Intel/AMD PCs. Download the package for your system from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), compare its SHA-256 with the one in the release notes (`sha256sum <file>`) and install it; the package manager brings in the Korean font and the libraries it needs.
 
-```bash
-sudo apt install ./SymphonyCanvas-v0.2.3-ubuntu-amd64.deb
-```
+| System | File | Install | Remove |
+|---|---|---|---|
+| Ubuntu 22.04 or later | `SymphonyCanvas-v0.2.4-ubuntu-amd64.deb` | `sudo apt install ./SymphonyCanvas-v0.2.4-ubuntu-amd64.deb` | `sudo apt remove symphony-canvas` |
+| RHEL 9 or later (Rocky Linux, AlmaLinux) | `SymphonyCanvas-v0.2.4-rhel-x86_64.rpm` | `sudo dnf install ./SymphonyCanvas-v0.2.4-rhel-x86_64.rpm` | `sudo dnf remove symphony-canvas` |
+| Alpine Linux 3.22 or later | `SymphonyCanvas-v0.2.4-alpine-x86_64.apk` | `sudo apk add --allow-untrusted ./SymphonyCanvas-v0.2.4-alpine-x86_64.apk` | `sudo apk del symphony-canvas` |
+| Arch Linux | `SymphonyCanvas-v0.2.4-arch-x86_64.pkg.tar.zst` | `sudo pacman -U ./SymphonyCanvas-v0.2.4-arch-x86_64.pkg.tar.zst` | `sudo pacman -R symphony-canvas` |
 
-Start **Symphony Canvas** from the app menu or with `symphony-canvas`. `sudo apt remove symphony-canvas` takes it off again.
+Start **Symphony Canvas** from the app menu or with `symphony-canvas`.
 
-- Saved keys are encrypted with a key in your keyring (GNOME Keyring, KWallet). With automatic login the keyring asks for its password: if you close that window, the saved keys are not read and have to be entered again. Without a keyring, keys last for the running app only.
-- Audio nodes speak with eSpeak NG, which is installed with the package.
+- The Alpine package is not signed with a key apk knows, hence `--allow-untrusted`: check its SHA-256 first.
+- Saved keys are encrypted with a key in your keyring (GNOME Keyring, KWallet). With automatic login the keyring asks for its password: if you close that window, the saved keys are not read and have to be entered again. Without a keyring, keys last for the running app only. On Arch, install `gnome-keyring` (or another Secret Service) yourself.
+- Audio nodes speak with eSpeak NG, installed with the package on Ubuntu, RHEL and Alpine; on Arch, `sudo pacman -S espeak-ng`.
 - `npx`, `uvx` and Python are found in the usual places (`/usr/local/bin`, `~/.local/bin`, `~/.cargo/bin`, …). For others, such as `nvm`, give the MCP server the full path of its command.
-- PDF export needs Edge, Chrome, Brave or Chromium (`sudo snap install chromium`).
+- PDF export needs Edge, Chrome, Brave or Chromium: `sudo snap install chromium` (Ubuntu), `sudo dnf install chromium` with [EPEL](https://docs.fedoraproject.org/en-US/epel/) (RHEL), `sudo apk add chromium` (Alpine), `sudo pacman -S chromium` (Arch).
 
 When passing the package on, keep `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.txt` alongside the executable (third-party notices are also embedded directly in **About → Third-Party Notices**).
 

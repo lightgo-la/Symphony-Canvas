@@ -216,6 +216,12 @@ jobs:
           name: linux
           path: dist/*.deb
           if-no-files-found: error
+      # Arch's package holds the same binary.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-binary
+          path: target/release/prompt_canvas_gui
+          if-no-files-found: error
 
   # Installs the package on a bare Ubuntu, starts the app and takes a picture of its window.
   linux-start:
@@ -260,9 +266,166 @@ jobs:
           name: start-ubuntu-${{ matrix.ubuntu }}
           path: shot.png
 
+  # On the oldest RHEL it is for (Rocky Linux 9 is built from the same sources): the app
+  # needs that one's glibc or a newer one.
+  rhel:
+    runs-on: ubuntu-latest
+    container: rockylinux/rockylinux:9
+    steps:
+      - name: Build tools
+        run: dnf -y install gcc gcc-c++ make cmake git perl pkgconf-pkg-config rpm-build
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          bash packaging/linux/rpm.sh target/release/prompt_canvas_gui dist
+          rpm -qip dist/*.rpm
+          rpm -qpR dist/*.rpm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rhel
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  # Installs the package on RHEL 9 and 10 (Rocky Linux, AlmaLinux) and starts the app. RHEL
+  # 10 has no X server, so there the window opens on Wayland.
+  rhel-start:
+    needs: rhel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: rockylinux/rockylinux:9
+            name: rhel-9
+            screen: x11
+            tools: xorg-x11-server-Xvfb xdotool xorg-x11-utils ImageMagick
+          - image: almalinux:10
+            name: rhel-10
+            screen: wayland
+            tools: weston
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rhel
+      - name: Start the app
+        run: |
+          dnf -y install epel-release
+          dnf -y install ./SymphonyCanvas-*.rpm
+          rpm -q google-noto-sans-cjk-fonts google-noto-sans-cjk-ttc-fonts espeak-ng || true
+          dnf -y install desktop-file-utils ${{ matrix.tools }}
+          desktop-file-validate /usr/share/applications/symphony-canvas.desktop
+          useradd -m user
+          su user -c "bash packaging/linux/start-check.sh ${{ matrix.screen }} /tmp/shot.png"
+          cp /tmp/shot.png shot.png || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: start-${{ matrix.name }}
+          path: shot.png
+
+  # On the oldest Alpine it is for. Linked to musl dynamically: a static binary cannot open
+  # the graphics libraries.
+  alpine:
+    runs-on: ubuntu-latest
+    container: alpine:3.22
+    steps:
+      - name: Build tools
+        run: apk add bash build-base cmake curl git linux-headers perl pkgconf abuild
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - run: cargo build --release --locked
+        env:
+          RUSTFLAGS: -C target-feature=-crt-static
+      - name: Package
+        run: |
+          abuild-keygen -a -n
+          cp ~/.abuild/*.rsa.pub /etc/apk/keys/
+          bash packaging/linux/apk.sh target/release/prompt_canvas_gui dist
+          tar -xzOf dist/*.apk .PKGINFO
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alpine
+          path: dist/*.apk
+          if-no-files-found: error
+
+  alpine-start:
+    needs: alpine
+    strategy:
+      fail-fast: false
+      matrix:
+        alpine: ["3.22", "3.25"]
+    runs-on: ubuntu-latest
+    container: alpine:${{ matrix.alpine }}
+    steps:
+      - name: Tools
+        run: apk add bash git
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: alpine
+      - name: Start the app
+        run: |
+          apk add --allow-untrusted ./SymphonyCanvas-*.apk
+          apk add desktop-file-utils imagemagick xdotool xprop xvfb
+          desktop-file-validate /usr/share/applications/symphony-canvas.desktop
+          adduser -D user
+          su user -c "bash packaging/linux/start-check.sh x11 /tmp/shot.png"
+          cp /tmp/shot.png shot.png || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: start-alpine-${{ matrix.alpine }}
+          path: shot.png
+
+  # The binary built on Ubuntu 22.04, packed for Arch; then installed and started there.
+  arch:
+    needs: linux
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm --needed base-devel git
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-binary
+          path: bin
+      - name: Package
+        run: |
+          useradd -m user
+          chmod +x bin/prompt_canvas_gui
+          chown -R user .
+          su user -c "bash packaging/linux/arch.sh bin/prompt_canvas_gui dist"
+          pacman -Qip dist/*.pkg.tar.zst
+      - name: Start the app
+        run: |
+          pacman -U --noconfirm dist/*.pkg.tar.zst
+          pacman -S --noconfirm --needed desktop-file-utils imagemagick xdotool xorg-xprop xorg-server-xvfb
+          desktop-file-validate /usr/share/applications/symphony-canvas.desktop
+          su user -c "bash packaging/linux/start-check.sh x11 /tmp/shot.png"
+          cp /tmp/shot.png shot.png || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch
+          path: dist/*.pkg.tar.zst
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: start-arch
+          path: shot.png
+
   draft:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos-start, windows, linux-start]
+    needs: [macos-start, windows, linux-start, rhel-start, alpine-start, arch]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -270,7 +433,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: "{macos,windows-x64,windows-arm64,linux}"
+          pattern: "{macos,windows-x64,windows-arm64,linux,rhel,alpine,arch}"
           merge-multiple: true
           path: dist
       - name: Draft release

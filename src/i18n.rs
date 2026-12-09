@@ -676,8 +676,8 @@ const EN_RUNTIME: &[(&str, &str)] = &[
         "Audio nodes work on Windows, macOS and Linux only",
     ),
     (
-        "음성 합성에는 espeak-ng가 필요합니다. 터미널에서 sudo apt install espeak-ng로 설치하세요",
-        "Speech needs espeak-ng. Install it in a terminal: sudo apt install espeak-ng",
+        "음성 합성에는 espeak-ng가 필요합니다. 터미널에서 '{cmd}'로 설치하세요",
+        "Speech needs espeak-ng. Install it in a terminal: '{cmd}'",
     ),
     (
         "입력 파일을 쓰지 못했습니다: {e}",

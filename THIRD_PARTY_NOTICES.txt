@@ -1086,6 +1086,10 @@ memchr v2.7.6
   License: Unlicense OR MIT
   Notice:  Copyright (c) 2015 Andrew Gallant
 
+The Alpine build is linked to the musl libc of the system it runs on (MIT License,
+Copyright © 2005-2020 Rich Felker, et al., https://musl.libc.org); the start-up code it
+links into every program (crt1.o, crti.o, crtn.o) comes from there.
+
 The MIT, Apache-2.0 and Unicode-3.0 texts are in Section 4. The compiler-builtins
 license follows in full; its libm part carries the notices of Section 2.7.
 

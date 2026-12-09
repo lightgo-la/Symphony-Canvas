@@ -105,7 +105,7 @@ fn apple_gothic(weight: f32) -> Option<FontData> {
 /// The Korean fonts of Linux, best first: name, regular and bold file below a font folder.
 /// Distributions put the same file in different places.
 #[cfg(target_os = "linux")]
-const LINUX_FONTS: [(&str, &str, &str); 9] = [
+const LINUX_FONTS: [(&str, &str, &str); 11] = [
     // Ubuntu, Debian
     (
         "Noto Sans CJK KR",
@@ -118,11 +118,23 @@ const LINUX_FONTS: [(&str, &str, &str); 9] = [
         "noto-cjk/NotoSansCJK-Regular.ttc",
         "noto-cjk/NotoSansCJK-Bold.ttc",
     ),
-    // Fedora
+    // Fedora, RHEL 10
     (
         "Noto Sans CJK KR",
         "google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
         "google-noto-sans-cjk-fonts/NotoSansCJK-Bold.ttc",
+    ),
+    // RHEL 9
+    (
+        "Noto Sans CJK KR",
+        "google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "google-noto-cjk/NotoSansCJK-Bold.ttc",
+    ),
+    // Alpine
+    (
+        "Noto Sans CJK KR",
+        "noto/NotoSansCJK-Regular.ttc",
+        "noto/NotoSansCJK-Bold.ttc",
     ),
     (
         "Noto Sans CJK KR",

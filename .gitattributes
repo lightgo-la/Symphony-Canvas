@@ -1,0 +1,6 @@
+# The packaging files run and install on Linux and macOS: a Windows checkout must not give
+# them CRLF line ends (bash and desktop-file-validate refuse those).
+*.sh       text eol=lf
+*.desktop  text eol=lf
+*.plist    text eol=lf
+*.yml      text eol=lf

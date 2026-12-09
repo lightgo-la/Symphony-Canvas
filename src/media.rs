@@ -230,6 +230,36 @@ pub(crate) fn speak(
     })
 }
 
+/// The command that installs `package` on the Linux that `os_release` (/etc/os-release)
+/// describes: the package manager differs (a hint naming apt was wrong everywhere else).
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+fn install_command(os_release: &str, package: &str) -> String {
+    let field = |name: &str| {
+        os_release
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
+            .map(|v| v.trim().trim_matches(['"', '\'']).to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let (id, like) = (field("ID"), field("ID_LIKE"));
+    let is = |names: &[&str]| {
+        std::iter::once(id.as_str())
+            .chain(like.split_whitespace())
+            .any(|w| names.contains(&w))
+    };
+    if is(&["alpine"]) {
+        format!("sudo apk add {package}")
+    } else if is(&["arch"]) {
+        format!("sudo pacman -S {package}")
+    } else if is(&["fedora", "rhel", "centos"]) {
+        format!("sudo dnf install {package}")
+    } else if is(&["suse", "opensuse"]) {
+        format!("sudo zypper install {package}")
+    } else {
+        format!("sudo apt install {package}")
+    }
+}
+
 /// Runs the speech program `command` makes for a text file and a WAV file, and reads that.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn speak_to_file(
@@ -269,10 +299,11 @@ fn speak_to_file(
         .stderr(Stdio::null());
     let (mut child, _tree) = crate::proctree::spawn_in_tree(&mut cmd, 0).map_err(|e| {
         if cfg!(target_os = "linux") && e.kind() == std::io::ErrorKind::NotFound {
-            JobError::Other(
-                "음성 합성에는 espeak-ng가 필요합니다. 터미널에서 sudo apt install espeak-ng로 설치하세요"
-                    .to_string(),
-            )
+            let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+            let cmd = install_command(&os, "espeak-ng");
+            JobError::Other(format!(
+                "음성 합성에는 espeak-ng가 필요합니다. 터미널에서 '{cmd}'로 설치하세요"
+            ))
         } else {
             failed(e)
         }
@@ -374,6 +405,39 @@ pub fn save_media(stem: &str, ext: &str, bytes: &[u8]) -> Result<std::path::Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The /etc/os-release of each Linux the packages are for, cut to the lines read.
+    #[test]
+    fn the_install_hint_names_the_package_manager_of_this_linux() {
+        for (os, want) in [
+            ("NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian", "sudo apt install espeak-ng"),
+            ("ID=debian", "sudo apt install espeak-ng"),
+            (
+                "NAME=\"Rocky Linux\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"",
+                "sudo dnf install espeak-ng",
+            ),
+            ("ID=\"almalinux\"\nID_LIKE=\"rhel centos fedora\"", "sudo dnf install espeak-ng"),
+            ("ID=\"rhel\"\nID_LIKE=\"fedora\"", "sudo dnf install espeak-ng"),
+            ("ID=fedora", "sudo dnf install espeak-ng"),
+            ("NAME=\"Alpine Linux\"\nID=alpine", "sudo apk add espeak-ng"),
+            ("NAME=\"Arch Linux\"\nID=arch", "sudo pacman -S espeak-ng"),
+            ("ID=manjaro\nID_LIKE=arch", "sudo pacman -S espeak-ng"),
+            ("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"", "sudo zypper install espeak-ng"),
+            // ID_LIKE alone must not be read as ID, nor the other way round.
+            ("ID_LIKE=arch\nID=endeavouros", "sudo pacman -S espeak-ng"),
+            ("", "sudo apt install espeak-ng"),
+        ] {
+            assert_eq!(install_command(os, "espeak-ng"), want, "{os}");
+        }
+        // The hint reads as English with the command as it is.
+        assert_eq!(
+            crate::i18n::translated(
+                crate::i18n::Lang::En,
+                "음성 합성에는 espeak-ng가 필요합니다. 터미널에서 'sudo pacman -S espeak-ng'로 설치하세요"
+            ),
+            "Speech needs espeak-ng. Install it in a terminal: 'sudo pacman -S espeak-ng'"
+        );
+    }
 
     #[test]
     fn encode_keeps_safe_chars() {

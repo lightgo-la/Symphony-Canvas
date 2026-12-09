@@ -1181,7 +1181,7 @@ fn browsers() -> Vec<std::path::PathBuf> {
             .map(std::path::PathBuf::from)
             .collect()
     } else if cfg!(target_os = "linux") {
-        ["/usr/bin", "/usr/local/bin", "/snap/bin"]
+        ["/usr/bin", "/usr/local/bin", "/snap/bin", "/usr/lib64"]
             .iter()
             .map(std::path::PathBuf::from)
             .collect()
@@ -1201,14 +1201,17 @@ fn browsers_in(
     bases: &[std::path::PathBuf],
     exists: impl Fn(&std::path::Path) -> bool,
 ) -> Vec<std::path::PathBuf> {
-    // Not `chromium-browser`: on Ubuntu that is a script that offers to install the snap.
+    // Not `chromium-browser` in /usr/bin: on Ubuntu that is a script that offers to install
+    // the snap. RHEL's Chromium (EPEL) has only that name there, so it is found where the
+    // program itself is.
     #[cfg(target_os = "linux")]
-    const BROWSERS: [&str; 5] = [
+    const BROWSERS: [&str; 6] = [
         "microsoft-edge",
         "google-chrome",
         "brave-browser",
         "brave",
         "chromium",
+        "chromium-browser/chromium-browser",
     ];
     #[cfg(not(any(windows, target_os = "linux")))]
     const BROWSERS: [&str; 4] = [
@@ -1388,6 +1391,33 @@ mod tests {
             "in the user's own folder too"
         );
         assert!(browsers_in(&bases, with(&[])).is_empty());
+    }
+
+    /// Where each Linux puts a browser that prints: Arch's and Alpine's Chromium in
+    /// /usr/bin, RHEL's (EPEL) only as /usr/bin/chromium-browser, which on Ubuntu is a
+    /// script that offers the snap and is never used.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pdf_finds_the_chromium_of_each_linux() {
+        use std::path::{Path, PathBuf};
+        let bases = ["/usr/bin", "/usr/local/bin", "/snap/bin", "/usr/lib64"].map(PathBuf::from);
+        fn with<'a>(have: &'a [&'a str]) -> impl Fn(&Path) -> bool + 'a {
+            move |p| have.iter().any(|h| p == Path::new(h))
+        }
+        let rhel = "/usr/lib64/chromium-browser/chromium-browser";
+        assert_eq!(
+            browsers_in(&bases, with(&["/usr/bin/chromium-browser", rhel])),
+            [PathBuf::from(rhel)]
+        );
+        assert!(browsers_in(&bases, with(&["/usr/bin/chromium-browser"])).is_empty());
+        assert_eq!(
+            browsers_in(&bases, with(&["/usr/bin/chromium", "/usr/bin/google-chrome"])),
+            ["/usr/bin/google-chrome", "/usr/bin/chromium"].map(PathBuf::from)
+        );
+        assert_eq!(
+            browsers_in(&bases, with(&["/snap/bin/chromium"])),
+            [PathBuf::from("/snap/bin/chromium")]
+        );
     }
 
     /// A browser that cannot start leaves the printing to the next one.
