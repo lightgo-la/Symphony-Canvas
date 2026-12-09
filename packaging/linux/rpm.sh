@@ -1,13 +1,14 @@
 #!/bin/bash
-# Makes the RHEL package (RHEL 9 and later, and Rocky Linux, AlmaLinux and Fedora).
-#   packaging/linux/rpm.sh <binary> <output folder>
-# The binary needs the glibc of the system it was built on or a newer one: build it on
-# RHEL 9 (or Rocky/AlmaLinux 9) to have it run there and on everything after.
+# Makes the RHEL or Fedora package:
+#   packaging/linux/rpm.sh <binary> <output folder> [rhel|fedora]
+# The binary needs the glibc of the system it was built on or a newer one: build the RHEL
+# one on RHEL 9 (or Rocky/AlmaLinux 9), the Fedora one on the oldest Fedora still kept up.
 set -euo pipefail
 
 binary=$(realpath "$1")
 mkdir -p "$2"
 out=$(realpath "$2")
+system=${3:-rhel}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | tr -d '\r' | head -1)
 top=$(mktemp -d)
@@ -22,7 +23,7 @@ bash "$root/packaging/linux/stage.sh" "$binary" "$top/stage"
 cat > "$top/symphony-canvas.spec" <<END
 Name:      symphony-canvas
 Version:   $version
-Release:   1
+Release:   1%{?dist}
 Summary:   Node canvas for multi-provider AI prompts and agents
 License:   Apache-2.0
 URL:       https://github.com/lightgo-la/Symphony-Canvas
@@ -54,6 +55,6 @@ cp -a "$top/stage/." %{buildroot}/
 END
 
 rpmbuild -bb --quiet --define "_topdir $top/rpm" "$top/symphony-canvas.spec"
-rpm="$out/SymphonyCanvas-v$version-rhel-x86_64.rpm"
+rpm="$out/SymphonyCanvas-v$version-$system-x86_64.rpm"
 cp "$top"/rpm/RPMS/x86_64/symphony-canvas-*.rpm "$rpm"
 echo "$rpm"

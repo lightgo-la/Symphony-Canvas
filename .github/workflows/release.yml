@@ -334,6 +334,62 @@ jobs:
           name: start-${{ matrix.name }}
           path: shot.png
 
+  # On the oldest Fedora still kept up, for its glibc and every Fedora after.
+  fedora:
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:44
+      env:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    steps:
+      - name: Build tools
+        run: dnf -y install gcc gcc-c++ make cmake git perl pkgconf-pkg-config rpm-build
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          bash packaging/linux/rpm.sh target/release/prompt_canvas_gui dist fedora
+          rpm -qip dist/*.rpm
+          rpm -qpR dist/*.rpm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fedora
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  # Installs the package on each Fedora kept up and starts the app on Wayland, as Fedora's
+  # desktop runs.
+  fedora-start:
+    needs: fedora
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: ["44", "45"]
+    runs-on: ubuntu-latest
+    container: fedora:${{ matrix.fedora }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fedora
+      - name: Start the app
+        run: |
+          dnf -y install ./SymphonyCanvas-*.rpm
+          rpm -q google-noto-sans-cjk-fonts google-noto-sans-cjk-vf-fonts espeak-ng || true
+          dnf -y install desktop-file-utils weston
+          desktop-file-validate /usr/share/applications/symphony-canvas.desktop
+          useradd -m user
+          su user -c "bash packaging/linux/start-check.sh wayland /tmp/shot.png"
+          cp /tmp/shot.png shot.png || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: start-fedora-${{ matrix.fedora }}
+          path: shot.png
+
   # On the oldest Alpine it is for. Linked to musl dynamically: a static binary cannot open
   # the graphics libraries.
   alpine:
@@ -430,7 +486,7 @@ jobs:
 
   draft:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos-start, windows, linux-start, rhel-start, alpine-start, arch]
+    needs: [macos-start, windows, linux-start, rhel-start, fedora-start, alpine-start, arch]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -438,7 +494,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: "{macos,windows-x64,windows-arm64,linux,rhel,alpine,arch}"
+          pattern: "{macos,windows-x64,windows-arm64,linux,rhel,fedora,alpine,arch}"
           merge-multiple: true
           path: dist
       - name: Draft release
