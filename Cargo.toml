@@ -1,6 +1,6 @@
 [package]
 name = "prompt_canvas_gui"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 description = "노드식 다중 프롬프트 캔버스 데스크톱 앱 (Claude·OpenAI·Gemini·DeepSeek·Meta·Ollama, MCP 서버·클라이언트)"
 license = "Apache-2.0"

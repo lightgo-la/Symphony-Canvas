@@ -20,7 +20,7 @@
 - **양방향 MCP & 에이전트 스킬 (`SKILL.md`):** 로컬(`stdio`) 및 원격(`Streamable HTTP`) MCP 서버 호출뿐 아니라 **캔버스 자체를 로컬 MCP 서버 및 웹훅(`/hook`)으로 노출**해 Claude Code 등 외부 에이전트에서 캔버스를 제어할 수 있습니다. SHA-256 매니페스트 승인 기반 `SKILL.md`, 스킬 A/B 벤치마크, 초안 자동 생성을 지원합니다.
 - **로컬 하이브리드 RAG·기억·실시간 팩트체크:** 내 문서 폴더(`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, 코드/텍스트)를 로컬 색인해 의미+키워드 결합 검색으로 답변하고, 결과물에 대해 웹 근거 기반 주장별 팩트체크·교차 검증·오류 진단을 수행합니다.
 - **네이티브 문서 생성 & 보안 신뢰 경계:** 마크다운/표 출력을 실제 **Word(`.docx`), Excel(`.xlsx`), PowerPoint(`.pptx`), 한글(`.hwpx`), PDF, HTML, RTF**로 바로 내보내며, 외부 입력 오염 추적(Taint Tracking) 승인 게이트와 OS 사용자별 키 암호화(Windows DPAPI · macOS 키체인 · Linux 키링)·프로세스 트리 격리를 기본 탑재했습니다.
-- **지원 OS:** Windows 10/11 (64비트), macOS 11 이상 (Apple Silicon·Intel 공용), Ubuntu 22.04 이상 (64비트).
+- **지원 OS:** Windows 10/11 (64비트, x64·ARM64), macOS 11 이상 (Apple Silicon·Intel 공용), Ubuntu 22.04 이상 (64비트).
 - **라이선스:** `Apache-2.0` ([LICENSE](LICENSE), [NOTICE](NOTICE), 제3자 및 내장 폰트 고지 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) / 앱 내 **정보 → 오픈소스 라이선스 고지** 탑재).
 
 </details>
@@ -117,10 +117,10 @@ cargo run --release
 ```
 
 ### Option B — Prebuilt Release for Windows
-Download `SymphonyCanvas-v0.2.2-windows-x64.zip` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), unzip it and run `SymphonyCanvas.exe` (Windows 10/11, 64-bit; nothing to install). The exe is not code-signed, so Windows SmartScreen may warn about an unknown publisher on first start; compare the zip's SHA-256 with the one in the release notes before running it.
+Download `SymphonyCanvas-v0.2.3-windows-x64.zip` (Intel/AMD) or `SymphonyCanvas-v0.2.3-windows-arm64.zip` (Arm, such as Snapdragon) from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), unzip it and run `SymphonyCanvas.exe` (Windows 10/11, 64-bit; nothing to install). The exe is not code-signed, so Windows SmartScreen may warn about an unknown publisher on first start; compare the zip's SHA-256 with the one in the release notes before running it.
 
 ### Option C — Prebuilt Release for macOS
-Download `SymphonyCanvas-v0.2.2-macos-universal.dmg` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), open it and drag **Symphony Canvas** to **Applications** (macOS 11 or later, Apple silicon and Intel).
+Download `SymphonyCanvas-v0.2.3-macos-universal.dmg` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), open it and drag **Symphony Canvas** to **Applications** (macOS 11 or later, Apple silicon and Intel).
 
 The app is **not notarized by Apple**, so macOS blocks its first start. Compare the SHA-256 with the one in the release notes (`shasum -a 256 <file>`), then try to open the app once and choose **System Settings → Privacy & Security → Open Anyway**. On macOS 14 and earlier, Control-click the app and choose **Open**.
 
@@ -130,10 +130,10 @@ The app is **not notarized by Apple**, so macOS blocks its first start. Compare 
 - PDF export needs Edge, Chrome, Brave or Chromium in **Applications**.
 
 ### Option D — Prebuilt Release for Ubuntu
-Download `SymphonyCanvas-v0.2.2-ubuntu-amd64.deb` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases) (Ubuntu 22.04 or later, 64-bit Intel/AMD), compare its SHA-256 with the one in the release notes (`sha256sum <file>`) and install it:
+Download `SymphonyCanvas-v0.2.3-ubuntu-amd64.deb` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases) (Ubuntu 22.04 or later, 64-bit Intel/AMD), compare its SHA-256 with the one in the release notes (`sha256sum <file>`) and install it:
 
 ```bash
-sudo apt install ./SymphonyCanvas-v0.2.2-ubuntu-amd64.deb
+sudo apt install ./SymphonyCanvas-v0.2.3-ubuntu-amd64.deb
 ```
 
 Start **Symphony Canvas** from the app menu or with `symphony-canvas`. `sudo apt remove symphony-canvas` takes it off again.
@@ -243,11 +243,11 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete KO/EN translation key coverage, Windows, macOS and Ubuntu font glyph coverage, and **1,075 automated tests** (including **40,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete KO/EN translation key coverage, Windows, macOS and Ubuntu font glyph coverage, and **1,076 automated tests** (including **40,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (1,075 unit + usability + QC tests)
+cargo t                                  # Full test suite (1,076 unit + usability + QC tests)
 cargo t -- qc_                           # Run 30k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check

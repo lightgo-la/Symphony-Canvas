@@ -1,10 +1,11 @@
 name: Release
 
 # A tag `v1.2.3` builds the downloads and puts them on a draft release; publishing it is
-# done by hand.
+# done by hand. Started by hand on a branch, it builds and starts them without a release.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -76,8 +77,19 @@ jobs:
           name: start-${{ matrix.os }}
           path: shot.png
 
+  # Built on a PC of each kind, so the ARM64 exe is native and is started on ARM64 Windows.
   windows:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+            machine: "8664"
+          - os: windows-11-arm
+            arch: arm64
+            machine: "AA64"
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -85,19 +97,81 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - run: cargo build --release --locked
       - name: Zip
-        shell: bash
+        shell: pwsh
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          mkdir dist
-          cp target/release/prompt_canvas_gui.exe dist/SymphonyCanvas.exe
-          cp LICENSE NOTICE THIRD_PARTY_NOTICES.txt dist/
-          cd dist
-          7z a -tzip "../SymphonyCanvas-v$version-windows-x64.zip" ./*
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/prompt_canvas_gui.exe dist/SymphonyCanvas.exe
+          Copy-Item LICENSE, NOTICE, THIRD_PARTY_NOTICES.txt dist/
+          Compress-Archive -Path dist/* -DestinationPath "SymphonyCanvas-v$version-windows-${{ matrix.arch }}.zip"
+      # The exe is for this processor, needs no Visual C++ runtime, and its window stays open.
+      - name: Start the app
+        shell: powershell
+        run: |
+          $exe = (Resolve-Path dist/SymphonyCanvas.exe).Path
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = '{0:X4}' -f [BitConverter]::ToUInt16($bytes, $pe + 4)
+          "Machine: $machine"
+          if ($machine -ne '${{ matrix.machine }}') { throw "built for machine $machine" }
+          if ([Text.Encoding]::ASCII.GetString($bytes) -match '(?i)vcruntime140') { throw 'needs VCRUNTIME140.dll' }
+          $app = Start-Process $exe -PassThru
+          Start-Sleep 20
+          if ($app.HasExited) { throw "the app ended with $($app.ExitCode)" }
+          # Its own window, not the message that says it could not open one (#32770).
+          Add-Type @'
+          using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
+          public static class Wins {
+            delegate bool Each(IntPtr h, IntPtr p);
+            [DllImport("user32.dll")] static extern bool EnumWindows(Each f, IntPtr p);
+            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+            public struct RECT { public int L, T, R, B; }
+            public static List<string> Of(uint id) {
+              var all = new List<string>();
+              EnumWindows((h, p) => {
+                uint pid; GetWindowThreadProcessId(h, out pid);
+                if (pid == id && IsWindowVisible(h)) {
+                  var c = new StringBuilder(256); GetClassName(h, c, 256);
+                  var t = new StringBuilder(256); GetWindowText(h, t, 256);
+                  RECT r; GetWindowRect(h, out r);
+                  all.Add(c + "|" + t + "|" + (r.R - r.L) + "x" + (r.B - r.T));
+                }
+                return true;
+              }, IntPtr.Zero);
+              return all;
+            }
+          }
+          '@
+          $windows = [Wins]::Of([uint32]$app.Id)
+          $windows
+          $own = $windows | Where-Object {
+            $p = $_ -split '\|'; $size = $p[2] -split 'x'
+            $p[0] -ne '#32770' -and $p[1] -eq 'Symphony Canvas' -and [int]$size[0] -ge 800
+          }
+          if (-not $own) { throw 'no app window' }
+          try {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $shot = New-Object Drawing.Bitmap $screen.Width, $screen.Height
+            [Drawing.Graphics]::FromImage($shot).CopyFromScreen($screen.Location, [Drawing.Point]::Empty, $screen.Size)
+            $shot.Save("$PWD\shot.png")
+          } catch { "No picture: $_" }
+          Stop-Process -Id $app.Id
       - uses: actions/upload-artifact@v4
         with:
-          name: windows
+          name: windows-${{ matrix.arch }}
           path: SymphonyCanvas-*.zip
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: start-windows-${{ matrix.arch }}
+          path: shot.png
 
   # On the oldest Ubuntu it is for: the app needs that one's glibc or a newer one.
   linux:
@@ -177,7 +251,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: "{macos,windows,linux}"
+          pattern: "{macos,windows-x64,windows-arm64,linux}"
           merge-multiple: true
           path: dist
       - name: Draft release

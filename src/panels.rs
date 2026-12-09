@@ -2304,6 +2304,8 @@ mod tests {
             "LLVM Exceptions to the Apache 2.0 License",
             "GNU LESSER GENERAL PUBLIC LICENSE",
             "wayland-client v0.31.15",
+            "windows_aarch64_msvc v0.52.6",
+            "windows_x86_64_msvc v0.52.6",
         ] {
             assert!(
                 notices.contains(required),

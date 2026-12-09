@@ -2547,6 +2547,11 @@ SECTION 3. COMPLETE THIRD-PARTY RUST CRATE INVENTORY (258 PACKAGES)
   Source:  https://github.com/microsoft/windows-rs
   Notice:  Copyright (c) Microsoft Corporation.
 
+* windows_aarch64_msvc v0.52.6
+  License: MIT OR Apache-2.0
+  Source:  https://github.com/microsoft/windows-rs
+  Notice:  Copyright (c) Microsoft Corporation.
+
 * windows_x86_64_msvc v0.52.6
   License: MIT OR Apache-2.0
   Source:  https://github.com/microsoft/windows-rs

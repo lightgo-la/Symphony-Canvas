@@ -148,7 +148,7 @@ fn main() -> eframe::Result<()> {
         persist_window: true,
         ..Default::default()
     };
-    eframe::run_native(
+    let started = eframe::run_native(
         "Symphony Canvas",
         options,
         Box::new(|cc| {
@@ -157,12 +157,75 @@ fn main() -> eframe::Result<()> {
             app.note_font(&font_name);
             Ok(Box::new(app))
         }),
-    )
+    );
+    // The Windows exe has no console, so without this a PC whose graphics driver has no
+    // OpenGL (many with an Arm processor) saw the app end without a word.
+    if let Err(e) = &started {
+        eprintln!("{e}");
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Symphony Canvas")
+            .set_description(startup_failure_text(&e.to_string(), cfg!(windows)))
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+    }
+    started
+}
+
+/// What the app says when its window cannot be opened, in English and Korean: the
+/// language setting is not read yet.
+fn startup_failure_text(error: &str, windows: bool) -> String {
+    let mut text = String::from(
+        "Symphony Canvas could not open its window.\n\
+         The app draws with OpenGL, which this PC's graphics driver did not provide. \
+         Updating the graphics driver may help.",
+    );
+    if windows {
+        text.push_str(
+            "\nOn a PC with an Arm processor (such as Snapdragon), install \
+             \"OpenCL, OpenGL, and Vulkan Compatibility Pack\" from the Microsoft Store \
+             (apps.microsoft.com/detail/9nqpsl29bfff), then start the app again.",
+        );
+    }
+    text.push_str(
+        "\n\nSymphony Canvas 창을 열지 못했습니다.\n\
+         이 앱은 OpenGL로 그리는데, 이 PC의 그래픽 드라이버가 OpenGL을 제공하지 않았습니다. \
+         그래픽 드라이버를 업데이트하면 해결될 수 있습니다.",
+    );
+    if windows {
+        text.push_str(
+            "\nArm 프로세서(Snapdragon 등) PC라면 Microsoft Store에서 \
+             \"OpenCL, OpenGL, and Vulkan Compatibility Pack\"을 설치한 뒤 다시 실행하세요.",
+        );
+    }
+    text.push_str(&format!("\n\n{error}"));
+    text
 }
 
 #[cfg(test)]
 mod tests {
-    use super::path_with_tools;
+    use super::{path_with_tools, startup_failure_text};
+
+    #[test]
+    fn a_window_that_cannot_open_says_why_and_what_to_do() {
+        let error = "Found no glutin configs matching the template";
+        let windows = startup_failure_text(error, true);
+        for part in [
+            "could not open its window",
+            "OpenGL",
+            "Compatibility Pack",
+            "apps.microsoft.com/detail/9nqpsl29bfff",
+            "창을 열지 못했습니다",
+            "Arm 프로세서",
+            error,
+        ] {
+            assert!(windows.contains(part), "missing {part:?} in {windows}");
+        }
+        // The Store has nothing for a Mac or Ubuntu.
+        let other = startup_failure_text(error, false);
+        assert!(other.contains("OpenGL") && other.contains(error));
+        assert!(!other.contains("Microsoft Store") && !other.contains("Arm"));
+    }
 
     const BREW: &str = "/opt/homebrew/bin";
 
