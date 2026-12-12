@@ -55,13 +55,12 @@ impl eframe::App for App {
         self.frame_ui(root);
     }
 
-    /// Exit/periodic save hook: flush to disk only when dirty.
-    /// Autosave uses a 0.5s debounce, so it can miss last-moment settings.
-    /// eframe calls this only with its `persistence` feature; `on_exit` covers the default build.
+    /// eframe's periodic hook (every 30 s with the `persistence` feature). Only starts the
+    /// usual background autosave: a full save here waited for the writer, copied the canvas
+    /// and flushed it on the UI thread, and put "saved" over the status line. The final
+    /// flush is `on_exit`'s.
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {
-        if self.dirty {
-            self.save_now();
-        }
+        self.autosave(false);
     }
 
     /// Always called on close: flushes a change made inside the autosave debounce window.
@@ -296,9 +295,11 @@ impl App {
             {
                 if press.distance(p) > 6.0 {
                     let mut target: Option<usize> = None;
-                    // Priority 1: another node's input port (topmost card first)
-                    for node in self.nodes.iter().rev() {
-                        if node.id == src_id {
+                    // Priority 1: another node's input port (topmost card first) that no card
+                    // above it covers at the drop point.
+                    for (i, node) in self.nodes.iter().enumerate().rev() {
+                        if node.id == src_id || crate::node::port_hidden(&self.nodes, i, [p.x, p.y])
+                        {
                             continue;
                         }
                         if let Some(r) = node.last_rect {
@@ -718,10 +719,34 @@ impl App {
         }
         // ── File drag-and-drop: attach images to nodes ──
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        // A canvas file saved by the app opens like "Open" (asking first when it would
+        // replace the cards), unless it lands on a card that takes files: there a .json is
+        // data, as before.
+        let on_file_card = file_drop_pos.is_some_and(|pos| {
+            self.nodes
+                .iter()
+                .rev()
+                .find(|n| {
+                    n.last_rect
+                        .is_some_and(|r| point_in_rect([pos.x, pos.y], r))
+                })
+                .is_some_and(|n| n.mode.takes_files())
+        });
+        let canvas_file = (!on_file_card)
+            .then(|| {
+                dropped
+                    .iter()
+                    .filter_map(|f| f.path().to_str().map(str::to_string))
+                    .find(|p| crate::state::is_canvas_file(p))
+            })
+            .flatten();
+        if let Some(path) = &canvas_file {
+            self.request_open(std::path::PathBuf::from(path));
+        }
         let data_files: Vec<String> = dropped
             .iter()
             .filter_map(|f| f.path().to_str().map(str::to_string))
-            .filter(|p| crate::dataprof::is_data_file(p))
+            .filter(|p| crate::dataprof::is_data_file(p) && Some(p) != canvas_file.as_ref())
             .collect();
         if !data_files.is_empty() {
             let at = file_drop_pos.map(|pos| {
@@ -926,6 +951,7 @@ impl App {
         self.render_notices(ctx);
         self.render_new_confirm(ctx);
         self.render_open_confirm(ctx);
+        self.render_overwrite_confirm(ctx);
         self.render_combined_zoom(ctx);
         self.render_note_bar(ctx);
         self.render_memo_format(ctx);
@@ -939,12 +965,13 @@ impl App {
                 |vui, _class| {
                     let vctx = &vui.ctx().clone();
                     let pal = palette(self.config.theme);
+                    let inner = crate::liveai::esc_is_inner(vctx);
                     egui::CentralPanel::default()
                         .frame(hud_panel_frame(pal.result, pal.accent))
                         .show(vui, |ui| {
                             self.render_results_window(vctx, ui);
                         });
-                    self.results_window_keys(vctx);
+                    self.results_window_keys(vctx, inner);
                 },
             );
         }
@@ -963,12 +990,13 @@ impl App {
                 |vui, _class| {
                     let vctx = &vui.ctx().clone();
                     let pal = palette(self.config.theme);
+                    let inner = crate::liveai::esc_is_inner(vctx);
                     egui::CentralPanel::default()
                         .frame(hud_panel_frame(pal.window, pal.accent))
                         .show(vui, |ui| {
                             self.render_output_window(vctx, ui);
                         });
-                    self.output_window_keys(vctx);
+                    self.output_window_keys(vctx, inner);
                 },
             );
         }
@@ -1102,7 +1130,8 @@ impl App {
             && let Some(c) = self.central_rect
         {
             self.frame_view_pending = false;
-            self.canvas = [c[0], c[1]];
+            let tips = ctx.data(|d| d.get_temp::<f32>(crate::cards::canvas_tips_bottom_id()));
+            self.fit_samples_to_view(c, tips);
             self.mark_dirty();
             ctx.request_repaint();
         }
@@ -1127,21 +1156,36 @@ pub(crate) enum TextAct {
 
 impl App {
     /// The live results window: comes forward when asked for again, closes on Esc.
-    fn results_window_keys(&mut self, vctx: &egui::Context) {
+    /// `inner`: something in the window takes Esc itself (an open menu, a field being typed
+    /// in), read before drawing as for the AI window: Esc then closed the whole window.
+    fn results_window_keys(&mut self, vctx: &egui::Context, inner: bool) {
         if std::mem::take(&mut self.raise_results_window) {
             vctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
-        if vctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+        let (close, esc) = vctx.input(|i| {
+            (
+                i.viewport().close_requested(),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if close || (esc && !inner) {
             self.show_results_window = false;
         }
     }
 
-    /// The standalone output window: comes forward when asked for again, closes on Esc.
-    fn output_window_keys(&mut self, vctx: &egui::Context) {
+    /// The standalone output window: comes forward when asked for again, closes on Esc
+    /// (unless a menu or a field inside takes it, see `results_window_keys`).
+    fn output_window_keys(&mut self, vctx: &egui::Context, inner: bool) {
         if std::mem::take(&mut self.raise_output_window) {
             vctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
-        if vctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+        let (close, esc) = vctx.input(|i| {
+            (
+                i.viewport().close_requested(),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if close || (esc && !inner) {
             self.output_window = None;
         }
     }
@@ -1479,6 +1523,9 @@ pub(crate) mod tests {
         doc.config.mcp_serve = true;
         doc.config.mcp_serve_token = "from-file".to_string();
         doc.config.agent_destructive = true;
+        // Language is this PC's too: someone else's canvas does not switch the app's.
+        app.config.lang = crate::i18n::Lang::En;
+        doc.config.lang = crate::i18n::Lang::Ko;
         doc.config.theme = crate::theme::Theme::ALL
             .iter()
             .copied()
@@ -1501,6 +1548,11 @@ pub(crate) mod tests {
             "the file skipped the question"
         );
         assert!(app.config.system_output_folders.is_empty());
+        assert_eq!(
+            app.config.lang,
+            crate::i18n::Lang::En,
+            "the file's language"
+        );
         assert_eq!(
             app.config.theme, theme,
             "display settings come from the file"
@@ -1842,10 +1894,23 @@ pub(crate) mod tests {
         assert!(app.pending_open.is_none());
         assert_eq!(app.nodes[0].title, "지금", "cancel still opened it");
 
+        // Work no file holds: offered to save it first, as "new" does.
+        app.request_open(path.clone());
+        settle(&mut app, &mut frame, &ctx);
+        assert!(
+            any_widget(&mut app, &mut frame, &ctx, |n| n.label()
+                == Some("저장하고 열기"))
+            .is_some(),
+            "no way to save the unsaved canvas first"
+        );
+        click_named(&mut app, &mut frame, &ctx, "저장 없이 열기");
+        assert_eq!(app.nodes[0].title, "파일");
+
+        // The canvas is its saved file now: a plain "open".
         app.request_open(path.clone());
         settle(&mut app, &mut frame, &ctx);
         click_named(&mut app, &mut frame, &ctx, "열기");
-        assert_eq!(app.nodes[0].title, "파일");
+        assert!(app.pending_open.is_none());
 
         app.nodes.clear();
         app.notes.clear();
@@ -2762,6 +2827,171 @@ pub(crate) mod tests {
         found
     }
 
+    /// Sizes of the accessible nodes labelled `text` in one pass of `draw`.
+    fn label_sizes(
+        ctx: &egui::Context,
+        text: &str,
+        mut draw: impl FnMut(&egui::Context),
+    ) -> Vec<egui::Vec2> {
+        ctx.enable_accesskit();
+        let out = crate::theme::test_pass(ctx, frame_input(screen_rect(), vec![]), |ctx| draw(ctx));
+        let update = out.platform_output.accesskit_update.expect("accesskit on");
+        update
+            .nodes
+            .iter()
+            .filter(|(_, n)| {
+                n.label().is_some_and(|l| l == text) || n.value().is_some_and(|v| v == text)
+            })
+            .filter_map(|(_, n)| n.bounds())
+            .map(|b| egui::vec2((b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+            .collect()
+    }
+
+    fn label_widths(ctx: &egui::Context, text: &str, draw: impl FnMut(&egui::Context)) -> Vec<f32> {
+        label_sizes(ctx, text, draw).iter().map(|s| s.x).collect()
+    }
+
+    /// Labels shown in one pass of `draw` that contain `part`.
+    fn labels_containing(
+        ctx: &egui::Context,
+        part: &str,
+        mut draw: impl FnMut(&egui::Context),
+    ) -> Vec<String> {
+        ctx.enable_accesskit();
+        let out = crate::theme::test_pass(ctx, frame_input(screen_rect(), vec![]), |ctx| draw(ctx));
+        let update = out.platform_output.accesskit_update.expect("accesskit on");
+        update
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().or(n.value()).map(|l| l.to_string()))
+            .filter(|l| l.contains(part))
+            .collect()
+    }
+
+    /// The model settings delete one provider's saved key, leaving the others' (unticking
+    /// "save key" was the only way, and it dropped every provider's).
+    #[test]
+    fn one_providers_saved_key_can_be_deleted() {
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.config.provider = crate::store::Provider::Claude;
+        app.config.remember_key = true;
+        app.config.saved_key = "KEY-A".into();
+        app.session_key = "KEY-A".into();
+        app.config.profiles.push(crate::store::ProviderProfile {
+            provider: crate::store::Provider::OpenAi,
+            endpoint: String::new(),
+            model: String::new(),
+            saved_key: "KEY-B".into(),
+        });
+        app.show_settings = true;
+        app.settings_tab = crate::state::SettingsTab::Model;
+        for _ in 0..2 {
+            run_frame(&mut app, &mut frame, &ctx, vec![]);
+        }
+        let button = labels_at(&ctx, "저장된 키 지우기", |ctx| {
+            app.update(ctx, &mut frame)
+        });
+        assert_eq!(button.len(), 1, "the button shows with a saved key");
+        left_click_in(&ctx, button[0], |ctx| app.update(ctx, &mut frame));
+        run_frame(&mut app, &mut frame, &ctx, vec![]);
+        assert!(
+            app.config.saved_key.is_empty(),
+            "this provider's key is gone"
+        );
+        assert!(
+            app.session_key.is_empty(),
+            "and not saved again from the session"
+        );
+        assert_eq!(
+            app.config.profiles[0].saved_key, "KEY-B",
+            "the other provider keeps its key"
+        );
+        assert!(app.config.remember_key);
+        assert!(
+            labels_at(&ctx, "저장된 키 지우기", |ctx| app
+                .update(ctx, &mut frame))
+            .is_empty()
+        );
+    }
+
+    /// The search key note says what is done with the key: it is encrypted (DPAPI) like the
+    /// other saved keys, not kept in plain text as the note said.
+    #[test]
+    fn the_search_key_note_tells_it_is_encrypted() {
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.config.lang = crate::i18n::Lang::En;
+        app.config.search_provider = crate::web::SearchProvider::Brave;
+        app.show_settings = true;
+        app.settings_tab = crate::state::SettingsTab::WebFiles;
+        for _ in 0..2 {
+            run_frame(&mut app, &mut frame, &ctx, vec![]);
+        }
+        // The whole note, and its wrapped rows.
+        let notes = labels_containing(&ctx, "Search API keys", |ctx| app.update(ctx, &mut frame));
+        assert!(notes.iter().any(|n| n.contains("encrypted")), "{notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("plain text")), "{notes:?}");
+    }
+
+    /// The run mode's name in the left menu stays on one line: as the ComboBox's own label
+    /// beside the wide list it got a few pixels and broke into one letter per line.
+    #[test]
+    fn run_mode_name_is_not_broken_into_letters() {
+        for (lang, name) in [
+            (crate::i18n::Lang::Ko, "실행 모드"),
+            (crate::i18n::Lang::En, "Run mode"),
+        ] {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx);
+            let (mut app, mut frame) = headless_app(&ctx);
+            app.config.lang = lang;
+            app.config.mode = crate::store::RunMode::Chain;
+            for _ in 0..2 {
+                run_frame(&mut app, &mut frame, &ctx, vec![]);
+            }
+            let sizes = label_sizes(&ctx, name, |ctx| app.update(ctx, &mut frame));
+            assert!(!sizes.is_empty(), "{name} is in the menu");
+            // At most the row after the list (a label continuing a wrapped row spans both).
+            for s in sizes {
+                assert!(s.y < 50.0 && s.x > 40.0, "{name} laid out {s:?}");
+            }
+        }
+    }
+
+    /// English inspector names are shown whole: at a 74 px column they read "Temperat…"
+    /// and "Max toke…".
+    #[test]
+    fn english_inspector_names_are_not_cut() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.config.lang = crate::i18n::Lang::En;
+        app.results_open = true;
+        app.add_node("a".into(), "x".into(), true);
+        app.selected.insert(app.nodes[0].id);
+        for _ in 0..3 {
+            run_frame(&mut app, &mut frame, &ctx, vec![]);
+        }
+        for name in ["Temperature", "Max tokens"] {
+            // The same text with room to spare, in the same style (a new area shows from its
+            // second frame).
+            let free = |ctx: &egui::Context| {
+                egui::Area::new(egui::Id::unique(("free-label", name))).show(ctx, |ui| {
+                    ui.add(egui::Label::new(crate::theme::subtle(name)).extend());
+                });
+            };
+            let _ = label_widths(&ctx, name, free);
+            let whole = label_widths(&ctx, name, free);
+            let shown = label_widths(&ctx, name, |ctx| app.update(ctx, &mut frame));
+            assert!(!shown.is_empty(), "{name} is in the inspector");
+            assert!(
+                shown.iter().all(|w| *w + 0.5 >= whole[0]),
+                "{name} is cut: {shown:?} of {whole:?} px"
+            );
+        }
+    }
+
     /// The frames of a left click in `draw`.
     fn left_click_in(ctx: &egui::Context, at: egui::Pos2, mut draw: impl FnMut(&egui::Context)) {
         for events in [
@@ -2810,6 +3040,63 @@ pub(crate) mod tests {
                 app.status
             );
         }
+    }
+
+    /// The live results window lays out only the rows in view (a known height stands in for
+    /// the rest, as in the results panel); every row laid out its whole answer every frame.
+    #[test]
+    fn the_live_results_window_lays_out_only_rows_in_view() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        grid_of_cards(&mut app, 300, 20);
+        for (i, n) in app.nodes.iter_mut().enumerate() {
+            n.output = format!("결과 {i} 끝");
+        }
+        app.show_results_window = true;
+        app.results_win_mode = crate::state::ResultsWinMode::PerNode;
+        app.results_win_follow = false;
+        let draw = |ctx: &egui::Context, app: &mut App| {
+            crate::theme::central(ctx, |ui| app.render_results_window(ctx, ui));
+        };
+        for _ in 0..3 {
+            let _ = crate::theme::test_pass(&ctx, frame_input(screen_rect(), vec![]), |ctx| {
+                draw(ctx, &mut app)
+            });
+        }
+        assert!(!labels_at(&ctx, "결과 0 끝", |ctx| draw(ctx, &mut app)).is_empty());
+        assert!(
+            labels_at(&ctx, "결과 299 끝", |ctx| draw(ctx, &mut app)).is_empty(),
+            "a row far below the view was laid out"
+        );
+    }
+
+    /// The combined text is joined once per change of the outputs, and a window shows at
+    /// most its cap of it (from the end for a view that follows new text).
+    #[test]
+    fn combined_text_is_built_once_per_change_and_capped_in_windows() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        grid_of_cards(&mut app, 3, 3);
+        app.nodes[0].output = "하나".into();
+        let lang = crate::i18n::Lang::Ko;
+        let a = crate::cards::cached_combined(&ctx, &app.nodes, lang);
+        let b = crate::cards::cached_combined(&ctx, &app.nodes, lang);
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &b),
+            "rebuilt with nothing changed"
+        );
+        app.nodes[1].output = "둘".into();
+        let c = crate::cards::cached_combined(&ctx, &app.nodes, lang);
+        assert!(!std::sync::Arc::ptr_eq(&a, &c) && c.contains("둘"));
+        let en = crate::cards::cached_combined(&ctx, &[], crate::i18n::Lang::En);
+        assert!(en.is_ascii(), "the hint follows the language: {en}");
+        let long = "가".repeat(crate::node::WINDOW_CHARS + 10) + "끝";
+        let (end, note) = crate::cards::window_cut(lang, &long, true);
+        assert!(end.ends_with('끝') && end.chars().count() == crate::node::WINDOW_CHARS);
+        assert!(note.is_some());
+        let (start, _) = crate::cards::window_cut(lang, &long, false);
+        assert!(start.starts_with('가') && !start.ends_with('끝'));
+        assert_eq!(crate::cards::window_cut(lang, "짧음", true), ("짧음", None));
     }
 
     /// The menu's "AI summary" runs the whole pipeline on that node's result: the model,
@@ -4521,7 +4808,7 @@ pub(crate) mod tests {
         app.show_results_window = true;
         app.raise_results_window = true;
         let out = crate::theme::test_pass(&ctx, egui::RawInput::default(), |ctx| {
-            app.results_window_keys(ctx)
+            app.results_window_keys(ctx, false)
         });
         assert!(
             out.viewport_output
@@ -4529,11 +4816,21 @@ pub(crate) mod tests {
                 .any(|v| v.commands.contains(&egui::ViewportCommand::Focus))
         );
         assert!(app.show_results_window);
-        let esc = egui::RawInput {
+        let esc = || egui::RawInput {
             events: vec![key_event(egui::Key::Escape, true, egui::Modifiers::NONE)],
             ..Default::default()
         };
-        let _ = crate::theme::test_pass(&ctx, esc, |ctx| app.results_window_keys(ctx));
+        // A field being typed in (or a menu) takes the Esc: the window stays. Whether one
+        // does is `esc_is_inner`, tested with the AI window.
+        let _ = crate::theme::test_pass(&ctx, esc(), |ctx| app.results_window_keys(ctx, true));
+        assert!(
+            app.show_results_window,
+            "Esc for the field closed the window"
+        );
+        let _ = crate::theme::test_pass(&ctx, esc(), |ctx| {
+            let inner = crate::liveai::esc_is_inner(ctx);
+            app.results_window_keys(ctx, inner)
+        });
         assert!(!app.show_results_window);
     }
 
@@ -4595,7 +4892,7 @@ pub(crate) mod tests {
         app.open_output_window(id);
         assert!(app.raise_output_window);
         let out = crate::theme::test_pass(&ctx, egui::RawInput::default(), |ctx| {
-            app.output_window_keys(ctx)
+            app.output_window_keys(ctx, false)
         });
         assert!(
             out.viewport_output
@@ -4605,11 +4902,21 @@ pub(crate) mod tests {
         assert!(!app.raise_output_window);
         assert_eq!(app.output_window, Some(id));
 
-        let esc = egui::RawInput {
+        let esc = || egui::RawInput {
             events: vec![key_event(egui::Key::Escape, true, egui::Modifiers::NONE)],
             ..Default::default()
         };
-        let _ = crate::theme::test_pass(&ctx, esc, |ctx| app.output_window_keys(ctx));
+        // An open menu takes the Esc: the window stays.
+        let _ = crate::theme::test_pass(&ctx, esc(), |ctx| app.output_window_keys(ctx, true));
+        assert_eq!(
+            app.output_window,
+            Some(id),
+            "Esc for a menu closed the window"
+        );
+        let _ = crate::theme::test_pass(&ctx, esc(), |ctx| {
+            let inner = crate::liveai::esc_is_inner(ctx);
+            app.output_window_keys(ctx, inner)
+        });
         assert_eq!(app.output_window, None);
     }
 
@@ -5635,6 +5942,157 @@ pub(crate) mod tests {
         assert_eq!(app.nodes[0].memo, "생성된 메모", "one undo step");
     }
 
+    /// A file dropped on the window in a test.
+    #[derive(Debug)]
+    struct TestDrop(std::path::PathBuf);
+
+    impl egui::DroppedFile for TestDrop {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+
+    fn drop_files(
+        app: &mut App,
+        frame: &mut eframe::Frame,
+        ctx: &egui::Context,
+        paths: &[&std::path::Path],
+    ) {
+        let mut raw = frame_input(screen_rect(), vec![]);
+        raw.dropped_files = paths
+            .iter()
+            .map(|p| std::sync::Arc::new(TestDrop(p.to_path_buf())) as egui::DroppedFileHandle)
+            .collect();
+        let _ = crate::theme::test_pass(ctx, raw, |ctx| app.update(ctx, frame));
+    }
+
+    /// A canvas file dropped on the window goes the "Open" way: with cards on the canvas it
+    /// asks first. A JSON data file still makes a data card.
+    #[test]
+    fn a_dropped_canvas_file_opens_and_a_data_file_is_analysed() {
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        let dir = std::env::temp_dir().join(format!(
+            "pc_drop_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let canvas = dir.join("plan.json");
+        let mut other = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        other.nodes.clear();
+        other.add_node("저장된 카드".into(), "p".into(), true);
+        crate::store::save_to(&canvas, &other.snapshot()).unwrap();
+        let data = dir.join("rows.json");
+        std::fs::write(&data, r#"[{"a": 1}, {"a": 2}]"#).unwrap();
+        app.add_node("지금 카드".into(), "p".into(), true);
+        run_frame(&mut app, &mut frame, &ctx, vec![]);
+        drop_files(&mut app, &mut frame, &ctx, &[&canvas]);
+        assert_eq!(
+            app.pending_open.as_deref(),
+            Some(canvas.as_path()),
+            "asks before replacing"
+        );
+        assert_eq!(app.nodes.len(), 1, "no data card for a canvas file");
+        app.pending_open = None;
+        drop_files(&mut app, &mut frame, &ctx, &[&data]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(app.pending_open.is_none());
+        assert_eq!(app.nodes.len(), 2, "the data file made its card");
+        assert_eq!(app.nodes[1].mode, crate::node::NodeMode::DataProfile);
+    }
+
+    /// A link dropped on an input port that a card above covers goes to that card (what is
+    /// under the pointer), not to the hidden port.
+    #[test]
+    fn a_link_dropped_on_a_covered_port_goes_to_the_card_on_top() {
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.canvas = [250.0, 0.0];
+        for (title, pos) in [
+            ("a", [0.0, 300.0]),
+            ("b", [500.0, 0.0]),
+            ("c", [300.0, 0.0]),
+        ] {
+            app.add_node(title.into(), "p".into(), true);
+            app.nodes.last_mut().unwrap().pos = pos;
+        }
+        for _ in 0..3 {
+            run_frame(&mut app, &mut frame, &ctx, vec![]);
+        }
+        let id = |app: &App, t: &str| app.nodes.iter().find(|n| n.title == t).unwrap().id;
+        let rect = |app: &App, t: &str| {
+            app.nodes
+                .iter()
+                .find(|n| n.title == t)
+                .unwrap()
+                .last_rect
+                .unwrap()
+        };
+        let (b_in, c_rect) = (crate::node::in_port(rect(&app, "b")), rect(&app, "c"));
+        assert!(
+            point_in_rect(b_in, c_rect),
+            "c covers b's input port: {b_in:?} in {c_rect:?}"
+        );
+        let a_out = crate::node::out_port(rect(&app, "a"));
+        drag_pointer(
+            &mut app,
+            &mut frame,
+            &ctx,
+            egui::pos2(a_out[0], a_out[1]),
+            egui::pos2(b_in[0], b_in[1]),
+        );
+        let (a, b, c) = (id(&app, "a"), id(&app, "b"), id(&app, "c"));
+        let inputs =
+            |app: &App, n: usize| app.nodes.iter().find(|x| x.id == n).unwrap().inputs.clone();
+        assert!(!inputs(&app, b).contains(&a), "linked to the hidden port");
+        assert!(inputs(&app, c).contains(&a), "the card on top takes it");
+    }
+
+    /// After editing a long memo ends, pressing where its box was does not grab the
+    /// keyboard back (the box's rect outlived the editor), and pressing its text while
+    /// editing is not taken for the scroll bar.
+    #[test]
+    fn a_closed_memo_box_does_not_take_presses() {
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        let at = card_with_memo(&mut app, &mut frame, &ctx, "메모");
+        let id = app.nodes[0].id;
+        let field = egui::Id::unique(("card-memo-face", id));
+        left_click(&mut app, &mut frame, &ctx, at);
+        // Long enough to scroll inside its box while it is edited.
+        app.nodes[0].memo = (1..=30)
+            .map(|i| format!("줄 {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for _ in 0..3 {
+            run_frame(&mut app, &mut frame, &ctx, vec![]);
+        }
+        assert!(ctx.memory(|m| m.has_focus(field)), "editing");
+        left_click(&mut app, &mut frame, &ctx, egui::pos2(900.0, 650.0));
+        for _ in 0..2 {
+            run_frame(&mut app, &mut frame, &ctx, vec![]);
+        }
+        assert!(!ctx.memory(|m| m.has_focus(field)), "editing ended");
+        // Held, not released: a click would open the editor on release, as it should.
+        run_frame(
+            &mut app,
+            &mut frame,
+            &ctx,
+            vec![egui::Event::PointerMoved(at)],
+        );
+        run_frame(&mut app, &mut frame, &ctx, vec![left_button(at, true)]);
+        run_frame(&mut app, &mut frame, &ctx, vec![]);
+        assert!(
+            !ctx.memory(|m| m.has_focus(field)),
+            "a press at the old box took the keyboard"
+        );
+        run_frame(&mut app, &mut frame, &ctx, vec![left_button(at, false)]);
+    }
+
     /// While linking a click on a memo belongs to the link, and a right click on a memo
     /// still opens the card's menu instead of the editor.
     #[test]
@@ -5762,6 +6220,153 @@ pub(crate) mod tests {
         }
         run_frame(app, frame, ctx, vec![btn(to, false)]);
         run_frame(app, frame, ctx, vec![]);
+    }
+
+    /// `count` cards on a grid from the canvas origin, made directly (add_node's free-spot
+    /// search is itself quadratic on thousands of cards).
+    fn grid_of_cards(app: &mut App, count: usize, cols: usize) {
+        for (i, pos) in crate::node::tile_positions_in(count, [24.0, 24.0], cols)
+            .into_iter()
+            .enumerate()
+        {
+            let id = app.next_id;
+            app.next_id += 1;
+            app.nodes.push(crate::node::PromptNode::new(
+                id,
+                format!("n{i}"),
+                "p".into(),
+                true,
+                pos,
+            ));
+        }
+    }
+
+    /// Starting to drag 2,000 selected cards of 5,000: the overlap record searched the card
+    /// list for every selected card for every other card ((n-k)*k*n). Generous bound for a
+    /// debug build; the moved cards keep their shape.
+    #[test]
+    fn dragging_a_large_selection_starts_quickly() {
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        grid_of_cards(&mut app, 5_000, 70);
+        // Clear of the menu.
+        app.canvas = [250.0, 0.0];
+        app.selected = (1..=2_000).collect();
+        for _ in 0..2 {
+            run_frame(&mut app, &mut frame, &ctx, vec![]);
+        }
+        // By id: a grabbed card goes to the end of the list (drawn on top).
+        let before: std::collections::HashMap<usize, [f32; 2]> =
+            app.nodes.iter().map(|n| (n.id, n.pos)).collect();
+        let r = app.nodes[0].last_rect.unwrap();
+        let grab = egui::pos2(r[0] + 60.0, r[1] + 14.0);
+        // The slowest frame of the drag (the old record took ~10 s in one frame).
+        let btn = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let to = grab + egui::vec2(60.0, 40.0);
+        let mut frames = vec![vec![egui::Event::PointerMoved(grab)], vec![btn(grab, true)]];
+        frames.extend((1..=10).map(|k| {
+            vec![egui::Event::PointerMoved(
+                grab + (to - grab) * (k as f32 / 10.0),
+            )]
+        }));
+        frames.push(vec![btn(to, false)]);
+        let mut slowest = std::time::Duration::ZERO;
+        for events in frames {
+            let started = std::time::Instant::now();
+            run_frame(&mut app, &mut frame, &ctx, events);
+            slowest = slowest.max(started.elapsed());
+        }
+        assert!(
+            slowest < std::time::Duration::from_millis(3_000),
+            "a frame took {slowest:?}"
+        );
+        let moved = |id: usize| {
+            let n = app.nodes.iter().find(|n| n.id == id).unwrap();
+            [n.pos[0] - before[&id][0], n.pos[1] - before[&id][1]]
+        };
+        let lead = moved(1);
+        assert!(lead[0] > 1.0, "the card moved: {lead:?}");
+        for id in 1..=2_000 {
+            let d = moved(id);
+            assert!(
+                (d[0] - lead[0]).abs() < 0.01 && (d[1] - lead[1]).abs() < 0.01,
+                "card {id} moved {d:?}, the grabbed one {lead:?}"
+            );
+        }
+    }
+
+    /// The left menu's key check on 20,000 ON cards each frame: it looked every card up in
+    /// the target list (n^2) and read the key and the environment per card.
+    #[test]
+    fn the_menu_key_check_scales_with_the_cards() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        // A paid provider with no key (nothing is sent: this only checks keys).
+        app.config.provider = crate::store::Provider::Claude;
+        app.config.endpoint = "http://127.0.0.1:1/v1/messages".to_string();
+        grid_of_cards(&mut app, 20_000, 100);
+        let ids: Vec<usize> = app.nodes.iter().map(|n| n.id).collect();
+        let mut best = std::time::Duration::MAX;
+        let mut missing = Vec::new();
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            missing = app.missing_keys(&ids);
+            best = best.min(started.elapsed());
+        }
+        if std::env::var(crate::store::Provider::Claude.key_env()).is_err() {
+            assert_eq!(missing, vec![crate::store::Provider::Claude]);
+        }
+        assert!(best < std::time::Duration::from_millis(60), "took {best:?}");
+    }
+
+    /// Two selected cards dragged against the board's edge stop together: clamped one by
+    /// one, the one nearer the edge stopped and the other went on, changing the shape.
+    #[test]
+    fn a_selection_stopped_by_the_board_edge_keeps_its_shape() {
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.config.board_unlimited = false;
+        app.config.board_w = 1_200.0;
+        app.config.board_h = 1_200.0;
+        grid_of_cards(&mut app, 2, 1);
+        // Clear of the menu; the second card nearer the right edge than the first.
+        app.canvas = [250.0, 0.0];
+        app.nodes[0].pos = [300.0, 24.0];
+        app.nodes[1].pos = [600.0, 300.0];
+        app.selected = [1, 2].into_iter().collect();
+        for _ in 0..2 {
+            run_frame(&mut app, &mut frame, &ctx, vec![]);
+        }
+        // By id: the grabbed card goes to the end of the list.
+        let pos = |app: &App, id: usize| app.nodes.iter().find(|n| n.id == id).unwrap().pos;
+        let gap = |app: &App| {
+            let (a, b) = (pos(app, 1), pos(app, 2));
+            [b[0] - a[0], b[1] - a[1]]
+        };
+        let before = gap(&app);
+        let r = app.nodes[0].last_rect.unwrap();
+        let grab = egui::pos2(r[0] + 60.0, r[1] + 14.0);
+        drag_pointer(
+            &mut app,
+            &mut frame,
+            &ctx,
+            grab,
+            grab + egui::vec2(500.0, 0.0),
+        );
+        let now = gap(&app);
+        assert!(pos(&app, 1)[0] > 301.0, "it moved: {:?}", pos(&app, 1));
+        assert!(
+            (now[0] - before[0]).abs() < 0.5 && (now[1] - before[1]).abs() < 0.5,
+            "gap {before:?} became {now:?}"
+        );
+        let second = app.nodes.iter().find(|n| n.id == 2).unwrap();
+        let w = second.canvas_size(app.zoom)[0];
+        assert!(second.pos[0] + w <= 1_200.0 + 0.5, "inside the board");
     }
 
     /// Rows of the left menu that run past its inside edge (scroll bars aside).
@@ -6418,6 +7023,95 @@ pub(crate) mod tests {
                 "{} starts off the canvas: {r:?} vs {c:?}",
                 n.title
             );
+        }
+    }
+
+    /// Painted card rects (`last_rect`) that overlap, as pairs of titles.
+    fn overlapping_cards(app: &App) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (i, a) in app.nodes.iter().enumerate() {
+            for b in &app.nodes[i + 1..] {
+                let (ra, rb) = (a.last_rect.unwrap(), b.last_rect.unwrap());
+                if ra[0] < rb[2] - 0.5
+                    && rb[0] < ra[2] - 0.5
+                    && ra[1] < rb[3] - 0.5
+                    && rb[1] < ra[3] - 0.5
+                {
+                    out.push((a.title.clone(), b.title.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// First run, in either language, at a 1360x840 window with the results panel open:
+    /// the sample cards do not overlap one another (the 330 px grid held 369/395 px cards)
+    /// or the canvas tips, and none is out of view (the 3rd lay under the results panel).
+    #[test]
+    fn first_run_samples_are_apart_below_the_tips_and_in_view() {
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx);
+            let (mut app, mut frame) = headless_app(&ctx);
+            app.config.lang = lang;
+            app.results_open = true;
+            app.seed_sample_nodes();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1360.0, 840.0));
+            for _ in 0..4 {
+                let _ = crate::theme::test_pass(&ctx, frame_input(screen, vec![]), |ctx| {
+                    app.update(ctx, &mut frame);
+                });
+            }
+            assert_eq!(app.nodes.len(), 3);
+            assert_eq!(overlapping_cards(&app), vec![], "{lang:?}");
+            let c = app.central_rect.unwrap();
+            let tips = ctx
+                .data(|d| d.get_temp::<f32>(crate::cards::canvas_tips_bottom_id()))
+                .expect("tips shown");
+            for n in &app.nodes {
+                let r = n.last_rect.unwrap();
+                assert!(
+                    r[1] >= tips,
+                    "{lang:?} {} covers the tips: {r:?}, tips end {tips}",
+                    n.title
+                );
+                assert!(
+                    r[0] >= c[0] - 0.5 && r[2] <= c[2] + 0.5 && r[3] <= c[3] + 0.5,
+                    "{lang:?} {} is not all in view: {r:?} vs {c:?}",
+                    n.title
+                );
+            }
+            assert!(
+                app.zoom >= crate::node::LAYOUT_ZOOM_FLOOR,
+                "still cards, not tiles"
+            );
+        }
+    }
+
+    /// Tiling (and the default card the grid assumes) in either language: seven fresh cards
+    /// laid on the grid do not overlap where they are painted.
+    #[test]
+    fn tiled_cards_do_not_overlap() {
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx);
+            let (mut app, mut frame) = headless_app(&ctx);
+            app.config.lang = lang;
+            SCREEN_H.with(|h| h.set(2400.0));
+            for k in 0..7 {
+                app.add_node(
+                    format!("card {k}"),
+                    "짧은 프롬프트 short prompt".into(),
+                    true,
+                );
+            }
+            run_frame(&mut app, &mut frame, &ctx, vec![]);
+            app.tile_nodes();
+            for _ in 0..3 {
+                run_frame(&mut app, &mut frame, &ctx, vec![]);
+            }
+            SCREEN_H.with(|h| h.set(700.0));
+            assert_eq!(overlapping_cards(&app), vec![], "{lang:?}");
         }
     }
 
@@ -12801,7 +13495,27 @@ for line in sys.stdin:
         ));
     }
 
-    fn attached_file(name: &str, bytes: &[u8]) -> String {
+    /// A file in a temp folder of its own; the folder goes when this is dropped (they were
+    /// left behind, one per test run).
+    struct TempFile {
+        dir: std::path::PathBuf,
+        path: String,
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            // A cancelled run's thread may still have the file open for a moment (Windows
+            // will not delete an open file): try again briefly.
+            for _ in 0..40 {
+                if std::fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+
+    fn attached_file(name: &str, bytes: &[u8]) -> TempFile {
         let dir = std::env::temp_dir().join(format!(
             "symphony-app-attach-{}-{:?}",
             std::process::id(),
@@ -12810,7 +13524,19 @@ for line in sys.stdin:
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
-        path.display().to_string()
+        TempFile {
+            path: path.display().to_string(),
+            dir,
+        }
+    }
+
+    #[test]
+    fn a_test_file_is_removed_with_its_folder() {
+        let file = attached_file("x.txt", b"x");
+        let dir = file.dir.clone();
+        assert!(std::path::Path::new(&file.path).exists());
+        drop(file);
+        assert!(!dir.exists(), "{} left behind", dir.display());
     }
 
     /// A data analysis node with an attached CSV runs in a batch on this PC and gives the
@@ -13000,7 +13726,7 @@ for line in sys.stdin:
         let (mut app, _frame) = headless_app(&ctx);
         app.add_node("n".to_string(), "분석".to_string(), true);
         let long = attached_file("긴 글.txt", "가".repeat(200_010).as_bytes());
-        app.nodes[0].attachments = vec![long];
+        app.nodes[0].attachments = vec![long.path.clone()];
         app.spawn_generate(1);
         let progress = app.pending[&1].progress.as_ref().unwrap();
         let note = progress.recv_timeout(Duration::from_secs(20)).unwrap();

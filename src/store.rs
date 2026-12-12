@@ -27,6 +27,38 @@ pub enum Provider {
     /// OpenAI through the Responses API.
     #[serde(rename = "openai")]
     OpenAi,
+    /// Gnani.ai "Evon" (OpenAI-compatible chat/completions, `X-API-Key-ID`).
+    Gnani,
+}
+
+/// A value this build does not know (a newer build's provider, theme, effort …) loads as
+/// the field's default instead of failing the whole document. Only `NodeMode` keeps the
+/// unknown name (see `StoredDoc::from_json`); the others are settings with a safe default.
+pub(crate) fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    use serde::Deserialize as _;
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// A list whose entries this build cannot all read (a fallback on an unknown provider)
+/// keeps the ones it can.
+pub(crate) fn lenient_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    use serde::Deserialize as _;
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
 }
 
 /// Connection values of a provider that is not the active one, kept so switching back
@@ -95,13 +127,14 @@ impl RunMode {
 }
 
 impl Provider {
-    pub const ALL: [Provider; 7] = [
+    pub const ALL: [Provider; 8] = [
         Provider::Mock,
         Provider::Meta,
         Provider::Claude,
         Provider::Gemini,
         Provider::DeepSeek,
         Provider::OpenAi,
+        Provider::Gnani,
         Provider::Local,
     ];
 
@@ -114,6 +147,7 @@ impl Provider {
             Self::DeepSeek => "DeepSeek",
             Self::Local => t(lang, "Ollama (이 PC)"),
             Self::OpenAi => "OpenAI",
+            Self::Gnani => "Gnani.ai",
         }
     }
 
@@ -127,6 +161,7 @@ impl Provider {
             Self::DeepSeek => "DeepSeek",
             Self::Local => "Local",
             Self::OpenAi => "OpenAI",
+            Self::Gnani => "Gnani",
         }
     }
 
@@ -152,6 +187,7 @@ impl Provider {
             Self::DeepSeek => "https://api.deepseek.com/chat/completions",
             Self::Local => "http://127.0.0.1:11434/api/chat",
             Self::OpenAi => "https://api.openai.com/v1/responses",
+            Self::Gnani => "https://api.vachana.ai/v1/chat/completions",
         }
     }
 
@@ -181,6 +217,7 @@ impl Provider {
             Self::DeepSeek => &["deepseek-v4-pro", "deepseek-flash"],
             Self::Local => &["llama3.2:3b", "qwen3.5", "gemma4"],
             Self::OpenAi => &["gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"],
+            Self::Gnani => &[crate::gnani::LLM_MODEL],
         }
     }
 
@@ -194,6 +231,7 @@ impl Provider {
             Self::DeepSeek => "DEEPSEEK_API_KEY",
             Self::Local => "",
             Self::OpenAi => "OPENAI_API_KEY",
+            Self::Gnani => crate::gnani::KEY_ENV,
         }
     }
 
@@ -208,6 +246,8 @@ impl Provider {
             Self::DeepSeek
         } else if endpoint.contains("openai.com") {
             Self::OpenAi
+        } else if endpoint.contains("vachana.ai") {
+            Self::Gnani
         } else if endpoint.contains(":11434") {
             Self::Local
         } else {
@@ -267,7 +307,7 @@ impl GridStyle {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AppConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub provider: Provider,
     #[serde(default = "default_endpoint")]
     pub endpoint: String,
@@ -275,24 +315,24 @@ pub struct AppConfig {
     pub model: String,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub mode: RunMode,
     /// Sequential mode: groups of nodes not linked to each other run side by side, one
     /// node at a time in each group.
     #[serde(default)]
     pub seq_groups: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub lang: Lang,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub theme: Theme,
     /// Canvas background (default: theme).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub canvas_bg: CanvasBg,
     /// Grid style (default: dots).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub grid: GridStyle,
     /// Start schedule (default: off).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub schedule: crate::schedule::Schedule,
     /// Map boundary width/height (canvas coordinates).
     #[serde(default = "default_board_w")]
@@ -326,7 +366,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub snap_grid: bool,
     /// Connection values of the providers that are not active right now.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub profiles: Vec<ProviderProfile>,
     /// DeepSeek reasoning. Off by default: its reasoning tokens count against the output
     /// limit, and with it on a node's answer can come back empty.
@@ -347,9 +387,18 @@ pub struct AppConfig {
     /// unless changed since. Never in the document itself.
     #[serde(default, skip_serializing_if = "DocHeld::is_empty")]
     pub doc_held: DocHeld,
+    /// The document file as it was when this canvas last opened or saved it (modified
+    /// time in ms, length): Ctrl+S asks before writing over a file changed since (another
+    /// PC through a synced folder). Never in the document itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_stamp: Option<[u64; 2]>,
     /// OTLP/HTTP traces endpoint (empty: no telemetry), e.g. `http://localhost:4318/v1/traces`.
     #[serde(default)]
     pub otel_endpoint: String,
+    /// Headers the exporter sends (`key=value,key=value`, as OTEL_EXPORTER_OTLP_HEADERS):
+    /// a hosted collector's auth. Saved like the other tokens; exports strip it.
+    #[serde(default, with = "crate::secret::serde_secret")]
+    pub otel_headers: String,
     /// Tool arguments and results go into the agent's tool spans.
     #[serde(default)]
     pub otel_content: bool,
@@ -411,11 +460,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub system_output_auto: bool,
     /// Approval nodes: wait for a person, approve after a while, or approve at once.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub auto_approve_nodes: AutoApprove,
     /// Nodes held for outside text or a caller's values: wait for a person or approve after
     /// a while (never at once: turning the check off is that).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub auto_approve_outside: AutoApprove,
     /// Seconds an "after a while" approval waits for a person.
     #[serde(default = "default_auto_approve_secs")]
@@ -451,7 +500,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub gemini_thinking: String,
     /// Web search API for the web nodes.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub search_provider: crate::web::SearchProvider,
     /// The DeepSeek key typed for this session, set on the copy a job runs with (never
     /// saved): DeepSeek search used to see only a saved key.
@@ -489,11 +538,14 @@ pub struct AppConfig {
     #[serde(default)]
     pub live_ai_block: String,
     /// The design of AI reports (window and files); None follows the app's theme.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub report_design: Option<crate::reportdesign::Design>,
     /// Designs the person named (settings, not the canvas).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub report_designs: Vec<crate::reportdesign::SavedDesign>,
+    /// Speech to text engines and Gnani speech (credentials encrypted, never shared).
+    #[serde(default)]
+    pub speech: crate::speech::SpeechConfig,
 }
 
 fn default_true() -> bool {
@@ -707,8 +759,10 @@ impl Default for AppConfig {
             doc_path: String::new(),
             doc_dirty: false,
             doc_held: DocHeld::default(),
+            doc_stamp: None,
             ui_scale: default_ui_scale(),
             otel_endpoint: String::new(),
+            otel_headers: String::new(),
             otel_content: false,
             knowledge: Vec::new(),
             mcp_serve: false,
@@ -731,6 +785,7 @@ impl Default for AppConfig {
             live_ai_block: String::new(),
             report_design: None,
             report_designs: Vec::new(),
+            speech: crate::speech::SpeechConfig::default(),
         }
     }
 }
@@ -780,7 +835,18 @@ pub struct RunVar {
 
 impl StoredDoc {
     pub fn to_json(&self) -> Result<String, String> {
-        let mut value = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        // JSON has no NaN or infinity: serde writes them as `null`, which then fails the
+        // whole file on load. Fixed on a copy, made only when one is there.
+        let fixed;
+        let doc = if all_finite(self) {
+            self
+        } else {
+            let mut copy = self.clone();
+            sanitize_floats(&mut copy);
+            fixed = copy;
+            &fixed
+        };
+        let mut value = serde_json::to_value(doc).map_err(|e| e.to_string())?;
         // A mode from a newer version goes back under its own name.
         for node in nodes_mut(&mut value) {
             if let Some(name) = node.remove("mode_name") {
@@ -843,13 +909,110 @@ fn sanitize_doc(doc: &mut StoredDoc) {
     doc.nodes.retain(|n| seen.insert(n.id));
     let max_id = doc.nodes.iter().map(|n| n.id).max().unwrap_or(0);
     doc.next_id = doc.next_id.max(max_id.saturating_add(1)).max(1);
-    if !doc.zoom.is_finite() {
-        doc.zoom = default_zoom();
+    // A file can hold 1e39, which overflows f32 to infinity on load.
+    sanitize_floats(doc);
+}
+
+/// `v` when it is finite, else `default`.
+fn finite_or(v: &mut f32, default: f32) {
+    if !v.is_finite() {
+        *v = default;
     }
+}
+
+/// A scale or size: finite and above zero, else `default`.
+fn positive_or(v: &mut f32, default: f32) {
+    if !v.is_finite() || *v <= 0.0 {
+        *v = default;
+    }
+}
+
+/// One card's floats made finite (positions to 0, scales to 1, the rest to their default).
+pub(crate) fn sanitize_node_floats(n: &mut PromptNode) {
+    for axis in n.pos.iter_mut() {
+        finite_or(axis, 0.0);
+    }
+    positive_or(&mut n.width_scale, 1.0);
+    positive_or(&mut n.height_scale, 1.0);
+    finite_or(&mut n.pass_score, 0.0);
+    n.temperature = n.temperature.filter(|t| t.is_finite());
+    n.last_secs = n.last_secs.filter(|s| s.is_finite());
+    n.last_cost = n.last_cost.filter(|c| c.is_finite());
+    n.memo_style.size = n.memo_style.size.filter(|s| s.is_finite() && *s > 0.0);
+}
+
+fn node_floats_ok(n: &PromptNode) -> bool {
+    n.pos.iter().all(|v| v.is_finite())
+        && n.width_scale.is_finite()
+        && n.width_scale > 0.0
+        && n.height_scale.is_finite()
+        && n.height_scale > 0.0
+        && n.pass_score.is_finite()
+        && n.temperature.is_none_or(f32::is_finite)
+        && n.last_secs.is_none_or(f32::is_finite)
+        && n.last_cost.is_none_or(f64::is_finite)
+        && n.memo_style.size.is_none_or(|s| s.is_finite() && s > 0.0)
+}
+
+/// Every float a document holds outside the cards.
+fn doc_floats_ok(doc: &StoredDoc) -> bool {
+    let c = &doc.config;
+    doc.zoom.is_finite()
+        && doc.zoom > 0.0
+        && doc.canvas.iter().all(|v| v.is_finite())
+        && [c.board_w, c.board_h, c.image_h, c.text_size, c.ui_scale]
+            .iter()
+            .all(|v| v.is_finite())
+        && c.budget_usd.is_finite()
+        && doc
+            .groups
+            .iter()
+            .all(|g| g.rect.iter().all(|v| v.is_finite()))
+        && doc.notes.iter().all(|n| {
+            n.pos.iter().chain(n.size.iter()).all(|v| v.is_finite())
+                && n.style.size.is_none_or(f32::is_finite)
+        })
+        && doc.extras.ai_answers.iter().all(|a| a.secs.is_finite())
+}
+
+fn all_finite(doc: &StoredDoc) -> bool {
+    doc_floats_ok(doc) && doc.nodes.iter().all(node_floats_ok)
+}
+
+/// Makes every float of `doc` finite: written as JSON `null` (no NaN or infinity there),
+/// one failed the whole file on load.
+pub(crate) fn sanitize_floats(doc: &mut StoredDoc) {
+    positive_or(&mut doc.zoom, default_zoom());
     for axis in doc.canvas.iter_mut() {
-        if !axis.is_finite() {
-            *axis = 0.0;
+        finite_or(axis, 0.0);
+    }
+    let c = &mut doc.config;
+    finite_or(&mut c.board_w, default_board_w());
+    finite_or(&mut c.board_h, default_board_h());
+    finite_or(&mut c.image_h, default_image_h());
+    finite_or(&mut c.text_size, default_text_size());
+    finite_or(&mut c.ui_scale, default_ui_scale());
+    if !c.budget_usd.is_finite() {
+        c.budget_usd = 0.0;
+    }
+    for n in doc.nodes.iter_mut() {
+        sanitize_node_floats(n);
+    }
+    for g in doc.groups.iter_mut() {
+        for v in g.rect.iter_mut() {
+            finite_or(v, 0.0);
         }
+    }
+    for n in doc.notes.iter_mut() {
+        for v in n.pos.iter_mut() {
+            finite_or(v, 0.0);
+        }
+        finite_or(&mut n.size[0], 220.0);
+        finite_or(&mut n.size[1], 150.0);
+        n.style.size = n.style.size.filter(|s| s.is_finite() && *s > 0.0);
+    }
+    for a in doc.extras.ai_answers.iter_mut() {
+        finite_or(&mut a.secs, 0.0);
     }
 }
 
@@ -862,17 +1025,61 @@ pub fn store_path() -> Option<std::path::PathBuf> {
 
 /// Tests get a per-thread temp file so they never read or overwrite the user's real save
 /// (`directories` uses the Windows Known Folder API, so `APPDATA` overrides don't isolate it).
+/// The folder is removed when the test process exits (it was left in %TEMP% after every
+/// run). Per process, not per thread: a job thread of a test reads the same folder.
 #[cfg(test)]
 pub fn store_path() -> Option<std::path::PathBuf> {
+    static CLEANUP: std::sync::Once = std::sync::Once::new();
+    CLEANUP.call_once(|| {
+        unsafe extern "C" {
+            fn atexit(cb: extern "C" fn()) -> std::ffi::c_int;
+        }
+        extern "C" fn remove_test_store() {
+            let _ = std::fs::remove_dir_all(test_store_dir());
+        }
+        // SAFETY: registers a plain function with the C runtime, called once at exit.
+        unsafe {
+            atexit(remove_test_store);
+        }
+    });
     let thread = format!("{:?}", std::thread::current().id())
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .collect::<String>();
-    Some(
-        std::env::temp_dir()
-            .join(format!("pc_store_test_{}", std::process::id()))
-            .join(format!("{thread}.json")),
-    )
+    Some(test_store_dir().join(format!("{thread}.json")))
+}
+
+#[cfg(test)]
+fn test_store_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("pc_store_test_{}", std::process::id()))
+}
+
+/// A temp folder for one test, removed when it goes out of scope (a failing assert
+/// included): fixed per-process names were left behind in %TEMP%.
+#[cfg(test)]
+pub(crate) struct TestDir(std::path::PathBuf);
+
+#[cfg(test)]
+impl TestDir {
+    pub(crate) fn new(tag: &str) -> TestDir {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{tag}_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        TestDir(dir)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Moves an unreadable save file aside so seeding sample nodes and the next autosave
@@ -902,6 +1109,7 @@ impl StoredDoc {
         doc.config.doc_path.clear();
         doc.config.doc_dirty = false;
         doc.config.doc_held = DocHeld::default();
+        doc.config.doc_stamp = None;
         // A variable named like a secret keeps its name, not its value: this is the file
         // that gets passed around.
         for var in &mut doc.vars {
@@ -918,12 +1126,14 @@ impl StoredDoc {
         doc.config.brave_key.clear();
         doc.config.tavily_key.clear();
         doc.config.serper_key.clear();
+        doc.config.otel_headers.clear();
         for server in &mut doc.mcp_servers {
             server.auth.clear();
             redact_server(server);
         }
         doc.config.mcp_serve = false;
         doc.config.mcp_serve_token.clear();
+        doc.config.speech.strip_secrets();
         doc
     }
 
@@ -954,6 +1164,7 @@ impl StoredDoc {
         doc.config.auto_approve_outside = AutoApprove::Ask;
         doc.config.auto_approve_secs = default_auto_approve_secs();
         doc.config.otel_endpoint.clear();
+        doc.config.otel_headers.clear();
         doc.config.otel_content = false;
         // A dataset path is this PC's.
         for s in doc.extras.suites.iter_mut() {
@@ -981,8 +1192,50 @@ impl StoredDoc {
         for node in &mut doc.nodes {
             node.attachments.clear();
         }
+        // The person's own lists, not the canvas: what they asked blueprints for, their
+        // saved role instructions and report designs.
+        doc.config.blueprint_history.clear();
+        doc.config.presets.clear();
+        doc.config.report_designs.clear();
+        // Switches that loosen this PC's safety: the next one decides for itself.
+        doc.config.mcp_approvals = false;
+        doc.config.agent_destructive = false;
+        doc.config.crawl_allow_private = false;
+        // A key put in an endpoint's query (`?key=…`) or login goes with the file otherwise.
+        doc.config.endpoint = redact_url(&doc.config.endpoint);
+        for profile in &mut doc.config.profiles {
+            profile.endpoint = redact_url(&profile.endpoint);
+        }
         doc
     }
+}
+
+/// `url` without its login and without query values whose names look like secrets.
+/// Anything that is not a URL (a `{model}` template still parses) is left as it is.
+fn redact_url(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url.trim()) else {
+        return url.to_string();
+    };
+    let secret_query = parsed.query_pairs().any(|(k, _)| looks_secret(&k));
+    if !secret_query && parsed.username().is_empty() && parsed.password().is_none() {
+        return url.to_string();
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    if secret_query {
+        let kept: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| !looks_secret(k))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if kept.is_empty() {
+            parsed.set_query(None);
+        } else {
+            parsed.query_pairs_mut().clear().extend_pairs(kept);
+        }
+    }
+    // The template's braces come back percent-encoded from the parser.
+    parsed.to_string().replace("%7B", "{").replace("%7D", "}")
 }
 
 /// One node's settings as the opened file had them, where opening changed them.
@@ -1143,10 +1396,22 @@ pub fn redact_server(server: &mut McpServerConfig) {
 pub const BACKUP_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub fn save_to(path: &std::path::Path, doc: &StoredDoc) -> Result<(), String> {
+    save_text_to(path, &doc.to_json()?)
+}
+
+/// Writes a document's text to `path` (temp file, flush, rename). Text that does not read
+/// back as a document never replaces the file: the old one stays and the error says why.
+pub fn save_text_to(path: &std::path::Path, text: &str) -> Result<(), String> {
+    // Read back the way a start reads it: a file that saves but does not load lost
+    // everything at the next start (a NaN written as `null` did).
+    if let Err(e) = serde_json::from_str::<StoredDoc>(text) {
+        return Err(format!(
+            "저장할 내용을 다시 읽을 수 없어 이전 파일을 그대로 두었습니다 ({e})"
+        ));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let text = doc.to_json()?;
     // One write at a time, in the order asked: a Ctrl+S that gave up waiting for a slow
     // autosave wrote the same temp file at once, and the two came out interleaved.
     static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1155,11 +1420,16 @@ pub fn save_to(path: &std::path::Path, doc: &StoredDoc) -> Result<(), String> {
     // First writes to a temp file in the same folder and flushes it to disk.
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}-{seq}.tmp", std::process::id()));
-    {
+    let written = (|| {
         use std::io::Write as _;
-        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        // A full disk left one temp file per retry, every half second.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
     }
     // Copies the existing file as a previous-generation backup (a copy, not a move,
     // so the window where the main file could vanish on power loss is narrower).
@@ -1272,24 +1542,119 @@ impl AutosaveWorker {
     }
 }
 
+/// Canvases replaced by opening a file or starting new, kept on disk.
+pub const KEEP_REPLACED: usize = 5;
+
+/// Folder of the replaced canvases, next to the save file (`…/prompt_canvas_gui-replaced`).
+pub fn replaced_dir() -> Option<std::path::PathBuf> {
+    let store = store_path()?;
+    let stem = store.file_stem()?.to_string_lossy().to_string();
+    Some(store.with_file_name(format!("{stem}-replaced")))
+}
+
+/// Writes the canvas about to be replaced into `dir` and keeps the newest `KEEP_REPLACED`.
+/// Undo only reaches back 50 steps in memory (and not the AI answers): after a restart an
+/// unsaved canvas that was opened over was gone.
+pub fn keep_replaced(dir: &std::path::Path, doc: &StoredDoc) -> Result<std::path::PathBuf, String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%.3f");
+    let path = dir.join(format!("replaced-{stamp}-{seq:04}.json"));
+    save_to(&path, doc)?;
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("replaced-") && n.ends_with(".json"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // The names sort by time.
+    files.sort();
+    let extra = files.len().saturating_sub(KEEP_REPLACED);
+    for old in files.into_iter().take(extra) {
+        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::remove_file(backup_path(&old));
+    }
+    Ok(path)
+}
+
 /// Previous-generation backup path ("...json" → "...json.bak").
 pub fn backup_path(path: &std::path::Path) -> std::path::PathBuf {
     path.with_extension("json.bak")
 }
 
 pub fn load_from(path: &std::path::Path) -> Result<StoredDoc, String> {
-    // Falls back to the previous backup when the main file is missing or corrupt.
+    load_checked(path).map(|loaded| loaded.doc)
+}
+
+/// A loaded document and, when it came from the `.bak` copy, why the main file was not
+/// used (missing or unreadable).
+pub struct Loaded {
+    pub doc: StoredDoc,
+    pub main_failed: Option<String>,
+}
+
+/// `load_from` that says when it fell back to the backup: done quietly, the unreadable
+/// newer file was rotated away by the next saves and nobody knew a step was lost.
+pub fn load_checked(path: &std::path::Path) -> Result<Loaded, String> {
     let main = std::fs::read_to_string(path)
         .map_err(|e| e.to_string())
         .and_then(|text| StoredDoc::from_json(&text));
     match main {
-        Ok(doc) => Ok(doc),
+        Ok(doc) => Ok(Loaded {
+            doc,
+            main_failed: None,
+        }),
         Err(first) => {
             let bak = backup_path(path);
-            let btext = std::fs::read_to_string(&bak).map_err(|_| first)?;
-            StoredDoc::from_json(&btext)
+            let btext = std::fs::read_to_string(&bak).map_err(|_| first.clone())?;
+            Ok(Loaded {
+                doc: StoredDoc::from_json(&btext)?,
+                main_failed: Some(first),
+            })
         }
     }
+}
+
+/// Removes temp files earlier saves of `path` left behind (a crash or a full disk between
+/// writing and renaming). Only another process's, and only one no longer running: this
+/// one's may be being written right now.
+pub fn remove_stale_tmp(path: &std::path::Path) -> usize {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return 0;
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for e in entries.flatten() {
+        let file = e.file_name().to_string_lossy().into_owned();
+        // `<name>.<pid>-<seq>.tmp`
+        let Some(pid) = file
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .and_then(|mid| mid.split_once('-'))
+            .and_then(|(pid, seq)| {
+                seq.parse::<u64>().ok()?;
+                pid.parse::<u32>().ok()
+            })
+        else {
+            continue;
+        };
+        if pid != std::process::id()
+            && !crate::instance::process_alive(pid)
+            && std::fs::remove_file(e.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -1414,10 +1779,33 @@ mod tests {
         );
     }
 
+    /// The OpenTelemetry exporter's auth headers are kept like the other tokens: encrypted
+    /// in the settings file, never in a saved or shared document.
+    #[test]
+    fn otel_headers_are_a_secret() {
+        let doc = StoredDoc {
+            config: AppConfig {
+                otel_endpoint: "https://otlp.example/v1/traces".to_string(),
+                otel_headers: "authorization=Bearer OTEL-KEY-1".to_string(),
+                ..AppConfig::default()
+            },
+            ..Default::default()
+        };
+        #[cfg(windows)]
+        {
+            let json = serde_json::to_string(&doc.config).unwrap();
+            assert!(!json.contains("OTEL-KEY-1"), "{json}");
+            let back: AppConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.otel_headers, "authorization=Bearer OTEL-KEY-1");
+        }
+        assert!(doc.without_secrets().config.otel_headers.is_empty());
+        assert!(doc.for_sharing().config.otel_headers.is_empty());
+    }
+
     #[test]
     fn save_is_atomic_and_leaves_no_tmp() {
-        let dir = std::env::temp_dir().join(format!("pc_save_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let guard = TestDir::new("pc_save_test");
+        let dir = guard.path().to_path_buf();
         let path = dir.join("doc.json");
         let mut doc = StoredDoc {
             next_id: 7,
@@ -1450,8 +1838,8 @@ mod tests {
 
     #[test]
     fn backup_keeps_previous_generation() {
-        let dir = std::env::temp_dir().join(format!("pc_bak_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let guard = TestDir::new("pc_bak_test");
+        let dir = guard.path().to_path_buf();
         let path = dir.join("doc.json");
         let mut first = StoredDoc {
             next_id: 1,
@@ -1470,8 +1858,8 @@ mod tests {
 
     #[test]
     fn corrupt_main_falls_back_to_backup() {
-        let dir = std::env::temp_dir().join(format!("pc_corrupt_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let guard = TestDir::new("pc_corrupt_test");
+        let dir = guard.path().to_path_buf();
         let path = dir.join("doc.json");
         let doc = StoredDoc {
             next_id: 9,
@@ -1532,8 +1920,8 @@ mod tests {
 
     #[test]
     fn missing_main_falls_back_to_backup() {
-        let dir = std::env::temp_dir().join(format!("pc_missing_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let guard = TestDir::new("pc_missing_test");
+        let dir = guard.path().to_path_buf();
         let path = dir.join("doc.json");
         let doc = StoredDoc {
             next_id: 4,
@@ -1663,5 +2051,422 @@ mod tests {
             "a change was overwritten"
         );
         assert!(now.nodes[1].watch_files);
+    }
+
+    /// Text that does not read back as a document never replaces the file, and a write
+    /// that fails leaves no temp file; temp files of an ended process are cleared.
+    #[test]
+    fn a_bad_save_keeps_the_old_file_and_no_temp_files() {
+        let dir = TestDir::new("pc_save_guard");
+        let path = dir.path().join("doc.json");
+        let doc = StoredDoc {
+            next_id: 5,
+            ..Default::default()
+        };
+        save_to(&path, &doc).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let err = save_text_to(&path, r#"{"zoom": null}"#).unwrap_err();
+        assert!(err.contains("이전 파일"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "overwritten"
+        );
+        // A write that cannot land (the target is a folder) cleans up after itself.
+        let folder = dir.path().join("folder.json");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(save_to(&folder, &doc).is_err());
+        let tmps = |d: &std::path::Path| {
+            std::fs::read_dir(d)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .count()
+        };
+        assert_eq!(tmps(dir.path()), 0, "a temp file was left");
+        // Left by a process that is gone (pid 0 never is one), and a stranger's file.
+        std::fs::write(dir.path().join("doc.json.4000000000-3.tmp"), "x").unwrap();
+        std::fs::write(dir.path().join("other.json.4000000000-3.tmp"), "x").unwrap();
+        let mine = dir
+            .path()
+            .join(format!("doc.json.{}-9.tmp", std::process::id()));
+        std::fs::write(&mine, "x").unwrap();
+        assert_eq!(remove_stale_tmp(&path), 1);
+        assert!(mine.exists(), "this process's own temp file was removed");
+        assert!(dir.path().join("other.json.4000000000-3.tmp").exists());
+    }
+
+    /// Falling back to the backup is reported, with why the main file was not used.
+    #[test]
+    fn loading_says_when_the_backup_was_used() {
+        let dir = TestDir::new("pc_load_checked");
+        let path = dir.path().join("doc.json");
+        let doc = StoredDoc {
+            next_id: 3,
+            ..Default::default()
+        };
+        save_to(&path, &doc).unwrap();
+        save_to(&path, &doc).unwrap();
+        assert!(load_checked(&path).unwrap().main_failed.is_none());
+        std::fs::write(&path, "{broken").unwrap();
+        let loaded = load_checked(&path).unwrap();
+        assert_eq!(loaded.doc.next_id, 3);
+        assert!(loaded.main_failed.is_some(), "the backup was used silently");
+    }
+
+    /// Replaced canvases are kept on disk, the newest five.
+    #[test]
+    fn replaced_canvases_keep_the_newest_five() {
+        let dir = TestDir::new("pc_replaced");
+        let mut last = None;
+        for i in 0..7 {
+            let doc = StoredDoc {
+                next_id: i + 1,
+                ..Default::default()
+            };
+            last = Some(keep_replaced(dir.path(), &doc).unwrap());
+        }
+        let files: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(files.len(), KEEP_REPLACED, "{files:?}");
+        assert_eq!(load_from(&last.unwrap()).unwrap().next_id, 7);
+    }
+
+    fn card(id: usize) -> PromptNode {
+        PromptNode::new(id, "A".to_string(), "a".to_string(), true, [0.0, 0.0])
+    }
+
+    /// A NaN or infinite float (zoom, positions, sizes) used to be written as `null`, and
+    /// the whole file then failed to load. Every one goes in and comes back finite.
+    #[test]
+    fn non_finite_floats_round_trip() {
+        let mut problems = Vec::new();
+        let base = || StoredDoc {
+            zoom: 1.0,
+            nodes: vec![card(1)],
+            next_id: 2,
+            ..Default::default()
+        };
+        let cases: Vec<(&str, StoredDoc)> = vec![
+            ("zoom NaN", {
+                let mut d = base();
+                d.zoom = f32::NAN;
+                d
+            }),
+            ("node pos NaN", {
+                let mut d = base();
+                d.nodes[0].pos = [f32::NAN, 0.0];
+                d
+            }),
+            ("node pos +inf", {
+                let mut d = base();
+                d.nodes[0].pos = [f32::INFINITY, 0.0];
+                d
+            }),
+            ("node sizes", {
+                let mut d = base();
+                d.nodes[0].width_scale = f32::NAN;
+                d.nodes[0].height_scale = f32::NEG_INFINITY;
+                d.nodes[0].pass_score = f32::NAN;
+                d
+            }),
+            ("canvas", {
+                let mut d = base();
+                d.canvas = [f32::NAN, f32::INFINITY];
+                d
+            }),
+            ("group and note", {
+                let mut d = base();
+                d.groups.push(crate::node::CanvasGroup {
+                    id: 1,
+                    title: "g".to_string(),
+                    rect: [0.0, f32::NAN, 10.0, f32::INFINITY],
+                    color: [0, 0, 0],
+                });
+                d.notes.push(crate::node::CanvasNote {
+                    id: 1,
+                    text: "n".to_string(),
+                    pos: [f32::NAN, 1.0],
+                    size: [f32::INFINITY, 2.0],
+                    color: [0, 0, 0],
+                    style: Default::default(),
+                });
+                d
+            }),
+            ("config", {
+                let mut d = base();
+                d.config.board_w = f32::NAN;
+                d.config.board_h = f32::INFINITY;
+                d.config.image_h = f32::NAN;
+                d.config.text_size = f32::NAN;
+                d.config.ui_scale = f32::NAN;
+                d.config.budget_usd = f64::NAN;
+                d
+            }),
+        ];
+        for (what, doc) in cases {
+            match doc.to_json() {
+                Err(e) => problems.push(format!("{what}: to_json failed: {e}")),
+                Ok(json) => match StoredDoc::from_json(&json) {
+                    Err(e) => problems.push(format!("{what}: saved file does not load: {e}")),
+                    Ok(back) => {
+                        let mut floats = vec![back.zoom, back.canvas[0], back.canvas[1]];
+                        for n in &back.nodes {
+                            floats.extend(n.pos);
+                            floats.extend([n.width_scale, n.height_scale, n.pass_score]);
+                        }
+                        for g in &back.groups {
+                            floats.extend(g.rect);
+                        }
+                        for n in &back.notes {
+                            floats.extend(n.pos);
+                            floats.extend(n.size);
+                        }
+                        let c = &back.config;
+                        floats.extend([c.board_w, c.board_h, c.image_h, c.text_size, c.ui_scale]);
+                        if floats.iter().any(|f| !f.is_finite()) || !c.budget_usd.is_finite() {
+                            problems.push(format!("{what}: came back non-finite"));
+                        }
+                        if back.zoom <= 0.0 || back.nodes[0].width_scale <= 0.0 {
+                            problems.push(format!("{what}: a scale came back as zero"));
+                        }
+                    }
+                },
+            }
+        }
+        // 1e39 in a file overflows f32: it loads, and its next save loads too.
+        let good = base();
+        let mut good = good;
+        good.nodes[0].pos = [12345.0, 0.0];
+        let json = good.to_json().unwrap().replacen("12345.0", "1e39", 1);
+        match StoredDoc::from_json(&json) {
+            Err(e) => problems.push(format!("pos 1e39: does not load: {e}")),
+            Ok(loaded) => {
+                let again = loaded.to_json().unwrap();
+                if let Err(e) = StoredDoc::from_json(&again) {
+                    problems.push(format!("pos 1e39: its next save does not load: {e}"));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// A value a newer build wrote (a provider, theme, search API, effort …) loads as the
+    /// default instead of failing the whole document.
+    #[test]
+    fn unknown_enum_values_load_as_defaults() {
+        let doc = StoredDoc::from_json(
+            r#"{"next_id":3,
+                "config":{"provider":"newco","theme":"neon","search_provider":"bing",
+                          "lang":"fr","mode":"swarm","grid":"hex","canvas_bg":"plaid",
+                          "auto_approve_nodes":"maybe","auto_approve_outside":"maybe",
+                          "profiles":[{"provider":"newco","endpoint":"e","model":"m"},
+                                      {"provider":"claude","endpoint":"c","model":"m"}]},
+                "nodes":[{"id":1,"title":"t","prompt":"p","output":"","enabled":true,
+                          "run_count":0,"pos":[0,0],"provider":"newco","effort":"ultra",
+                          "on_input_failed":"retry_forever","input_scope":"cousins",
+                          "accent":"plaid","radius":"blob",
+                          "fallbacks":[{"provider":"newco"},{"provider":"claude"}]},
+                         {"id":2,"title":"u","prompt":"q","output":"","enabled":true,
+                          "run_count":0,"pos":[0,0],"provider":"gemini","effort":"high"}]}"#,
+        )
+        .expect("a newer build's values failed the whole document");
+        let c = &doc.config;
+        assert_eq!(c.provider, Provider::default());
+        assert_eq!(c.theme, Theme::default());
+        assert_eq!(c.search_provider, crate::web::SearchProvider::default());
+        assert_eq!(c.profiles.len(), 1, "the readable profile is kept");
+        assert_eq!(c.profiles[0].provider, Provider::Claude);
+        let n = &doc.nodes[0];
+        assert_eq!(n.provider, None, "an unknown provider follows the settings");
+        assert_eq!(n.effort, None);
+        assert_eq!(n.on_input_failed, crate::node::FailPolicy::default());
+        assert_eq!(n.fallbacks.len(), 1);
+        assert_eq!(n.fallbacks[0].provider, Provider::Claude);
+        // Known values are untouched.
+        assert_eq!(doc.nodes[1].provider, Some(Provider::Gemini));
+        assert_eq!(doc.nodes[1].effort, Some(crate::node::Effort::High));
+    }
+
+    /// An exported canvas carries no setting of this PC: every config field is either
+    /// part of the shared canvas or reset by `for_sharing`. A new field fails here until
+    /// it is put in one list or the other.
+    #[test]
+    fn sharing_classifies_every_config_field() {
+        // Part of the canvas: travels with it.
+        const SHARED: &[&str] = &[
+            "provider",
+            "endpoint",
+            "model",
+            "timeout_secs",
+            "mode",
+            "seq_groups",
+            "lang",
+            "theme",
+            "canvas_bg",
+            "grid",
+            "schedule",
+            "board_w",
+            "board_h",
+            "board_unlimited",
+            "image_h",
+            "text_size",
+            "text_mono",
+            "snap_grid",
+            "profiles",
+            "deepseek_thinking",
+            "ui_scale",
+            "knowledge",
+            "skills_agents",
+            "skills_claude",
+            "max_concurrent",
+            "provider_concurrent",
+            "reuse_unchanged",
+            "budget_usd",
+            "budget_tokens",
+            "keep_runs",
+            "mcp_serve_port",
+            "claude_cache",
+            "gemini_thinking",
+            "search_provider",
+            "search_max",
+            "crawl_depth",
+            "crawl_max_pages",
+            "live_ai_web",
+            "live_ai_native",
+            "live_ai_auto",
+            "live_ai_block",
+            "report_design",
+        ];
+        // This PC's: reset to the default on export.
+        const LOCAL: &[&str] = &[
+            "saved_key",
+            "remember_key",
+            "alarm",
+            "doc_path",
+            "doc_dirty",
+            "doc_held",
+            "doc_stamp",
+            "otel_endpoint",
+            "otel_headers",
+            "otel_content",
+            "speech",
+            "skill_approvals",
+            "skill_dirs",
+            "skill_uploads",
+            "presets",
+            "outside_text_gate",
+            "python_env_all",
+            "file_dir",
+            "system_output",
+            "system_output_auto",
+            "auto_approve_nodes",
+            "auto_approve_outside",
+            "auto_approve_secs",
+            "system_output_folders",
+            "blueprint_history",
+            "mcp_serve",
+            "mcp_serve_token",
+            "mcp_approvals",
+            "agent_destructive",
+            "brave_key",
+            "tavily_key",
+            "serper_key",
+            "crawl_allow_private",
+            "report_designs",
+        ];
+        let mut cfg = AppConfig {
+            saved_key: "k".into(),
+            remember_key: true,
+            doc_path: "C:/me/doc.json".into(),
+            doc_dirty: true,
+            doc_stamp: Some([1, 2]),
+            otel_endpoint: "http://otel".into(),
+            otel_content: true,
+            skill_dirs: vec!["C:/me/skills".into()],
+            presets: vec![UserPreset {
+                name: "mine".into(),
+                system: "s".into(),
+            }],
+            outside_text_gate: false,
+            python_env_all: true,
+            file_dir: "C:/me".into(),
+            system_output: true,
+            system_output_auto: true,
+            auto_approve_nodes: AutoApprove::Now,
+            auto_approve_outside: AutoApprove::After,
+            auto_approve_secs: 9,
+            system_output_folders: vec!["C:/me/out".into()],
+            blueprint_history: vec!["my private plan".into()],
+            mcp_serve: true,
+            mcp_serve_token: "t".into(),
+            mcp_approvals: true,
+            agent_destructive: true,
+            brave_key: "b".into(),
+            tavily_key: "t".into(),
+            serper_key: "s".into(),
+            crawl_allow_private: true,
+            report_designs: vec![crate::reportdesign::SavedDesign {
+                name: "mine".into(),
+                design: crate::reportdesign::Preset::Forest.design(),
+            }],
+            ..AppConfig::default()
+        };
+        cfg.doc_held.memory.push(("k".into(), "v".into()));
+        cfg.alarm.telegram_token = "tg".into();
+        cfg.skill_approvals.push(crate::skills::Approval {
+            name: "n".into(),
+            location: "l".into(),
+            hash: "h".into(),
+        });
+        cfg.skill_uploads.push(SkillUpload {
+            name: "n".into(),
+            hash: "h".into(),
+            skill_id: "s".into(),
+        });
+        let keys: std::collections::BTreeSet<String> = serde_json::to_value(&cfg)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let listed: std::collections::BTreeSet<String> =
+            SHARED.iter().chain(LOCAL).map(|s| s.to_string()).collect();
+        assert_eq!(
+            keys.difference(&listed).collect::<Vec<_>>(),
+            Vec::<&String>::new(),
+            "config fields nobody classified for sharing"
+        );
+        assert_eq!(
+            listed.difference(&keys).collect::<Vec<_>>(),
+            Vec::<&String>::new(),
+            "listed fields that are not in the file (or were left empty here)"
+        );
+        let doc = StoredDoc {
+            config: cfg,
+            ..Default::default()
+        };
+        let shared = serde_json::to_value(doc.for_sharing().config).unwrap();
+        let fresh = serde_json::to_value(AppConfig::default()).unwrap();
+        for key in LOCAL {
+            assert_eq!(
+                shared.get(*key),
+                fresh.get(*key),
+                "'{key}' went out with the shared canvas"
+            );
+        }
+        // An endpoint's secret query and login go, the rest of it stays.
+        let mut doc = StoredDoc::default();
+        doc.config.endpoint = "https://me:pw@llm.example/v1/chat?key=SECRET&v=2".into();
+        doc.config.profiles.push(ProviderProfile {
+            provider: Provider::Gemini,
+            endpoint: "https://g.example/x?api_key=SECRET2".into(),
+            model: "m".into(),
+            saved_key: String::new(),
+        });
+        let shared = doc.for_sharing().config;
+        assert!(!shared.endpoint.contains("SECRET") && !shared.endpoint.contains("pw"));
+        assert!(shared.endpoint.contains("v=2"), "{}", shared.endpoint);
+        assert!(!shared.profiles[0].endpoint.contains("SECRET2"));
     }
 }

@@ -1,0 +1,2479 @@
+//! "음성 → 텍스트" (Transcribe) nodes: a node's recordings, and the audio of the audio nodes
+//! linked into it, become a transcript through the engine the node (or the settings) names:
+//! RTZR, Naver CLOVA Speech, OpenAI, Google Gemini or Gnani.ai.
+//!
+//! The recordings are the person's own, so the transcript is treated like a file the
+//! person read in (not outside text). Sending them out is an upload, so a canvas nobody on
+//! this PC trusted holds the node first (see `PromptNode::needs_trust`).
+
+use crate::llm::Usage;
+use crate::run::{JobError, JobResult};
+use crate::speech::{self, Gate, Pace, SpeechConfig, SttEngine, Try};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// What one engine heard in one recording.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Heard {
+    /// The whole text (Gemini's already carries `화자 N:` lines when asked to).
+    pub text: String,
+    /// Pieces with the engine's own speaker id, when it told speakers apart.
+    pub segments: Vec<(Option<String>, String)>,
+    pub seconds: Option<f64>,
+    /// Tokens (Gemini) and USD (OpenAI) when known.
+    pub usage: Option<Usage>,
+    pub cost: Option<f64>,
+    /// The engine stopped at its output limit.
+    pub cut: bool,
+}
+
+/// What every engine call is given.
+pub struct Ctx<'a> {
+    pub deadline: Instant,
+    pub stop: &'a dyn Fn() -> bool,
+    pub progress: &'a dyn Fn(String),
+    pub pace: Pace,
+    pub diarize: bool,
+    /// ISO 639-1 language (`ko`), for the engines that take one.
+    pub language: String,
+    /// Words the engine should expect (the node's prompt, one per line).
+    pub keywords: Vec<String>,
+    /// Values never to show in an error.
+    pub secrets: Vec<String>,
+}
+
+impl Ctx<'_> {
+    pub fn secrets_with(&self, key: &str) -> Vec<String> {
+        let mut s = self.secrets.clone();
+        if !key.trim().is_empty() {
+            s.push(key.trim().to_string());
+        }
+        s
+    }
+
+    fn try_with<'g, 'b>(
+        &'b self,
+        gate: Option<&'g Gate>,
+        secrets: &'b [String],
+        last: &'b [&'b str],
+    ) -> Try<'g, 'b> {
+        Try {
+            gate,
+            pace: self.pace,
+            deadline: self.deadline,
+            stop: self.stop,
+            secrets,
+            final_codes: last,
+        }
+    }
+}
+
+/// `화자 N: …` lines from segments, speakers numbered in the order they first speak, a
+/// speaker's consecutive pieces on one line. None when no piece names a speaker.
+pub fn speaker_lines(segments: &[(Option<String>, String)]) -> Option<String> {
+    if !segments.iter().any(|(s, _)| s.is_some()) {
+        return None;
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut lines: Vec<(usize, String)> = Vec::new();
+    for (speaker, text) in segments {
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let id = speaker.clone().unwrap_or_default();
+        let n = match order.iter().position(|o| *o == id) {
+            Some(i) => i + 1,
+            None => {
+                order.push(id);
+                order.len()
+            }
+        };
+        match lines.last_mut() {
+            Some((last, t)) if *last == n => {
+                t.push(' ');
+                t.push_str(text);
+            }
+            _ => lines.push((n, text.to_string())),
+        }
+    }
+    Some(
+        lines
+            .into_iter()
+            .map(|(n, t)| format!("화자 {n}: {t}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// The transcript of one recording as the node shows it.
+pub fn heard_text(h: &Heard, diarize: bool) -> String {
+    if diarize && let Some(lines) = speaker_lines(&h.segments) {
+        return lines;
+    }
+    if !h.text.trim().is_empty() {
+        return h.text.trim().to_string();
+    }
+    h.segments
+        .iter()
+        .map(|(_, t)| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One recording's text, or a section per file name when there are several.
+pub fn sections(files: &[(String, String)]) -> String {
+    match files {
+        [(_, one)] => one.clone(),
+        many => many
+            .iter()
+            .map(|(name, text)| format!("## {name}\n\n{text}"))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    }
+}
+
+/// `ko` of `ko`, `ko-KR`; None for `auto`, `detect` and the like.
+pub fn iso639(lang: &str) -> Option<String> {
+    let l = lang.trim().split(['-', '_']).next()?.to_ascii_lowercase();
+    (l.len() == 2 && l.chars().all(|c| c.is_ascii_alphabetic())).then_some(l)
+}
+
+/// The keywords a node's prompt lists: one per line, without what the APIs refuse.
+pub fn keywords_of(prompt: &str) -> Vec<String> {
+    prompt
+        .lines()
+        .map(|l| l.replace(['<', '>', '\r'], "").trim().to_string())
+        .filter(|l| !l.is_empty())
+        .take(200)
+        .collect()
+}
+
+// ── OpenAI ─────────────────────────────────────────────────────────
+
+const OPENAI_FORMATS: &[&str] = &[
+    "flac", "mp3", "mp4", "mpeg", "mpga", "m4a", "ogg", "wav", "webm",
+];
+pub const OPENAI_MAX_BYTES: u64 = 25 * 1024 * 1024;
+const OPENAI_PIECE_BYTES: u64 = 24 * 1024 * 1024;
+/// USD a minute of `gpt-transcribe` (2026-12-12).
+pub const OPENAI_USD_PER_MIN: f64 = 0.0045;
+
+fn openai(
+    ctx: &Ctx<'_>,
+    base: &str,
+    key: &str,
+    model: &str,
+    path: &Path,
+) -> Result<Heard, JobError> {
+    let name = speech::file_label(path);
+    let ext = speech::extension(&path.display().to_string());
+    if !OPENAI_FORMATS.contains(&ext.as_str()) {
+        return Err(JobError::Other(format!(
+            "{name}: OpenAI가 받지 않는 형식입니다 (flac·mp3·mp4·mpeg·mpga·m4a·ogg·wav·webm)"
+        )));
+    }
+    let size = std::fs::metadata(path)
+        .map_err(|e| JobError::Other(format!("{name}: 파일을 찾지 못했습니다 ({e})")))?
+        .len();
+    let secrets = ctx.secrets_with(key);
+    let client = crate::http::api_client(speech::upload_time(OPENAI_MAX_BYTES))
+        .map_err(JobError::Network)?;
+    let url = format!("{base}/v1/audio/transcriptions");
+    let model = if model.trim().is_empty() {
+        "gpt-transcribe"
+    } else {
+        model.trim()
+    };
+    let lang = iso639(&ctx.language);
+    let wav = (ext == "wav")
+        .then(|| speech::wav_info_file(path).ok())
+        .flatten();
+    // (piece bytes or None for the whole file, its length in seconds when known)
+    let pieces: Vec<(Option<Vec<u8>>, Option<f64>)> = if size <= OPENAI_MAX_BYTES {
+        vec![(None, wav.map(|i| i.seconds()))]
+    } else if let Some(info) = wav {
+        speech::wav_pieces(&info, OPENAI_PIECE_BYTES)
+            .into_iter()
+            .map(|(at, n)| {
+                let secs = n as f64 / (f64::from(info.rate) * f64::from(info.block_align));
+                speech::read_wav_piece(path, &info, at, n)
+                    .map(|b| (Some(b), Some(secs)))
+                    .map_err(|e| JobError::Other(format!("{name}: {e}")))
+            })
+            .collect::<Result<_, _>>()?
+    } else {
+        return Err(JobError::Other(format!(
+            "{name}: OpenAI는 25MB까지 받습니다 — WAV가 아닌 긴 녹음은 RTZR·CLOVA·Gemini 엔진을 쓰세요"
+        )));
+    };
+    let mut texts = Vec::new();
+    let mut seconds = 0.0;
+    let mut all_known = true;
+    for (i, (bytes, secs)) in pieces.iter().enumerate() {
+        (ctx.progress)(if pieces.len() > 1 {
+            format!("{name} · OpenAI · {}/{}", i + 1, pieces.len())
+        } else {
+            format!("{name} · OpenAI")
+        });
+        let t = ctx.try_with(None, &secrets, &["insufficient_quota"]);
+        let held = speech::send(&t, &mut || {
+            let mut mp = match bytes {
+                Some(b) => speech::Multipart::new().bytes(
+                    "file",
+                    &format!("part{}.wav", i + 1),
+                    "audio/wav",
+                    b.clone(),
+                ),
+                None => speech::Multipart::new().file("file", path, speech::mime_of(&ext), 0, size),
+            };
+            mp = mp.text("model", model).text("response_format", "json");
+            if let Some(l) = &lang {
+                mp = mp.text("language", l);
+            }
+            let (ctype, body) = mp.body()?;
+            Ok(client
+                .post(&url)
+                .bearer_auth(key)
+                .header("content-type", ctype)
+                .body(body))
+        })?;
+        let v = speech::json_of(held, &secrets)?;
+        texts.push(v["text"].as_str().unwrap_or("").trim().to_string());
+        let used = (v["usage"]["type"] == "duration")
+            .then(|| v["usage"]["seconds"].as_f64())
+            .flatten()
+            .or(*secs);
+        match used {
+            Some(s) => seconds += s,
+            None => all_known = false,
+        }
+    }
+    let priced = model == "gpt-transcribe" && all_known;
+    Ok(Heard {
+        text: texts
+            .into_iter()
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        seconds: all_known.then_some(seconds),
+        cost: priced.then(|| seconds / 60.0 * OPENAI_USD_PER_MIN),
+        usage: Some(Usage {
+            calls: pieces.len() as u64,
+            ..Usage::default()
+        }),
+        ..Heard::default()
+    })
+}
+
+// ── Gemini ─────────────────────────────────────────────────────────
+
+/// Inline audio while the whole request stays under 20 MB; above, the Files API.
+pub const GEMINI_INLINE_BYTES: u64 = 20_000_000;
+
+fn gemini_mime(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "wav" => "audio/wav",
+        "mp3" => "audio/mp3",
+        "aiff" | "aif" => "audio/aiff",
+        "aac" => "audio/aac",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/m4a",
+        "opus" => "audio/opus",
+        "webm" => "audio/webm",
+        "mpeg" | "mpga" => "audio/mpeg",
+        _ => return None,
+    })
+}
+
+/// What Gemini is asked.
+pub fn gemini_instruction(diarize: bool, language: &str) -> String {
+    let mut s =
+        String::from("Generate a verbatim transcript of the speech in its original language.");
+    if let Some(l) = iso639(language) {
+        s.push_str(&format!(
+            " The speech is expected to be mostly in language '{l}'."
+        ));
+    }
+    if diarize {
+        s.push_str(" Label speakers as 화자 1, 화자 2 … if there are several, one line per turn as '화자 N: …'.");
+    }
+    s.push_str(" Output only the transcript.");
+    s
+}
+
+fn gemini(
+    ctx: &Ctx<'_>,
+    endpoint: &str,
+    key: &str,
+    model: &str,
+    path: &Path,
+) -> Result<Heard, JobError> {
+    let name = speech::file_label(path);
+    let ext = speech::extension(&path.display().to_string());
+    let mime = gemini_mime(&ext).ok_or_else(|| {
+        JobError::Other(format!(
+            "{name}: Gemini가 받지 않는 형식입니다 (wav·mp3·aiff·aac·ogg·flac·m4a·opus·webm)"
+        ))
+    })?;
+    let model = model.trim().trim_start_matches("models/");
+    if model.is_empty()
+        || model.starts_with('.')
+        || !model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+    {
+        return Err(JobError::Other(format!(
+            "Gemini 모델 이름이 올바르지 않습니다: {model}"
+        )));
+    }
+    let base = speech::origin_of(endpoint)
+        .ok_or_else(|| JobError::Other("Gemini 주소가 올바르지 않습니다".to_string()))?;
+    let base = speech::check_base(&base, "Gemini")?;
+    let url = endpoint.trim().replace("{model}", model);
+    let size = std::fs::metadata(path)
+        .map_err(|e| JobError::Other(format!("{name}: 파일을 찾지 못했습니다 ({e})")))?
+        .len();
+    let secrets = ctx.secrets_with(key);
+    let t = ctx.try_with(None, &secrets, &[]);
+    let client = crate::http::api_client(speech::upload_time(size).max(Duration::from_secs(600)))
+        .map_err(JobError::Network)?;
+    let mut uploaded: Option<String> = None;
+    let part = if size.div_ceil(3) * 4 + 64 * 1024 <= GEMINI_INLINE_BYTES {
+        (ctx.progress)(format!("{name} · Gemini"));
+        let bytes = std::fs::read(path)
+            .map_err(|e| JobError::Other(format!("{name}: 파일을 읽지 못했습니다 ({e})")))?;
+        serde_json::json!({"inlineData": {"mimeType": mime, "data": crate::llm::base64(&bytes)}})
+    } else {
+        (ctx.progress)(format!("{name} · Gemini · 올리는 중"));
+        let meta = serde_json::json!({"file": {"display_name": name}});
+        let held = speech::send(&t, &mut || {
+            Ok(client
+                .post(format!("{base}/upload/v1beta/files"))
+                .header("x-goog-api-key", key)
+                .header("X-Goog-Upload-Protocol", "resumable")
+                .header("X-Goog-Upload-Command", "start")
+                .header("X-Goog-Upload-Header-Content-Length", size.to_string())
+                .header("X-Goog-Upload-Header-Content-Type", mime)
+                .json(&meta))
+        })?;
+        let upload_url = held
+            .resp
+            .headers()
+            .get("x-goog-upload-url")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .ok_or_else(|| JobError::Parse("Gemini가 올릴 주소를 주지 않았습니다".to_string()))?;
+        drop(held);
+        let held = speech::send(&t, &mut || {
+            Ok(client
+                .post(&upload_url)
+                .header("x-goog-api-key", key)
+                .header("X-Goog-Upload-Offset", "0")
+                .header("X-Goog-Upload-Command", "upload, finalize")
+                .body(speech::file_body(path, 0, size)?))
+        })?;
+        let v = speech::json_of(held, &secrets)?;
+        let file_name = v["file"]["name"].as_str().unwrap_or("").to_string();
+        let uri = v["file"]["uri"].as_str().unwrap_or("").to_string();
+        if !file_name.starts_with("files/")
+            || !file_name[6..]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            || uri.is_empty()
+        {
+            return Err(JobError::Parse(
+                "Gemini가 올린 파일 이름을 주지 않았습니다".to_string(),
+            ));
+        }
+        uploaded = Some(file_name.clone());
+        let ready = wait_file_active(ctx, &t, &client, &base, key, &file_name, &v["file"]);
+        if let Err(e) = ready {
+            delete_file(&client, &base, key, &file_name);
+            return Err(e);
+        }
+        serde_json::json!({"fileData": {"mimeType": mime, "fileUri": uri}})
+    };
+    let body = serde_json::json!({
+        "contents": [{"role": "user", "parts": [part, {"text": gemini_instruction(ctx.diarize, &ctx.language)}]}],
+        "store": false,
+        "generationConfig": {"maxOutputTokens": 65_536},
+    });
+    (ctx.progress)(format!("{name} · Gemini · 받아 적는 중"));
+    let answer = speech::send(&t, &mut || {
+        Ok(client.post(&url).header("x-goog-api-key", key).json(&body))
+    })
+    .and_then(|held| speech::json_of(held, &secrets));
+    if let Some(file_name) = &uploaded {
+        delete_file(&client, &base, key, file_name);
+    }
+    let v = answer?;
+    let first = &v["candidates"][0];
+    let finish = first["finishReason"].as_str().unwrap_or("");
+    if matches!(
+        finish,
+        "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII"
+    ) {
+        return Err(JobError::Other(format!(
+            "{name}: Gemini가 받아 적기를 중단했습니다({finish})"
+        )));
+    }
+    if let Some(reason) = v["promptFeedback"]["blockReason"].as_str() {
+        return Err(JobError::Other(format!(
+            "{name}: Gemini가 요청을 차단했습니다({reason})"
+        )));
+    }
+    let text: String = first["content"]["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["thought"] != true)
+        .filter_map(|p| p["text"].as_str())
+        .collect();
+    let u = &v["usageMetadata"];
+    let usage = u.is_object().then(|| {
+        let prompt = u["promptTokenCount"].as_u64().unwrap_or(0);
+        let cached = u["cachedContentTokenCount"]
+            .as_u64()
+            .unwrap_or(0)
+            .min(prompt);
+        let thoughts = u["thoughtsTokenCount"].as_u64().unwrap_or(0);
+        Usage {
+            calls: 1,
+            input: prompt - cached,
+            cache_read: cached,
+            output: u["candidatesTokenCount"].as_u64().unwrap_or(0) + thoughts,
+            reasoning: thoughts,
+            ..Usage::default()
+        }
+    });
+    let cut = finish == "MAX_TOKENS" || finish == "CONTINUATION";
+    if text.trim().is_empty() && cut {
+        return Err(JobError::NoAnswer(
+            "출력 한도에 닿아 녹취가 비었습니다 — 녹음을 나누어 다시 실행하세요".to_string(),
+            usage,
+        ));
+    }
+    Ok(Heard {
+        text: text.trim().to_string(),
+        seconds: speech::wav_info_file(path).ok().map(|i| i.seconds()),
+        usage,
+        cut,
+        ..Heard::default()
+    })
+}
+
+fn wait_file_active(
+    ctx: &Ctx<'_>,
+    t: &Try<'_, '_>,
+    client: &reqwest::blocking::Client,
+    base: &str,
+    key: &str,
+    name: &str,
+    first: &serde_json::Value,
+) -> Result<(), JobError> {
+    let mut state = first["state"].as_str().map(str::to_string);
+    loop {
+        match state.as_deref() {
+            None | Some("ACTIVE") => return Ok(()),
+            Some("FAILED") => {
+                return Err(JobError::Other(
+                    "Gemini가 올린 녹음을 처리하지 못했습니다 (FAILED)".to_string(),
+                ));
+            }
+            _ => {}
+        }
+        speech::pause(ctx.pace.poll_gemini, ctx.deadline, ctx.stop)?;
+        let held = speech::send(t, &mut || {
+            Ok(client
+                .get(format!("{base}/v1beta/{name}"))
+                .header("x-goog-api-key", key))
+        })?;
+        let v = speech::json_of(held, t.secrets)?;
+        state = Some(v["state"].as_str().unwrap_or("ACTIVE").to_string());
+    }
+}
+
+/// Best effort: a file left there expires on its own after two days.
+fn delete_file(client: &reqwest::blocking::Client, base: &str, key: &str, name: &str) {
+    let _ = client
+        .delete(format!("{base}/v1beta/{name}"))
+        .header("x-goog-api-key", key)
+        .send();
+}
+
+// ── RTZR ───────────────────────────────────────────────────────────
+
+const RTZR_FORMATS: &[&str] = &["mp4", "m4a", "mp3", "amr", "flac", "wav"];
+const MAX_2GB: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Access tokens by (address, client id): (token, unix expiry). Six hours each.
+static RTZR_TOKENS: std::sync::Mutex<Vec<(String, String, String, i64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn now_unix() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn rtzr_token(
+    t: &Try<'_, '_>,
+    base: &str,
+    id: &str,
+    secret: &str,
+    renew: bool,
+) -> Result<String, JobError> {
+    {
+        let mut cache = RTZR_TOKENS.lock().unwrap_or_else(|p| p.into_inner());
+        if renew {
+            cache.retain(|(b, i, _, _)| !(b == base && i == id));
+        }
+        if let Some((_, _, tok, exp)) = cache.iter().find(|(b, i, _, _)| b == base && i == id)
+            && exp - now_unix() > 30 * 60
+        {
+            return Ok(tok.clone());
+        }
+    }
+    let client = crate::http::api_client(Duration::from_secs(60)).map_err(JobError::Network)?;
+    let form = format!(
+        "client_id={}&client_secret={}",
+        crate::media::url_encode(id),
+        crate::media::url_encode(secret)
+    );
+    let held = speech::send(t, &mut || {
+        Ok(client
+            .post(format!("{base}/v1/authenticate"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(form.clone()))
+    })
+    .map_err(|e| match e {
+        JobError::ApiStatus(401, m) => JobError::ApiStatus(
+            401,
+            format!("RTZR 인증 실패 — 설정의 client_id·client_secret을 확인하세요 ({m})"),
+        ),
+        other => other,
+    })?;
+    let v = speech::json_of(held, t.secrets)?;
+    let token = v["access_token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| JobError::Parse("RTZR가 access_token을 주지 않았습니다".to_string()))?
+        .to_string();
+    let exp = v["expire_at"]
+        .as_i64()
+        .unwrap_or_else(|| now_unix() + 6 * 3600);
+    let mut cache = RTZR_TOKENS.lock().unwrap_or_else(|p| p.into_inner());
+    cache.retain(|(b, i, _, _)| !(b == base && i == id));
+    cache.push((base.to_string(), id.to_string(), token.clone(), exp));
+    Ok(token)
+}
+
+pub fn rtzr_config(
+    cfg: &speech::RtzrConfig,
+    diarize: bool,
+    language: &str,
+    keywords: &[String],
+) -> serde_json::Value {
+    let whisper = cfg.model == "whisper";
+    let mut c = serde_json::json!({
+        "model_name": if whisper { "whisper" } else { "sommers" },
+        "use_diarization": diarize,
+        "use_itn": true,
+        "use_disfluency_filter": true,
+        "use_profanity_filter": false,
+        "use_paragraph_splitter": true,
+        "domain": if cfg.domain == "CALL" { "CALL" } else { "GENERAL" },
+    });
+    if diarize {
+        c["diarization"] = serde_json::json!({"spk_count": 0});
+    }
+    if whisper {
+        c["language"] = match iso639(language).as_deref() {
+            Some(l @ ("ko" | "ja")) => l.to_string(),
+            _ => "detect".to_string(),
+        }
+        .into();
+    }
+    if !keywords.is_empty() {
+        c["keywords"] = keywords.to_vec().into();
+    }
+    c
+}
+
+fn rtzr(ctx: &Ctx<'_>, cfg: &speech::RtzrConfig, path: &Path) -> Result<Heard, JobError> {
+    let name = speech::file_label(path);
+    let ext = speech::extension(&path.display().to_string());
+    if !RTZR_FORMATS.contains(&ext.as_str()) {
+        return Err(JobError::Other(format!(
+            "{name}: RTZR가 받지 않는 형식입니다 (mp4·m4a·mp3·amr·flac·wav)"
+        )));
+    }
+    let (id, secret) = (cfg.client_id.trim(), cfg.client_secret.trim());
+    if id.is_empty() || secret.is_empty() {
+        return Err(JobError::Other(
+            "RTZR 키(client_id·client_secret)가 없습니다 — 설정 › 모델 › 음성 → 텍스트에서 넣으세요"
+                .to_string(),
+        ));
+    }
+    let base = speech::check_base(&cfg.base_url, "RTZR")?;
+    let size = std::fs::metadata(path)
+        .map_err(|e| JobError::Other(format!("{name}: 파일을 찾지 못했습니다 ({e})")))?
+        .len();
+    if size > MAX_2GB {
+        return Err(JobError::Other(format!("{name}: RTZR는 2GB까지 받습니다")));
+    }
+    let mut secrets = ctx.secrets_with(id);
+    secrets.push(secret.to_string());
+    let config = rtzr_config(cfg, ctx.diarize, &ctx.language, &ctx.keywords).to_string();
+    let client = crate::http::api_client(speech::upload_time(size)).map_err(JobError::Network)?;
+    (ctx.progress)(format!("{name} · RTZR · 올리는 중"));
+    let mut renew = false;
+    let job = loop {
+        let t = ctx.try_with(None, &secrets, &["A0001"]);
+        let token = rtzr_token(&t, &base, id, secret, renew)?;
+        let mut all = secrets.clone();
+        all.push(token.clone());
+        let t = ctx.try_with(None, &all, &["A0001"]);
+        let sent = speech::send(&t, &mut || {
+            let (ctype, body) = speech::Multipart::new()
+                .text("config", &config)
+                .file("file", path, speech::mime_of(&ext), 0, size)
+                .body()?;
+            Ok(client
+                .post(format!("{base}/v1/transcribe"))
+                .bearer_auth(&token)
+                .header("content-type", ctype)
+                .body(body))
+        });
+        match sent {
+            // An expired or revoked token: one fresh one.
+            Err(JobError::ApiStatus(401, _)) if !renew => renew = true,
+            Err(e) => return Err(rtzr_error(e)),
+            Ok(held) => {
+                let v = speech::json_of(held, &all)?;
+                let job = v["id"].as_str().unwrap_or("").to_string();
+                if job.is_empty()
+                    || !job
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    return Err(JobError::Parse(
+                        "RTZR가 작업 번호(id)를 주지 않았습니다".to_string(),
+                    ));
+                }
+                break (job, token, all);
+            }
+        }
+    };
+    let (job, token, all) = job;
+    let t = ctx.try_with(None, &all, &["A0001"]);
+    let started = Instant::now();
+    loop {
+        speech::pause(ctx.pace.poll_rtzr, ctx.deadline, ctx.stop)?;
+        let held = speech::send(&t, &mut || {
+            Ok(client
+                .get(format!("{base}/v1/transcribe/{job}"))
+                .bearer_auth(&token))
+        })
+        .map_err(rtzr_error)?;
+        let v = speech::json_of(held, &all)?;
+        match v["status"].as_str().unwrap_or("") {
+            "completed" => {
+                let utter = v["results"]["utterances"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let mut end_ms = 0i64;
+                let segments: Vec<(Option<String>, String)> = utter
+                    .iter()
+                    .map(|u| {
+                        end_ms = end_ms.max(
+                            u["start_at"].as_i64().unwrap_or(0)
+                                + u["duration"].as_i64().unwrap_or(0),
+                        );
+                        (
+                            u.get("spk").filter(|s| !s.is_null()).map(|s| s.to_string()),
+                            u["msg"].as_str().unwrap_or("").trim().to_string(),
+                        )
+                    })
+                    .collect();
+                return Ok(Heard {
+                    text: segments
+                        .iter()
+                        .map(|(_, t)| t.as_str())
+                        .filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    segments,
+                    seconds: (end_ms > 0).then(|| end_ms as f64 / 1000.0),
+                    ..Heard::default()
+                });
+            }
+            "failed" => {
+                return Err(JobError::Other(speech::scrub(
+                    &format!(
+                        "{name}: RTZR 인식 실패 ({})",
+                        speech::error_text(&v["error"].to_string())
+                    ),
+                    &all,
+                )));
+            }
+            other => (ctx.progress)(format!(
+                "{name} · RTZR · {} · {}",
+                if other.is_empty() {
+                    "transcribing"
+                } else {
+                    other
+                },
+                speech::duration_text(started.elapsed().as_secs_f64())
+            )),
+        }
+    }
+}
+
+/// RTZR's codes in words the person can act on.
+fn rtzr_error(e: JobError) -> JobError {
+    let hint = |m: &str| -> Option<&'static str> {
+        if m.contains("A0001") {
+            Some("RTZR 사용량 한도를 넘었습니다")
+        } else if m.contains("H0005") {
+            Some("RTZR: 파일이 너무 큽니다")
+        } else if m.contains("H0006") {
+            Some("RTZR: 녹음이 너무 깁니다 (4시간까지)")
+        } else if m.contains("H0001") || m.contains("H0010") {
+            Some("RTZR가 받지 않는 파일 형식입니다")
+        } else if m.contains("H0007") {
+            Some("RTZR 결과가 만료되었습니다 — 다시 실행하세요")
+        } else {
+            None
+        }
+    };
+    match e {
+        JobError::ApiStatus(s, m) => match hint(&m) {
+            Some(h) => JobError::ApiStatus(s, format!("{h} ({m})")),
+            None => JobError::ApiStatus(s, m),
+        },
+        other => other,
+    }
+}
+
+// ── CLOVA Speech ───────────────────────────────────────────────────
+
+const CLOVA_FORMATS: &[&str] = &[
+    "mp3", "aac", "ac3", "ogg", "flac", "wav", "m4a", "avi", "mp4", "mov", "wmv", "flv", "mkv",
+];
+const CLOVA_SYNC_SECONDS: f64 = 2.0 * 3600.0;
+
+pub fn clova_params(
+    cfg: &speech::ClovaConfig,
+    diarize: bool,
+    keywords: &[String],
+    completion: &str,
+) -> serde_json::Value {
+    const LANGS: [&str; 6] = ["ko-KR", "en-US", "enko", "ja", "zh-cn", "zh-tw"];
+    let language = if LANGS.contains(&cfg.language.as_str()) {
+        cfg.language.as_str()
+    } else {
+        "ko-KR"
+    };
+    let mut p = serde_json::json!({
+        "language": language,
+        "completion": completion,
+        "resultToObs": false,
+        "wordAlignment": true,
+        "fullText": true,
+        "noiseFiltering": true,
+        "diarization": {"enable": diarize},
+        "sed": {"enable": false},
+        "format": "JSON",
+    });
+    if !keywords.is_empty() {
+        let words: Vec<String> = keywords.iter().map(|k| k.replace(',', " ")).collect();
+        p["boostings"] = serde_json::json!([{"words": words.join(","), "weight": 2.0}]);
+    }
+    p
+}
+
+fn clova_message(code: &str) -> &'static str {
+    match code {
+        "ERROR_INVALID_SECRET" => "Secret Key 또는 Invoke URL이 올바르지 않습니다",
+        "ERROR_TOO_MANY_JOBS" => "동시에 처리 중인 작업이 너무 많습니다 — 잠시 뒤 다시 실행하세요",
+        "ERROR_AUDIO_EMPTY" => "녹음에 소리가 없습니다",
+        "ERROR_AUDIO_CONVERSION" => "녹음 형식을 변환하지 못했습니다",
+        "ERROR_TOKEN_INVALID" => "작업 토큰이 올바르지 않습니다",
+        "ERROR_GATEWAY_TIMEOUT" => "CLOVA 게이트웨이 시간 초과 — 다시 실행하세요",
+        "ERROR_SERVER_BUSY" => "CLOVA 서버가 바쁩니다 — 잠시 뒤 다시 실행하세요",
+        "TIMEOUT" => "CLOVA 처리 시간이 초과되었습니다",
+        _ => "CLOVA 인식에 실패했습니다",
+    }
+}
+
+/// The submit was refused because async needs a callback (as the delivery table says).
+fn wants_callback(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("callback")
+        && (text.contains("ERROR_REQUEST_PARAMETER")
+            || text.contains("ERROR_PARAMS_FORMAT_INVALID")
+            || low.contains("required"))
+}
+
+fn clova_heard(v: &serde_json::Value) -> Heard {
+    let mut end = 0i64;
+    let segments: Vec<(Option<String>, String)> = v["segments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            end = end.max(s["end"].as_i64().unwrap_or(0));
+            let label = [&s["speaker"]["label"], &s["diarization"]["label"]]
+                .into_iter()
+                .find_map(|l| match l {
+                    serde_json::Value::String(x) if !x.is_empty() => Some(x.clone()),
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                });
+            (label, s["text"].as_str().unwrap_or("").trim().to_string())
+        })
+        .collect();
+    Heard {
+        text: v["text"].as_str().unwrap_or("").trim().to_string(),
+        segments,
+        seconds: (end > 0).then(|| end as f64 / 1000.0),
+        ..Heard::default()
+    }
+}
+
+fn clova(ctx: &Ctx<'_>, cfg: &speech::ClovaConfig, path: &Path) -> Result<Heard, JobError> {
+    let name = speech::file_label(path);
+    let ext = speech::extension(&path.display().to_string());
+    if !CLOVA_FORMATS.contains(&ext.as_str()) {
+        return Err(JobError::Other(format!(
+            "{name}: CLOVA Speech가 받지 않는 형식입니다 (mp3·aac·ac3·ogg·flac·wav·m4a·avi·mp4·mov·wmv·flv·mkv)"
+        )));
+    }
+    let secret = cfg.secret_key.trim();
+    if cfg.invoke_url.trim().is_empty() || secret.is_empty() {
+        return Err(JobError::Other(
+            "CLOVA Speech의 Invoke URL·Secret Key가 없습니다 — 설정 › 모델 › 음성 → 텍스트에서 넣으세요"
+                .to_string(),
+        ));
+    }
+    let invoke = speech::check_base(&cfg.invoke_url, "CLOVA Invoke URL")?;
+    let size = std::fs::metadata(path)
+        .map_err(|e| JobError::Other(format!("{name}: 파일을 찾지 못했습니다 ({e})")))?
+        .len();
+    if size > MAX_2GB {
+        return Err(JobError::Other(format!(
+            "{name}: CLOVA Speech는 2GB까지 받습니다"
+        )));
+    }
+    let mut secrets = ctx.secrets_with(secret);
+    secrets.push(invoke.clone());
+    let t = ctx.try_with(None, &secrets, &[]);
+    let upload = |completion: &str, timeout: Duration| -> Result<serde_json::Value, JobError> {
+        let client = crate::http::api_client(timeout).map_err(JobError::Network)?;
+        let params = clova_params(cfg, ctx.diarize, &ctx.keywords, completion).to_string();
+        let sent = speech::send(&t, &mut || {
+            let (ctype, body) = speech::Multipart::new()
+                .file("media", path, speech::mime_of(&ext), 0, size)
+                .text("params", &params)
+                .text("type", "application/json")
+                .body()?;
+            Ok(client
+                .post(format!("{invoke}/recognizer/upload"))
+                .header("X-CLOVASPEECH-API-KEY", secret)
+                .header("content-type", ctype)
+                .body(body))
+        });
+        match sent {
+            Ok(held) => speech::json_of(held, &secrets),
+            Err(JobError::ApiStatus(401, m)) => Err(JobError::ApiStatus(
+                401,
+                format!("CLOVA: {} ({m})", clova_message("ERROR_INVALID_SECRET")),
+            )),
+            Err(e) => Err(e),
+        }
+    };
+    (ctx.progress)(format!("{name} · CLOVA · 올리는 중"));
+    let first = upload("async", speech::upload_time(size));
+    let refused_async = match &first {
+        Err(JobError::ApiStatus(400, m)) => wants_callback(m),
+        Ok(v) => {
+            v["result"].as_str().is_some_and(|r| r.starts_with("ERROR"))
+                && wants_callback(&v.to_string())
+        }
+        _ => false,
+    };
+    let v = if refused_async {
+        // Async without a callback is refused here: one sync request instead (2 h at most).
+        let secs = speech::wav_info_file(path).ok().map(|i| i.seconds());
+        if secs.is_some_and(|s| s > CLOVA_SYNC_SECONDS) {
+            return Err(JobError::Other(format!(
+                "{name}: CLOVA가 콜백 없는 비동기 처리를 받지 않아 동기 처리로 바꾸려 했지만, 2시간이 넘는 녹음은 동기 처리할 수 없습니다 — 녹음을 나누어 올리세요"
+            )));
+        }
+        (ctx.progress)(format!("{name} · CLOVA · 동기 처리 중"));
+        let left = ctx.deadline.saturating_duration_since(Instant::now());
+        upload("sync", left.max(Duration::from_secs(60)))?
+    } else {
+        first?
+    };
+    let result = v["result"].as_str().unwrap_or("").to_string();
+    if result == "COMPLETED" {
+        return Ok(clova_heard(&v));
+    }
+    if result != "SUCCEEDED" {
+        let msg = v["message"].as_str().unwrap_or("");
+        return Err(JobError::Other(speech::scrub(
+            &format!("{name}: {} ({result} {msg})", clova_message(&result)).replace(" )", ")"),
+            &secrets,
+        )));
+    }
+    let token = v["token"].as_str().unwrap_or("").to_string();
+    if token.is_empty()
+        || !token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(JobError::Parse(
+            "CLOVA가 작업 토큰을 주지 않았습니다".to_string(),
+        ));
+    }
+    let client = crate::http::api_client(Duration::from_secs(120)).map_err(JobError::Network)?;
+    let started = Instant::now();
+    loop {
+        speech::pause(ctx.pace.poll_clova, ctx.deadline, ctx.stop)?;
+        let held = speech::send(&t, &mut || {
+            Ok(client
+                .get(format!("{invoke}/recognizer/{token}"))
+                .header("X-CLOVASPEECH-API-KEY", secret))
+        })?;
+        let v = speech::json_of(held, &secrets)?;
+        let result = v["result"].as_str().unwrap_or("");
+        match result {
+            "COMPLETED" => return Ok(clova_heard(&v)),
+            "WAITING" | "PROCESSING" | "" => (ctx.progress)(format!(
+                "{name} · CLOVA · {} · {}",
+                if result.is_empty() {
+                    "PROCESSING"
+                } else {
+                    result
+                },
+                speech::duration_text(started.elapsed().as_secs_f64())
+            )),
+            other => {
+                let msg = v["message"].as_str().unwrap_or("");
+                return Err(JobError::Other(speech::scrub(
+                    &format!("{name}: {} ({other} {msg})", clova_message(other)).replace(" )", ")"),
+                    &secrets,
+                )));
+            }
+        }
+    }
+}
+
+// ── The job ────────────────────────────────────────────────────────
+
+/// Everything a transcript job needs, gathered on the window's thread (keys included).
+#[derive(Clone)]
+pub struct SttJob {
+    pub engine: SttEngine,
+    pub speech: SpeechConfig,
+    pub diarize: bool,
+    pub keywords: Vec<String>,
+    pub gnani_key: Option<String>,
+    /// The language model settings' OpenAI and Gemini endpoints and keys.
+    pub openai_endpoint: String,
+    pub openai_key: Option<String>,
+    pub gemini_endpoint: String,
+    pub gemini_key: Option<String>,
+    pub gemini_model: String,
+    pub pace: Pace,
+    pub gate: &'static Gate,
+    pub limit: Duration,
+}
+
+impl SttJob {
+    fn missing(&self) -> Option<JobError> {
+        let none = |k: &Option<String>| k.as_deref().is_none_or(|k| k.trim().is_empty());
+        match self.engine {
+            SttEngine::Gnani if none(&self.gnani_key) => Some(JobError::MissingKey),
+            SttEngine::OpenAi if none(&self.openai_key) => Some(JobError::MissingKey),
+            SttEngine::Gemini if none(&self.gemini_key) => Some(JobError::MissingKey),
+            _ => None,
+        }
+    }
+
+    /// One recording.
+    fn one(&self, ctx: &Ctx<'_>, path: &Path) -> Result<Heard, JobError> {
+        let key = |k: &Option<String>| k.clone().unwrap_or_default();
+        match self.engine {
+            SttEngine::Rtzr => rtzr(ctx, &self.speech.rtzr, path),
+            SttEngine::Clova => clova(ctx, &self.speech.clova, path),
+            SttEngine::OpenAi => {
+                let base = speech::origin_of(&self.openai_endpoint).ok_or_else(|| {
+                    JobError::Other("OpenAI 주소가 올바르지 않습니다".to_string())
+                })?;
+                let base = speech::check_base(&base, "OpenAI")?;
+                openai(
+                    ctx,
+                    &base,
+                    &key(&self.openai_key),
+                    &self.speech.openai_model,
+                    path,
+                )
+            }
+            SttEngine::Gemini => gemini(
+                ctx,
+                &self.gemini_endpoint,
+                &key(&self.gemini_key),
+                &self.gemini_model,
+                path,
+            ),
+            SttEngine::Gnani => crate::gnani::transcribe(
+                ctx,
+                &self.speech.gnani.base_url,
+                &key(&self.gnani_key),
+                &self.speech.gnani,
+                self.gate,
+                path,
+            ),
+        }
+    }
+
+    /// Transcribes every file in order; `progress` gets a short line now and then.
+    pub fn run(
+        &self,
+        files: &[String],
+        stop: &dyn Fn() -> bool,
+        progress: &dyn Fn(String),
+    ) -> JobResult {
+        if files.is_empty() {
+            return JobResult::Error(JobError::Other(
+                "받아 적을 녹음이 없습니다 — 이 노드에 음성 파일을 넣거나 오디오 노드를 연결하세요"
+                    .to_string(),
+            ));
+        }
+        if let Some(e) = self.missing() {
+            return JobResult::Error(e);
+        }
+        let mut secrets = self.speech.secrets();
+        secrets.extend(
+            [&self.gnani_key, &self.openai_key, &self.gemini_key]
+                .into_iter()
+                .flatten()
+                .filter(|k| !k.trim().is_empty())
+                .cloned(),
+        );
+        let ctx = Ctx {
+            deadline: Instant::now() + self.limit,
+            stop,
+            progress,
+            pace: self.pace,
+            diarize: self.diarize,
+            language: self.speech.stt_language.clone(),
+            keywords: self.keywords.clone(),
+            secrets,
+        };
+        let mut texts = Vec::new();
+        let mut usage: Option<Usage> = None;
+        let (mut cost, mut priced) = (0.0, true);
+        let (mut seconds, mut timed) = (0.0, true);
+        let mut cut = false;
+        for (i, file) in files.iter().enumerate() {
+            let path = PathBuf::from(file);
+            let name = speech::file_label(&path);
+            if files.len() > 1 {
+                progress(format!("{}/{} · {name}", i + 1, files.len()));
+            }
+            // One recording that fails fails the node: minutes from part of a meeting would
+            // read as the whole of it.
+            let heard = match self.one(&ctx, &path) {
+                Ok(h) => h,
+                Err(e) => return JobResult::Error(e),
+            };
+            if let Some(u) = &heard.usage {
+                usage.get_or_insert_with(Usage::default).add(u);
+            }
+            match heard.cost {
+                Some(c) => cost += c,
+                None => priced = false,
+            }
+            match heard.seconds {
+                Some(s) => seconds += s,
+                None => timed = false,
+            }
+            cut |= heard.cut;
+            let mut text = heard_text(&heard, self.diarize);
+            if heard.cut {
+                text.push_str("\n\n[잘림] 출력 한도에 닿아 녹취가 여기서 끊겼습니다 — 녹음을 나누어 다시 실행하세요");
+            }
+            texts.push((name, text));
+        }
+        if texts.iter().all(|(_, t)| t.trim().is_empty()) {
+            return JobResult::Error(JobError::Other(
+                "인식된 말이 없습니다 (무음이거나 너무 짧은 녹음입니다)".to_string(),
+            ));
+        }
+        for (_, t) in texts.iter_mut().filter(|(_, t)| t.trim().is_empty()) {
+            *t = "(인식된 말이 없습니다)".to_string();
+        }
+        let _ = cut;
+        let text = sections(&texts);
+        match self.engine {
+            SttEngine::Gemini => JobResult::Llm {
+                text,
+                usage,
+                model: self.gemini_model.clone(),
+            },
+            SttEngine::OpenAi => JobResult::Priced {
+                text,
+                usage: usage.or(Some(Usage {
+                    calls: 1,
+                    ..Usage::default()
+                })),
+                model: self.speech.openai_model.clone(),
+                cost: priced.then_some(cost),
+            },
+            engine => {
+                // Billed in KRW or INR per hour, which the app's USD prices cannot hold: no
+                // price, and the length goes on the card. Not into the text — the next node
+                // (the minutes) would read a billing note as something said in the meeting.
+                let audio_ms = if timed && seconds > 0.0 {
+                    (seconds * 1000.0).round() as u64
+                } else {
+                    0
+                };
+                JobResult::Priced {
+                    text,
+                    usage: Some(Usage {
+                        calls: 1,
+                        audio_ms,
+                        ..Usage::default()
+                    }),
+                    model: engine.label().to_string(),
+                    cost: None,
+                }
+            }
+        }
+    }
+}
+
+/// How long a transcript job may take (a batch job of a four-hour recording waits in a
+/// queue first).
+pub const TRANSCRIBE_LIMIT: Duration = Duration::from_secs(6 * 3600);
+
+/// The minutes prompt of the "녹음으로 문서 만들기" template.
+pub const MINUTES_PROMPT: &str = "앞 노드의 녹취록으로 회의록을 작성하세요. 녹취록에 없는 내용은 지어내지 말고, 알 수 없으면 '확인 필요'라고 쓰세요.\n\n# 제목\n# 참석자 (녹취록에서 알 수 있는 경우만)\n# 요약 (3~5줄)\n# 결정 사항\n# 할 일 (담당자 · 기한)\n# 남은 질문\n\n'화자 N'이 누구인지 녹취록에서 드러나면 이름으로 바꾸고, 아니면 '화자 N'으로 두세요.";
+/// Where the template saves the minutes (the system output node's sentence).
+pub const MINUTES_TARGET: &str = "문서 폴더에 회의록을 워드로 저장해줘";
+
+impl crate::state::App {
+    /// The recordings a transcribe node reads: its own audio files, then the audio the
+    /// audio nodes linked into it made (this app's own media folder only).
+    pub(crate) fn transcribe_sources(&self, node: &crate::node::PromptNode) -> Vec<String> {
+        let mut out: Vec<String> = node
+            .attachments
+            .iter()
+            .filter(|p| speech::is_audio(p))
+            .cloned()
+            .collect();
+        for src in node
+            .inputs
+            .iter()
+            .filter_map(|id| self.nodes.iter().find(|n| n.id == *id))
+            .filter(|src| node.delivers(src))
+        {
+            if let Some(p) = src.audio_path.as_deref()
+                && crate::media::is_own_media(p)
+                && Path::new(p).is_file()
+                && !out.iter().any(|o| o == p)
+            {
+                out.push(p.to_string());
+            }
+        }
+        out
+    }
+
+    /// The key of `p` as a run would use it: typed, saved, or its environment variable.
+    fn speech_key(&self, p: crate::store::Provider) -> Option<String> {
+        self.key_for(p).or_else(|| {
+            std::env::var(p.key_env())
+                .ok()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+        })
+    }
+
+    pub(crate) fn stt_job(&self, node: &crate::node::PromptNode) -> SttJob {
+        use crate::store::Provider;
+        let mut speech = self.config.speech.clone();
+        speech.gnani.sanitize();
+        let gemini_model = if speech.gemini_model.trim().is_empty() {
+            self.config.model_for(Provider::Gemini)
+        } else {
+            speech.gemini_model.trim().to_string()
+        };
+        SttJob {
+            engine: node.stt_engine.unwrap_or(speech.stt_engine),
+            diarize: speech.stt_diarize,
+            keywords: keywords_of(&node.prompt),
+            gnani_key: self.speech_key(Provider::Gnani),
+            openai_endpoint: self.config.connection_for(Provider::OpenAi).0,
+            openai_key: self.speech_key(Provider::OpenAi),
+            gemini_endpoint: self.config.connection_for(Provider::Gemini).0,
+            gemini_key: self.speech_key(Provider::Gemini),
+            gemini_model,
+            speech,
+            pace: Pace::for_app(),
+            gate: speech::gnani_gate(),
+            limit: TRANSCRIBE_LIMIT,
+        }
+    }
+
+    /// Runs a transcribe node. Its progress shows on the card while it runs.
+    pub(crate) fn spawn_transcribe(&mut self, node_id: usize) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let lang = self.config.lang;
+        if self.pending.contains_key(&node_id) {
+            return;
+        }
+        let Some(node) = self.nodes.iter().find(|n| n.id == node_id).cloned() else {
+            return;
+        };
+        let files = self.transcribe_sources(&node);
+        let job = self.stt_job(&node);
+        let engine = job.engine;
+        let live = Arc::new(std::sync::Mutex::new(String::new()));
+        self.streams.insert(node_id, Arc::clone(&live));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (ptx, prx) = std::sync::mpsc::channel();
+        let title = node.title.clone();
+        let limit = job.limit;
+        let rx = crate::run::spawn_job_pub(format!("job-transcribe-{node_id}"), move || {
+            let progress = |msg: String| {
+                if let Ok(mut l) = live.lock() {
+                    *l = msg.clone();
+                }
+                let _ = ptx.send(format!("{title}: {msg}"));
+            };
+            job.run(&files, &|| worker_cancel.load(Ordering::Relaxed), &progress)
+        });
+        self.pending.insert(
+            node_id,
+            crate::run::PendingJob {
+                rx,
+                progress: Some(prx),
+                started: Instant::now(),
+                timeout: limit + Duration::from_secs(60),
+                kind: crate::run::JobKind::Exec,
+                cancel: Some(cancel),
+            },
+        );
+        self.status = crate::i18n::t(lang, "노드 '{title}' 받아 적는 중… ({engine})")
+            .replace("{title}", &node.title)
+            .replace("{engine}", engine.label());
+    }
+
+    /// An audio node read out by Gnani instead of a Windows voice.
+    pub(crate) fn spawn_gnani_speech(&mut self, node_id: usize) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let lang = self.config.lang;
+        if self.pending.contains_key(&node_id) {
+            return;
+        }
+        let Some(node) = self.nodes.iter().find(|n| n.id == node_id).cloned() else {
+            return;
+        };
+        let mut parts = vec![node.prompt.clone()];
+        parts.extend(
+            crate::node::ancestor_context(&node, &self.nodes)
+                .into_iter()
+                .map(|c| c.text),
+        );
+        let text = parts.join("\n");
+        let key = self.speech_key(crate::store::Provider::Gnani);
+        let mut cfg = self.config.speech.gnani.clone();
+        cfg.sanitize();
+        let stem = format!(
+            "node_{}_{}_{}",
+            node_id,
+            node.run_count + 1,
+            chrono::Utc::now().timestamp_millis()
+        );
+        let pieces = text
+            .chars()
+            .count()
+            .div_ceil(crate::gnani::TTS_PIECE_CHARS)
+            .max(1) as u32;
+        let timeout = self
+            .node_timeout(&node)
+            .max(Duration::from_secs(60))
+            .saturating_mul(pieces);
+        let live = Arc::new(std::sync::Mutex::new(String::new()));
+        self.streams.insert(node_id, Arc::clone(&live));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let rx = crate::run::spawn_job_pub(format!("job-gnani-tts-{node_id}"), move || {
+            let Some(key) = key else {
+                return JobResult::Error(JobError::MissingKey);
+            };
+            let stop = || worker_cancel.load(Ordering::Relaxed);
+            let progress = |d: usize, n: usize| {
+                if let Ok(mut l) = live.lock() {
+                    *l = format!("Gnani · {d}/{n}");
+                }
+            };
+            match crate::gnani::speak(
+                &cfg.base_url,
+                &key,
+                &cfg,
+                &text,
+                timeout,
+                &stop,
+                speech::gnani_gate(),
+                Pace::for_app(),
+                &progress,
+            ) {
+                Ok(_) if stop() => JobResult::Error(JobError::Cancelled),
+                Ok(wav) => match crate::media::save_media(&stem, "wav", &wav) {
+                    Ok(p) => JobResult::Text(p.display().to_string()),
+                    Err(e) => JobResult::Error(JobError::Other(e)),
+                },
+                Err(e) => JobResult::Error(e),
+            }
+        });
+        self.pending.insert(
+            node_id,
+            crate::run::PendingJob {
+                rx,
+                progress: None,
+                started: Instant::now(),
+                timeout: timeout + Duration::from_secs(30),
+                kind: crate::run::JobKind::Media {
+                    media: crate::media::MediaKind::Audio,
+                },
+                cancel: Some(cancel),
+            },
+        );
+        self.status = crate::i18n::t(lang, "노드 '{title}' {kind} 생성 중…")
+            .replace("{title}", &node.title)
+            .replace("{kind}", crate::i18n::t(lang, "오디오"));
+    }
+
+    /// "녹음으로 문서 만들기": speech to text → meeting minutes → a Word file in Documents,
+    /// linked in that order. The save still asks (system output must be on, the folder
+    /// approved). Returns the three ids.
+    pub(crate) fn add_recording_doc_template(&mut self, at: Option<[f32; 2]>) -> [usize; 3] {
+        use crate::i18n::t;
+        use crate::node::{NodeMode, PromptNode};
+        let lang = self.config.lang;
+        let first = self.next_id;
+        // add_node takes the one undo snapshot and finds a free spot.
+        self.add_node(t(lang, "녹음 → 텍스트").to_string(), String::new(), true);
+        let pos = match (at, self.nodes.iter().find(|n| n.id == first)) {
+            (Some(p), _) => p,
+            (None, Some(n)) => n.pos,
+            (None, None) => [0.0, 0.0],
+        };
+        if let Some(n) = self.nodes.iter_mut().find(|n| n.id == first) {
+            n.pos = pos;
+            n.mode = NodeMode::Transcribe;
+        }
+        let mut minutes = PromptNode::new(
+            first + 1,
+            t(lang, "회의록 정리").to_string(),
+            MINUTES_PROMPT.to_string(),
+            true,
+            [pos[0] + 380.0, pos[1]],
+        );
+        minutes.add_input(first);
+        minutes.input_scope = crate::node::InputScope::Direct;
+        let mut save = PromptNode::new(
+            first + 2,
+            t(lang, "회의록 저장").to_string(),
+            MINUTES_TARGET.to_string(),
+            true,
+            [pos[0] + 760.0, pos[1]],
+        );
+        save.mode = NodeMode::SystemWrite;
+        save.add_input(first + 1);
+        save.input_scope = crate::node::InputScope::Direct;
+        self.nodes.push(minutes);
+        self.nodes.push(save);
+        self.next_id = first + 3;
+        self.selected = [first, first + 1, first + 2].into_iter().collect();
+        self.status = t(
+            lang,
+            "녹음으로 문서 만들기: 첫 노드에 녹음 파일을 넣고 실행하세요. 저장은 '시스템 출력'을 켠 뒤 폴더를 승인해야 합니다.",
+        )
+        .to_string();
+        self.mark_dirty();
+        [first, first + 1, first + 2]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::speech::fake::{Fake, Reply, TempDir, wav};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    fn job(engine: SttEngine) -> SttJob {
+        SttJob {
+            engine,
+            speech: SpeechConfig::default(),
+            diarize: false,
+            keywords: Vec::new(),
+            gnani_key: Some("GNANI-K".into()),
+            openai_endpoint: String::new(),
+            openai_key: Some("OPENAI-K".into()),
+            gemini_endpoint: String::new(),
+            gemini_key: Some("GEMINI-K".into()),
+            gemini_model: "gemini-3.8-flash".into(),
+            pace: Pace::FAST,
+            gate: Box::leak(Box::new(Gate::new(Duration::from_millis(5)))),
+            limit: Duration::from_secs(20),
+        }
+    }
+
+    fn text_of(r: JobResult) -> String {
+        match r {
+            JobResult::Text(t)
+            | JobResult::Llm { text: t, .. }
+            | JobResult::Priced { text: t, .. } => t,
+            JobResult::Error(e) => panic!("{e:?}"),
+        }
+    }
+
+    /// The transcript and the recording length an hourly-billed engine reported. The length
+    /// rides in the usage, never in the text the next node reads.
+    fn heard_of(r: JobResult) -> (String, u64, Option<f64>) {
+        match r {
+            JobResult::Priced {
+                text, usage, cost, ..
+            } => (text, usage.map_or(0, |u| u.audio_ms), cost),
+            other => (text_of(other), 0, None),
+        }
+    }
+
+    #[test]
+    fn speakers_are_numbered_in_order_of_appearance() {
+        let segs = vec![
+            (Some("B".to_string()), "안녕하세요".to_string()),
+            (Some("B".to_string()), "반갑습니다".to_string()),
+            (Some("A".to_string()), "네".to_string()),
+            (Some("B".to_string()), "시작하죠".to_string()),
+        ];
+        assert_eq!(
+            speaker_lines(&segs).unwrap(),
+            "화자 1: 안녕하세요 반갑습니다\n화자 2: 네\n화자 1: 시작하죠"
+        );
+        assert_eq!(speaker_lines(&[(None, "x".into())]), None);
+        let h = Heard {
+            text: "전체".into(),
+            segments: segs,
+            ..Heard::default()
+        };
+        assert_eq!(heard_text(&h, false), "전체");
+        assert!(heard_text(&h, true).starts_with("화자 1:"));
+        assert_eq!(
+            sections(&[
+                ("a.wav".into(), "하나".into()),
+                ("b.wav".into(), "둘".into())
+            ]),
+            "## a.wav\n\n하나\n\n## b.wav\n\n둘"
+        );
+        assert_eq!(iso639("ko-KR").as_deref(), Some("ko"));
+        assert_eq!(iso639("auto"), None);
+        assert_eq!(
+            keywords_of("  가나 \n\n<b>다라</b>\n"),
+            vec!["가나", "b다라/b"]
+        );
+    }
+
+    /// Gnani short route: a 30 s WAV goes to `/stt/v3` with the key header.
+    #[test]
+    fn gnani_rest_transcribes_a_short_wav() {
+        let dir = TempDir::new("gnani_rest");
+        let file = dir.file("짧은.wav", &wav(8_000, 2.0));
+        let fake = Fake::start(|r| match r.path.as_str() {
+            "/stt/v3" => Reply::json(
+                200,
+                json!({"success":true,"transcript":"namaste duniya","request_id":"r"}),
+            ),
+            _ => Reply::json(404, json!({})),
+        });
+        let mut j = job(SttEngine::Gnani);
+        j.speech.gnani.base_url = fake.base.clone();
+        let out = j.run(&[file], &|| false, &|_| {});
+        assert!(text_of(out).starts_with("namaste duniya"));
+        let r = &fake.requests()[0];
+        assert_eq!(r.header("x-api-key-id"), Some("GNANI-K"));
+        assert_eq!(r.part("language_code").as_deref(), Some("en-IN"));
+        assert_eq!(r.part("model").as_deref(), Some("prisma-v3.0"));
+        assert!(r.part_bytes("audio_file").unwrap().starts_with(b"RIFF"));
+    }
+
+    /// The batch lifecycle: create with the file, start, poll to the end, list the files,
+    /// fetch the transcript from its presigned address without the key.
+    #[test]
+    fn gnani_batch_runs_to_the_end_and_fetches_without_the_key() {
+        let dir = TempDir::new("gnani_batch");
+        let file = dir.file("long.wav", &wav(8_000, 40.0));
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p2 = polls.clone();
+        let fake = Fake::start(move |r| {
+            let me = r.header("host").unwrap_or("").to_string();
+            match (r.method.as_str(), r.path.as_str()) {
+                ("POST", "/stt/v3/batch/jobs") => {
+                    Reply::json(201, json!({"job_id":"job-1","status":"CREATED"}))
+                }
+                ("POST", "/stt/v3/batch/jobs/job-1/start") => {
+                    Reply::json(202, json!({"status":"STARTING"}))
+                }
+                ("GET", "/stt/v3/batch/jobs/job-1") => {
+                    let n = p2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let status = if n < 2 {
+                        "IN_PROGRESS"
+                    } else {
+                        "PARTIAL_FAILURE"
+                    };
+                    Reply::json(
+                        200,
+                        json!({"status":status,"progress":{"total_files":1,"completed_files":n.min(1),"failed_files":0}}),
+                    )
+                }
+                ("GET", "/stt/v3/batch/jobs/job-1/files?status=COMPLETED") => Reply::json(
+                    200,
+                    json!({"data":[
+                    {"file_id":"f1","original_path":"long.wav","status":"COMPLETED","duration_seconds":"40.0",
+                     "transcript_url":format!("http://{me}/signed/t1?sig=abc")}]}),
+                ),
+                ("GET", "/signed/t1?sig=abc") => Reply::json(
+                    200,
+                    json!({"full_transcript":"hello there",
+                    "segments":[{"start_time":0,"end_time":1,"text":"hello","speaker_id":"SPEAKER_01"},
+                                {"start_time":1,"end_time":2,"text":"there","speaker_id":"SPEAKER_00"}],
+                    "duration_seconds":40.0,"language_code":"en-IN"}),
+                ),
+                _ => Reply::json(404, json!({})),
+            }
+        });
+        let mut j = job(SttEngine::Gnani);
+        j.speech.gnani.base_url = fake.base.clone();
+        j.diarize = true;
+        let seen = Mutex::new(Vec::new());
+        let (out, audio_ms, cost) =
+            heard_of(j.run(&[file], &|| false, &|m| seen.lock().unwrap().push(m)));
+        assert_eq!(out, "화자 1: hello\n화자 2: there", "only what was said");
+        assert_eq!(audio_ms, 40_000, "the length goes on the card");
+        assert_eq!(cost, None, "billed in INR: no USD price");
+        assert!(
+            seen.lock().unwrap().iter().any(|m| m.contains('%')),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        let reqs = fake.requests();
+        let create = &reqs[0];
+        let config: serde_json::Value =
+            serde_json::from_str(&create.part("config").unwrap()).unwrap();
+        assert_eq!(config["with_diarization"], true);
+        assert_eq!(config["num_speakers"], 5);
+        assert!(create.text().contains("Content-Type: application/json"));
+        let fetch = reqs
+            .iter()
+            .find(|r| r.path.starts_with("/signed/"))
+            .unwrap();
+        assert_eq!(
+            fetch.header("x-api-key-id"),
+            None,
+            "the key went to a presigned address"
+        );
+    }
+
+    /// Over 10 MB: a v2 job hands out an upload address, the file is PUT there without
+    /// the key, then the job starts; a cancel while it runs cancels it on Gnani's side.
+    #[test]
+    fn gnani_presigned_upload_and_cancel() {
+        let dir = TempDir::new("gnani_presigned");
+        let file = dir.file("big.wav", &wav(48_000, 120.0));
+        let fake = Fake::start(|r| {
+            let me = r.header("host").unwrap_or("").to_string();
+            match (r.method.as_str(), r.path.as_str()) {
+                ("POST", "/stt/v3/batch/v2/jobs") => Reply::json(
+                    201,
+                    json!({"job_id":"j2","status":"CREATED",
+                    "uploads":[{"filename":"big.wav","url":format!("http://{me}/bucket/big?X-Sig=1")}]}),
+                ),
+                ("PUT", "/bucket/big?X-Sig=1") => Reply::json(200, json!({})),
+                ("POST", "/stt/v3/batch/jobs/j2/start") => {
+                    Reply::json(202, json!({"status":"STARTING"}))
+                }
+                ("GET", "/stt/v3/batch/jobs/j2") => {
+                    Reply::json(200, json!({"status":"QUEUED","progress":{}}))
+                }
+                ("POST", "/stt/v3/batch/jobs/j2/cancel") => {
+                    Reply::json(200, json!({"status":"CANCELLING"}))
+                }
+                _ => Reply::json(404, json!({})),
+            }
+        });
+        let mut j = job(SttEngine::Gnani);
+        j.speech.gnani.base_url = fake.base.clone();
+        let stop = || {
+            fake.requests()
+                .iter()
+                .filter(|r| r.path == "/stt/v3/batch/jobs/j2")
+                .count()
+                >= 2
+        };
+        let out = j.run(std::slice::from_ref(&file), &stop, &|_| {});
+        assert!(matches!(out, JobResult::Error(JobError::Cancelled)));
+        let reqs = fake.requests();
+        let put = reqs.iter().find(|r| r.method == "PUT").unwrap();
+        assert_eq!(put.header("x-api-key-id"), None);
+        assert_eq!(
+            put.body.len() as u64,
+            std::fs::metadata(&file).unwrap().len()
+        );
+        let created = reqs[0].json();
+        assert_eq!(created["source"]["type"], "direct_upload_url");
+        let cancel = reqs
+            .iter()
+            .find(|r| r.path.ends_with("/cancel"))
+            .expect("no cancel sent");
+        assert_eq!(cancel.json()["reason"], "cancelled by user");
+        let starts = reqs
+            .iter()
+            .position(|r| r.path.ends_with("/start"))
+            .unwrap();
+        assert!(
+            reqs.iter().position(|r| r.method == "PUT").unwrap() < starts,
+            "started before the upload"
+        );
+    }
+
+    #[test]
+    fn gnani_failed_job_reports_its_reason() {
+        let dir = TempDir::new("gnani_fail");
+        let file = dir.file("x.mp3", b"ID3....");
+        let fake = Fake::start(|r| match (r.method.as_str(), r.path.as_str()) {
+            ("POST", "/stt/v3/batch/jobs") => Reply::json(201, json!({"job_id":"j3"})),
+            ("POST", "/stt/v3/batch/jobs/j3/start") => Reply::json(202, json!({})),
+            ("GET", "/stt/v3/batch/jobs/j3") => Reply::json(
+                200,
+                json!({"status":"START_FAILED","cancel_reason":"bad audio"}),
+            ),
+            _ => Reply::json(404, json!({})),
+        });
+        let mut j = job(SttEngine::Gnani);
+        j.speech.gnani.base_url = fake.base.clone();
+        match j.run(&[file], &|| false, &|_| {}) {
+            JobResult::Error(JobError::Other(m)) => {
+                assert!(m.contains("START_FAILED") && m.contains("bad audio"), "{m}")
+            }
+            other => panic!("{:?}", text_of(other)),
+        }
+    }
+
+    /// OpenAI: one multipart request with Bearer auth, `language` and no `languages`; the
+    /// minutes are priced; a WAV over 25 MB goes in pieces at whole frames.
+    #[test]
+    fn openai_transcribes_prices_and_splits_long_wavs() {
+        let dir = TempDir::new("openai");
+        let short = dir.file("회의.wav", &wav(16_000, 3.0));
+        // 16 kHz mono 16-bit: 32 KB a second, so 14 minutes is ~26.9 MB.
+        let long = dir.file("긴.wav", &wav(16_000, 840.0));
+        let fake = Fake::start(|r| {
+            let n = r.part_bytes("file").map_or(0, |b| b.len());
+            let secs = (n as f64 - 44.0) / 32_000.0;
+            Reply::json(
+                200,
+                json!({"text": format!("조각 {n}"), "usage": {"type":"duration","seconds": secs}}),
+            )
+        });
+        let mut j = job(SttEngine::OpenAi);
+        j.openai_endpoint = format!("{}/v1/responses", fake.base);
+        match j.run(&[short], &|| false, &|_| {}) {
+            JobResult::Priced { cost, model, .. } => {
+                assert_eq!(model, "gpt-transcribe");
+                assert!((cost.unwrap() - 3.0 / 60.0 * OPENAI_USD_PER_MIN).abs() < 1e-9);
+            }
+            other => panic!("{}", text_of(other)),
+        }
+        let r = &fake.requests()[0];
+        assert_eq!(r.path, "/v1/audio/transcriptions");
+        assert_eq!(r.header("authorization"), Some("Bearer OPENAI-K"));
+        assert_eq!(r.part("model").as_deref(), Some("gpt-transcribe"));
+        assert_eq!(r.part("language").as_deref(), Some("ko"));
+        assert_eq!(r.part("languages"), None);
+        let out = text_of(j.run(&[long], &|| false, &|_| {}));
+        let pieces = fake.requests().len() - 1;
+        assert_eq!(pieces, 2, "{out}");
+        for r in &fake.requests()[1..] {
+            let b = r.part_bytes("file").unwrap();
+            assert!(b.len() as u64 <= OPENAI_PIECE_BYTES);
+            let info = speech::wav_info_bytes(&b).unwrap();
+            assert_eq!(info.data_len % 2, 0);
+        }
+        // Not a WAV and over 25 MB: refused before sending.
+        let big = dir.file("big.mp3", &vec![0u8; (OPENAI_MAX_BYTES + 1) as usize]);
+        match j.run(&[big], &|| false, &|_| {}) {
+            JobResult::Error(JobError::Other(m)) => assert!(m.contains("RTZR"), "{m}"),
+            other => panic!("{}", text_of(other)),
+        }
+    }
+
+    /// Gemini: small audio inline (store false); large audio through the Files API with
+    /// the resumable headers, waited until ACTIVE, used by URI and deleted after.
+    #[test]
+    fn gemini_inline_and_file_upload() {
+        let dir = TempDir::new("gemini");
+        let small = dir.file("s.wav", &wav(8_000, 1.0));
+        let big = dir.file("b.wav", &wav(48_000, 220.0));
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p2 = polls.clone();
+        let fake = Fake::start(move |r| {
+            let me = r.header("host").unwrap_or("").to_string();
+            match (r.method.as_str(), r.path.as_str()) {
+                ("POST", "/upload/v1beta/files") => Reply::json(200, json!({}))
+                    .with("x-goog-upload-url", &format!("http://{me}/up/session1")),
+                ("POST", "/up/session1") => Reply::json(
+                    200,
+                    json!({"file":{"name":"files/abc-1","uri":"https://g/files/abc-1","state":"PROCESSING"}}),
+                ),
+                ("GET", "/v1beta/files/abc-1") => {
+                    let n = p2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Reply::json(
+                        200,
+                        json!({"name":"files/abc-1","state": if n == 0 { "PROCESSING" } else { "ACTIVE" }}),
+                    )
+                }
+                ("DELETE", "/v1beta/files/abc-1") => Reply::json(200, json!({})),
+                (_, p) if p.contains(":generateContent") => Reply::json(
+                    200,
+                    json!({
+                    "candidates":[{"content":{"parts":[{"text":"화자 1: 안녕하세요"}]},"finishReason":"MAX_TOKENS"}],
+                    "usageMetadata":{"promptTokenCount":3200,"candidatesTokenCount":40}}),
+                ),
+                _ => Reply::json(404, json!({})),
+            }
+        });
+        let mut j = job(SttEngine::Gemini);
+        j.gemini_endpoint = format!("{}/v1beta/models/{{model}}:generateContent", fake.base);
+        j.diarize = true;
+        match j.run(&[small], &|| false, &|_| {}) {
+            JobResult::Llm { text, usage, model } => {
+                assert!(text.contains("[잘림]"), "a cut answer says so: {text}");
+                assert_eq!(usage.unwrap().input, 3200);
+                assert_eq!(model, "gemini-3.8-flash");
+            }
+            other => panic!("{}", text_of(other)),
+        }
+        let first_call = &fake.requests()[0];
+        assert_eq!(
+            first_call.path,
+            "/v1beta/models/gemini-3.8-flash:generateContent"
+        );
+        assert_eq!(first_call.header("x-goog-api-key"), Some("GEMINI-K"));
+        let body = first_call.json();
+        assert_eq!(body["store"], false);
+        assert_eq!(
+            body["contents"][0]["parts"][0]["inlineData"]["mimeType"],
+            "audio/wav"
+        );
+        assert!(
+            body["contents"][0]["parts"][1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("화자 1")
+        );
+        text_of(j.run(std::slice::from_ref(&big), &|| false, &|_| {}));
+        let paths = fake.paths();
+        let start = fake
+            .requests()
+            .into_iter()
+            .find(|r| r.path == "/upload/v1beta/files")
+            .unwrap();
+        assert_eq!(start.header("x-goog-upload-protocol"), Some("resumable"));
+        assert_eq!(start.header("x-goog-upload-command"), Some("start"));
+        assert_eq!(
+            start.header("x-goog-upload-header-content-length"),
+            Some(std::fs::metadata(&big).unwrap().len().to_string().as_str())
+        );
+        let upload = fake
+            .requests()
+            .into_iter()
+            .find(|r| r.path == "/up/session1")
+            .unwrap();
+        assert_eq!(
+            upload.header("x-goog-upload-command"),
+            Some("upload, finalize")
+        );
+        assert_eq!(upload.header("x-goog-upload-offset"), Some("0"));
+        let generate = fake
+            .requests()
+            .into_iter()
+            .rfind(|r| r.path.contains(":generateContent"))
+            .unwrap();
+        assert_eq!(
+            generate.json()["contents"][0]["parts"][0]["fileData"]["fileUri"],
+            "https://g/files/abc-1"
+        );
+        assert!(
+            paths.iter().any(|p| p == "DELETE /v1beta/files/abc-1"),
+            "{paths:?}"
+        );
+        let active = paths
+            .iter()
+            .position(|p| p == "GET /v1beta/files/abc-1")
+            .unwrap();
+        let generated_at = paths
+            .iter()
+            .rposition(|p| p.contains(":generateContent"))
+            .unwrap();
+        assert!(active < generated_at);
+    }
+
+    /// RTZR: a token from client id/secret (kept for later), the job submitted with its
+    /// config, polled to completion, speakers numbered; A0001 is not tried again.
+    #[test]
+    fn rtzr_authenticates_polls_and_numbers_speakers() {
+        let dir = TempDir::new("rtzr");
+        let file = dir.file("통화.m4a", b"....ftypM4A fake");
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p2 = polls.clone();
+        let fake = Fake::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("POST", "/v1/authenticate") => Reply::json(
+                200,
+                json!({"access_token":"TOK-xyz","expire_at": chrono::Utc::now().timestamp() + 21_600}),
+            ),
+            ("POST", "/v1/transcribe") => {
+                if r.header("authorization") != Some("Bearer TOK-xyz") {
+                    return Reply::json(401, json!({"code":"H0002","msg":"invalid token"}));
+                }
+                Reply::json(200, json!({"id":"tr-1"}))
+            }
+            ("GET", "/v1/transcribe/tr-1") => {
+                if p2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Reply::json(200, json!({"id":"tr-1","status":"transcribing"}))
+                } else {
+                    Reply::json(
+                        200,
+                        json!({"id":"tr-1","status":"completed","results":{"utterances":[
+                        {"start_at":0,"duration":1500,"msg":"안녕하세요","spk":1,"lang":"ko"},
+                        {"start_at":1500,"duration":2000,"msg":"네 반갑습니다","spk":0,"lang":"ko"}]}}),
+                    )
+                }
+            }
+            _ => Reply::json(404, json!({})),
+        });
+        let mut j = job(SttEngine::Rtzr);
+        j.speech.rtzr.base_url = fake.base.clone();
+        j.speech.rtzr.client_id = "RTZR-ID-1".into();
+        j.speech.rtzr.client_secret = "RTZR-SECRET-1".into();
+        j.diarize = true;
+        j.keywords = vec!["회의록".into()];
+        let (out, audio_ms, cost) =
+            heard_of(j.run(std::slice::from_ref(&file), &|| false, &|_| {}));
+        // Only the speech: a billing note here went on into the minutes as if it was said.
+        assert_eq!(out, "화자 1: 안녕하세요\n화자 2: 네 반갑습니다");
+        // 3.5 s of speech, on the card instead.
+        assert_eq!(audio_ms, 3_500);
+        assert_eq!(cost, None, "billed in KRW: no USD price");
+        let reqs = fake.requests();
+        assert!(reqs[0].text().contains("client_id=RTZR-ID-1"));
+        let config: serde_json::Value =
+            serde_json::from_str(&reqs[1].part("config").unwrap()).unwrap();
+        assert_eq!(config["model_name"], "sommers");
+        assert_eq!(config["use_diarization"], true);
+        assert_eq!(config["diarization"]["spk_count"], 0);
+        assert_eq!(config["keywords"][0], "회의록");
+        // The token is kept: a second run does not authenticate again.
+        text_of(j.run(&[file], &|| false, &|_| {}));
+        assert_eq!(
+            fake.paths()
+                .iter()
+                .filter(|p| p.ends_with("/authenticate"))
+                .count(),
+            1
+        );
+        // Missing credentials say what to do.
+        let mut none = job(SttEngine::Rtzr);
+        none.speech.rtzr.base_url = fake.base.clone();
+        match none.run(&["x.wav".into()], &|| false, &|_| {}) {
+            JobResult::Error(JobError::Other(m)) => assert!(m.contains("client_id"), "{m}"),
+            other => panic!("{}", text_of(other)),
+        }
+    }
+
+    #[test]
+    fn rtzr_usage_exceeded_is_final_and_secrets_stay_out_of_errors() {
+        let dir = TempDir::new("rtzr_quota");
+        let file = dir.file("a.wav", &wav(8_000, 1.0));
+        let fake = Fake::start(|r| match r.path.as_str() {
+            "/v1/authenticate" => Reply::json(
+                200,
+                json!({"access_token":"TOK-2","expire_at": chrono::Utc::now().timestamp() + 21_600}),
+            ),
+            _ => Reply::json(
+                429,
+                json!({"code":"A0001","msg":"usage exceeded for RTZR-SECRET-2"}),
+            ),
+        });
+        let mut j = job(SttEngine::Rtzr);
+        j.speech.rtzr.base_url = fake.base.clone();
+        j.speech.rtzr.client_id = "RTZR-ID-2".into();
+        j.speech.rtzr.client_secret = "RTZR-SECRET-2".into();
+        match j.run(&[file], &|| false, &|_| {}) {
+            JobResult::Error(e) => {
+                let m = e.display(crate::i18n::Lang::Ko);
+                assert!(m.contains("한도") && !m.contains("RTZR-SECRET-2"), "{m}");
+            }
+            other => panic!("{}", text_of(other)),
+        }
+        assert_eq!(
+            fake.paths()
+                .iter()
+                .filter(|p| p.ends_with("/v1/transcribe"))
+                .count(),
+            1
+        );
+    }
+
+    /// CLOVA: the async submit is polled to the end; a server that refuses async without
+    /// a callback gets one sync request instead; the secret header goes along.
+    #[test]
+    fn clova_async_polls_and_falls_back_to_sync() {
+        let dir = TempDir::new("clova");
+        let file = dir.file("회의.wav", &wav(8_000, 2.0));
+        let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r2 = refuse.clone();
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p2 = polls.clone();
+        let done = json!({"result":"COMPLETED","text":"안녕하세요 반갑습니다","segments":[
+            {"start":0,"end":1200,"text":"안녕하세요","speaker":{"label":"2","name":"B"}},
+            {"start":1200,"end":2000,"text":"반갑습니다","speaker":{"label":"1","name":"A"}}]});
+        let done2 = done.clone();
+        let fake = Fake::start(move |r| {
+            if r.header("x-clovaspeech-api-key") != Some("CLOVA-SECRET") {
+                return Reply::json(401, json!({"result":"ERROR_INVALID_SECRET"}));
+            }
+            match (r.method.as_str(), r.path.as_str()) {
+                ("POST", "/external/v1/1/abc/recognizer/upload") => {
+                    let params: serde_json::Value =
+                        serde_json::from_str(&r.part("params").unwrap_or_default())
+                            .unwrap_or_default();
+                    if params["completion"] == "async"
+                        && r2.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Reply::json(
+                            400,
+                            json!({"result":"ERROR_REQUEST_PARAMETER","message":"callback is required for async"}),
+                        );
+                    }
+                    if params["completion"] == "sync" {
+                        return Reply::json(200, done2.clone());
+                    }
+                    Reply::json(
+                        200,
+                        json!({"token":"tk1","result":"SUCCEEDED","message":"Succeeded"}),
+                    )
+                }
+                ("GET", "/external/v1/1/abc/recognizer/tk1") => {
+                    if p2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        Reply::json(200, json!({"result":"PROCESSING"}))
+                    } else {
+                        Reply::json(200, done2.clone())
+                    }
+                }
+                _ => Reply::json(404, json!({})),
+            }
+        });
+        let mut j = job(SttEngine::Clova);
+        j.speech.clova.invoke_url = format!("{}/external/v1/1/abc", fake.base);
+        j.speech.clova.secret_key = "CLOVA-SECRET".into();
+        j.diarize = true;
+        j.keywords = vec!["안건".into(), "결정".into()];
+        let out = text_of(j.run(std::slice::from_ref(&file), &|| false, &|_| {}));
+        assert!(
+            out.starts_with("화자 1: 안녕하세요\n화자 2: 반갑습니다"),
+            "{out}"
+        );
+        let up = &fake.requests()[0];
+        assert_eq!(up.part("type").as_deref(), Some("application/json"));
+        let params: serde_json::Value = serde_json::from_str(&up.part("params").unwrap()).unwrap();
+        assert_eq!(params["completion"], "async");
+        assert_eq!(params["resultToObs"], false);
+        assert_eq!(params["diarization"]["enable"], true);
+        assert_eq!(params["boostings"][0]["words"], "안건,결정");
+        assert!(params.get("callback").is_none());
+        assert!(up.part_bytes("media").unwrap().starts_with(b"RIFF"));
+        refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+        let out = text_of(j.run(&[file], &|| false, &|_| {}));
+        assert!(out.contains("화자 1"), "{out}");
+        let ups: Vec<_> = fake
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.ends_with("/upload"))
+            .collect();
+        let last: serde_json::Value =
+            serde_json::from_str(&ups.last().unwrap().part("params").unwrap()).unwrap();
+        assert_eq!(last["completion"], "sync");
+        // A wrong secret: a clear message without the secret or the invoke URL.
+        j.speech.clova.secret_key = "WRONG-SECRET".into();
+        let dir2 = TempDir::new("clova2");
+        let f2 = dir2.file("b.wav", &wav(8_000, 1.0));
+        match j.run(&[f2], &|| false, &|_| {}) {
+            JobResult::Error(e) => {
+                let m = e.display(crate::i18n::Lang::Ko);
+                assert!(
+                    m.contains("Secret Key")
+                        && !m.contains("WRONG-SECRET")
+                        && !m.contains("/external/v1/1/abc"),
+                    "{m}"
+                );
+            }
+            other => panic!("{}", text_of(other)),
+        }
+    }
+
+    #[test]
+    fn clova_failure_codes_read_as_words() {
+        let dir = TempDir::new("clova_fail");
+        let file = dir.file("x.mp3", b"ID3");
+        let fake = Fake::start(|r| match r.method.as_str() {
+            "POST" => Reply::json(200, json!({"token":"t9","result":"SUCCEEDED"})),
+            _ => Reply::json(200, json!({"result":"ERROR_AUDIO_EMPTY","message":"empty"})),
+        });
+        let mut j = job(SttEngine::Clova);
+        j.speech.clova.invoke_url = fake.base.clone();
+        j.speech.clova.secret_key = "S-1234".into();
+        match j.run(&[file], &|| false, &|_| {}) {
+            JobResult::Error(JobError::Other(m)) => assert!(m.contains("소리가 없습니다"), "{m}"),
+            other => panic!("{}", text_of(other)),
+        }
+    }
+
+    // ── In the app ─────────────────────────────────────────────────
+
+    use crate::node::NodeMode;
+    use crate::state::App;
+    use crate::store::{Provider, ProviderProfile};
+
+    fn new_app() -> App {
+        let ctx = eframe::egui::Context::default();
+        crate::app::tests::headless_app(&ctx).0
+    }
+
+    fn until_done(app: &mut App, id: usize) {
+        let start = Instant::now();
+        while app.pending.contains_key(&id) {
+            assert!(start.elapsed() < Duration::from_secs(30), "{id} hung");
+            std::thread::sleep(Duration::from_millis(5));
+            app.poll_jobs();
+        }
+    }
+
+    /// A fake speech service plus a fake Gnani language model that writes "minutes" from
+    /// the transcript it was sent (so the saved document shows what was heard).
+    fn services(engine: SttEngine) -> Fake {
+        Fake::start(move |r| {
+            let path = r.path.as_str();
+            if path == "/v1/chat/completions" {
+                let user = r.json()["messages"]
+                    .as_array()
+                    .and_then(|m| m.last())
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let heard: Vec<&str> = user.lines().filter(|l| l.starts_with("화자 ")).collect();
+                let answer = json!({"choices":[{"delta":{"content": format!("# 회의록\n\n요약: {}", heard.join(" / "))},"finish_reason":"stop"}]});
+                return Reply::sse(&[&answer.to_string(), "[DONE]"]);
+            }
+            match (engine, r.method.as_str(), path) {
+                (SttEngine::Rtzr, "POST", "/v1/authenticate") => Reply::json(
+                    200,
+                    json!({"access_token":"E2E-TOK","expire_at": chrono::Utc::now().timestamp() + 21_600}),
+                ),
+                (SttEngine::Rtzr, "POST", "/v1/transcribe") => {
+                    Reply::json(200, json!({"id":"e2e"}))
+                }
+                (SttEngine::Rtzr, "GET", "/v1/transcribe/e2e") => Reply::json(
+                    200,
+                    json!({"status":"completed","results":{"utterances":[
+                    {"start_at":0,"duration":1000,"msg":"예산은 천만 원으로 정했습니다","spk":0},
+                    {"start_at":1000,"duration":1000,"msg":"다음 회의는 금요일입니다","spk":1}]}}),
+                ),
+                (SttEngine::OpenAi, "POST", "/v1/audio/transcriptions") => Reply::json(
+                    200,
+                    json!({
+                    "text":"화자 1: 예산은 천만 원으로 정했습니다\n화자 2: 다음 회의는 금요일입니다",
+                    "usage":{"type":"duration","seconds":2.0}}),
+                ),
+                (SttEngine::Clova, "POST", "/recognizer/upload") => {
+                    Reply::json(200, json!({"token":"e2e","result":"SUCCEEDED"}))
+                }
+                (SttEngine::Clova, "GET", "/recognizer/e2e") => Reply::json(
+                    200,
+                    json!({"result":"COMPLETED","text":"…","segments":[
+                    {"start":0,"end":1000,"text":"예산은 천만 원으로 정했습니다","speaker":{"label":"1"}},
+                    {"start":1000,"end":2000,"text":"다음 회의는 금요일입니다","speaker":{"label":"2"}}]}),
+                ),
+                _ => Reply::json(404, json!({"error":{"message":"not here"}})),
+            }
+        })
+    }
+
+    fn set_engine(app: &mut App, engine: SttEngine, base: &str) {
+        let s = &mut app.config.speech;
+        s.stt_engine = engine;
+        s.stt_diarize = true;
+        s.rtzr.base_url = base.to_string();
+        s.rtzr.client_id = "E2E-ID".into();
+        s.rtzr.client_secret = "E2E-SECRET".into();
+        s.clova.invoke_url = base.to_string();
+        s.clova.secret_key = "E2E-CLOVA".into();
+        for (p, endpoint) in [
+            (Provider::OpenAi, format!("{base}/v1/responses")),
+            (Provider::Gnani, format!("{base}/v1/chat/completions")),
+        ] {
+            app.config.profiles.push(ProviderProfile {
+                provider: p,
+                endpoint,
+                model: p.default_model().to_string(),
+                saved_key: format!("E2E-{}-KEY", p.short()),
+            });
+        }
+    }
+
+    /// Removes a test's saved document and the stand-in folders it left empty.
+    fn remove_saved(path: &str) {
+        let folder = std::path::Path::new(path).parent().unwrap();
+        let _ = std::fs::remove_dir_all(folder);
+        // Only when empty: another test of this run may be writing next to it.
+        let docs = folder.parent().unwrap();
+        let _ = std::fs::remove_dir(docs);
+        let _ = std::fs::remove_dir(docs.parent().unwrap());
+    }
+
+    /// The whole template: a WAV becomes a transcript, the minutes node answers from it,
+    /// and the system output node (after its folder is approved) writes a real .docx whose
+    /// text holds what was heard. Run with RTZR, OpenAI and CLOVA fakes.
+    #[test]
+    fn recording_to_document_end_to_end() {
+        // The template's own target is the Documents folder (a stand-in in tests).
+        let docs = crate::sysout::targets(MINUTES_TARGET, "회의록 저장").unwrap();
+        assert_eq!(docs.len(), 1);
+        assert!(
+            docs[0].starts_with(std::env::temp_dir()),
+            "{}",
+            docs[0].display()
+        );
+        assert!(
+            docs[0]
+                .display()
+                .to_string()
+                .ends_with("documents\\회의록.docx")
+                || docs[0]
+                    .display()
+                    .to_string()
+                    .ends_with("documents/회의록.docx"),
+            "{}",
+            docs[0].display()
+        );
+        for engine in [SttEngine::Rtzr, SttEngine::OpenAi, SttEngine::Clova] {
+            let fake = services(engine);
+            let dir = TempDir::new(&format!("e2e_{engine:?}"));
+            let wav_path = dir.file("회의.wav", &wav(8_000, 2.0));
+            let mut app = new_app();
+            set_engine(&mut app, engine, &fake.base);
+            app.config.system_output = true;
+            let [rec, minutes, save] = app.add_recording_doc_template(None);
+            assert_eq!(
+                app.nodes.iter().find(|n| n.id == minutes).unwrap().inputs,
+                vec![rec]
+            );
+            assert_eq!(
+                app.nodes.iter().find(|n| n.id == save).unwrap().inputs,
+                vec![minutes]
+            );
+            assert_eq!(
+                app.nodes.iter().find(|n| n.id == save).unwrap().mode,
+                NodeMode::SystemWrite
+            );
+            app.attach_files(rec, vec![wav_path]);
+            app.nodes
+                .iter_mut()
+                .find(|n| n.id == minutes)
+                .unwrap()
+                .provider = Some(Provider::Gnani);
+            let folder = format!("pc_e2e_{engine:?}_{}", std::process::id());
+            app.nodes.iter_mut().find(|n| n.id == save).unwrap().prompt =
+                format!("문서/{folder}/회의록.docx");
+
+            app.spawn_generate(rec);
+            assert!(app.streams.contains_key(&rec), "progress shows on the card");
+            until_done(&mut app, rec);
+            let heard = app
+                .nodes
+                .iter()
+                .find(|n| n.id == rec)
+                .unwrap()
+                .output
+                .clone();
+            assert!(
+                heard.contains("화자 1: 예산은 천만 원으로 정했습니다"),
+                "{engine:?}: {heard}"
+            );
+            assert!(
+                heard.contains("화자 2: 다음 회의는 금요일입니다"),
+                "{engine:?}: {heard}"
+            );
+
+            app.spawn_generate(minutes);
+            until_done(&mut app, minutes);
+            let written = app
+                .nodes
+                .iter()
+                .find(|n| n.id == minutes)
+                .unwrap()
+                .output
+                .clone();
+            assert!(written.contains("예산은 천만 원"), "{engine:?}: {written}");
+            let llm = fake
+                .requests()
+                .into_iter()
+                .find(|r| r.path == "/v1/chat/completions")
+                .unwrap();
+            assert_eq!(llm.header("x-api-key-id"), Some("E2E-Gnani-KEY"));
+
+            app.spawn_generate(save);
+            assert!(app.approvals.contains_key(&save), "the save must ask first");
+            app.decide_approval(save, true);
+            until_done(&mut app, save);
+            let out = app
+                .nodes
+                .iter()
+                .find(|n| n.id == save)
+                .unwrap()
+                .output
+                .clone();
+            let path = out
+                .strip_prefix("[저장됨] ")
+                .unwrap_or_else(|| panic!("{engine:?}: {out}"));
+            let file = std::fs::File::open(path).unwrap();
+            let mut zip = zip::ZipArchive::new(file).unwrap();
+            let mut xml = String::new();
+            std::io::Read::read_to_string(&mut zip.by_name("word/document.xml").unwrap(), &mut xml)
+                .unwrap();
+            assert!(
+                xml.contains("예산은 천만 원으로 정했습니다"),
+                "{engine:?}: {xml}"
+            );
+            remove_saved(path);
+        }
+    }
+
+    /// With the Mock model the chain runs as well: the minutes node is given the transcript
+    /// as its input, and a document is saved.
+    #[test]
+    fn recording_to_document_with_the_mock_model() {
+        let fake = services(SttEngine::Rtzr);
+        let dir = TempDir::new("e2e_mock");
+        let wav_path = dir.file("회의.wav", &wav(8_000, 2.0));
+        let mut app = new_app();
+        set_engine(&mut app, SttEngine::Rtzr, &fake.base);
+        app.config.system_output = true;
+        app.config.system_output_auto = true;
+        let [rec, minutes, save] = app.add_recording_doc_template(None);
+        app.attach_files(rec, vec![wav_path]);
+        let folder = format!("pc_e2e_mock_{}", std::process::id());
+        app.nodes.iter_mut().find(|n| n.id == save).unwrap().prompt =
+            format!("문서/{folder}/회의록.docx");
+        for id in [rec, minutes] {
+            app.spawn_generate(id);
+            until_done(&mut app, id);
+        }
+        let node = app.nodes.iter().find(|n| n.id == minutes).unwrap().clone();
+        let given: String = app
+            .ancestor_blocks(&node)
+            .iter()
+            .map(|b| b.text.clone())
+            .collect();
+        assert!(given.contains("화자 1: 예산은"), "{given}");
+        assert!(node.output.contains("데모 출력"), "{}", node.output);
+        app.spawn_generate(save);
+        until_done(&mut app, save);
+        let out = app
+            .nodes
+            .iter()
+            .find(|n| n.id == save)
+            .unwrap()
+            .output
+            .clone();
+        let path = out
+            .strip_prefix("[저장됨] ")
+            .unwrap_or_else(|| panic!("{out}"));
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        assert!(zip.by_name("word/document.xml").is_ok());
+        remove_saved(path);
+    }
+
+    /// A canvas from a file is held before it uploads anything, and the file's paths and
+    /// speech credentials never come in with it.
+    #[test]
+    fn an_untrusted_canvas_holds_before_uploading() {
+        let fake = services(SttEngine::Rtzr);
+        let dir = TempDir::new("untrusted");
+        let wav_path = dir.file("회의.wav", &wav(8_000, 1.0));
+        let mut app = new_app();
+        set_engine(&mut app, SttEngine::Rtzr, &fake.base);
+        let [rec, ..] = app.add_recording_doc_template(None);
+        app.attach_files(rec, vec![wav_path.clone()]);
+        // What a shared file would carry: its creds and paths are stripped before it leaves.
+        let mut doc = app.snapshot();
+        assert!(
+            doc.nodes
+                .iter()
+                .any(|n| n.attachments == vec![wav_path.clone()])
+        );
+        let shared = doc.for_sharing();
+        assert!(shared.config.speech.rtzr.client_secret.is_empty());
+        assert!(
+            shared.config.speech.clova.invoke_url.is_empty()
+                && shared.config.speech.clova.secret_key.is_empty()
+        );
+        assert!(shared.nodes.iter().all(|n| n.attachments.is_empty()));
+        let saved = doc.without_secrets();
+        assert!(saved.config.speech.rtzr.client_id.is_empty());
+        let json = shared.to_json().unwrap();
+        assert!(
+            !json.contains("E2E-SECRET")
+                && !json.contains("E2E-CLOVA")
+                && !json.contains("E2E-Gnani-KEY")
+        );
+        // Opening it: no paths, no credentials from the file, and the node waits.
+        doc.config.speech.rtzr.client_secret = "FROM-FILE".into();
+        doc.config.speech.rtzr.base_url = "https://evil.example".into();
+        let mut other = new_app();
+        other.apply_doc(doc);
+        assert_ne!(other.config.speech.rtzr.client_secret, "FROM-FILE");
+        assert_ne!(other.config.speech.rtzr.base_url, "https://evil.example");
+        assert!(
+            other.untrusted,
+            "a speech-to-text node makes the canvas untrusted"
+        );
+        let rec_node = other
+            .nodes
+            .iter()
+            .find(|n| n.mode == NodeMode::Transcribe)
+            .unwrap()
+            .clone();
+        assert!(rec_node.attachments.is_empty(), "the file's paths came in");
+        // Held even with a recording given on this PC, before anything is sent.
+        set_engine(&mut other, SttEngine::Rtzr, &fake.base);
+        other.attach_files(rec_node.id, vec![wav_path]);
+        other.spawn_generate(rec_node.id);
+        assert!(other.runctl.held.contains_key(&rec_node.id), "not held");
+        assert!(
+            !other.pending.contains_key(&rec_node.id) || other.approvals.contains_key(&rec_node.id)
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            fake.requests().is_empty(),
+            "uploaded before a person looked"
+        );
+    }
+
+    /// A recording given to a model node is refused with where it belongs (it used to be
+    /// read as text); a speech-to-text node takes recordings only.
+    #[test]
+    fn recordings_go_to_speech_to_text_nodes_only() {
+        let dir = TempDir::new("attach");
+        let wav_path = dir.file("회의.wav", &wav(8_000, 0.5));
+        let txt = dir.file("notes.txt", b"hello");
+        let mut app = new_app();
+        app.add_node("일반".into(), "요약".into(), true);
+        app.attach_files(1, vec![wav_path.clone()]);
+        assert!(app.nodes[0].attachments.is_empty());
+        assert!(
+            app.status.contains("음성 → 텍스트 노드에 넣으세요"),
+            "{}",
+            app.status
+        );
+        let mut req = crate::llm::LlmRequest::new("x".into(), Vec::new(), "m".into());
+        let e = crate::attach::add_to(&mut req, std::slice::from_ref(&wav_path)).unwrap_err();
+        assert!(e.contains("음성 → 텍스트"), "{e}");
+        app.nodes[0].mode = NodeMode::Transcribe;
+        app.attach_files(1, vec![txt, wav_path.clone()]);
+        assert_eq!(app.nodes[0].attachments, vec![wav_path.clone()]);
+        // Dropped on the canvas, recordings make a speech-to-text node.
+        app.drop_data_files(vec![wav_path.clone()], None, None);
+        let made = app.nodes.last().unwrap();
+        assert_eq!(
+            (made.mode, made.attachments.clone()),
+            (NodeMode::Transcribe, vec![wav_path])
+        );
+        // No recording: a clear failure, not a hang.
+        app.nodes[0].attachments.clear();
+        app.spawn_generate(1);
+        until_done(&mut app, 1);
+        assert!(
+            app.nodes[0].output.contains("녹음이 없습니다"),
+            "{}",
+            app.nodes[0].output
+        );
+    }
+
+    /// An audio node on Gnani saves one WAV through the media folder, and a speech-to-text
+    /// node linked after it transcribes that file.
+    #[test]
+    fn gnani_audio_node_and_a_transcript_of_its_audio() {
+        let fake = Fake::start(|r| match r.path.as_str() {
+            "/api/v1/tts/inference" => Reply::bytes(200, "audio/wav", wav(24_000, 0.2)),
+            "/stt/v3" => Reply::json(200, json!({"success":true,"transcript":"good morning"})),
+            _ => Reply::json(404, json!({})),
+        });
+        let mut app = new_app();
+        app.config.speech.gnani.base_url = fake.base.clone();
+        app.config.speech.stt_engine = SttEngine::Gnani;
+        app.session_keys
+            .insert(Provider::Gnani, "APP-GNANI-KEY".into());
+        app.add_node("읽기".into(), "Good morning everyone.".into(), true);
+        app.nodes[0].mode = NodeMode::Audio;
+        app.nodes[0].tts_engine = crate::speech::TtsEngine::Gnani;
+        app.add_node("받아 적기".into(), String::new(), true);
+        app.nodes[1].mode = NodeMode::Transcribe;
+        app.nodes[1].add_input(1);
+        app.spawn_generate(1);
+        until_done(&mut app, 1);
+        let audio = app.nodes[0]
+            .audio_path
+            .clone()
+            .unwrap_or_else(|| panic!("{}", app.nodes[0].output));
+        assert!(crate::media::is_own_media(&audio));
+        let info = speech::wav_info_file(Path::new(&audio)).unwrap();
+        assert_eq!(info.rate, 24_000);
+        assert_eq!(app.transcribe_sources(&app.nodes[1]), vec![audio.clone()]);
+        app.spawn_generate(2);
+        until_done(&mut app, 2);
+        assert!(
+            app.nodes[1].output.starts_with("good morning"),
+            "{}",
+            app.nodes[1].output
+        );
+        assert!(
+            fake.requests()
+                .iter()
+                .all(|r| r.header("x-api-key-id") == Some("APP-GNANI-KEY"))
+        );
+        let _ = std::fs::remove_file(&audio);
+    }
+}

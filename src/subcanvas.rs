@@ -102,6 +102,70 @@ pub struct SubResult {
     pub cost: Option<f64>,
 }
 
+/// Why a sub-canvas failed, and what its model calls spent before it did: a failure after
+/// paid calls is still paid for (as a bare text the parent's card, run and budget saw
+/// nothing of it).
+#[derive(Debug)]
+pub struct SubError {
+    pub message: String,
+    pub usage: Option<Usage>,
+    /// Priced call by call, as a finished run's.
+    pub cost: Option<f64>,
+}
+
+/// The message a cancelled sub-canvas ends with.
+const CANCELLED: &str = "취소됨";
+
+impl SubError {
+    /// The parent node's error: the message, with what was spent when anything was.
+    pub(crate) fn into_job_error(self) -> JobError {
+        let base = if self.message == CANCELLED {
+            JobError::Cancelled
+        } else {
+            JobError::Other(self.message)
+        };
+        match self.usage {
+            Some(u) => JobError::SpentPriced(Box::new(base), u, self.cost),
+            None => base,
+        }
+    }
+}
+
+impl From<String> for SubError {
+    fn from(message: String) -> Self {
+        SubError {
+            message,
+            usage: None,
+            cost: None,
+        }
+    }
+}
+
+impl From<&str> for SubError {
+    fn from(message: &str) -> Self {
+        SubError::from(message.to_string())
+    }
+}
+
+impl std::ops::Deref for SubError {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for SubError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl PartialEq<&str> for SubError {
+    fn eq(&self, other: &&str) -> bool {
+        self.message == *other
+    }
+}
+
 /// One node's answer: text, tokens, model.
 /// Text, tokens, model, and the cost when the answer was priced already (a nested
 /// sub-canvas prices its calls one by one; priced again at its last model, an Opus call
@@ -159,7 +223,7 @@ pub fn run_sub(
     input: &str,
     cancel: &AtomicBool,
     progress: &dyn Fn(usize, usize),
-) -> Result<SubResult, String> {
+) -> Result<SubResult, SubError> {
     let lang = runner.cfg.lang;
     for n in &mut nodes {
         if let Some(now) = runner.kb_names.get(&n.knowledge) {
@@ -168,14 +232,15 @@ pub fn run_sub(
     }
     let ids: Vec<usize> = nodes.iter().filter(|n| n.enabled).map(|n| n.id).collect();
     if ids.is_empty() {
-        return Err("하위 캔버스에 켜진 노드가 없습니다".to_string());
+        return Err("하위 캔버스에 켜진 노드가 없습니다".into());
     }
     if let Some(bad) = nodes.iter().find(|n| n.enabled && !supported(n.mode)) {
         return Err(format!(
             "하위 캔버스의 '{}' 노드는 {} 모드라 여기서 실행할 수 없습니다 (승인·시스템 출력은 사람이 필요하고, 기억 쓰기는 저장되지 않습니다)",
             bad.title,
             crate::blueprint::mode_name(bad.mode)
-        ));
+        )
+        .into());
     }
     for n in &mut nodes {
         n.output.clear();
@@ -202,17 +267,28 @@ pub fn run_sub(
     let mut cost: Option<f64> = None;
     let mut last_model = String::new();
     let mut begun = 0;
+    // Every way out after a call keeps what the calls spent (a cancel or a time-out too:
+    // the calls before it were billed).
+    let spent = |message: String, usage: Option<Usage>, cost: Option<f64>| SubError {
+        message,
+        usage,
+        cost,
+    };
     // Waves: every node whose inputs ended starts (up to the limit), on threads of its own;
     // what they answer is put on the canvas before the next wave is chosen.
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err("취소됨".to_string());
+            return Err(spent(CANCELLED.to_string(), usage, cost));
         }
         if sched.done() {
             break;
         }
         if sched.stuck() {
-            return Err("하위 캔버스의 연결이 서로를 기다립니다 (순환)".to_string());
+            return Err(spent(
+                "하위 캔버스의 연결이 서로를 기다립니다 (순환)".to_string(),
+                usage,
+                cost,
+            ));
         }
         let mut runs: Vec<(usize, PromptNode, bool)> = Vec::new();
         for id in sched.ready() {
@@ -274,15 +350,19 @@ pub fn run_sub(
                         n.output = text;
                     }
                 }
-                Err(JobError::Cancelled) => return Err("취소됨".to_string()),
-                Err(JobError::Spent(inner, _)) if matches!(*inner, JobError::Cancelled) => {
-                    return Err("취소됨".to_string());
-                }
                 Err(e) => {
-                    // A failed agent's billed steps are this run's cost too.
-                    if let JobError::Spent(_, u) = &e {
-                        usage.get_or_insert_with(Usage::default).add(u);
-                        if let Some(n) = nodes.iter().find(|n| n.id == id) {
+                    // A failed agent's billed steps (or a nested canvas's calls, priced
+                    // already) are this run's cost too.
+                    let (paid, priced) = match &e {
+                        JobError::Spent(_, u) => (Some(*u), None),
+                        JobError::SpentPriced(_, u, c) => (Some(*u), *c),
+                        JobError::NoAnswer(_, Some(u)) => (Some(*u), None),
+                        _ => (None, None),
+                    };
+                    if let Some(u) = paid {
+                        usage.get_or_insert_with(Usage::default).add(&u);
+                        let c = priced.or_else(|| {
+                            let n = nodes.iter().find(|n| n.id == id)?;
                             let provider = n.provider.unwrap_or(runner.default_provider);
                             let model = n.effective_model(
                                 runner
@@ -291,10 +371,20 @@ pub fn run_sub(
                                     .map(String::as_str)
                                     .unwrap_or(provider.default_model()),
                             );
-                            if let Some(c) = crate::pricing::cost(&model, u, chrono::Utc::now()) {
-                                *cost.get_or_insert(0.0) += c;
-                            }
+                            crate::pricing::cost(&model, &u, chrono::Utc::now())
+                        });
+                        if let Some(c) = c {
+                            *cost.get_or_insert(0.0) += c;
                         }
+                    }
+                    let cancelled = match &e {
+                        JobError::Spent(inner, _) | JobError::SpentPriced(inner, _, _) => {
+                            matches!(**inner, JobError::Cancelled)
+                        }
+                        other => matches!(other, JobError::Cancelled),
+                    };
+                    if cancelled {
+                        return Err(spent(CANCELLED.to_string(), usage, cost));
                     }
                     set_output(&mut nodes, id, format!("[오류] {}", e.display(lang)));
                     failed.push(id);
@@ -314,7 +404,11 @@ pub fn run_sub(
         .collect();
     if !ends.is_empty() && ends.iter().all(|n| failed.contains(&n.id)) {
         let first = ends[0];
-        return Err(format!("'{}': {}", first.title, first.output));
+        return Err(spent(
+            format!("'{}': {}", first.title, first.output),
+            usage,
+            cost,
+        ));
     }
     let text = match ends.as_slice() {
         [one] => one.output.clone(),
@@ -546,6 +640,19 @@ fn run_node(
             let outside = runner.outside || crate::runctl::outside_source(nodes, node.id).is_some();
             return nested(runner, node, &crate::exec::joined(&direct), outside, cancel);
         }
+        // These need this PC's speech keys and an upload a person approved for this canvas.
+        NodeMode::Transcribe => {
+            return Err(JobError::Other(format!(
+                "'{}': 음성 → 텍스트 노드는 하위 캔버스 안에서 실행할 수 없습니다",
+                node.title
+            )));
+        }
+        NodeMode::Audio if node.tts_engine == crate::speech::TtsEngine::Gnani => {
+            return Err(JobError::Other(format!(
+                "'{}': Gnani 음성은 하위 캔버스 안에서 쓸 수 없습니다 — Windows 음성으로 바꾸세요",
+                node.title
+            )));
+        }
         NodeMode::Image | NodeMode::Audio => {
             let media = if node.mode == NodeMode::Image {
                 crate::media::MediaKind::Image
@@ -554,7 +661,7 @@ fn run_node(
             };
             let mut parts = vec![node.prompt.clone()];
             parts.extend(context.iter().map(|c| c.text.clone()));
-            let stem = format!("sub_{}_{}", node.id, crate::state::unix_now());
+            let stem = crate::media::unique_stem(&format!("sub_{}", node.id));
             let wait = timeout.saturating_mul(3).max(Duration::from_secs(120));
             return match crate::run::make_media(
                 media,
@@ -830,8 +937,7 @@ fn nested(
     };
     match run_sub(&child, doc.nodes, input, cancel, &|_, _| {}) {
         Ok(out) => Ok((out.text, out.usage, out.model, out.cost)),
-        Err(e) if e == "취소됨" => Err(JobError::Cancelled),
-        Err(e) => Err(JobError::Other(e)),
+        Err(e) => Err(e.into_job_error()),
     }
 }
 
@@ -1307,7 +1413,7 @@ mod tests {
         n
     }
 
-    fn run(nodes: Vec<PromptNode>, input: &str) -> Result<SubResult, String> {
+    fn run(nodes: Vec<PromptNode>, input: &str) -> Result<SubResult, SubError> {
         run_sub(&runner(), nodes, input, &AtomicBool::new(false), &|_, _| {})
     }
 
@@ -1554,5 +1660,63 @@ mod tests {
             .err()
             .unwrap();
         assert!(!e.contains("외부 글"), "{e}");
+    }
+
+    /// R15: a sub-canvas that fails after a paid call still says what that call used and
+    /// cost (the error was a bare text: the parent's card, run and budget saw nothing).
+    #[test]
+    fn a_failed_sub_canvas_keeps_what_its_calls_spent() {
+        struct PaidThenFail;
+        impl LlmClient for PaidThenFail {
+            fn name(&self) -> &str {
+                "paid-then-fail"
+            }
+            fn generate_full(&self, req: &LlmRequest) -> Result<LlmOutput, crate::llm::LlmError> {
+                if req.prompt.contains("실패") {
+                    return Err(crate::llm::LlmError::BadResponse("깨진 응답".to_string()));
+                }
+                Ok(LlmOutput {
+                    text: "답".into(),
+                    usage: Some(Usage {
+                        output: 1_000_000,
+                        calls: 1,
+                        ..Usage::default()
+                    }),
+                })
+            }
+        }
+        let client: Arc<dyn LlmClient> = Arc::new(PaidThenFail);
+        let mut r = runner();
+        r.clients = [(Provider::Mock, client)].into_iter().collect();
+        r.default_provider = Provider::Mock;
+        r.limit = 1;
+        let mut paid = node(1, NodeMode::Normal, "가", &[]);
+        paid.model = Some("claude-opus-5-5".into());
+        let mut fails = node(2, NodeMode::Normal, "실패", &[1]);
+        fails.auto_retries = Some(0);
+        let e = run_sub(
+            &r,
+            vec![paid, fails],
+            "",
+            &AtomicBool::new(false),
+            &|_, _| {},
+        )
+        .expect_err("setup: the sub-canvas fails");
+        assert!(
+            e.usage.is_some_and(|u| u.output == 1_000_000),
+            "the paid call's tokens were dropped: {e}"
+        );
+        // 1M output tokens on Opus 5.5 at $20 per million.
+        assert!(
+            e.cost.is_some_and(|c| (c - 20.0).abs() < 1e-6),
+            "{:?}",
+            e.cost
+        );
+        // The node's error carries them on to the parent run.
+        let job = e.into_job_error();
+        assert!(
+            matches!(&job, JobError::SpentPriced(_, u, Some(c)) if u.output == 1_000_000 && (*c - 20.0).abs() < 1e-6),
+            "{job:?}"
+        );
     }
 }

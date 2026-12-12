@@ -125,7 +125,9 @@ pub fn results_table(nodes: &[crate::node::PromptNode], json: bool, failed_only:
             .collect();
         return serde_json::to_string_pretty(&list).unwrap_or_default();
     }
-    let cell = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    // Quoted, and a text that starts like a formula made text: Excel runs a quoted
+    // `"=1+1"` all the same (an output is the model's, or a web page's, words).
+    let cell = |s: &str| format!("\"{}\"", crate::filegen::safe_cell(s).replace('"', "\"\""));
     let mut out = String::from(
         "\u{feff}id,title,status,model,input_tokens,output_tokens,cost_usd,output\r\n",
     );
@@ -235,6 +237,30 @@ mod tests {
     fn markdown_flattens_title_newlines() {
         let md = to_markdown("A\nB", "C");
         assert!(md.starts_with("# A B\n\nC"));
+    }
+
+    /// Repro 2026-12-12 R11: an output that starts like a formula was written as a quoted
+    /// cell, which Excel still runs.
+    #[test]
+    fn repro_1212_11_results_csv_guards_formulas() {
+        let mut n = crate::node::PromptNode::new(
+            1,
+            "=HYPERLINK(\"x\")".to_string(),
+            "x".to_string(),
+            true,
+            [0.0, 0.0],
+        );
+        n.output = "=1+1".to_string();
+        n.model = Some("@m".to_string());
+        let csv = results_table(&[n], false, false);
+        let line = csv.lines().nth(1).unwrap_or_default().to_string();
+        assert!(
+            !line.contains("\"=1+1\""),
+            "an output starting with '=' is written as a live formula cell: {line}"
+        );
+        assert!(line.contains("\"'=1+1\""), "{line}");
+        assert!(line.contains("\"'=HYPERLINK(\"\"x\"\")\""), "{line}");
+        assert!(line.contains("\"'@m\""), "{line}");
     }
 
     /// Results as a table: a status per row, quotes kept inside cells, failures alone.

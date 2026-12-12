@@ -68,6 +68,8 @@ pub fn context_tokens(p: Provider) -> usize {
         Provider::Local => 131_072,
         // Past 272K input tokens a request costs double.
         Provider::OpenAi => 272_000,
+        // Evon: 64K context, 62K of it input.
+        Provider::Gnani => 62_000,
     }
 }
 

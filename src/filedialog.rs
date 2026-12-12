@@ -25,6 +25,8 @@ pub(crate) enum FileFor {
     SaveAs(String),
     /// The confirm window's "save and start new".
     SaveThenNew,
+    /// The open confirm's "save and open": the file to open once saved.
+    SaveThenOpen(PathBuf),
     SaveResults,
     /// An AI answer of the live results (its id), as any kind of file or only one.
     SaveAiAnswer(u64, crate::liveai::SaveAs),
@@ -93,7 +95,7 @@ impl FileFor {
         let json = || new().add_filter("JSON", &["json"]);
         let picked = match self {
             Self::OpenCanvas | Self::ImportBlueprint => json().pick_file(),
-            Self::ExportCanvas | Self::SaveThenNew => {
+            Self::ExportCanvas | Self::SaveThenNew | Self::SaveThenOpen(_) => {
                 json().set_file_name("symphony-canvas.json").save_file()
             }
             Self::ExportBlueprint(name) | Self::SaveAs(name) => {
@@ -139,6 +141,7 @@ impl FileFor {
                         t(lang, "분석할 수 있는 파일"),
                         crate::attach::PICKER_EXTENSIONS,
                     )
+                    .add_filter(t(lang, "녹음 파일"), crate::speech::AUDIO_EXTENSIONS)
                     .add_filter(t(lang, "모든 파일"), &["*"])
                     .pick_files()
                     .unwrap_or_default();
@@ -259,6 +262,13 @@ impl App {
                 if self.new_confirm_open && self.save_document_to(path) {
                     self.new_confirm_open = false;
                     self.reset_workspace();
+                }
+            }
+            FileFor::SaveThenOpen(open) => {
+                // Only the file still waiting to open (not cancelled meanwhile).
+                if self.pending_open.as_ref() == Some(&open) && self.save_document_to(path) {
+                    self.pending_open = None;
+                    self.open_from_path(&open);
                 }
             }
             FileFor::SaveResults => {

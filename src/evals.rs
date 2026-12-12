@@ -79,14 +79,22 @@ pub struct Check {
 
 pub type Row = BTreeMap<String, String>;
 
+/// A dataset's rows (at most `MAX_ROWS`) and how many it had.
+pub struct Loaded {
+    pub rows: Vec<Row>,
+    pub total: usize,
+}
+
 /// Reads a dataset: CSV with a header line, or JSONL objects.
-pub fn load_rows(path: &str) -> Result<Vec<Row>, String> {
+pub fn load_rows(path: &str) -> Result<Loaded, String> {
     let path = path.trim();
     if path.is_empty() {
         return Err("데이터셋 파일을 고르세요".to_string());
     }
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("데이터셋을 읽지 못했습니다: {e}"))?;
+    // Decoded like an attachment: a CSV saved by Excel (CP949) or Notepad (UTF-16) was
+    // refused as "not UTF-8".
+    let bytes = std::fs::read(path).map_err(|e| format!("데이터셋을 읽지 못했습니다: {e}"))?;
+    let text = crate::attach::decode(&bytes)?;
     let text = text.trim_start_matches('\u{feff}');
     let jsonl = Path::new(path)
         .extension()
@@ -99,7 +107,11 @@ pub fn load_rows(path: &str) -> Result<Vec<Row>, String> {
     if rows.is_empty() {
         return Err("데이터셋에 행이 없습니다".to_string());
     }
-    Ok(rows.into_iter().take(MAX_ROWS).collect())
+    let total = rows.len();
+    Ok(Loaded {
+        rows: rows.into_iter().take(MAX_ROWS).collect(),
+        total,
+    })
 }
 
 fn jsonl_rows(text: &str) -> Result<Vec<Row>, String> {
@@ -483,6 +495,35 @@ mod tests {
         assert!(jsonl_rows("[1]").is_err());
         let vars = row_vars(&rows[0]);
         assert!(vars.iter().any(|v| v.name == "expected"));
+    }
+
+    /// A dataset saved by Excel or Notepad (CP949, UTF-16) reads like an attachment does,
+    /// and rows past the limit are counted, not silently dropped.
+    #[test]
+    fn datasets_decode_like_attachments_and_report_truncation() {
+        let dir = crate::store::TestDir::new("pc_evals_data");
+        let cp949 = dir.path().join("ko.csv");
+        let (bytes, _, _) = encoding_rs::EUC_KR.encode("질문,정답\n하늘,파랑\n");
+        std::fs::write(&cp949, &bytes).unwrap();
+        let got = load_rows(&cp949.display().to_string()).expect("CP949 dataset");
+        assert_eq!(got.rows[0]["질문"], "하늘");
+        let utf16 = dir.path().join("u16.csv");
+        let mut bytes = vec![0xFF, 0xFE];
+        for w in "q,a\nx,y\n".encode_utf16() {
+            bytes.extend(w.to_le_bytes());
+        }
+        std::fs::write(&utf16, &bytes).unwrap();
+        let got = load_rows(&utf16.display().to_string()).expect("UTF-16 dataset");
+        assert_eq!(got.rows[0]["q"], "x");
+        let big = dir.path().join("big.csv");
+        let mut text = String::from("q\n");
+        for i in 0..MAX_ROWS + 7 {
+            text.push_str(&format!("r{i}\n"));
+        }
+        std::fs::write(&big, text).unwrap();
+        let got = load_rows(&big.display().to_string()).unwrap();
+        assert_eq!(got.rows.len(), MAX_ROWS);
+        assert_eq!(got.total, MAX_ROWS + 7, "the dropped rows were not counted");
     }
 
     /// A failed check reads in the screen's language (the empty-value note was Korean on

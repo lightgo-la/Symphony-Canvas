@@ -58,7 +58,8 @@ debug = 1
 # Job Objects: end an MCP server's / Python script's whole process tree with it.
 # Cryptography: DPAPI for the keys saved in the settings file.
 # Com, Shell: the real Desktop and Startup folders for the system output node.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell"] }
+# WindowsAndMessaging: a second copy brings the first one's window forward (or says why not).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 # Audio nodes: the voices installed in Windows. The version accesskit already brings in.
 windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Media_Core", "Media_SpeechSynthesis", "Storage_Streams"] }
 

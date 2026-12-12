@@ -212,6 +212,36 @@ const STOP_GRAMS: [(char, char); 44] = [
 /// Topic pairs a memory item shares with the request at least.
 const MIN_SHARED: usize = 2;
 
+/// The memory items that can stand for a source on `result` (the text of `subject`): not
+/// one the node being checked wrote itself, nor one that holds that text nearly word for
+/// word. Either "confirmed" a result by itself in a fact check.
+pub(crate) fn independent_memory(
+    items: &[crate::memory::MemoryItem],
+    subject: &str,
+    result: &str,
+) -> Vec<crate::memory::MemoryItem> {
+    let subject = subject.trim();
+    let result_grams = grams(result);
+    items
+        .iter()
+        .filter(|item| {
+            let by = item.by.trim();
+            // The subject is the node's title, or it with what part was asked about.
+            let own = !by.is_empty()
+                && subject
+                    .strip_prefix(by)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '(']));
+            let g: HashSet<(char, char)> = grams(&item.text)
+                .into_iter()
+                .filter(|g| !STOP_GRAMS.contains(g))
+                .collect();
+            let copy = g.len() >= 4 && g.intersection(&result_grams).count() * 10 >= g.len() * 8;
+            !own && !copy
+        })
+        .cloned()
+        .collect()
+}
+
 /// The canvas memory items that share the most with `terms` (at most `k`), as sources.
 /// Items holding outside text say so in their title.
 pub(crate) fn memory_sources(

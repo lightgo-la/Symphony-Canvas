@@ -632,6 +632,11 @@ pub struct RunRecord {
     /// Version of the canvas the run started from (see `versions`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The process that made the run (0: a record from before this was kept). While that
+    /// process still runs, the run is its, not one to resume: a second copy of the app
+    /// offered it and ran every node again, paid twice.
+    #[serde(default)]
+    pub pid: u32,
     /// Where each node's entry is in `nodes` (memory only, see `put`).
     #[serde(skip)]
     pub at: HashMap<usize, usize>,
@@ -704,6 +709,7 @@ impl RunRecord {
             mode,
             scope: scope.to_string(),
             queue,
+            pid: std::process::id(),
             vars: vars
                 .iter()
                 .map(|v| RunVar {
@@ -788,11 +794,31 @@ pub fn usage_tokens(u: &Usage) -> u64 {
     u.input + u.cache_read + u.cache_write + u.output
 }
 
-/// Sortable and unique enough: local time plus a few random hex digits.
+/// Sortable and unique enough: UTC time plus a few random hex digits. Local time sorted
+/// wrong across a change to or from summer time (an hour repeats) or a move to another
+/// zone, and the newest record was taken for one that was not.
 pub fn new_run_id() -> String {
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
     let salt = crate::otel::random_hex(2);
     format!("{stamp}-{salt}")
+}
+
+/// When a record file's run started, as UTC seconds, from its name: `YYYYMMDDTHHMMSSZ`
+/// (UTC), or the older `YYYYMMDD-HHMMSS` (this PC's local time then, read as local now).
+/// None for a name that says neither.
+fn record_started(path: &Path) -> Option<i64> {
+    use chrono::{NaiveDateTime, TimeZone};
+    let name = path.file_name()?.to_str()?;
+    let id = name.strip_prefix("run-")?.strip_suffix(".json")?;
+    if let Some(stamp) = id.get(..16).filter(|s| s.ends_with('Z')) {
+        let at = NaiveDateTime::parse_from_str(&stamp[..15], "%Y%m%dT%H%M%S").ok()?;
+        return Some(at.and_utc().timestamp());
+    }
+    let at = NaiveDateTime::parse_from_str(id.get(..15)?, "%Y%m%d-%H%M%S").ok()?;
+    chrono::Local
+        .from_local_datetime(&at)
+        .earliest()
+        .map(|t| t.timestamp())
 }
 
 /// Folder of the run records, next to the save file (`…/prompt_canvas_gui-runs`).
@@ -810,7 +836,8 @@ pub fn record_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("run-{safe}.json"))
 }
 
-/// Record files, newest first (their names sort by start time).
+/// Record files, newest first by the start time in their names (a name that says none
+/// counts as oldest).
 fn record_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|rd| {
@@ -824,9 +851,12 @@ fn record_files(dir: &Path) -> Vec<PathBuf> {
                 .collect()
         })
         .unwrap_or_default();
-    files.sort();
-    files.reverse();
-    files
+    // The time read once per file, then the name to break ties.
+    let mut keyed: Vec<(Option<i64>, PathBuf)> =
+        files.drain(..).map(|p| (record_started(&p), p)).collect();
+    keyed.sort();
+    keyed.reverse();
+    keyed.into_iter().map(|(_, p)| p).collect()
 }
 
 pub fn load_record(path: &Path) -> Option<RunRecord> {
@@ -925,7 +955,8 @@ pub fn prune(dir: &Path, keep: usize) {
 /// The newest record, when it is a run that never ended and still fits this canvas.
 pub fn interrupted_run(dir: &Path, nodes: &[PromptNode]) -> Option<RunRecord> {
     let newest = record_files(dir).into_iter().next()?;
-    load_record(&newest).filter(|r| r.resumable() && r.matches(nodes))
+    load_record(&newest)
+        .filter(|r| r.resumable() && r.matches(nodes) && !crate::instance::is_running_copy(r.pid))
 }
 
 /// Usage and cost of two tries together (a cost nobody priced stays out).
@@ -1136,6 +1167,66 @@ mod tests {
         rec.done = vec![1];
         assert!(!rec.resumable(), "nothing left to run");
     }
+
+    /// A run another copy of the app is still making is not offered to resume (it ran
+    /// every node again, paid twice); once that copy has ended it is.
+    #[cfg(windows)]
+    #[test]
+    fn a_run_of_a_live_copy_is_not_offered() {
+        let dir = crate::store::TestDir::new("symphony-resume-pid");
+        let node = PromptNode::new(1, "요약".into(), "x".into(), true, [0.0, 0.0]);
+        // Another copy of this program, kept waiting until killed.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "runctl::tests::wait_as_another_copy",
+                "--exact",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("SC_TEST_WAIT_AS_COPY", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let rec = RunRecord {
+            id: "20260101-000000-aa".into(),
+            queue: vec![1],
+            nodes: vec![RunNode::of(&node, 0)],
+            pid: child.id(),
+            ..Default::default()
+        };
+        write_file(
+            &record_path(dir.path(), &rec.id),
+            &serde_json::to_string(&rec).unwrap(),
+        );
+        let offered = interrupted_run(dir.path(), std::slice::from_ref(&node)).is_some();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!offered, "a live copy's run was offered");
+        assert!(
+            interrupted_run(dir.path(), std::slice::from_ref(&node)).is_some(),
+            "the ended copy's run was not offered"
+        );
+    }
+
+    /// The other copy of `a_run_of_a_live_copy_is_not_offered`: waits for its input to close
+    /// (at most 60 s). Does nothing when run on its own.
+    #[test]
+    #[ignore]
+    fn wait_as_another_copy() {
+        if std::env::var_os("SC_TEST_WAIT_AS_COPY").is_none() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let mut buf = String::new();
+        while started.elapsed() < std::time::Duration::from_secs(60) {
+            match std::io::stdin().read_line(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
     /// The walk back finds outside text through other steps, stops at an approval, and
     /// ignores a source that answered nothing.
     #[test]
@@ -1258,5 +1349,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Run records are named in UTC, so the newest is the newest across a time change or a
+    /// move to another zone; files named the old way (local time) still sort by when they
+    /// started.
+    #[test]
+    fn run_records_sort_by_their_utc_start() {
+        let id = new_run_id();
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H").to_string();
+        assert!(id.starts_with(&stamp) && id.contains('Z'), "{id}");
+        let dir = std::env::temp_dir().join(format!("symphony-runs-utc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 15:00 local on the 12th is after 00:00 UTC on the 12th in every zone (+-14 h).
+        let old_local = dir.join("run-20261212-150000-aa.json");
+        let new_utc = dir.join("run-20261212T000000Z-bb.json");
+        let newer_utc = dir.join("run-20261213T060000Z-cc.json");
+        for p in [&old_local, &new_utc, &newer_utc] {
+            std::fs::write(p, "{}").unwrap();
+        }
+        let files = record_files(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(files, vec![newer_utc, old_local, new_utc]);
     }
 }

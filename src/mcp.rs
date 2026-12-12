@@ -335,6 +335,9 @@ enum Transport {
         child: Child,
         stdin: StdinWriter,
         inbox: Mutex<mpsc::Receiver<Incoming>>,
+        /// Raised by the reader when the server's output ended: it died (or closed it),
+        /// and nothing it was asked will be answered.
+        ended: Arc<std::sync::atomic::AtomicBool>,
         /// `npx` runs the server as a grandchild (cmd.exe → node); killing `child` alone
         /// left it running. Dropped after `drop` kills the child, taking the tree with it.
         _tree: Option<crate::proctree::ProcessTree>,
@@ -346,6 +349,18 @@ enum Transport {
         /// `Mcp-Session-Id` the server handed out at initialize, sent back on every request.
         session: Mutex<Option<String>>,
     },
+}
+
+/// What a request whose session the server ended fails with (after one new session).
+const SESSION_GONE: &str = "서버 세션이 끝났습니다. 다시 연결하세요";
+
+/// `initialize`'s parameters.
+fn init_params() -> serde_json::Value {
+    serde_json::json!({
+        "protocolVersion": MCP_VERSIONS[0],
+        "capabilities": {},
+        "clientInfo": {"name": "symphony-canvas", "version": env!("CARGO_PKG_VERSION")},
+    })
 }
 
 /// One live MCP server connection.
@@ -561,6 +576,8 @@ impl McpClient {
         // as long as it was connected, and one endless line grew without limit.
         let (tx, rx) = mpsc::sync_channel(INBOX_MAX);
         let reader_name = format!("mcp-{}", config.name);
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_ended = Arc::clone(&ended);
         std::thread::Builder::new()
             .name(reader_name)
             .spawn(move || {
@@ -570,7 +587,11 @@ impl McpClient {
                     let line = match read_capped_line(&mut reader, &mut buf, LINE_MAX) {
                         Ok(Some(line)) => line,
                         Ok(None) => continue,
-                        Err(_) => break,
+                        Err(_) => {
+                            // End of output: the server is gone.
+                            reader_ended.store(true, Ordering::SeqCst);
+                            break;
+                        }
                     };
                     let line = line.trim();
                     if line.is_empty() {
@@ -590,6 +611,7 @@ impl McpClient {
             child,
             stdin: StdinWriter::spawn(stdin),
             inbox: Mutex::new(rx),
+            ended,
             _tree: tree,
         })
     }
@@ -600,12 +622,31 @@ impl McpClient {
     }
 
     fn initialize(&self, timeout: Duration) -> Result<(), McpError> {
-        let params = serde_json::json!({
-            "protocolVersion": MCP_VERSIONS[0],
-            "capabilities": {},
-            "clientInfo": {"name": "symphony-canvas", "version": env!("CARGO_PKG_VERSION")},
-        });
-        let resp = self.call("initialize", params, timeout)?;
+        let resp = self.call("initialize", init_params(), timeout)?;
+        self.take_init(&resp)?;
+        self.notify("notifications/initialized", timeout)
+    }
+
+    /// A Streamable HTTP server lost the session (404 to a request that had its id): a new
+    /// one, as the spec asks — initialize without the old id, then `initialized`. Sent
+    /// directly, under the call lock its caller holds.
+    fn start_session_again(&self, timeout: Duration) -> Result<(), McpError> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let resp = self
+            .http_post(
+                &build_request(id, "initialize", init_params()),
+                true,
+                timeout,
+            )?
+            .ok_or_else(|| McpError::Protocol("응답 없음".to_string()))?;
+        check_rpc_error(&resp)?;
+        self.take_init(&resp)?;
+        let note = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        self.http_post(&note, false, timeout).map(|_| ())
+    }
+
+    /// Keeps what an `initialize` answer agreed: the version and the capabilities.
+    fn take_init(&self, resp: &serde_json::Value) -> Result<(), McpError> {
         let Some(result) = resp.get("result") else {
             return Err(McpError::Protocol("initialize 실패".to_string()));
         };
@@ -625,7 +666,7 @@ impl McpClient {
         if let Ok(mut c) = self.capabilities.lock() {
             *c = result.get("capabilities").cloned().unwrap_or_default();
         }
-        self.notify("notifications/initialized", timeout)
+        Ok(())
     }
 
     /// Sends a notification (no response).
@@ -723,13 +764,15 @@ impl McpClient {
                 return Ok(Some(v));
             }
             let text: String = text.chars().take(300).collect();
-            return Err(
-                if status.as_u16() == 404 && session.lock().is_ok_and(|s| s.is_some()) {
-                    McpError::Protocol("서버 세션이 끝났습니다. 다시 연결하세요".to_string())
-                } else {
-                    McpError::Server(i64::from(status.as_u16()), text)
-                },
-            );
+            if status.as_u16() == 404
+                && let Ok(mut s) = session.lock()
+                && s.is_some()
+            {
+                // The session is gone: its id must not go on the new one's initialize.
+                *s = None;
+                return Err(McpError::Protocol(SESSION_GONE.to_string()));
+            }
+            return Err(McpError::Server(i64::from(status.as_u16()), text));
         }
         if !expect {
             return Ok(None);
@@ -1015,14 +1058,26 @@ impl McpClient {
             }
         };
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        if let Transport::Http { .. } = &self.transport {
+            let req = build_request(id, method, params.clone());
+            let answer = match self.http_post(&req, true, timeout) {
+                // The spec's MUST: a 404 to a request with a session id starts a new
+                // session, and the request goes once more in it.
+                Err(McpError::Protocol(m)) if m == SESSION_GONE && method != "initialize" => {
+                    self.start_session_again(timeout)?;
+                    let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+                    self.http_post(&build_request(id, method, params), true, timeout)?
+                }
+                other => other?,
+            };
+            return answer.ok_or_else(|| McpError::Protocol("응답 없음".to_string()));
+        }
         let req = build_request(id, method, params);
         let (stdin, inbox) = match &self.transport {
-            Transport::Http { .. } => {
-                return self
-                    .http_post(&req, true, timeout)?
-                    .ok_or_else(|| McpError::Protocol("응답 없음".to_string()));
-            }
             Transport::Stdio { stdin, inbox, .. } => (stdin, inbox),
+            Transport::Http { .. } => {
+                return Err(McpError::Protocol("HTTP 전송이 아닙니다".to_string()));
+            }
         };
         let inbox = inbox
             .lock()
@@ -1071,6 +1126,14 @@ impl McpClient {
         // Every way the time runs out ends here.
         cancelled();
         Err(McpError::Timeout)
+    }
+
+    /// The server can still answer: a stdio server whose output ended (it died) cannot.
+    pub fn is_alive(&self) -> bool {
+        match &self.transport {
+            Transport::Stdio { ended, .. } => !ended.load(Ordering::SeqCst),
+            Transport::Http { .. } => true,
+        }
     }
 
     /// Whether the server declared the Skills extension.
@@ -1354,8 +1417,26 @@ pub struct McpManager {
 }
 
 impl McpManager {
+    /// Connected and alive: a server that died shows as disconnected, so connecting it
+    /// again is allowed (it was refused as "already connected" for good).
     pub fn is_connected(&self, name: &str) -> bool {
-        self.clients.contains_key(name)
+        self.clients.get(name).is_some_and(|c| c.is_alive())
+    }
+
+    /// Lets go of the clients whose server died (dropping one ends what is left of its
+    /// process); returns their names, sorted.
+    pub fn drop_dead(&mut self) -> Vec<String> {
+        let mut dead: Vec<String> = self
+            .clients
+            .iter()
+            .filter(|(_, c)| !c.is_alive())
+            .map(|(name, _)| name.clone())
+            .collect();
+        dead.sort();
+        for name in &dead {
+            self.clients.remove(name);
+        }
+        dead
     }
 
     /// Adds a client connected elsewhere (connecting blocks, so it runs off the UI thread).
@@ -1368,11 +1449,15 @@ impl McpManager {
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<McpClient>> {
-        self.clients.get(name).cloned()
+        self.clients.get(name).filter(|c| c.is_alive()).cloned()
     }
 
     pub fn connected_names(&self) -> Vec<String> {
-        self.clients.keys().cloned().collect()
+        self.clients
+            .iter()
+            .filter(|(_, c)| c.is_alive())
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 }
 
@@ -2240,7 +2325,8 @@ for line in sys.stdin:
     /// JSON-RPC body (only stateless servers' 400 bodies are read as answers).
     #[test]
     fn older_servers_keep_the_session_message() {
-        let (url, _rx) = scripted(5, |method, _| {
+        // Started again once (initialize, initialized, the request), then given up.
+        let (url, _rx) = scripted(7, |method, _| {
             match method {
             "server/discover" => (200, r#"{"jsonrpc":"2.0","id":"ID","error":{"code":-32601,"message":"no"}}"#.to_string()),
             "initialize" => (200, r#"{"jsonrpc":"2.0","id":"ID","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#.to_string()),
@@ -2252,5 +2338,92 @@ for line in sys.stdin:
         assert!(!client.is_modern());
         let err = client.list_tools(Duration::from_secs(10)).unwrap_err();
         assert!(err.to_string().contains("세션"), "{err}");
+    }
+
+    /// A 404 to a request with a session id: the session is gone, so the client starts a
+    /// new one (initialize without the old id) and sends the request once more.
+    #[test]
+    fn a_lost_session_is_started_again_once() {
+        let lists = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&lists);
+        let (url, rx) = scripted(7, move |method, _| {
+            match method {
+            "server/discover" => (200, r#"{"jsonrpc":"2.0","id":"ID","error":{"code":-32601,"message":"no"}}"#.to_string()),
+            "initialize" => (200, r#"{"jsonrpc":"2.0","id":"ID","result":{"protocolVersion":"2025-11-25","capabilities":{}}}"#.to_string()),
+            "notifications/initialized" => (202, String::new()),
+            _ if seen.fetch_add(1, Ordering::SeqCst) == 0 => {
+                (404, r#"{"jsonrpc":"2.0","id":"ID","error":{"code":-32001,"message":"Session not found"}}"#.to_string())
+            }
+            _ => (200, r#"{"jsonrpc":"2.0","id":"ID","result":{"tools":[{"name":"t"}]}}"#.to_string()),
+        }
+        });
+        let client = McpClient::connect(&remote(url), Duration::from_secs(10)).unwrap();
+        let tools = client.list_tools(Duration::from_secs(10)).unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(lists.load(Ordering::SeqCst), 2);
+        let reqs: Vec<String> = rx.try_iter().collect();
+        let again = reqs
+            .iter()
+            .skip(3)
+            .find(|r| r.contains("\"method\":\"initialize\""))
+            .expect("a new initialize");
+        assert!(
+            !again.to_ascii_lowercase().contains("mcp-session-id"),
+            "the new session started with the old id: {again}"
+        );
+    }
+
+    /// A stdio server whose output ended (it died) is no longer connected: the manager lets
+    /// it go, so it shows as disconnected and connecting starts it again.
+    #[test]
+    fn a_stdio_server_that_died_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("symphony-mcp-dies-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("dies.py");
+        std::fs::write(
+            &script,
+            r#"import sys, json
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("method") == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {}}})
+    elif m.get("method") == "tools/list":
+        sys.exit(0)
+"#,
+        )
+        .unwrap();
+        let cfg = McpServerConfig {
+            name: "dies".to_string(),
+            command: "python".to_string(),
+            args: vec!["-u".to_string(), script.display().to_string()],
+            auth: String::new(),
+        };
+        let client = match McpClient::connect(&cfg, Duration::from_secs(20)) {
+            Ok(c) => Arc::new(c),
+            Err(McpError::Spawn(_)) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let mut manager = McpManager::default();
+        manager.insert("dies".to_string(), Arc::clone(&client));
+        assert!(manager.is_connected("dies") && client.is_alive());
+        assert!(client.list_tools(Duration::from_secs(10)).is_err());
+        let start = Instant::now();
+        while client.is_alive() {
+            assert!(start.elapsed() < Duration::from_secs(10), "still alive");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !manager.is_connected("dies"),
+            "a dead server shows as connected"
+        );
+        assert_eq!(manager.drop_dead(), vec!["dies".to_string()]);
+        assert!(manager.get("dies").is_none());
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

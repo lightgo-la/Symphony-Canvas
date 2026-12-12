@@ -329,6 +329,8 @@ impl App {
             SettingsTab::Model => {
                 self.settings_model(ui);
                 ui.separator();
+                self.settings_speech(ui);
+                ui.separator();
                 self.settings_presets(ui);
             }
             SettingsTab::Run => self.settings_run(ui),
@@ -647,8 +649,23 @@ impl App {
         }
     }
 
-    /// New-workspace confirmation: asks whether to save first or discard.
-    /// Asks before an opened file replaces the canvas (Ctrl+Z brings it back).
+    /// The "work will stop" line of the open and new confirmations: running jobs, ones
+    /// waiting to try again, or a batch between its nodes.
+    fn stop_warning(&self, ui: &mut egui::Ui) {
+        let lang = self.config.lang;
+        let (jobs, batch) = self.work_to_stop();
+        let text = if jobs > 0 {
+            t(lang, "실행 중인 작업 {n}개가 멈춥니다.").replace("{n}", &jobs.to_string())
+        } else if batch {
+            t(lang, "진행 중인 실행이 멈춥니다.").to_string()
+        } else {
+            return;
+        };
+        ui.label(egui::RichText::new(text).color(crate::theme::warn_ink(ui)));
+    }
+
+    /// Asks before an opened file replaces the canvas. With work no file holds, offers to
+    /// save it first, as starting new does (undo alone is memory, 50 steps).
     pub(crate) fn render_open_confirm(&mut self, ctx: &egui::Context) {
         let lang = self.config.lang;
         let Some(path) = self.pending_open.clone() else {
@@ -658,9 +675,10 @@ impl App {
         let name = path
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let running = self.pending.len();
+        let unsaved = self.has_unsaved_work();
         let mut open = true;
-        let mut confirmed = false;
+        // Some(true): save first; Some(false): open without saving.
+        let mut choice: Option<bool> = None;
         let mut cancelled = false;
         egui::Window::new(t(lang, "이 파일을 열까요?"))
             .id(egui::Id::unique("modal-open-confirm"))
@@ -671,34 +689,98 @@ impl App {
             .default_size([360.0, 150.0])
             .show(ctx, |ui| {
                 ui.add(egui::Label::new(name).truncate());
-                ui.label(t(
-                    lang,
-                    "지금 캔버스가 파일 내용으로 바뀝니다. Ctrl+Z로 되돌릴 수 있습니다.",
-                ));
-                if running > 0 {
-                    ui.label(
-                        egui::RichText::new(
-                            t(lang, "실행 중인 작업 {n}개가 멈춥니다.")
-                                .replace("{n}", &running.to_string()),
-                        )
-                        .color(crate::theme::warn_ink(ui)),
-                    );
-                }
+                ui.label(if unsaved {
+                    t(
+                        lang,
+                        "지금 캔버스가 파일 내용으로 바뀝니다. 저장하지 않은 내용이 있습니다 (바뀌기 전 캔버스는 설정 폴더에 5개까지 보관됩니다).",
+                    )
+                } else {
+                    t(
+                        lang,
+                        "지금 캔버스가 파일 내용으로 바뀝니다. Ctrl+Z로 되돌릴 수 있습니다.",
+                    )
+                });
+                self.stop_warning(ui);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button(t(lang, "열기")).clicked() {
-                        confirmed = true;
+                    if unsaved {
+                        if ui.button(t(lang, "저장하고 열기")).clicked() {
+                            choice = Some(true);
+                        }
+                        if ui.button(t(lang, "저장 없이 열기")).clicked() {
+                            choice = Some(false);
+                        }
+                    } else if ui.button(t(lang, "열기")).clicked() {
+                        choice = Some(false);
                     }
                     if ui.button(t(lang, "취소")).clicked() {
                         cancelled = true;
                     }
                 });
             });
-        if confirmed {
-            self.pending_open = None;
-            self.open_from_path(&path);
+        match choice {
+            Some(true) if !self.config.doc_path.is_empty() => {
+                // Its changes go to its own file (as Ctrl+S), then the other one opens.
+                let doc = std::path::PathBuf::from(&self.config.doc_path);
+                if self.save_document_checked(&doc) {
+                    self.pending_open = None;
+                    self.open_from_path(&path);
+                }
+            }
+            Some(true) => {
+                // Never saved: to a file of its own, then open (see `SaveThenOpen`).
+                self.file_dialogs
+                    .ask(crate::filedialog::FileFor::SaveThenOpen(path), lang);
+            }
+            Some(false) => {
+                self.pending_open = None;
+                self.open_from_path(&path);
+            }
+            None if cancelled || !open => self.pending_open = None,
+            None => {}
+        }
+    }
+
+    /// Ctrl+S found the document file changed since this canvas read or wrote it.
+    pub(crate) fn render_overwrite_confirm(&mut self, ctx: &egui::Context) {
+        let lang = self.config.lang;
+        let Some(path) = self.overwrite_confirm.clone() else {
+            return;
+        };
+        self.stage_modal_rect(ctx, "modal-overwrite-confirm");
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let mut open = true;
+        let (mut overwrite, mut save_as, mut cancelled) = (false, false, false);
+        egui::Window::new(t(lang, "다른 곳에서 바뀐 파일입니다"))
+            .id(egui::Id::unique("modal-overwrite-confirm"))
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_size([380.0, 150.0])
+            .show(ctx, |ui| {
+                ui.add(egui::Label::new(name).truncate());
+                ui.label(t(
+                    lang,
+                    "이 캔버스를 열거나 저장한 뒤 파일이 바뀌었습니다 (다른 PC, 동기화 폴더). 덮어쓰면 그 변경은 사라집니다.",
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    overwrite = ui.button(t(lang, "덮어쓰기")).clicked();
+                    save_as = ui.button(t(lang, "다른 이름으로 저장")).clicked();
+                    cancelled = ui.button(t(lang, "취소")).clicked();
+                });
+            });
+        if overwrite {
+            self.overwrite_confirm = None;
+            self.save_document_to(&path);
+        } else if save_as {
+            self.overwrite_confirm = None;
+            self.ask_save_as();
         } else if cancelled || !open {
-            self.pending_open = None;
+            self.overwrite_confirm = None;
         }
     }
 
@@ -719,6 +801,7 @@ impl App {
             .default_size([360.0, 180.0])
             .show(ctx, |ui| {
                 ui.label(t(lang, "저장하지 않은 내용이 사라집니다."));
+                self.stop_warning(ui);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button(t(lang, "저장하고 새로 만들기")).clicked() {
@@ -740,7 +823,7 @@ impl App {
                 // The open document is where its changes go (as Ctrl+S): asking for a name
                 // wrote a second file and left the document without them.
                 let path = std::path::PathBuf::from(&self.config.doc_path);
-                if self.save_document_to(&path) {
+                if self.save_document_checked(&path) {
                     self.new_confirm_open = false;
                     self.reset_workspace();
                 }
@@ -929,6 +1012,19 @@ impl App {
                     } else {
                         t(lang, "· 저장된 키: 있음")
                     }));
+                    // Taking one key off this PC used to mean unticking "save key", which
+                    // dropped every provider's.
+                    if !self.config.saved_key.trim().is_empty()
+                        && ui
+                            .small_button(t(lang, "저장된 키 지우기"))
+                            .on_hover_text(t(
+                                lang,
+                                "이 제공자의 키만 지웁니다. 다른 제공자의 키는 그대로입니다.",
+                            ))
+                            .clicked()
+                    {
+                        self.forget_saved_key();
+                    }
                 });
             } else {
                 ui.label(subtle(t(
@@ -1075,7 +1171,7 @@ impl App {
             }
             ui.label(subtle(t(
                 lang,
-                "검색 API 키는 설정 파일에 평문으로 보관되고, 내보내기 파일에서는 빠집니다.",
+                "검색 API 키는 이 PC의 사용자 계정으로 암호화(DPAPI)해 설정 파일에 보관하고, 내보내기 파일에서는 빠집니다.",
             )));
         } else if provider == crate::web::SearchProvider::DeepSeek {
             ui.label(subtle(t(
@@ -1215,6 +1311,22 @@ impl App {
                     .desired_width(300.0)
                     .hint_text("http://localhost:4318/v1/traces"),
             )
+            .changed()
+        {
+            self.mark_dirty();
+        }
+        // A hosted collector's auth, kept like the other tokens (never in a shared file).
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut self.config.otel_headers)
+                    .desired_width(300.0)
+                    .password(true)
+                    .hint_text("authorization=Bearer …"),
+            )
+            .on_hover_text(t(
+                lang,
+                "수집기에 보낼 헤더 (이름=값, 쉼표로 구분). 이 PC에 암호화해 두고 내보내기에는 넣지 않습니다",
+            ))
             .changed()
         {
             self.mark_dirty();
@@ -1507,8 +1619,9 @@ impl App {
             }
         });
         if !self.canvas_server_error.is_empty() {
+            // The server's message is Korean source text: shown in the UI language.
             ui.label(
-                egui::RichText::new(&self.canvas_server_error)
+                egui::RichText::new(crate::i18n::translated(lang, &self.canvas_server_error))
                     .color(crate::theme::warn_ink(ui))
                     .small(),
             );
@@ -2167,7 +2280,11 @@ impl App {
             self.output_window = None;
             return;
         };
-        let (title, output) = (node.title.clone(), node.output.clone());
+        // Up to the window's cap each frame (the whole output was cloned and laid out every
+        // frame); "copy" reads the node's full text.
+        let title = node.title.clone();
+        let (shown, note) = crate::cards::window_cut(lang, &node.output, false);
+        let (output, note) = (shown.to_string(), note);
         let image_path = node.image_path.clone();
         let pal = palette(self.config.theme);
         ui.horizontal(|ui| {
@@ -2209,7 +2326,9 @@ impl App {
         // ended up below the window's bottom edge.
         ui.horizontal(|ui| {
             if theme_button(ui, t(lang, "출력 복사"), pal.accent).clicked() {
-                ctx.copy_text(output.clone());
+                if let Some(n) = self.nodes.iter().find(|n| n.id == id) {
+                    ctx.copy_text(n.output.clone());
+                }
                 self.status = t(lang, "출력을 클립보드에 복사했습니다.").to_string();
             }
             if ui.button(t(lang, "닫기")).clicked() {
@@ -2224,7 +2343,18 @@ impl App {
                 .scroll_source(text_scroll_source())
                 .show(ui, |ui| {
                     let label = ui.add(egui::Label::new(body).wrap().selectable(true));
-                    if let Some(note) = crate::cards::right_click_copied(&label, &output, lang) {
+                    if let Some(note) = &note {
+                        ui.label(subtle(note.as_str()));
+                    }
+                    // A right click copies all of it, not only what the window shows.
+                    if label.secondary_clicked()
+                        && let Some(full) = self
+                            .nodes
+                            .iter()
+                            .find(|n| n.id == id)
+                            .map(|n| n.output.clone())
+                        && let Some(note) = crate::cards::right_click_copied(&label, &full, lang)
+                    {
                         self.status = note;
                     }
                 });
@@ -2237,7 +2367,9 @@ impl App {
         if !self.show_combined_zoom {
             return;
         }
-        let text = crate::node::combined_or_hint(&self.nodes, lang);
+        // Joined once per change and laid out up to its cap; "copy all" takes everything.
+        let all = crate::cards::cached_combined(ctx, &self.nodes, lang);
+        let (text, note) = crate::cards::window_cut(lang, &all, false);
         self.stage_modal_rect(ctx, "modal-combined-zoom");
         let mut open = true;
         let mut close_clicked = false;
@@ -2255,11 +2387,14 @@ impl App {
                     .auto_shrink([false, false])
                     .max_height((ui.available_height() - 40.0).max(120.0))
                     .show(ui, |ui| {
-                        ui.add(egui::Label::new(&text).wrap().selectable(true));
+                        ui.add(egui::Label::new(text).wrap().selectable(true));
+                        if let Some(note) = &note {
+                            ui.label(subtle(note.as_str()));
+                        }
                     });
                 ui.horizontal(|ui| {
                     if ui.button(t(lang, "전체 복사")).clicked() {
-                        ctx.copy_text(text.clone());
+                        ctx.copy_text(all.to_string());
                         self.status = t(lang, "전체 결과를 복사했습니다.").to_string();
                     }
                     if ui.button(t(lang, "닫기")).clicked() {

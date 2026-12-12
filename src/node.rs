@@ -41,10 +41,20 @@ pub struct PromptNode {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
     /// How hard the model thinks (Claude `effort`, Gemini `thinkingLevel`). None = default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// A newer build's value loads as None (see `store::lenient`), not as a failed file.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::store::lenient"
+    )]
     pub effort: Option<Effort>,
-    /// Per-node provider. None follows the provider chosen in settings.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Per-node provider. None follows the provider chosen in settings (also for a
+    /// provider a newer build wrote).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::store::lenient"
+    )]
     pub provider: Option<crate::store::Provider>,
     /// Detail options: uses defaults when None.
     #[serde(default)]
@@ -59,9 +69,9 @@ pub struct PromptNode {
     #[serde(default, skip_serializing_if = "MemoStyle::is_default")]
     pub memo_style: MemoStyle,
     /// Appearance settings.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::store::lenient")]
     pub accent: NodeAccent,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::store::lenient")]
     pub radius: NodeRadius,
     /// Card background color. None follows the theme.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,10 +109,14 @@ pub struct PromptNode {
     #[serde(skip)]
     pub branch_skipped: bool,
     /// Which upstream outputs this node receives.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::store::lenient")]
     pub input_scope: InputScope,
     /// What it does when one of its inputs failed.
-    #[serde(default, skip_serializing_if = "FailPolicy::is_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "FailPolicy::is_default",
+        deserialize_with = "crate::store::lenient"
+    )]
     pub on_input_failed: FailPolicy,
     /// Inputs linked as error paths: such a link delivers only when that input failed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -130,7 +144,12 @@ pub struct PromptNode {
     pub trust_inputs: bool,
     /// Providers (and models) tried in order when this node's own one cannot answer: no
     /// balance, no key, a model that is gone, a refusal, or still overloaded after retries.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// A step on a provider this build does not know is left out, not a failed file.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::store::lenient_vec"
+    )]
     pub fallbacks: Vec<Fallback>,
     /// A fallback may leave this PC (a node on Ollama falling back to a paid cloud
     /// provider). Off: such fallbacks are skipped.
@@ -169,6 +188,12 @@ pub struct PromptNode {
     /// Generated audio file path. None when absent.
     #[serde(default)]
     pub audio_path: Option<String>,
+    /// Audio nodes: who reads the text out (a Windows voice unless set).
+    #[serde(default, skip_serializing_if = "crate::speech::TtsEngine::is_default")]
+    pub tts_engine: crate::speech::TtsEngine,
+    /// Speech-to-text nodes: their engine; None follows the settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_engine: Option<crate::speech::SttEngine>,
     /// Last run duration in seconds. None before the first run.
     #[serde(default)]
     pub last_secs: Option<f32>,
@@ -190,8 +215,9 @@ pub struct PromptNode {
     /// Card height scale (bottom-handle vertical drag, min 0.3, no max).
     #[serde(default = "default_height_scale")]
     pub height_scale: f32,
-    /// Per-node scheduled runs. Does nothing when disabled.
-    #[serde(default)]
+    /// Per-node scheduled runs. Does nothing when disabled. One a newer build wrote that
+    /// this one cannot read comes back off.
+    #[serde(default, deserialize_with = "crate::store::lenient")]
     pub sched: NodeSched,
     /// Previous frame's screen rect. Memory-only, for drawing links.
     #[serde(skip)]
@@ -278,6 +304,8 @@ impl PromptNode {
             title_only: false,
             image_path: None,
             audio_path: None,
+            tts_engine: Default::default(),
+            stt_engine: None,
             last_secs: None,
             last_usage: None,
             last_cost: None,
@@ -352,6 +380,8 @@ impl PromptNode {
             title_only: self.title_only,
             image_path: self.image_path.clone(),
             audio_path: self.audio_path.clone(),
+            tts_engine: self.tts_engine,
+            stt_engine: self.stt_engine,
             last_secs: None,
             last_usage: None,
             last_cost: None,
@@ -483,12 +513,16 @@ impl PromptNode {
     /// since its address can carry what the canvas read from this PC out.
     pub fn needs_trust(&self) -> bool {
         (self.has_side_effects() && self.mode != NodeMode::Approve)
-            || matches!(self.mode, NodeMode::SubCanvas | NodeMode::Http)
+            || matches!(
+                self.mode,
+                NodeMode::SubCanvas | NodeMode::Http | NodeMode::Image
+            )
     }
 
     /// Where text from outside, steered by whoever wrote it, can do harm: send it out
-    /// (HTTP of any method, a GET's address carries data too; a notification) or drive code,
-    /// tools or a system file.
+    /// (HTTP of any method, a GET's address carries data too; a notification; an image
+    /// request, which puts the prompt and the inputs in a third-party service's address)
+    /// or drive code, tools or a system file.
     pub fn is_taint_sink(&self) -> bool {
         matches!(
             self.mode,
@@ -497,6 +531,17 @@ impl PromptNode {
                 | NodeMode::Python
                 | NodeMode::Agent
                 | NodeMode::SystemWrite
+                | NodeMode::Image
+        )
+    }
+
+    /// Sends its own prompt (run variables filled in) to a third-party service other than
+    /// the chosen AI provider: a search API, or the pages it fetches. Its inputs do not go
+    /// along, so only a caller's values hold it.
+    pub fn sends_own_prompt_out(&self) -> bool {
+        matches!(
+            self.mode,
+            NodeMode::WebSearch | NodeMode::WebAnswer | NodeMode::WebCrawl
         )
     }
 
@@ -510,6 +555,9 @@ impl PromptNode {
             | NodeMode::Python
             | NodeMode::Agent
             | NodeMode::Approve => true,
+            // Uploads the person's recordings to an outside service that bills by the hour:
+            // a canvas from elsewhere asks first, and a time-out does not upload them again.
+            NodeMode::Transcribe => true,
             // It runs whatever its file holds, notifications and POSTs included: a timeout
             // that ran it again sent them twice, and a resume after a crash ran it blind.
             NodeMode::SubCanvas => true,
@@ -603,6 +651,8 @@ pub struct NodeFields {
     fallbacks: Vec<Fallback>,
     fallback_cloud: bool,
     watch_files: bool,
+    /// Speech engines (audio and speech-to-text nodes).
+    engines: (crate::speech::TtsEngine, Option<crate::speech::SttEngine>),
     /// Bits, as the pass score.
     scale: (u32, u32),
 }
@@ -646,6 +696,7 @@ impl NodeFields {
             fallbacks: n.fallbacks.clone(),
             fallback_cloud: n.fallback_cloud,
             watch_files: n.watch_files,
+            engines: (n.tts_engine, n.stt_engine),
             scale: (n.width_scale.to_bits(), n.height_scale.to_bits()),
         }
     }
@@ -688,6 +739,7 @@ impl NodeFields {
         n.fallbacks = self.fallbacks.clone();
         n.fallback_cloud = self.fallback_cloud;
         n.watch_files = self.watch_files;
+        (n.tts_engine, n.stt_engine) = self.engines;
         n.width_scale = f32::from_bits(self.scale.0);
         n.height_scale = f32::from_bits(self.scale.1);
     }
@@ -709,7 +761,9 @@ pub fn input_port_target(nodes: &[PromptNode], src_id: usize, p: [f32; 2]) -> Op
     let rad = PORT_HIT + 6.0;
     nodes
         .iter()
-        .filter(|n| n.id != src_id)
+        .enumerate()
+        .filter(|(i, n)| n.id != src_id && !port_hidden(nodes, *i, p))
+        .map(|(_, n)| n)
         .filter_map(|n| {
             n.last_rect.map(|r| {
                 let ip = in_port(r);
@@ -721,6 +775,17 @@ pub fn input_port_target(nodes: &[PromptNode], src_id: usize, p: [f32; 2]) -> Op
         .filter(|(_, d2)| *d2 < rad * rad)
         .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(id, _)| id)
+}
+
+/// Whether `p`, at the input port of `nodes[at]`, is covered by a card drawn above it
+/// (later in the list). A link dropped there landed on a port nobody could see; pressing
+/// an output port already checks the same.
+pub fn port_hidden(nodes: &[PromptNode], at: usize, p: [f32; 2]) -> bool {
+    nodes
+        .iter()
+        .skip(at + 1)
+        .filter_map(|n| n.last_rect)
+        .any(|r| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3])
 }
 
 /// For L-key batch linking: builds neighbor pairs in ascending id order.
@@ -850,6 +915,9 @@ pub enum NodeMode {
     Agent,
     Image,
     Audio,
+    /// Turns its recordings (and linked audio nodes' audio) into a transcript through a
+    /// speech-to-text service.
+    Transcribe,
     Python,
     /// Pulls named fields out of the inputs as a JSON object (schema-enforced where offered).
     Extract,
@@ -934,11 +1002,12 @@ pub enum NodeMode {
 
 impl NodeMode {
     /// Every selectable mode, in combobox order (`Unknown` is not selectable).
-    pub const ALL: [NodeMode; 48] = [
+    pub const ALL: [NodeMode; 49] = [
         NodeMode::Normal,
         NodeMode::Agent,
         NodeMode::Image,
         NodeMode::Audio,
+        NodeMode::Transcribe,
         NodeMode::Python,
         NodeMode::Extract,
         NodeMode::DataProfile,
@@ -992,6 +1061,7 @@ impl NodeMode {
             NodeMode::Agent => "에이전트",
             NodeMode::Image => "이미지",
             NodeMode::Audio => "오디오",
+            NodeMode::Transcribe => "음성 → 텍스트",
             NodeMode::Python => "파이썬",
             NodeMode::Extract => "JSON 추출",
             NodeMode::DataProfile => "데이터 분석",
@@ -1044,6 +1114,7 @@ impl NodeMode {
     pub fn prompt_label_key(&self) -> &'static str {
         match self {
             NodeMode::Python => "파이썬 코드:",
+            NodeMode::Transcribe => "인식을 도울 낱말 (선택, 한 줄에 하나):",
             NodeMode::Extract => "추출할 필드 (한 줄에 하나 — 이름: 설명):",
             NodeMode::DataProfile => "분석 옵션 (선택 — 묶기: 열 · 열: 열1, 열2):",
             NodeMode::DataAnswer => "질문 (계산한 통계로 답합니다 · 묶기: 열):",
@@ -1077,6 +1148,7 @@ impl NodeMode {
     pub fn prompt_hint_key(&self) -> &'static str {
         match self {
             NodeMode::Python => "파이썬 코드… 앞 노드 출력은 INPUT(합친 글)·INPUTS(목록)",
+            NodeMode::Transcribe => "예: 회의록\n분기 실적",
             NodeMode::Extract => "예: 회사명: 계약 상대 회사\n금액 (number): 계약 총액",
             NodeMode::DataProfile => "예: 묶기: 지역\n열: 매출, 수량",
             NodeMode::DataAnswer => "예: 지역별 매출에서 눈에 띄는 점은?\n묶기: 지역",
@@ -1112,6 +1184,7 @@ impl NodeMode {
         !matches!(
             self,
             NodeMode::Merge
+                | NodeMode::Transcribe
                 | NodeMode::Judge
                 | NodeMode::Approve
                 | NodeMode::Notify
@@ -1130,6 +1203,7 @@ impl NodeMode {
                 self,
                 NodeMode::Image
                     | NodeMode::Audio
+                    | NodeMode::Transcribe
                     | NodeMode::Python
                     | NodeMode::Judge
                     | NodeMode::Approve
@@ -1149,6 +1223,7 @@ impl NodeMode {
             | NodeMode::Agent
             | NodeMode::Image
             | NodeMode::Audio
+            | NodeMode::Transcribe
             | NodeMode::Python
             | NodeMode::Unknown => ModeGroup::Run,
             NodeMode::Extract
@@ -1188,6 +1263,7 @@ impl NodeMode {
                 NodeMode::Agent
                     | NodeMode::Image
                     | NodeMode::Audio
+                    | NodeMode::Transcribe
                     | NodeMode::Python
                     | NodeMode::WebSearch
                     | NodeMode::WebAnswer
@@ -1205,7 +1281,7 @@ impl NodeMode {
     /// Modes that take files from the card: the ones whose model reads them, and the data
     /// analysis that computes on them.
     pub fn takes_files(&self) -> bool {
-        self.reads_attachments() || *self == NodeMode::DataProfile
+        self.reads_attachments() || matches!(self, NodeMode::DataProfile | NodeMode::Transcribe)
     }
 
     /// Flow gates: the nodes after one must see what it decided (a person's answer, the
@@ -1248,6 +1324,7 @@ impl NodeMode {
             && !matches!(
                 self,
                 NodeMode::Python
+                    | NodeMode::Transcribe
                     | NodeMode::WebSearch
                     | NodeMode::WebCrawl
                     | NodeMode::Knowledge
@@ -1407,14 +1484,28 @@ pub fn declump(
     pre_overlapped: &[usize],
     margin: f32,
 ) -> Vec<(usize, [f32; 2])> {
+    // Sets and a bounding box: a drop of 1,000 selected cards on 5,000 searched the lists
+    // for every card.
+    let fixed_set: std::collections::HashSet<usize> = fixed.iter().copied().collect();
+    let pre_set: std::collections::HashSet<usize> = pre_overlapped.iter().copied().collect();
     let fixed_rects: Vec<[f32; 4]> = rects
         .iter()
-        .filter(|(id, _)| fixed.contains(id))
+        .filter(|(id, _)| fixed_set.contains(id))
         .map(|(_, r)| *r)
         .collect();
+    let Some(bbox) = fixed_rects.iter().copied().reduce(|a, b| {
+        [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ]
+    }) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for (id, r) in rects {
-        if fixed.contains(id) || pre_overlapped.contains(id) {
+        if fixed_set.contains(id) || pre_set.contains(id) || !rects_overlap(*r, bbox, margin) {
             continue;
         }
         let mut cur = *r;
@@ -1989,9 +2080,50 @@ pub fn tile_positions(count: usize, origin: [f32; 2]) -> Vec<[f32; 2]> {
     tile_positions_in(count, origin, 3)
 }
 
-/// Grid cell of one card in [`tile_positions`].
+/// Grid cell of one card in [`tile_positions`]: a fresh card (322 px wide, 492-519 px tall
+/// by language) plus a gap. At 470 px rows the cards of a tiled board overlapped.
 pub const TILE_W: f32 = 330.0;
-pub const TILE_H: f32 = 470.0;
+pub const TILE_H: f32 = 540.0;
+
+/// [`tile_positions_in`] for cards of known canvas `sizes`: each column as wide as its widest
+/// card and each row as tall as its tallest (never less than a grid cell), so cards that grew
+/// with an answer or a resize do not overlap their neighbours.
+pub fn tile_positions_sized(sizes: &[[f32; 2]], origin: [f32; 2], cols: usize) -> Vec<[f32; 2]> {
+    // The grid's own gaps: 8 px between columns, at least 16 px between rows.
+    const GAP: [f32; 2] = [8.0, 16.0];
+    let cols = cols.max(1);
+    let rows = sizes.len().div_ceil(cols);
+    let mut col_w = vec![TILE_W; cols];
+    let mut row_h = vec![TILE_H; rows];
+    for (i, s) in sizes.iter().enumerate() {
+        let (w, h) = (s[0].max(0.0), s[1].max(0.0));
+        if w.is_finite() {
+            col_w[i % cols] = col_w[i % cols].max(w + GAP[0]);
+        }
+        if h.is_finite() {
+            row_h[i / cols] = row_h[i / cols].max(h + GAP[1]);
+        }
+    }
+    let x_at: Vec<f32> = col_w
+        .iter()
+        .scan(origin[0], |x, w| {
+            let at = *x;
+            *x += w;
+            Some(at)
+        })
+        .collect();
+    let y_at: Vec<f32> = row_h
+        .iter()
+        .scan(origin[1], |y, h| {
+            let at = *y;
+            *y += h;
+            Some(at)
+        })
+        .collect();
+    (0..sizes.len())
+        .map(|i| [x_at[i % cols], y_at[i / cols]])
+        .collect()
+}
 
 /// [`tile_positions`] with `cols` columns.
 pub fn tile_positions_in(count: usize, origin: [f32; 2], cols: usize) -> Vec<[f32; 2]> {
@@ -2501,6 +2633,38 @@ pub fn head(text: &str, max: usize) -> (&str, bool) {
     match text.char_indices().nth(max) {
         Some((at, _)) => (&text[..at], true),
         None => (text, false),
+    }
+}
+
+/// The most of one text an output window lays out each frame. A label copies, hashes and
+/// lays out all of its text every frame: megabytes of answers made the window crawl.
+/// "Copy" still takes the whole text.
+pub const WINDOW_CHARS: usize = 200_000;
+
+/// Changes whenever any card's title or output does (cheap: lengths, buffer addresses and
+/// last bytes, no full hash). Keys caches of text built from all the outputs.
+pub fn outputs_signature(nodes: &[PromptNode]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for n in nodes {
+        n.id.hash(&mut h);
+        n.title.hash(&mut h);
+        n.output.len().hash(&mut h);
+        (n.output.as_ptr() as usize).hash(&mut h);
+        n.output.as_bytes()[n.output.len().saturating_sub(32)..].hash(&mut h);
+    }
+    h.finish()
+}
+
+/// The last `max` characters of `text` (on a character boundary), and whether that cut
+/// anything. Looks only at the end: a streaming answer grows every frame.
+pub fn tail(text: &str, max: usize) -> (&str, bool) {
+    if max == 0 {
+        return ("", !text.is_empty());
+    }
+    match text.char_indices().rev().nth(max - 1) {
+        Some((at, _)) if at > 0 => (&text[at..], true),
+        _ => (text, false),
     }
 }
 
@@ -3115,7 +3279,37 @@ mod tests {
         let tiles = tile_positions(4, [500.0, 300.0]);
         assert_eq!(tiles[0], [500.0, 300.0]);
         assert_eq!(tiles[1], [830.0, 300.0]);
-        assert_eq!(tiles[3], [500.0, 770.0]);
+        assert_eq!(tiles[3], [500.0, 300.0 + TILE_H]);
+    }
+
+    #[test]
+    fn tail_keeps_the_last_characters() {
+        assert_eq!(tail("abcdef", 3), ("def", true));
+        assert_eq!(tail("가나다라", 2), ("다라", true));
+        assert_eq!(tail("abc", 3), ("abc", false));
+        assert_eq!(tail("abc", 10), ("abc", false));
+        assert_eq!(tail("", 3), ("", false));
+        assert_eq!(tail("abc", 0), ("", true));
+    }
+
+    /// Cards that grew (an answer, a resize) widen their column and deepen their row;
+    /// fresh ones keep the grid cell.
+    #[test]
+    fn sized_tiles_make_room_for_grown_cards() {
+        let fresh = [TILE_W - 8.0, TILE_H - 20.0];
+        let sizes = [fresh, [600.0, 300.0], fresh, fresh, fresh, [300.0, 900.0]];
+        let at = tile_positions_sized(&sizes, [0.0, 0.0], 3);
+        assert_eq!(at[0], [0.0, 0.0]);
+        assert_eq!(at[1], [TILE_W, 0.0]);
+        assert_eq!(at[2], [TILE_W + 608.0, 0.0], "past the wide card and a gap");
+        assert_eq!(at[3], [0.0, TILE_H]);
+        assert_eq!(at[5], [TILE_W + 608.0, TILE_H]);
+        // The tall card deepens its row for the cards below it.
+        let below = tile_positions_sized(&[fresh, fresh, [300.0, 900.0], fresh], [0.0, 0.0], 3);
+        assert_eq!(below[3], [0.0, 916.0]);
+        let all_fresh = tile_positions_sized(&[fresh; 4], [500.0, 300.0], 3);
+        assert_eq!(all_fresh, tile_positions(4, [500.0, 300.0]));
+        assert!(tile_positions_sized(&[], [0.0, 0.0], 3).is_empty());
     }
 
     #[test]
@@ -3169,6 +3363,25 @@ mod tests {
         let nodes3 = vec![nodes[0].clone(), nodes[1].clone(), c];
         // 10 to b port [390,100], 6 to c port [390,116] → c.
         assert_eq!(input_port_target(&nodes3, 1, [390.0, 110.0]), Some(3));
+    }
+
+    /// A port under a card drawn above its own is not a target: the drop is on that card.
+    #[test]
+    fn a_port_under_a_card_above_is_no_target() {
+        let mut a = PromptNode::new(1, "a".into(), "p".into(), true, [0.0, 0.0]);
+        a.last_rect = Some([0.0, 0.0, 300.0, 200.0]);
+        let mut b = PromptNode::new(2, "b".into(), "p".into(), true, [400.0, 0.0]);
+        b.last_rect = Some([400.0, 0.0, 700.0, 200.0]);
+        // c lies over b's input port ([390, 100]) and is drawn after b.
+        let mut c = PromptNode::new(3, "c".into(), "p".into(), true, [200.0, 50.0]);
+        c.last_rect = Some([200.0, 50.0, 395.0, 300.0]);
+        let covered = vec![a.clone(), b.clone(), c.clone()];
+        assert!(port_hidden(&covered, 1, [390.0, 100.0]));
+        assert_eq!(input_port_target(&covered, 1, [390.0, 100.0]), None);
+        // Drawn under b instead, c does not hide the port.
+        let under = vec![a, c, b];
+        assert!(!port_hidden(&under, 2, [390.0, 100.0]));
+        assert_eq!(input_port_target(&under, 1, [390.0, 100.0]), Some(2));
     }
 
     #[test]

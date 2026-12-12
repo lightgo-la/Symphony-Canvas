@@ -75,6 +75,7 @@ fn provider_name(p: Provider) -> &'static str {
         Provider::DeepSeek => "deepseek",
         Provider::Local => "ollama",
         Provider::OpenAi => "openai",
+        Provider::Gnani => "gnani",
     }
 }
 
@@ -232,6 +233,8 @@ pub fn tool_body(call: &ToolSpan) -> serde_json::Value {
 pub struct TracedTools<'a> {
     pub inner: &'a dyn crate::agent::ToolBackend,
     pub endpoint: String,
+    /// The exporter's headers (see `parse_headers`).
+    pub headers: String,
     pub trace_id: String,
     pub parent: String,
     pub content: bool,
@@ -268,7 +271,7 @@ impl crate::agent::ToolBackend for TracedTools<'_> {
                 (a, r)
             }),
         };
-        send(&self.endpoint, tool_body(&span));
+        send(&self.endpoint, &self.headers, tool_body(&span));
         out
     }
 }
@@ -338,12 +341,30 @@ pub fn otlp_body(span: &NodeSpan) -> serde_json::Value {
 }
 
 /// Sends the span in the background (errors are dropped: telemetry must not break runs).
-pub fn export(endpoint: &str, span: NodeSpan) {
+/// `headers`: the exporter's own (see `parse_headers`).
+pub fn export(endpoint: &str, headers: &str, span: NodeSpan) {
     let endpoint = endpoint.trim().to_string();
     if endpoint.is_empty() {
         return;
     }
-    send(&endpoint, otlp_body(&span));
+    send(&endpoint, headers, otlp_body(&span));
+}
+
+/// The exporter's headers from `key=value` pairs split by commas or lines (the format of
+/// OTEL_EXPORTER_OTLP_HEADERS). A pair without a name, with a name that is not a header
+/// token, or with a line break in it is left out.
+pub(crate) fn parse_headers(spec: &str) -> Vec<(String, String)> {
+    spec.split([',', '\n', '\r'])
+        .filter_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            let (name, value) = (name.trim(), value.trim());
+            let token = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+            (token && !value.is_empty()).then(|| (name.to_string(), value.to_string()))
+        })
+        .collect()
 }
 
 /// Spans waiting for the exporter; more are dropped (a trace is not worth the memory).
@@ -351,16 +372,23 @@ const EXPORT_QUEUE: usize = 256;
 
 /// Sends an export body in the background, on one exporter thread. A thread per span piled
 /// up without limit while a collector was slow (5 s each), an agent run making many spans.
-pub fn send(endpoint: &str, body: serde_json::Value) {
-    type Queue = std::sync::mpsc::SyncSender<(String, serde_json::Value)>;
+/// `headers`: the exporter's own, `key=value` pairs (see `parse_headers`) — a hosted
+/// collector's auth.
+pub fn send(endpoint: &str, headers: &str, body: serde_json::Value) {
+    type Item = (String, Vec<(String, String)>, serde_json::Value);
+    type Queue = std::sync::mpsc::SyncSender<Item>;
     static EXPORTER: std::sync::LazyLock<Option<Queue>> = std::sync::LazyLock::new(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(String, serde_json::Value)>(EXPORT_QUEUE);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Item>(EXPORT_QUEUE);
         std::thread::Builder::new()
             .name("otel-export".to_string())
             .spawn(move || {
-                for (endpoint, body) in rx {
+                for (endpoint, headers, body) in rx {
                     if let Ok(client) = crate::http::shared_client(Duration::from_secs(5)) {
-                        let _ = client.post(&endpoint).json(&body).send();
+                        let mut req = client.post(&endpoint).json(&body);
+                        for (name, value) in &headers {
+                            req = req.header(name.as_str(), value.as_str());
+                        }
+                        let _ = req.send();
                     }
                 }
             })
@@ -372,7 +400,7 @@ pub fn send(endpoint: &str, body: serde_json::Value) {
         return;
     }
     if let Some(queue) = EXPORTER.as_ref() {
-        let _ = queue.try_send((endpoint, body));
+        let _ = queue.try_send((endpoint, parse_headers(headers), body));
     }
 }
 
@@ -497,6 +525,7 @@ pub(crate) mod tests {
             let traced = TracedTools {
                 inner: &Fake,
                 endpoint: url.clone(),
+                headers: String::new(),
                 trace_id: "t".repeat(32),
                 parent: "a".repeat(16),
                 content,
@@ -560,6 +589,44 @@ pub(crate) mod tests {
         assert_eq!(r["name"], format!("invoke_agent {RUN_AGENT}"));
         assert!(r.get("parentSpanId").is_none());
         assert_eq!(r["status"]["code"], 2, "a failed node marks the run");
+    }
+
+    /// The exporter sends the configured auth headers (`key=value,key=value`, as
+    /// OTEL_EXPORTER_OTLP_HEADERS, or one per line); malformed pairs are left out.
+    #[test]
+    fn the_exporter_sends_its_auth_headers() {
+        use std::io::{Read as _, Write as _};
+        assert_eq!(
+            parse_headers("authorization=Bearer K1, x-scope = team ,bad,=v,x\r\ny=1,a b=c"),
+            vec![
+                ("authorization".to_string(), "Bearer K1".to_string()),
+                ("x-scope".to_string(), "team".to_string()),
+                ("y".to_string(), "1".to_string()),
+            ]
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/traces", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else {
+                return;
+            };
+            let mut data = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                data.extend_from_slice(&buf[..n]);
+                if n == 0 || String::from_utf8_lossy(&data).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
+            let _ = tx.send(String::from_utf8_lossy(&data).to_ascii_lowercase());
+        });
+        send(&url, "authorization=Bearer OTEL-K1", serde_json::json!({}));
+        let head = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert!(head.contains("authorization: bearer otel-k1"), "{head}");
     }
 
     /// A local OTLP collector: hands over each posted body.

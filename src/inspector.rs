@@ -14,6 +14,20 @@ use crate::theme::*;
 
 /// Width of the name column, so every control starts on the same line.
 const LABEL_W: f32 = 74.0;
+/// The English names are longer ("Knowledge bases", "Temperature"): at 74 px they read
+/// "Temperat…" and "Max toke…".
+const LABEL_W_EN: f32 = 112.0;
+
+fn label_w_id() -> Id {
+    Id::unique("insp-label-w")
+}
+
+fn label_w(lang: Lang) -> f32 {
+    match lang {
+        Lang::Ko => LABEL_W,
+        Lang::En => LABEL_W_EN,
+    }
+}
 
 /// Edits that need an undo step first and `&mut self`, applied after the panel is drawn.
 enum Bit {
@@ -195,13 +209,17 @@ pub(crate) fn prop_row<R>(
     name: &str,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
+    // The inspector sets the column for its language each frame.
+    let label_w = ui
+        .data(|d| d.get_temp::<f32>(label_w_id()))
+        .unwrap_or(LABEL_W);
     ui.horizontal(|ui| {
         let height = ui.spacing().interact_size.y;
         ui.allocate_ui_with_layout(
-            egui::vec2(LABEL_W, height),
+            egui::vec2(label_w, height),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.set_min_width(LABEL_W);
+                ui.set_min_width(label_w);
                 ui.add(egui::Label::new(subtle(name)).truncate());
             },
         );
@@ -243,6 +261,7 @@ pub(crate) fn mode_fields(
         node.escalate,
         node.memory_optional,
     );
+    let engines = (node.tts_engine, node.stt_engine);
     combo_row(ui, &mut |ui: &mut egui::Ui| {
         if node.mode == NodeMode::Agent {
             // The steps box shares the row: a list filling all of it pushed the box past
@@ -307,14 +326,16 @@ pub(crate) fn mode_fields(
             "첫 실행처럼 아직 기억이 없을 때 실패하지 않고 '(기억 없음)'을 다음 노드에 넘깁니다. 이번 실행에서 같은 이름을 쓰는 노드가 있으면 그 노드가 끝날 때까지 기다립니다",
         ));
     }
-    (
-        node.mode,
-        node.max_steps,
-        node.pass_score,
-        node.retries,
-        node.escalate,
-        node.memory_optional,
-    ) != before
+    crate::speech_ui::engine_fields(ui, lang, node, salt);
+    engines != (node.tts_engine, node.stt_engine)
+        || (
+            node.mode,
+            node.max_steps,
+            node.pass_score,
+            node.retries,
+            node.escalate,
+            node.memory_optional,
+        ) != before
 }
 
 /// Reasoning depth. True when it changed.
@@ -627,9 +648,13 @@ impl App {
     pub(crate) fn render_inspector(&mut self, ui: &mut egui::Ui) {
         let lang = self.config.lang;
         let pal = palette(self.config.theme);
-        // Drop vanished node ids from the selection.
-        self.selected
-            .retain(|id| self.nodes.iter().any(|n| n.id == *id));
+        ui.data_mut(|d| d.insert_temp(label_w_id(), label_w(lang)));
+        // Drop vanished node ids from the selection: one set of ids, not a search of every
+        // card for each selected one (k*n a frame).
+        if !self.selected.is_empty() {
+            let ids: std::collections::HashSet<usize> = self.nodes.iter().map(|n| n.id).collect();
+            self.selected.retain(|id| ids.contains(id));
+        }
         if self.selected.is_empty() {
             return;
         }
@@ -643,9 +668,18 @@ impl App {
                 return;
             }
             let sel = *self.selected.iter().next().unwrap();
+            // Only the titles of this node's inputs: every title of a 5,000-card board was
+            // copied each frame.
+            let inputs: std::collections::HashSet<usize> = self
+                .nodes
+                .iter()
+                .find(|n| n.id == sel)
+                .map(|n| n.inputs.iter().copied().collect())
+                .unwrap_or_default();
             let names: Vec<(usize, String)> = self
                 .nodes
                 .iter()
+                .filter(|n| inputs.contains(&n.id))
                 .map(|n| (n.id, n.title.clone()))
                 .collect();
             let delete_armed = matches!(self.confirm_delete,
@@ -852,7 +886,22 @@ impl App {
                     });
                     prop_row(ui, t(lang, "모델"), |ui| {
                         let history = self.model_history.clone();
-                        let reserve = if history.is_empty() { 0.0 } else { 52.0 };
+                        // Room for the history button as its label measures: a fixed 52 px
+                        // fit "기록" but pushed "History" past the panel's edge.
+                        let reserve = if history.is_empty() {
+                            0.0
+                        } else {
+                            let label = egui::WidgetText::from(t(lang, "기록")).into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Extend),
+                                f32::INFINITY,
+                                egui::TextStyle::Button,
+                            );
+                            label.size().x
+                                + 2.0 * ui.spacing().button_padding.x
+                                + ui.spacing().item_spacing.x
+                                + 2.0
+                        };
                         let mut m = node.model.clone().unwrap_or_default();
                         let field = ui.add(
                             egui::TextEdit::singleline(&mut m)

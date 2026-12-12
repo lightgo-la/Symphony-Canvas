@@ -48,10 +48,11 @@ pub fn detect_lang(text: &str) -> &'static str {
     }
 }
 
-/// Image-generation URL.
+/// Image-generation URL. `private=true` keeps the prompt (which carries the node's inputs)
+/// out of the service's public feed.
 pub fn image_url(prompt: &str, seed: u32) -> String {
     format!(
-        "https://image.pollinations.ai/prompt/{}?width=1024&height=1024&nologo=true&seed={seed}",
+        "https://image.pollinations.ai/prompt/{}?width=1024&height=1024&nologo=true&private=true&seed={seed}",
         url_encode(prompt)
     )
 }
@@ -85,6 +86,21 @@ fn pick_voice(langs: &[String], lang: &str) -> Result<Option<usize>, String> {
     Ok(hit)
 }
 
+/// Most characters one audio node reads aloud: about half an hour of speech, a WAV of
+/// some 100 MB. A model's or a web page's long text made a sound file of gigabytes,
+/// held in memory whole.
+pub(crate) const MAX_SPEECH_CHARS: usize = 20_000;
+
+/// Why `text` is too long to read aloud, when it is.
+fn too_long_to_speak(text: &str) -> Option<String> {
+    let n = text.chars().count();
+    (n > MAX_SPEECH_CHARS).then(|| {
+        format!(
+            "글이 너무 깁니다: {n}자. 소리로 읽는 글은 {MAX_SPEECH_CHARS}자까지입니다. 글을 나눠 주세요"
+        )
+    })
+}
+
 /// Reads `text` out with a voice installed in Windows. The answer is a WAV file's bytes.
 #[cfg(windows)]
 pub(crate) fn speak(
@@ -100,6 +116,9 @@ pub(crate) fn speak(
     let started = std::time::Instant::now();
     if cancel.load(Ordering::Relaxed) {
         return Err(JobError::Cancelled);
+    }
+    if let Some(why) = too_long_to_speak(text) {
+        return Err(JobError::Other(why));
     }
     let voices: Vec<_> = SpeechSynthesizer::AllVoices()
         .map_err(failed)?
@@ -133,14 +152,30 @@ pub(crate) fn speak(
     let stream = job.GetResults().map_err(failed)?;
     let size = u32::try_from(stream.Size().map_err(failed)?)
         .map_err(|_| JobError::Other("음성이 너무 깁니다. 글을 나눠 주세요".to_string()))?;
-    let read = Buffer::Create(size)
-        .and_then(|b| stream.ReadAsync(&b, size, InputStreamOptions::None))
-        .and_then(|r| r.join())
-        .map_err(failed)?;
-    let mut wav = vec![0; read.Length().map_err(failed)? as usize];
-    DataReader::FromBuffer(&read)
-        .and_then(|r| r.ReadBytes(&mut wav))
-        .map_err(failed)?;
+    // Read through one small buffer into the answer: a buffer of the whole size and a
+    // copy of it held the sound three times over (with the stream).
+    const CHUNK: u32 = 1 << 20;
+    let buffer = Buffer::Create(CHUNK).map_err(failed)?;
+    let mut wav = Vec::with_capacity(size as usize);
+    while wav.len() < size as usize {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(JobError::Cancelled);
+        }
+        let read = stream
+            .ReadAsync(&buffer, CHUNK, InputStreamOptions::None)
+            .and_then(|r| r.join())
+            .map_err(failed)?;
+        let n = read.Length().map_err(failed)? as usize;
+        if n == 0 {
+            break;
+        }
+        let at = wav.len();
+        wav.resize(at + n, 0);
+        DataReader::FromBuffer(&read)
+            .and_then(|r| r.ReadBytes(&mut wav[at..]))
+            .map_err(failed)?;
+    }
+    drop(stream);
     if wav.is_empty() {
         return Err(JobError::Other("빈 응답".to_string()));
     }
@@ -178,6 +213,11 @@ pub(crate) fn speak(
 
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(JobError::Cancelled);
+    }
+    // Before the voices: a Mac without a Korean voice was told that, not that the text
+    // is too long.
+    if let Some(why) = too_long_to_speak(text) {
+        return Err(JobError::Other(why));
     }
     // An app started from the Finder has no LANG, and `say` reads files by it.
     let say = || {
@@ -285,6 +325,9 @@ fn speak_to_file(
     if cancel.load(Ordering::Relaxed) {
         return Err(JobError::Cancelled);
     }
+    if let Some(why) = too_long_to_speak(text) {
+        return Err(JobError::Other(why));
+    }
     let dir = Folder(std::env::temp_dir().join(format!(
         "pc_say_{}_{}",
         std::process::id(),
@@ -336,10 +379,11 @@ fn speak_to_file(
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) fn speak(
-    _text: &str,
+    text: &str,
     _timeout: Duration,
     _cancel: &AtomicBool,
 ) -> Result<Vec<u8>, JobError> {
+    let _ = too_long_to_speak(text);
     Err(JobError::Other(
         "오디오 노드는 Windows, macOS, Linux에서만 쓸 수 있습니다".to_string(),
     ))
@@ -394,12 +438,47 @@ pub fn is_network_path(path: &str) -> bool {
     path.starts_with("\\\\") || path.starts_with("//")
 }
 
+/// A file name stem no other media file of this app takes: `prefix`, the time in
+/// milliseconds and a running number. Named by the second, two sub-canvas nodes that made
+/// a picture in the same second wrote one file, the first one's picture lost.
+pub fn unique_stem(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    format!("{prefix}_{ms}_{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Saves media bytes as a new file: a name already there gets a number (`-2`, `-3`…),
+/// never written over.
 pub fn save_media(stem: &str, ext: &str, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    use std::io::Write as _;
     let dir = media_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("폴더 만들기 실패: {e}"))?;
-    let path = dir.join(format!("{stem}.{ext}"));
-    std::fs::write(&path, bytes).map_err(|e| format!("파일 쓰기 실패: {e}"))?;
-    Ok(path)
+    for n in 1..=1000 {
+        let name = if n == 1 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}-{n}.{ext}")
+        };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                return file
+                    .write_all(bytes)
+                    .map(|()| path)
+                    .map_err(|e| format!("파일 쓰기 실패: {e}"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("파일 쓰기 실패: {e}")),
+        }
+    }
+    Err("파일 쓰기 실패: 같은 이름의 파일이 너무 많습니다".to_string())
 }
 
 #[cfg(test)]
@@ -514,8 +593,8 @@ mod tests {
             assert!(wav[44..].iter().any(|b| *b != 0));
             println!("{text}: {} bytes", wav.len());
         }
-        // A long text stops at its time limit.
-        let long = "긴 글을 소리 내어 읽습니다. ".repeat(20_000);
+        // A long text (within the cap) stops at its time limit.
+        let long = "긴 글을 소리 내어 읽습니다. ".repeat(1_000);
         let got = speak(&long, Duration::from_millis(1), &go);
         assert!(
             matches!(got, Err(JobError::Timeout)),
@@ -543,6 +622,47 @@ mod tests {
         println!("live image: {}바이트 {ext}", img.len());
     }
 
+    /// Repro 2026-12-12: media named by the second overwrote each other (two sub-canvas
+    /// pictures in one second), and a file there was written over.
+    #[test]
+    fn repro_1212_media_files_never_overwrite_each_other() {
+        let a = unique_stem("sub_7");
+        let b = unique_stem("sub_7");
+        assert_ne!(a, b, "the same node in the same millisecond");
+        let stem = format!("test_{}_{a}", std::process::id());
+        let first = save_media(&stem, "png", b"one").unwrap();
+        let second = save_media(&stem, "png", b"two").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), b"one", "not written over");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
+        assert!(is_own_media(&second.display().to_string()));
+        let _ = std::fs::remove_file(first);
+        let _ = std::fs::remove_file(second);
+    }
+
+    /// Repro 2026-12-12: any length of text was read aloud, its WAV (gigabytes for a
+    /// long web page) held in memory whole. Past the cap it says so, before any voice.
+    #[test]
+    fn repro_1212_a_text_too_long_to_speak_is_refused() {
+        let go = AtomicBool::new(false);
+        let long = "가".repeat(MAX_SPEECH_CHARS + 1);
+        match speak(&long, Duration::from_secs(5), &go) {
+            Err(JobError::Other(e)) => assert!(
+                e.contains("글이 너무 깁니다") && e.contains(&MAX_SPEECH_CHARS.to_string()),
+                "{e}"
+            ),
+            other => panic!("{:?}", other.map(|w| w.len())),
+        }
+        assert!(too_long_to_speak(&"a".repeat(MAX_SPEECH_CHARS)).is_none());
+        assert_eq!(
+            crate::i18n::translated(crate::i18n::Lang::En, &too_long_to_speak(&long).unwrap()),
+            format!(
+                "The text is too long: {} characters. Up to {MAX_SPEECH_CHARS} characters are read aloud. Split the text",
+                MAX_SPEECH_CHARS + 1
+            )
+        );
+    }
+
     #[test]
     fn sniff_tells_png_from_jpeg() {
         assert_eq!(
@@ -559,5 +679,7 @@ mod tests {
         let u = image_url("cat", 7);
         assert!(u.contains("prompt/cat"));
         assert!(u.contains("seed=7"));
+        // Not listed in the service's public feed.
+        assert!(u.contains("private=true"), "{u}");
     }
 }

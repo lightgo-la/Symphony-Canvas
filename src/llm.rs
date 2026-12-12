@@ -187,6 +187,15 @@ impl LlmError {
             other => other,
         }
     }
+
+    /// `with_usage` where `usage` (the whole exchange's, several turns) wins over the
+    /// one turn's the error carries.
+    fn replace_usage(self, usage: Option<Usage>) -> Self {
+        match (self, usage) {
+            (Self::NoAnswer(msg, _), Some(u)) => Self::NoAnswer(msg, Some(u)),
+            (other, _) => other,
+        }
+    }
 }
 
 /// A whole answer, asked once more with low effort when the first was lost to thinking.
@@ -525,7 +534,7 @@ pub trait LlmClient: Send + Sync {
 /// Reads a server-sent-events body and hands each event's `data` to `on_data` until it
 /// returns false, the stream sends `[DONE]`, or the body ends. True when it ended with
 /// `[DONE]` (an OpenAI-style stream's own end).
-fn read_sse(
+pub(crate) fn read_sse(
     resp: reqwest::blocking::Response,
     mut on_data: impl FnMut(&str) -> Result<bool, LlmError>,
 ) -> Result<bool, LlmError> {
@@ -642,7 +651,7 @@ fn check_status(
 }
 
 /// Seconds a `Retry-After` header asks for: a number, or an HTTP date from now.
-fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let value = headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
@@ -728,10 +737,70 @@ pub struct Usage {
     /// apart from the tokens.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub searches: u64,
+    /// The part of the tokens above from calls whose prompt was over each size where a
+    /// model's price changes (`LONG_PROMPT`): a price tier applies per call, and a sum of
+    /// calls averaged into one prompt size put a 180K call in the cheap tier with a 10K
+    /// one. Filled as single calls are added; what is left out of these is the base tier.
+    #[serde(default, skip_serializing_if = "no_long")]
+    pub long: [TierPart; 3],
+    /// Milliseconds of recording a speech-to-text service heard. Services that bill by the
+    /// hour in KRW or INR have no USD price here, so the card shows the length instead of
+    /// putting it into the transcript (the next node would read it as part of the speech).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub audio_ms: u64,
+}
+
+/// Prompt sizes (tokens) past which some model's price changes, smallest first: Haiku 5.5
+/// over 100K, Gemini 3.1 Pro over 200K, OpenAI over 272K (`pricing::rate`). A threshold
+/// there must be one of these, so every call in a part is priced alike.
+pub const LONG_PROMPT: [u64; 3] = [100_000, 200_000, 272_000];
+
+/// The tokens of the calls in one prompt-size range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TierPart {
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub calls: u64,
+}
+
+impl TierPart {
+    fn of(u: &Usage) -> Self {
+        TierPart {
+            input: u.input,
+            cache_read: u.cache_read,
+            cache_write: u.cache_write,
+            output: u.output,
+            calls: u.calls.max(1),
+        }
+    }
+
+    fn add(&mut self, other: &TierPart) {
+        self.input += other.input;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.output += other.output;
+        self.calls += other.calls;
+    }
+
+    /// All input tokens, cached or not.
+    pub fn prompt(&self) -> u64 {
+        self.input + self.cache_read + self.cache_write
+    }
 }
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+
+fn no_long(long: &[TierPart; 3]) -> bool {
+    long.iter().all(|p| *p == TierPart::default())
 }
 
 impl Usage {
@@ -741,13 +810,57 @@ impl Usage {
     }
 
     pub fn add(&mut self, other: &Usage) {
-        self.input += other.input;
-        self.cache_read += other.cache_read;
-        self.cache_write += other.cache_write;
-        self.output += other.output;
-        self.reasoning += other.reasoning;
-        self.calls += other.calls.max(1);
-        self.searches += other.searches;
+        // Each side's calls go to their tier first: one call knows its prompt size, a sum
+        // no longer does.
+        let mine = self.tiered();
+        let theirs = other.tiered();
+        *self = mine;
+        self.input += theirs.input;
+        self.cache_read += theirs.cache_read;
+        self.cache_write += theirs.cache_write;
+        self.output += theirs.output;
+        self.reasoning += theirs.reasoning;
+        self.calls += theirs.calls.max(1);
+        self.searches += theirs.searches;
+        self.audio_ms += theirs.audio_ms;
+        for (part, more) in self.long.iter_mut().zip(theirs.long.iter()) {
+            part.add(more);
+        }
+    }
+
+    /// One call (or none counted) with its tokens put in the tier of its prompt size. A
+    /// sum stays as it is: its tiers were filled as it was added up (an older saved one
+    /// without them is averaged, as before).
+    fn tiered(&self) -> Usage {
+        let mut u = *self;
+        if u.calls <= 1
+            && no_long(&u.long)
+            && let Some(i) = LONG_PROMPT.iter().rposition(|t| u.prompt() > *t)
+        {
+            u.long[i] = TierPart::of(&u);
+        }
+        u
+    }
+
+    /// The tokens by prompt-size range, each priced at one rate: the base range first,
+    /// then the `LONG_PROMPT` ranges that have calls or tokens.
+    pub fn tier_parts(&self) -> Vec<TierPart> {
+        let u = self.tiered();
+        let mut long = TierPart::default();
+        for part in &u.long {
+            long.add(part);
+        }
+        let base = TierPart {
+            input: u.input.saturating_sub(long.input),
+            cache_read: u.cache_read.saturating_sub(long.cache_read),
+            cache_write: u.cache_write.saturating_sub(long.cache_write),
+            output: u.output.saturating_sub(long.output),
+            calls: u.calls.saturating_sub(long.calls),
+        };
+        std::iter::once(base)
+            .chain(u.long)
+            .filter(|p| *p != TierPart::default())
+            .collect()
     }
 }
 
@@ -981,6 +1094,8 @@ impl ChatUsage {
                 .as_ref()
                 .map_or(0, |d| d.reasoning_tokens),
             searches: 0,
+            long: Default::default(),
+            audio_ms: 0,
         }
     }
 }
@@ -1641,6 +1756,8 @@ fn openai_usage(u: &serde_json::Value) -> Option<Usage> {
             .unwrap_or(0),
         calls: 1,
         searches: 0,
+        long: Default::default(),
+        audio_ms: 0,
     })
 }
 
@@ -1813,7 +1930,7 @@ impl LlmClient for OpenAiClient {
 }
 
 /// System instruction for schema requests on APIs that cannot enforce a schema.
-fn schema_instruction(schema: &serde_json::Value) -> String {
+pub(crate) fn schema_instruction(schema: &serde_json::Value) -> String {
     format!(
         "Reply with only a JSON object (no code fences, no prose) that matches this JSON Schema:\n{schema}"
     )
@@ -2022,6 +2139,8 @@ impl ClaudeUsage {
                 .server_tool_use
                 .as_ref()
                 .map_or(0, |s| s.web_search_requests),
+            long: Default::default(),
+            audio_ms: 0,
         }
     }
 }
@@ -2068,11 +2187,21 @@ fn with_sources(text: String, sources: Vec<(String, String)>) -> String {
 
 /// Joins the text blocks (thinking and fallback marker blocks are skipped). A refusal is
 /// an HTTP 200 with `stop_reason: "refusal"`, so it is checked before reading content.
-fn parse_claude(resp: &ClaudeResponse) -> Result<String, LlmError> {
+/// `structured`: the request asked for JSON by a schema; cut at `max_tokens` its text is
+/// half an object, no answer (as OpenAI's `openai_cut`), with the tokens it billed. Prose
+/// cut there still stands.
+fn parse_claude(resp: &ClaudeResponse, structured: bool) -> Result<String, LlmError> {
     let stop = resp.stop_reason.as_deref();
     if stop == Some("refusal") {
         return Err(LlmError::BadResponse(
             "모델이 요청을 거절했습니다(refusal). 프롬프트를 바꿔 다시 시도하세요".to_string(),
+        ));
+    }
+    if structured && stop == Some("max_tokens") {
+        return Err(LlmError::NoAnswer(
+            "출력 한도에 닿아 JSON이 완성되지 않았습니다. 최대 토큰을 늘리거나 추론 강도를 낮추세요"
+                .to_string(),
+            resp.usage.as_ref().map(ClaudeUsage::to_usage),
         ));
     }
     let text = resp
@@ -2169,7 +2298,9 @@ impl ClaudeClient {
             if v["stop_reason"] != "pause_turn" {
                 before.append(&mut parsed.content);
                 parsed.content = before;
-                let text = parse_claude(&parsed).map_err(|e| e.with_usage(usage))?;
+                // The sum of every turn's tokens, not the last turn's alone.
+                let text = parse_claude(&parsed, req.json_schema.is_some())
+                    .map_err(|e| e.replace_usage(usage))?;
                 return Ok(LlmOutput { text, usage });
             }
             before.append(&mut parsed.content);
@@ -2430,8 +2561,10 @@ impl ClaudeClient {
                     serde_json::from_value::<ClaudeResponse>(result["message"].clone())
                         .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))
                         .and_then(|m| {
+                            // The batch takes only plain calls without a schema
+                            // (`App::batchable`).
                             Ok(LlmOutput {
-                                text: parse_claude(&m)?,
+                                text: parse_claude(&m, false)?,
                                 usage: m.usage.as_ref().map(ClaudeUsage::to_usage),
                             })
                         })
@@ -2610,7 +2743,7 @@ impl LlmClient for ClaudeClient {
             .json()
             .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
         Ok(LlmOutput {
-            text: parse_claude(&parsed)?,
+            text: parse_claude(&parsed, req.json_schema.is_some())?,
             usage: parsed.usage.as_ref().map(ClaudeUsage::to_usage),
         })
     }
@@ -2635,7 +2768,7 @@ impl LlmClient for ClaudeClient {
             let parsed: ClaudeResponse = resp
                 .json()
                 .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
-            let text = parse_claude(&parsed)?;
+            let text = parse_claude(&parsed, req.json_schema.is_some())?;
             if !on_delta(&text) {
                 return Err(LlmError::Cancelled);
             }
@@ -2704,7 +2837,8 @@ impl LlmClient for ClaudeClient {
         };
         let usage = usage.as_ref().map(ClaudeUsage::to_usage);
         Ok(LlmOutput {
-            text: parse_claude(&parsed).map_err(|e| e.with_usage(usage))?,
+            text: parse_claude(&parsed, req.json_schema.is_some())
+                .map_err(|e| e.with_usage(usage))?,
             usage,
         })
     }
@@ -3076,6 +3210,8 @@ impl GeminiUsage {
             reasoning: self.thoughts_token_count,
             // Counted from the answer's grounding (`gemini_searches`), not usage metadata.
             searches: 0,
+            long: Default::default(),
+            audio_ms: 0,
         }
     }
 }
@@ -3130,7 +3266,8 @@ fn whole_json(req: &LlmRequest, text: String) -> Result<String, LlmError> {
     Ok(text)
 }
 
-fn parse_gemini(resp: &GeminiResponse) -> Result<String, LlmError> {
+/// `structured`: as in `parse_claude`, a JSON answer cut at `MAX_TOKENS` is no answer.
+fn parse_gemini(resp: &GeminiResponse, structured: bool) -> Result<String, LlmError> {
     // A stop by a content filter: whatever text came first is not an answer.
     if let Some(reason) = resp
         .candidates
@@ -3157,6 +3294,13 @@ fn parse_gemini(resp: &GeminiResponse) -> Result<String, LlmError> {
         )));
     }
     let first = resp.candidates.first();
+    if structured && first.and_then(|c| c.finish_reason.as_deref()) == Some("MAX_TOKENS") {
+        return Err(LlmError::NoAnswer(
+            "출력 한도에 닿아 JSON이 완성되지 않았습니다. 최대 토큰을 늘리거나 추론 강도를 낮추세요"
+                .to_string(),
+            resp.usage_metadata.as_ref().map(GeminiUsage::to_usage),
+        ));
+    }
     let text = first
         .and_then(|c| c.content.as_ref())
         .map(|c| {
@@ -3391,7 +3535,7 @@ impl LlmClient for GeminiClient {
                 ..Usage::default()
             }),
         };
-        let text = match parse_gemini(&parsed) {
+        let text = match parse_gemini(&parsed, req.json_schema.is_some()) {
             Ok(text) => text,
             Err(LlmError::NoAnswer(msg, _)) => return Err(LlmError::NoAnswer(msg, usage)),
             Err(e) => return Err(e),
@@ -3486,14 +3630,17 @@ impl LlmClient for GeminiClient {
             usage_metadata: None,
         };
         Ok(LlmOutput {
-            text: whole_json(req, parse_gemini(&whole).map_err(|e| e.with_usage(usage))?)?,
+            text: whole_json(
+                req,
+                parse_gemini(&whole, req.json_schema.is_some()).map_err(|e| e.with_usage(usage))?,
+            )?,
             usage,
         })
     }
 }
 
 /// Truncates error strings so they cannot grow unbounded (e.g. HTML error pages).
-fn trim_error(s: &str) -> String {
+pub(crate) fn trim_error(s: &str) -> String {
     const LIMIT: usize = 300;
     let s = without_urls(s);
     let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -3761,7 +3908,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            parse_claude(&claude).unwrap(),
+            parse_claude(&claude, false).unwrap(),
             "답입니다 끝\n\n출처:\n1. A — https://a.example\n2. https://b.example — https://b.example"
         );
         let gemini: GeminiResponse = serde_json::from_value(serde_json::json!({
@@ -3772,7 +3919,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            parse_gemini(&gemini).unwrap(),
+            parse_gemini(&gemini, false).unwrap(),
             "그라운딩 답\n\n출처:\n1. G — https://g.example"
         );
         let ds = MetaClient::deepseek(
@@ -4858,7 +5005,7 @@ mod tests {
     /// Refusals come back as HTTP 200; they and an empty max_tokens stop are errors, not "".
     #[test]
     fn claude_refusal_and_empty_answers_are_errors() {
-        let parse = |json: &str| parse_claude(&serde_json::from_str(json).unwrap());
+        let parse = |json: &str| parse_claude(&serde_json::from_str(json).unwrap(), false);
         assert!(matches!(
             parse(r#"{"content":[],"stop_reason":"refusal"}"#),
             Err(LlmError::BadResponse(m)) if m.contains("refusal")
@@ -5104,7 +5251,7 @@ mod tests {
     /// Blocked prompts and empty answers are errors that say why, not "".
     #[test]
     fn gemini_blocks_and_empty_answers_are_errors() {
-        let parse = |json: &str| parse_gemini(&serde_json::from_str(json).unwrap());
+        let parse = |json: &str| parse_gemini(&serde_json::from_str(json).unwrap(), false);
         assert!(matches!(
             parse(r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#),
             Err(LlmError::BadResponse(m)) if m.contains("SAFETY")
@@ -5145,6 +5292,8 @@ mod tests {
                 reasoning: 25,
                 calls: 1,
                 searches: 0,
+                long: Default::default(),
+                audio_ms: 0,
             }
         );
         let openai: ChatResponse = serde_json::from_str(
@@ -5175,6 +5324,8 @@ mod tests {
                 reasoning: 90,
                 calls: 1,
                 searches: 0,
+                long: Default::default(),
+                audio_ms: 0,
             }
         );
     }
@@ -5622,5 +5773,110 @@ mod tests {
         }))
         .unwrap();
         assert_eq!((u.input, u.cache_read, u.cache_write), (1000, 4000, 7000));
+    }
+
+    fn name_schema(req: LlmRequest) -> LlmRequest {
+        req.with_schema(serde_json::json!({"type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"], "additionalProperties": false}))
+    }
+
+    /// R10: a JSON answer Claude cut at max_tokens is no answer (with its billed tokens),
+    /// as OpenAI's is; prose cut there still stands.
+    #[test]
+    fn claude_json_cut_by_max_tokens_is_no_answer() {
+        let reply = serde_json::json!({"id": "m", "type": "message", "role": "assistant",
+            "stop_reason": "max_tokens",
+            "content": [{"type": "text", "text": "{\"name\": \"루카의 아주 긴"}],
+            "usage": {"input_tokens": 10, "output_tokens": 50}})
+        .to_string();
+        let (url, _rx) = local_server("200 OK", &reply);
+        let client = ClaudeClient::new(url, Some("k".to_string()), Duration::from_secs(10));
+        let req = name_schema(LlmRequest::new(
+            "이름을 줘".to_string(),
+            vec![],
+            "claude-haiku-5-5".to_string(),
+        ));
+        let out = client.generate_full(&req);
+        assert!(
+            matches!(&out, Err(LlmError::NoAnswer(_, Some(u))) if u.output == 50),
+            "{out:?}"
+        );
+        // Prose cut at the limit is still the answer it was.
+        let (url, _rx) = local_server("200 OK", &reply);
+        let client = ClaudeClient::new(url, Some("k".to_string()), Duration::from_secs(10));
+        let plain = LlmRequest::new(
+            "이름을 줘".to_string(),
+            vec![],
+            "claude-haiku-5-5".to_string(),
+        );
+        assert!(client.generate_full(&plain).is_ok());
+    }
+
+    /// R10: the same for Gemini's MAX_TOKENS.
+    #[test]
+    fn gemini_json_cut_by_max_tokens_is_no_answer() {
+        let reply = serde_json::json!({"candidates": [{"content": {"parts": [{"text": "{\"name\": \"루카의 아주 긴"}]},
+            "finishReason": "MAX_TOKENS"}],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 50, "totalTokenCount": 60}})
+        .to_string();
+        let (url, _rx) = local_server("200 OK", &reply);
+        let endpoint = url.replace("/v1/messages", "/v1beta/models/{model}:generateContent");
+        let client =
+            GeminiClient::new(endpoint, Some("k".to_string()), Duration::from_secs(10), "");
+        let req = name_schema(LlmRequest::new(
+            "이름을 줘".to_string(),
+            vec![],
+            "gemini-3.5-flash-lite".to_string(),
+        ));
+        let out = client.generate_full(&req);
+        assert!(
+            matches!(&out, Err(LlmError::NoAnswer(_, Some(u))) if u.output == 50),
+            "{out:?}"
+        );
+    }
+
+    /// R9: added call by call, usage keeps each call's prompt-size tier: a 180K and a 10K
+    /// Haiku 5.5 call cost what they cost apart (averaged, both were the cheap tier).
+    #[test]
+    fn summed_usage_keeps_each_calls_price_tier() {
+        let at = chrono::Utc::now();
+        let call = |input: u64| Usage {
+            input,
+            output: 1000,
+            calls: 1,
+            ..Usage::default()
+        };
+        for (model, sizes) in [
+            ("claude-haiku-5-5", vec![180_000, 10_000]),
+            ("gemini-3.1-pro-preview", vec![150_000, 250_000, 90_000]),
+            ("gpt-6.1-terra", vec![300_000, 100_000]),
+        ] {
+            let mut sum = Usage::default();
+            let mut apart = 0.0;
+            for s in &sizes {
+                sum.add(&call(*s));
+                apart += crate::pricing::cost(model, &call(*s), at).unwrap();
+            }
+            let summed = crate::pricing::cost(model, &sum, at).unwrap();
+            assert!(
+                (summed - apart).abs() < 1e-9,
+                "{model}: apart ${apart:.4}, summed ${summed:.4}"
+            );
+            assert_eq!(sum.input, sizes.iter().sum::<u64>(), "totals stay totals");
+            // Saved and read back (a node's last usage), the tiers come too.
+            let back: Usage = serde_json::from_str(&serde_json::to_string(&sum).unwrap()).unwrap();
+            assert_eq!(back, sum);
+        }
+        // A sum of sums: the tiers add up as well.
+        let mut a = Usage::default();
+        a.add(&call(180_000));
+        let mut b = Usage::default();
+        b.add(&call(10_000));
+        a.add(&b);
+        let apart = crate::pricing::cost("claude-haiku-5-5", &call(180_000), at).unwrap()
+            + crate::pricing::cost("claude-haiku-5-5", &call(10_000), at).unwrap();
+        let summed = crate::pricing::cost("claude-haiku-5-5", &a, at).unwrap();
+        assert!((summed - apart).abs() < 1e-9, "{summed} vs {apart}");
     }
 }

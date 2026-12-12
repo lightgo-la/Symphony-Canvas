@@ -11,7 +11,10 @@ use std::time::Duration;
 /// First argument that makes the app a PDF reader instead of a window.
 pub const FLAG: &str = "--pdf-text";
 /// Larger files are skipped: the parser keeps the whole document in memory.
-const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
+/// Memory the reader child may use: a small hostile PDF can ask the parser for gigabytes
+/// (an object stream that inflates without end), and the OS ends the child at this.
+const CHILD_MEMORY: usize = 1024 * 1024 * 1024;
 /// More text than this is cut (a scanned book's worth of text).
 const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
 /// A child still parsing after this is ended.
@@ -109,7 +112,8 @@ fn in_child(exe: &Path, path: &Path, wait: Duration) -> Result<String, String> {
     #[cfg(not(windows))]
     let flags = 0;
     let (mut child, _tree) =
-        crate::proctree::spawn_in_tree(&mut cmd, flags).map_err(|e| e.to_string())?;
+        crate::proctree::spawn_in_tree_limited(&mut cmd, flags, Some(CHILD_MEMORY))
+            .map_err(|e| e.to_string())?;
     let mut stdout = child.stdout.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
     // Both pipes are read to their end (past the cut into nothing), so a child with a lot
@@ -197,12 +201,18 @@ pub(crate) mod tests {
         out
     }
 
+    thread_local! {
+        /// The test thread's folder, removed when the thread ends: one shared folder per
+        /// run was never removed, 64 MB of it the oversized PDF.
+        static DIR: crate::attach::tests::TestDir = crate::attach::tests::TestDir::new("pdf");
+    }
+
     fn temp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("symphony-pdf-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        path
+        DIR.with(|dir| {
+            let path = dir.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        })
     }
 
     #[test]

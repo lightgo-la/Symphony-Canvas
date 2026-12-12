@@ -15,8 +15,9 @@
 
 **Symphony Canvas**는 Electron이나 웹 래퍼 없이 순수 **Rust (`egui` / `eframe 0.37`)**로 구현된 로컬 우선(Local-First) 노드형 AI 오케스트레이션 데스크톱 앱입니다.
 
-- **다중 AI 공급자 동시 라우팅:** 노드별로 **Claude, OpenAI, Gemini, DeepSeek, Meta Muse, 로컬 Ollama, 오프라인 Mock**을 혼합 배치하고 실행 전 토큰 비용 예측, 예산 상한 차단, 할인 배치(Batch API), 실패/점수 미달 시 상위 모델 계단식 재시도를 지원합니다.
-- **48가지 노드 실행 모드 & 블루프린트:** 자연어 한 문단으로 대규모 파이프라인을 자동 설계·배치하며, 조건 분기(`Branch`), 반복(`Map`), 심사(`Judge`), 사람 승인(`Approve`), 하위 캔버스(`SubCanvas`), 파이썬 실행, 데이터 통계 프로파일링을 제공합니다.
+- **다중 AI 공급자 동시 라우팅:** 노드별로 **Claude, OpenAI, Gemini, DeepSeek, Meta Muse, Gnani.ai, 로컬 Ollama, 오프라인 Mock**을 혼합 배치하고 실행 전 토큰 비용 예측, 예산 상한 차단, 할인 배치(Batch API), 실패/점수 미달 시 상위 모델 계단식 재시도를 지원합니다.
+- **녹음 → 문서 자동화:** 녹음 파일을 올리면 받아쓰기 엔진(리턴제로·네이버 CLOVA Speech·OpenAI·Gemini·Gnani)이 녹취록으로 바꾸고, 이어지는 노드가 회의록을 쓰고 Word 문서로 저장합니다("녹음으로 문서 만들기" 템플릿).
+- **49가지 노드 실행 모드 & 블루프린트:** 자연어 한 문단으로 대규모 파이프라인을 자동 설계·배치하며, 조건 분기(`Branch`), 반복(`Map`), 심사(`Judge`), 사람 승인(`Approve`), 하위 캔버스(`SubCanvas`), 파이썬 실행, 데이터 통계 프로파일링을 제공합니다.
 - **양방향 MCP & 에이전트 스킬 (`SKILL.md`):** 로컬(`stdio`) 및 원격(`Streamable HTTP`) MCP 서버 호출뿐 아니라 **캔버스 자체를 로컬 MCP 서버 및 웹훅(`/hook`)으로 노출**해 Claude Code 등 외부 에이전트에서 캔버스를 제어할 수 있습니다. SHA-256 매니페스트 승인 기반 `SKILL.md`, 스킬 A/B 벤치마크, 초안 자동 생성을 지원합니다.
 - **로컬 하이브리드 RAG·기억·실시간 팩트체크:** 내 문서 폴더(`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, 코드/텍스트)를 로컬 색인해 의미+키워드 결합 검색으로 답변하고, 결과물에 대해 웹 근거 기반 주장별 팩트체크·교차 검증·오류 진단을 수행합니다.
 - **네이티브 문서 생성 & 보안 신뢰 경계:** 마크다운/표 출력을 실제 **Word(`.docx`), Excel(`.xlsx`), PowerPoint(`.pptx`), 한글(`.hwpx`), PDF, HTML, RTF**로 바로 내보내며, 외부 입력 오염 추적(Taint Tracking) 승인 게이트와 OS 사용자별 키 암호화(Windows DPAPI · macOS 키체인 · Linux 키링)·프로세스 트리 격리를 기본 탑재했습니다.
@@ -30,8 +31,9 @@
 ## ✨ 1. Core Highlights
 
 - **🦀 Pure Rust Native Performance (5,000-Node Scale):** Multi-threaded OS workers communicate with an immediate-mode `egui` canvas over non-blocking channels. Viewport culling, asynchronous font/image decoding, off-thread autosaves, and O(1) lookup tables keep the UI responsive even on 5,000-node graphs.
-- **🔀 Multi-Provider Per-Node Routing:** Mix **Anthropic Claude**, **OpenAI (Responses API)**, **Google Gemini**, **DeepSeek**, **Meta Muse API**, **Local Ollama** (zero key, zero cost), and **Offline Mock** within the same canvas. Provider credentials are strictly isolated per endpoint so keys never cross-leak across hosts.
-- **🧩 48 Selectable Node Modes + 3 Batch Engines:** Run graphs in `Parallel`, `Sequential`, or topological `Chain` order across 48 specialized node types — including control flow (`Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`), local data science (`DataProfile`, `DataAnswer`), and deterministic transforms (`Template`, `Merge`, `Regex`, `Extract`).
+- **🔀 Multi-Provider Per-Node Routing:** Mix **Anthropic Claude**, **OpenAI (Responses API)**, **Google Gemini**, **DeepSeek**, **Meta Muse API**, **Gnani.ai (Evon)**, **Local Ollama** (zero key, zero cost), and **Offline Mock** within the same canvas. Provider credentials are strictly isolated per endpoint so keys never cross-leak across hosts.
+- **🎙️ Recording → Transcript → Document:** Drop a recording on a `Transcribe` node and pick a speech-to-text engine (**RTZR**, **NAVER CLOVA Speech**, **OpenAI**, **Gemini**, or **Gnani**); the nodes after it turn the transcript into minutes and save a Word file. The **"Document from a recording"** template builds that chain in one click.
+- **🧩 49 Selectable Node Modes + 3 Batch Engines:** Run graphs in `Parallel`, `Sequential`, or topological `Chain` order across 49 specialized node types — including control flow (`Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`), local data science (`DataProfile`, `DataAnswer`), and deterministic transforms (`Template`, `Merge`, `Regex`, `Extract`).
 - **🔌 Bidirectional MCP (2026-07-28 Stateless & Legacy):**
   - **MCP Client:** Connects to local `stdio` subprocesses and remote `Streamable HTTP` servers with support for stateless `_meta` requests, `initialize` fallback, server-initiated user elicitation (`askui`), and long-running MCP Tasks.
   - **Canvas as an MCP Server & Webhook:** Exposes `127.0.0.1` Bearer-authenticated MCP tools and `/hook` triggers (with `Origin` CSRF/DNS-rebinding protection) so external coding agents can inspect and run your canvas workflows.
@@ -54,7 +56,8 @@ flowchart LR
 
     UI --> SCHED --> TAINT --> WORKERS
 
-    WORKERS -->|HTTPS / Streaming / Batch API| LLM["Claude · OpenAI · Gemini<br/>DeepSeek · Meta · Local Ollama"]
+    WORKERS -->|HTTPS / Streaming / Batch API| LLM["Claude · OpenAI · Gemini<br/>DeepSeek · Meta · Gnani · Local Ollama"]
+    WORKERS -->|Recordings| STT["Speech to Text<br/>(RTZR · CLOVA Speech · OpenAI · Gemini · Gnani)"]
     WORKERS <-->|stdio & Streamable HTTP| MCP_OUT["External MCP Servers & Agent Skills"]
     WORKERS -->|SSRF-Guarded + robots.txt| WEB["Web Search & Crawler<br/>(Brave · Tavily · Serper · DeepSeek · DDG)"]
     WORKERS -->|Hybrid Semantic + Lexical| RAG["Local Knowledge Bases & Memory"]
@@ -73,15 +76,15 @@ flowchart LR
 | **Taint Tracking & Side-Effect Gates (`run.rs`, `sysout.rs`)** | Imported canvases start untrusted, and data fetched from web pages, webhooks, or external files is marked tainted. Tainted data cannot trigger `Http`, `Notify`, `FileWrite`, `SystemWrite`, or `Python` side effects without explicit human approval showing the exact destination/payload. |
 | **Skill Integrity (`skills.rs`)** | `SKILL.md` approvals are cryptographically bound to the SHA-256 digest and byte size of every file in the skill folder. Bundled scripts never execute silently on the host PC. |
 | **Network & SSRF Hardening (`web.rs`, `http.rs`, `mcpserve.rs`)** | Custom DNS resolution blocks loopback, private, link-local, and reserved IPs across redirects (preventing DNS rebinding). Keyed search requests only preserve headers on same-origin redirects. The crawler obeys `robots.txt`. |
-| **Fault & Process Isolation (`pdftext.rs`, `proctree.rs`)** | Damaged PDFs are parsed in a sandboxed `--pdf-text` child process with memory/time limits so parser panics never crash the GUI. Every spawned MCP server or Python process tree is attached to a Windows **Job Object** (on macOS and Linux, a process group of its own) and terminated as a whole on cancel or disconnect. |
+| **Fault & Process Isolation (`pdftext.rs`, `proctree.rs`, `instance.rs`)** | One copy of the app runs per save file, so two windows never autosave over each other or resume the same paid run twice. Damaged PDFs are parsed in a sandboxed `--pdf-text` child process with memory/time limits so parser panics never crash the GUI. Every spawned MCP server or Python process tree is attached to a Windows **Job Object** (on macOS and Linux, a process group of its own) and terminated as a whole on cancel or disconnect. |
 
 ---
 
-## 🧩 3. All 48 Node Run Modes
+## 🧩 3. All 49 Node Run Modes
 
 | Category | Node Modes | Description |
 |---|---|---|
-| **Core & Multimodal (5)** | `Normal`, `Agent`, `Image`, `Audio`, `Python` | Direct LLM generation (with multimodal image/document attachments), multi-step MCP/Skill tool-calling agents, image generation, offline speech audio (`.wav`) through the voices installed in Windows or macOS, or eSpeak NG on Linux, and environment-sanitized Python execution (`INPUT` / `INPUTS`). |
+| **Core & Multimodal (6)** | `Normal`, `Agent`, `Image`, `Audio`, `Transcribe`, `Python` | Direct LLM generation (with multimodal image/document attachments), multi-step MCP/Skill tool-calling agents, image generation, offline speech audio (`.wav`) through the voices installed in Windows or macOS, or eSpeak NG on Linux (or Gnani's voices), speech to text for attached recordings and audio nodes (RTZR, CLOVA Speech, OpenAI, Gemini, Gnani), and environment-sanitized Python execution (`INPUT` / `INPUTS`). |
 | **Flow Control & Composition (7)** | `Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`, `Extract` | Rule/regex/JSON-threshold conditional routing, list/JSON-array fan-out (`{{item}}`), criteria scoring with automatic feedback retries & model escalation, human-in-the-loop edit/approval checkpoints, timed delays, nested saved-canvas execution, and schema-enforced JSON extraction. |
 | **Deterministic & Local Data (5)** | `DataProfile`, `DataAnswer`, `Template`, `Merge`, `Regex` | Zero-hallucination local statistical profiling of CSV/TSV/XLSX/JSON tables (distributions, outliers, correlations, group totals) with optional LLM interpretation, `{{placeholder}}` templating, titled section merging, and regex match/replace. |
 | **Files, System & Integrations (5)** | `FileRead`, `FileWrite`, `SystemWrite`, `Http`, `Notify` | Scoped workspace file I/O (never silently overwrites), user-approved native shell folder export (`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, `.html`, `.rtf`, `.csv`, `.json`, etc.), templated HTTP requests (`{{env:VAR}}` secrets), and Telegram/Discord/WhatsApp dispatches. |
@@ -99,8 +102,11 @@ flowchart LR
 | **Gemini (Google)** | `generativelanguage.googleapis.com` (`generateContent`) | Streaming SSE, native tool calling, Google Search grounding (`AiSearch`), batch embeddings (`batchEmbedContents`). |
 | **DeepSeek** | `https://api.deepseek.com/chat/completions` | Chat/reasoning models, native tool calling, and DeepSeek web search API integration. |
 | **Meta Muse API** | `https://api.meta.ai/v1/chat/completions` | OpenAI-compatible chat completions & Llama ecosystem endpoints. |
+| **Gnani.ai (Vachana)** | `https://api.vachana.ai/v1/chat/completions` | Evon language model (OpenAI-compatible), plus Gnani text to speech and speech to text for Indian languages and English (no Korean). |
 | **Local (Ollama)** | `http://127.0.0.1:11434/api/chat` & `/api/embed` | **100% offline, free, keyless** local inference and local RAG embeddings. |
 | **Mock** | Built-in deterministic offline engine | Test graph topology, branching, blueprints, and evaluation suites instantly with zero network calls. |
+
+**Speech to text** (`Transcribe` node, **Settings → Speech**): **RTZR** (Return Zero, the default; Korean), **NAVER CLOVA Speech** (Korean), **OpenAI** (`gpt-transcribe`), **Gemini** (audio input) and **Gnani** (Indian languages and English). OpenAI and Gemini use the key already set for that provider; RTZR takes a client ID and secret, CLOVA Speech its invoke URL and secret key.
 
 ---
 
@@ -155,7 +161,7 @@ When passing the package on, keep `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.
 ### First-Run Provider Setup
 1. Open **Settings (`Ctrl+,`) → AI** and pick your preferred provider:
    - **Zero-Key Offline Exploration:** Choose **Mock** (instant simulation) or **Local (Ollama)** if Ollama is running locally.
-   - **Cloud Providers:** Select **Claude**, **OpenAI**, **Gemini**, **DeepSeek**, or **Meta**, then enter a **Session Key** (kept in RAM only) or toggle **Remember key on this PC** (encrypted for your OS user), or set the standard environment variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `MODEL_API_KEY`).
+   - **Cloud Providers:** Select **Claude**, **OpenAI**, **Gemini**, **DeepSeek**, **Meta**, or **Gnani**, then enter a **Session Key** (kept in RAM only) or toggle **Remember key on this PC** (encrypted for your OS user), or set the standard environment variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `MODEL_API_KEY`, `GNANI_API_KEY`).
 2. Click **Test connection** to verify your model and endpoint.
 3. *(Optional)* Assign different providers/models to individual nodes from the node card or the right-side **Inspector** panel.
 
@@ -179,14 +185,15 @@ Press **`F1`** anytime in the app to open the complete shortcut reference.
 
 ---
 
-## 📁 7. Project Structure (62 Modules)
+## 📁 7. Project Structure (67 Modules)
 
 ```text
 src/
-├── main.rs          App entry point, window icon, child-process `--pdf-text` dispatch
+├── main.rs          App entry point, window icon, child-process `--pdf-text` dispatch, crash log
+├── instance.rs      One running copy per save file (named mutex on Windows, file lock elsewhere)
 ├── app.rs           Frame update loop (background logic + UI pass), shortcuts, save hooks
 ├── state.rs         Application state, undo/redo stack, modal/overlay management
-├── node.rs          Pure graph model, 48 NodeModes, cycle detection, topological sort
+├── node.rs          Pure graph model, 49 NodeModes, cycle detection, topological sort
 ├── cards.rs         Immediate-mode canvas, node cards, ports, links, groups, minimap
 ├── inspector.rs     Right-panel selected-node editor & shared option controls
 ├── panels.rs        Settings, About, Third-Party Notices viewer, Blueprint & Tool modals
@@ -195,7 +202,11 @@ src/
 ├── runui.rs         Run variables, run history, budget/policy & interrupted-run dialogs
 ├── sched.rs         Pure concurrency-bounded DAG execution state machine
 ├── schedule.rs      One-time, daily, and interval batch/per-node schedulers
-├── llm.rs           Unified client for Mock, Claude, OpenAI, Gemini, DeepSeek, Meta, Ollama
+├── llm.rs           Unified client for Mock, Claude, OpenAI, Gemini, DeepSeek, Meta, Gnani, Ollama
+├── gnani.rs         Gnani.ai: Evon chat, text to speech, and speech to text (REST & batch)
+├── speech.rs        Shared speech settings, request pacing, multipart uploads & WAV handling
+├── transcribe.rs    Speech-to-text node over RTZR, CLOVA Speech, OpenAI, Gemini & Gnani
+├── speech_ui.rs     Speech settings and node controls
 ├── pricing.rs       Dated token pricing table (USD / 1M tokens) for transparent estimates
 ├── estimate.rs      Pre-run token & cost estimator across linked chains and maps
 ├── agent.rs         Autonomous multi-turn tool-calling agent loop (native & JSON modes)
@@ -248,11 +259,11 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete KO/EN translation key coverage, Windows, macOS and Ubuntu font glyph coverage, and **1,077 automated tests** (including **40,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete KO/EN translation key coverage, Windows, macOS and Ubuntu font glyph coverage, and **1,210 automated tests** (including **40,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (1,077 unit + usability + QC tests)
+cargo t                                  # Full test suite (1,210 unit + usability + QC tests)
 cargo t -- qc_                           # Run 30k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
@@ -269,4 +280,4 @@ Distributed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) an
 
 Third-party open-source Rust crate notices, dual-license elections, `MPL-2.0` source pointers, and embedded font licenses (`SIL Open Font License 1.1`, `Ubuntu Font Licence 1.0`, `MIT / Bitstream Vera`) are provided in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) and built directly into the application under **About → Third-Party Notices** (`정보 → 오픈소스 라이선스 고지`).
 
-*Trademark Notice: All third-party product names, logos, and brands (including Claude, Anthropic, OpenAI, Gemini, Google, DeepSeek, Meta, Llama, Ollama, Microsoft, Hancom, Telegram, Discord, and WhatsApp) are property of their respective owners and are used solely to indicate interoperability. Symphony Canvas is an independent project and is not affiliated with, endorsed by, or sponsored by any of these organizations.*
+*Trademark Notice: All third-party product names, logos, and brands (including Claude, Anthropic, OpenAI, Gemini, Google, DeepSeek, Meta, Llama, Ollama, Gnani.ai, Vachana, NAVER, CLOVA, RTZR, Return Zero, Microsoft, Hancom, Telegram, Discord, and WhatsApp) are property of their respective owners and are used solely to indicate interoperability. Symphony Canvas is an independent project and is not affiliated with, endorsed by, or sponsored by any of these organizations.*

@@ -30,8 +30,28 @@ pub(crate) struct NodeImages {
     threaded: bool,
 }
 
+/// The largest picture side a card decodes. A crafted header can claim a huge size; the
+/// release build aborts on a panic or an out-of-memory, so the decoder must refuse it first.
+const MAX_SIDE: u32 = 16_384;
+/// The most one decode may allocate: up to MAX_DECODING run at once, so this keeps them under
+/// 1 GiB together (still room for a 64 MP photo).
+const MAX_ALLOC: u64 = 256 * 1024 * 1024;
+
+fn limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_ALLOC);
+    limits
+}
+
 fn decode(path: &str) -> Option<egui::ColorImage> {
-    let rgba = image::open(path).ok()?.thumbnail(640, 640).to_rgba8();
+    let mut reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits());
+    let rgba = reader.decode().ok()?.thumbnail(640, 640).to_rgba8();
     if rgba.width() == 0 || rgba.height() == 0 {
         return None;
     }
@@ -63,7 +83,8 @@ impl NodeImages {
                 let decoded = match rx.try_recv() {
                     Ok(decoded) => decoded,
                     Err(TryRecvError::Empty) => return NodeImage::Loading,
-                    // The decoder panicked on the file: same as a file that does not decode.
+                    // The thread ended without an answer (a debug-build panic; the release
+                    // build aborts instead, which is why `limits` refuses huge files first).
                     Err(TryRecvError::Disconnected) => None,
                 };
                 self.decoding.remove(&node_id);
@@ -78,6 +99,11 @@ impl NodeImages {
             return self.finish(ctx, key, decoded);
         }
         if self.decoding.len() >= MAX_DECODING {
+            // A card scrolled away mid-decode never asks again, so its finished slot would
+            // stay taken and every later picture would read "loading" forever.
+            self.collect_finished(ctx);
+        }
+        if self.decoding.len() >= MAX_DECODING {
             return NodeImage::Loading;
         }
         let (tx, rx) = mpsc::channel();
@@ -88,6 +114,23 @@ impl NodeImages {
         });
         self.decoding.insert(node_id, (path.to_string(), rx));
         NodeImage::Loading
+    }
+
+    /// Frees the slots of decodes that ended, keeping their pictures for when the card
+    /// comes back into view.
+    fn collect_finished(&mut self, ctx: &egui::Context) {
+        let mut done = Vec::new();
+        for (node_id, (path, rx)) in &self.decoding {
+            match rx.try_recv() {
+                Ok(decoded) => done.push((*node_id, path.clone(), decoded)),
+                Err(TryRecvError::Disconnected) => done.push((*node_id, path.clone(), None)),
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        for (node_id, path, decoded) in done {
+            self.decoding.remove(&node_id);
+            self.finish(ctx, (node_id, path), decoded);
+        }
     }
 
     fn finish(
@@ -247,6 +290,40 @@ mod tests {
             ));
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cards_that_stopped_asking_do_not_hold_the_decode_slots() {
+        let ctx = egui::Context::default();
+        let path = png("scrolled_away", 8);
+        let mut images = on_a_thread();
+        for id in 0..MAX_DECODING {
+            assert!(matches!(images.load(&ctx, id, &path), NodeImage::Loading));
+        }
+        // Their decodes end (an 8 px picture takes far less than this); the cards scrolled
+        // out of view and never ask again.
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(matches!(
+            settled(&mut images, &ctx, 99, &path),
+            NodeImage::Ready(_)
+        ));
+        // The finished pictures were kept, not thrown away.
+        assert!((0..MAX_DECODING).all(|id| images.contains_key(&id)));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_picture_past_the_size_limit_is_refused_not_decoded() {
+        // Small on disk, but wider than any card picture needs: the decoder must say no
+        // before it allocates, since the release build cannot recover from running out.
+        let wide = png_sized("too_wide", MAX_SIDE + 1, 1);
+        let fits = png_sized("fits", 64, 1);
+        let (refused, decoded) = (decode(&wide), decode(&fits));
+        let _ = std::fs::remove_file(&wide);
+        let _ = std::fs::remove_file(&fits);
+        assert!(refused.is_none(), "a side past MAX_SIDE is refused");
+        assert!(decoded.is_some(), "a normal picture still decodes");
+        assert_eq!(limits().max_alloc, Some(MAX_ALLOC));
     }
 
     #[test]

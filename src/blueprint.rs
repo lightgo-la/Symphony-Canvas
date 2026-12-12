@@ -32,6 +32,7 @@ const MODE_KEYS: &[(&str, NodeMode)] = &[
     ("agent", NodeMode::Agent),
     ("image", NodeMode::Image),
     ("audio", NodeMode::Audio),
+    ("transcribe", NodeMode::Transcribe),
     ("python", NodeMode::Python),
     ("extract", NodeMode::Extract),
     ("data_profile", NodeMode::DataProfile),
@@ -103,6 +104,10 @@ const MODE_GUIDE: &[(&str, &str)] = &[
     (
         "audio",
         "reads the prompt (and its inputs) out as speech audio",
+    ),
+    (
+        "transcribe",
+        "turns the recordings a person attaches (and linked audio nodes) into a transcript; the prompt may list words to expect",
     ),
     (
         "python",
@@ -1171,7 +1176,8 @@ pub(crate) fn keep_only(plan: &BlueprintPlan, keep: &[bool]) -> BlueprintPlan {
 
 /// Card spacing of a laid-out plan (canvas units).
 pub(crate) const COL_W: f32 = 380.0;
-pub(crate) const ROW_H: f32 = 470.0;
+/// A fresh card's grid row: at 470 px the stacked cards of a column overlapped.
+pub(crate) const ROW_H: f32 = crate::node::TILE_H;
 
 /// Positions (relative to the plan's top-left) that follow the flow: each node one column
 /// right of the furthest node it reads, stacked down within a column.

@@ -208,7 +208,8 @@ pub fn param_headers(schema: &Value, args: &Value) -> Result<Vec<(String, String
                     .filter(|f| f.fract() == 0.0 && f.abs() <= SAFE_INT as f64)
                     .map(|f| f as i64)
             }) {
-                Some(i) if i.abs() <= SAFE_INT => i.to_string(),
+                // `unsigned_abs`: i64::MIN has no `abs` (a panic in debug, itself in release).
+                Some(i) if i.unsigned_abs() <= SAFE_INT.unsigned_abs() => i.to_string(),
                 _ => return Err(format!("'{}' is not a header integer", path.join("."))),
             },
             _ => return Err(format!("'{}' cannot go in a header", path.join("."))),
@@ -312,5 +313,20 @@ mod tests {
             assert!(header_params(&schema).is_err(), "{schema}");
         }
         assert_eq!(header_params(&serde_json::json!({})).unwrap(), Vec::new());
+    }
+
+    /// The smallest i64 has no absolute value: it is refused, not wrapped past the check
+    /// (release builds) or a panic (debug).
+    #[test]
+    fn the_smallest_integer_is_not_a_header_integer() {
+        let schema = serde_json::json!({"type": "object", "properties": {
+            "n": {"type": "integer", "x-mcp-header": "N"}}});
+        let args = serde_json::json!({"n": i64::MIN});
+        assert!(param_headers(&schema, &args).is_err());
+        let ok = serde_json::json!({"n": -5});
+        assert_eq!(
+            param_headers(&schema, &ok).unwrap(),
+            vec![("Mcp-Param-N".to_string(), "-5".to_string())]
+        );
     }
 }

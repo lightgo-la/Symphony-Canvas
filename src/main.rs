@@ -20,9 +20,11 @@ mod exec;
 mod filedialog;
 mod filegen;
 mod fonts;
+mod gnani;
 mod http;
 mod i18n;
 mod inspector;
+mod instance;
 mod kbapp;
 mod knowledge;
 mod liveai;
@@ -54,6 +56,8 @@ mod secret;
 mod share;
 mod skillapp;
 mod skills;
+mod speech;
+mod speech_ui;
 mod state;
 mod store;
 mod subcanvas;
@@ -62,6 +66,7 @@ mod sysout;
 #[cfg(test)]
 mod teststubs;
 mod theme;
+mod transcribe;
 #[cfg(test)]
 mod usability;
 mod versions;
@@ -132,6 +137,23 @@ fn main() -> eframe::Result<()> {
         // SAFETY: the first thing the app does, with no other thread yet to read it.
         unsafe { std::env::set_var("PATH", path_with_tools(&path, &home, homebrew)) };
     }
+    // A release build has no console and aborts on a panic: without this a crash left
+    // nothing behind. The hook still runs before the abort.
+    install_crash_log();
+    // One copy per save file (checked after the PDF reader above, which is this exe run as
+    // a child while the app is open): a second copy shows the first and leaves.
+    let _instance = match store::store_path().map(|p| instance::lock_name(&p)) {
+        Some(name) => match instance::acquire(&name) {
+            instance::Start::First(lock) => Some(lock),
+            instance::Start::AlreadyRunning => {
+                if !instance::show_other_copy() {
+                    instance::say_already_running();
+                }
+                return Ok(());
+            }
+        },
+        None => None,
+    };
     let viewport = eframe::egui::ViewportBuilder::default();
     // The name of the .desktop file: the dock finds the app's icon and name by it.
     #[cfg(target_os = "linux")]
@@ -161,70 +183,176 @@ fn main() -> eframe::Result<()> {
     // The Windows exe has no console, so without this a PC whose graphics driver has no
     // OpenGL (many with an Arm processor) saw the app end without a word.
     if let Err(e) = &started {
-        eprintln!("{e}");
-        rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Error)
-            .set_title("Symphony Canvas")
-            .set_description(startup_failure_text(&e.to_string(), cfg!(windows)))
-            .set_buttons(rfd::MessageButtons::Ok)
-            .show();
+        report_startup_failure(&e.to_string());
     }
     started
 }
 
-/// What the app says when its window cannot be opened, in English and Korean: the
-/// language setting is not read yet.
-fn startup_failure_text(error: &str, windows: bool) -> String {
-    let mut text = String::from(
-        "Symphony Canvas could not open its window.\n\
-         The app draws with OpenGL, which this PC's graphics driver did not provide. \
-         Updating the graphics driver may help.",
-    );
-    if windows {
-        text.push_str(
-            "\nOn a PC with an Arm processor (such as Snapdragon), install \
-             \"OpenCL, OpenGL, and Vulkan Compatibility Pack\" from the Microsoft Store \
-             (apps.microsoft.com/detail/9nqpsl29bfff), then start the app again.",
-        );
+/// A file next to the save file (where a person or support finds the app's things).
+fn log_path(name: &str) -> Option<std::path::PathBuf> {
+    Some(store::store_path()?.parent()?.join(name))
+}
+
+/// Adds `text` with the time to the log at `path`, keeping the file small (a crash loop
+/// must not fill the disk): past 256 KB it starts over.
+fn append_log(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
     }
-    text.push_str(
-        "\n\nSymphony Canvas 창을 열지 못했습니다.\n\
-         이 앱은 OpenGL로 그리는데, 이 PC의 그래픽 드라이버가 OpenGL을 제공하지 않았습니다. \
-         그래픽 드라이버를 업데이트하면 해결될 수 있습니다.",
-    );
-    if windows {
-        text.push_str(
-            "\nArm 프로세서(Snapdragon 등) PC라면 Microsoft Store에서 \
-             \"OpenCL, OpenGL, and Vulkan Compatibility Pack\"을 설치한 뒤 다시 실행하세요.",
-        );
+    let restart = std::fs::metadata(path).is_ok_and(|m| m.len() > 256 * 1024);
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(!restart)
+        .write(true)
+        .truncate(restart)
+        .open(path)?;
+    writeln!(
+        file,
+        "[{}] {} {}\n{text}\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// The panic's message, place and thread, plus a backtrace.
+fn crash_text(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let message = info
+        .payload()
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| info.payload().downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(no message)".to_string());
+    let place = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_default();
+    let thread = std::thread::current();
+    crash_entry(
+        thread.name().unwrap_or("?"),
+        &place,
+        &message,
+        &std::backtrace::Backtrace::force_capture().to_string(),
+    )
+}
+
+fn crash_entry(thread: &str, place: &str, message: &str, backtrace: &str) -> String {
+    format!("panic in thread '{thread}' at {place}: {message}\n{backtrace}")
+}
+
+fn install_crash_log() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(path) = log_path("crash.log") {
+            let _ = append_log(&path, &crash_text(info));
+        }
+        previous(info);
+    }));
+}
+
+/// What a person reads when the window cannot open. The usual cause on Windows is a
+/// graphics driver without OpenGL 2 (a remote desktop, a virtual machine, a very old
+/// driver): the window used to just not appear, with no word why.
+fn startup_failure_text(
+    lang: i18n::Lang,
+    error: &str,
+    log: Option<&std::path::Path>,
+    windows: bool,
+) -> String {
+    use i18n::t;
+    let lower = error.to_lowercase();
+    let graphics = [
+        "opengl",
+        "glutin",
+        "wgl",
+        "egl",
+        "pixel format",
+        "no suitable",
+        "gl context",
+    ]
+    .iter()
+    .any(|w| lower.contains(w));
+    let mut text = t(lang, "Symphony Canvas 창을 열지 못했습니다.").to_string();
+    text.push_str("\n\n");
+    if graphics {
+        text.push_str(t(
+            lang,
+            "이 PC의 그래픽 드라이버가 앱이 그리는 데 쓰는 OpenGL 2.0 이상을 주지 않습니다. 그래픽 드라이버를 업데이트하거나, 원격 데스크톱·가상 머신이면 3D 가속을 켠 뒤 다시 시작하세요.",
+        ));
+        text.push_str("\n\n");
+        // Many PCs with an Arm processor have no OpenGL driver at all; the Store has one.
+        if windows {
+            text.push_str(t(
+                lang,
+                "Arm 프로세서(Snapdragon 등) PC라면 Microsoft Store에서 'OpenCL, OpenGL, and Vulkan Compatibility Pack'(apps.microsoft.com/detail/9nqpsl29bfff)을 설치한 뒤 다시 실행하세요.",
+            ));
+            text.push_str("\n\n");
+        }
     }
-    text.push_str(&format!("\n\n{error}"));
+    text.push_str(&t(lang, "자세한 내용: {e}").replace("{e}", error));
+    if let Some(log) = log {
+        text.push_str("\n\n");
+        text.push_str(&t(lang, "기록: {path}").replace("{path}", &log.display().to_string()));
+    }
     text
+}
+
+/// The window did not open: say why in a message box (there is no console) and keep it
+/// in a log.
+fn report_startup_failure(error: &str) {
+    let log = log_path("startup-error.log").filter(|p| append_log(p, error).is_ok());
+    let text = startup_failure_text(
+        i18n::Lang::of_system(),
+        error,
+        log.as_deref(),
+        cfg!(windows),
+    );
+    eprintln!("{text}");
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("Symphony Canvas")
+        .set_description(text)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{path_with_tools, startup_failure_text};
+    use super::*;
 
+    /// Graphics failures say what to do; any failure gives its details and the log's place.
     #[test]
-    fn a_window_that_cannot_open_says_why_and_what_to_do() {
-        let error = "Found no glutin configs matching the template";
-        let windows = startup_failure_text(error, true);
-        for part in [
-            "could not open its window",
-            "OpenGL",
-            "Compatibility Pack",
-            "apps.microsoft.com/detail/9nqpsl29bfff",
-            "창을 열지 못했습니다",
-            "Arm 프로세서",
-            error,
-        ] {
-            assert!(windows.contains(part), "missing {part:?} in {windows}");
-        }
-        // The Store has nothing for a Mac or Ubuntu.
-        let other = startup_failure_text(error, false);
-        assert!(other.contains("OpenGL") && other.contains(error));
-        assert!(!other.contains("Microsoft Store") && !other.contains("Arm"));
+    fn a_failed_start_says_why_and_where_the_log_is() {
+        let log = std::path::Path::new("C:/x/startup-error.log");
+        let gl = startup_failure_text(
+            i18n::Lang::En,
+            "Glutin error: no suitable OpenGL config found",
+            Some(log),
+            true,
+        );
+        assert!(
+            gl.contains("OpenGL 2.0") && gl.contains("graphics driver"),
+            "{gl}"
+        );
+        assert!(gl.contains("no suitable OpenGL config found"));
+        assert!(gl.contains("startup-error.log"));
+        // On Windows an Arm PC is told where its OpenGL driver is.
+        assert!(
+            gl.contains("Compatibility Pack")
+                && gl.contains("apps.microsoft.com/detail/9nqpsl29bfff"),
+            "{gl}"
+        );
+        let other = startup_failure_text(i18n::Lang::En, "something else", None, true);
+        assert!(!other.contains("OpenGL") && other.contains("something else"));
+        let ko = startup_failure_text(i18n::Lang::Ko, "wgl failed", None, true);
+        assert!(
+            ko.contains("그래픽 드라이버") && ko.contains("Arm 프로세서"),
+            "{ko}"
+        );
+        // The Store has nothing for a Mac or Linux.
+        let mac = startup_failure_text(i18n::Lang::En, "glutin: no config", None, false);
+        assert!(mac.contains("OpenGL") && !mac.contains("Microsoft Store") && !mac.contains("Arm"));
     }
 
     const BREW: &str = "/opt/homebrew/bin";
@@ -242,5 +370,37 @@ mod tests {
         assert!(path.starts_with("/venv/bin:/usr/local/bin:/opt/homebrew/bin:/Users/a/"));
         assert!(path.ends_with(":/usr/bin"));
         assert_eq!(path.matches("/opt/homebrew/bin").count(), 1);
+    }
+
+    /// The log keeps what was added, and starts over past its size instead of growing.
+    #[test]
+    fn the_log_appends_and_stays_small() {
+        let dir = std::env::temp_dir().join(format!("pc_startlog_{}", std::process::id()));
+        let path = dir.join("startup-error.log");
+        append_log(&path, "first").unwrap();
+        append_log(&path, "second").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("first") && text.contains("second"));
+        std::fs::write(&path, "x".repeat(300 * 1024)).unwrap();
+        append_log(&path, "after").unwrap();
+        let small = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            small.len() < 1024 && small.contains("after"),
+            "{}",
+            small.len()
+        );
+    }
+
+    /// A panic's log entry has its thread, place, message and backtrace. (The hook itself
+    /// is not installed in tests: it is global and would take other tests' panics.)
+    #[test]
+    fn a_crash_entry_names_the_panic() {
+        let text = crash_entry("main", "src/app.rs:10:5", "boom 42", "0: frame");
+        assert!(
+            text.contains("'main'") && text.contains("src/app.rs:10:5"),
+            "{text}"
+        );
+        assert!(text.contains("boom 42") && text.ends_with("0: frame"));
     }
 }

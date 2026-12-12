@@ -53,11 +53,24 @@ pub(crate) fn form_content(
         .map(|r| r.iter().filter_map(|x| x.as_str()).collect())
         .unwrap_or_default();
     for (name, p) in &props {
+        let kind = p["type"].as_str().unwrap_or("string");
+        // The window puts Null in the form for a field nobody touched: no value. Sent on,
+        // a required text field answered the string "null", and an untouched optional
+        // choice or number blocked the send.
         let raw = form
             .get(name)
+            .filter(|v| !v.is_null())
             .cloned()
-            .or_else(|| p.get("default").cloned());
-        let value = match (p["type"].as_str().unwrap_or("string"), raw) {
+            .or_else(|| p.get("default").cloned())
+            .filter(|v| !v.is_null());
+        // A checkbox nobody touched shows unchecked, and that is what it answers.
+        let raw = match raw {
+            None if kind == "boolean" && form.contains_key(name) => {
+                Some(serde_json::Value::Bool(false))
+            }
+            raw => raw,
+        };
+        let value = match (kind, raw) {
             (_, None) => None,
             ("boolean", Some(v)) => Some(serde_json::Value::Bool(v.as_bool().unwrap_or(false))),
             ("number" | "integer", Some(v)) => {
@@ -307,6 +320,45 @@ mod tests {
     }
 
     use super::*;
+
+    /// Repro 2026-12-12 R8: what the window leaves in the form for a field nobody touched
+    /// (Null) is no value: a required one asks to be filled (it was sent as "null"), an
+    /// optional choice or number is left out (it blocked the send).
+    #[test]
+    fn repro_1212_08_untouched_form_fields_are_not_null_strings() {
+        let only_name = serde_json::json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        });
+        let mut form = serde_json::Map::new();
+        form.insert("name".into(), serde_json::Value::Null);
+        let got = form_content(&only_name, &form);
+        assert!(
+            matches!(&got, Err(e) if e.contains("채우세요")),
+            "required text field left untouched: {got:?}"
+        );
+        let with_color = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "color": {"type": "string", "enum": ["red", "blue"]},
+                "age": {"type": "integer"},
+                "ok": {"type": "boolean"},
+            },
+            "required": ["name"],
+        });
+        let mut form = serde_json::Map::new();
+        form.insert("name".into(), "루카".into());
+        form.insert("color".into(), serde_json::Value::Null);
+        form.insert("age".into(), serde_json::Value::Null);
+        form.insert("ok".into(), serde_json::Value::Null);
+        assert_eq!(
+            form_content(&with_color, &form),
+            Ok(serde_json::json!({"name": "루카", "ok": false})),
+            "optional enum/integer left untouched are not sent; an unchecked box is false"
+        );
+    }
 
     #[test]
     fn forms_follow_the_flat_schema() {

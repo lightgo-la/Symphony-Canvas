@@ -50,9 +50,35 @@ pub fn render_as_text(path: &Path, text: &str, title: &str) -> Result<Vec<u8>, S
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "html" | "htm" => Ok(html_page(text, title).into_bytes()),
+        // Every page a browser opens and runs scripts in: an `.xhtml` or `.svg` the model
+        // wrote ran its `<script>` as well as an `.html` did.
+        "html" | "htm" | "xhtml" | "xht" | "shtml" | "mht" | "mhtml" => {
+            Ok(html_page(text, title).into_bytes())
+        }
+        "svg" => Ok(svg_page(text, title).into_bytes()),
         _ => render(path, text, title),
     }
+}
+
+/// The text as a picture of its lines: a browser shows it, and nothing in it runs.
+fn svg_page(text: &str, title: &str) -> String {
+    let lines: Vec<&str> = text.lines().take(2_000).collect();
+    let height = 40 + 22 * lines.len().max(1);
+    let body: String = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            format!(
+                "<text x=\"16\" y=\"{}\" xml:space=\"preserve\">{}</text>\n",
+                32 + 22 * i,
+                xml(l)
+            )
+        })
+        .collect();
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"900\" height=\"{height}\" font-family=\"Malgun Gothic, sans-serif\" font-size=\"15\"><title>{}</title><rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n{body}</svg>\n",
+        xml(title)
+    )
 }
 
 /// The inside of a text's only code fence, or the text.
@@ -693,12 +719,65 @@ fn xlsx(text: &str) -> Result<Vec<u8>, String> {
     zipped(&parts)
 }
 
-/// A spreadsheet runs a cell that starts like a formula, so it is written as text.
-fn safe_cell(cell: &str) -> String {
+/// A spreadsheet runs a cell that starts like a formula, so it is written as text. Every
+/// CSV and TSV the app writes goes through this (results tables, node files); an `.xlsx`
+/// writes its text cells as inline strings, which Excel never runs.
+pub(crate) fn safe_cell(cell: &str) -> String {
     if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(cell) {
         format!("'{cell}")
     } else {
         cell.to_string()
+    }
+}
+
+/// Delimited text kept as written, but each field a spreadsheet would run as a formula
+/// made text (`safe_cell`). A `.csv` of ragged rows is no table to rebuild, and was
+/// saved raw: a model's `=HYPERLINK(…)` line opened in Excel as a live formula.
+fn guard_fields(text: &str, separator: char) -> String {
+    let quoting = separator == ',';
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut rest = text;
+    loop {
+        // A field starts here: a quoted one first (CSV), then up to the separator.
+        let mut quoted = false;
+        if quoting && let Some(body) = rest.strip_prefix('"') {
+            quoted = true;
+            let bytes = body.as_bytes();
+            let mut close = body.len();
+            let mut at = 0;
+            while let Some(i) = body[at..].find('"').map(|i| i + at) {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    at = i + 2;
+                } else {
+                    close = i;
+                    break;
+                }
+            }
+            let inside = &body[..close];
+            out.push('"');
+            let value = inside.replace("\"\"", "\"");
+            if safe_cell(value.trim_start()) != value.trim_start() {
+                out.push('\'');
+            }
+            out.push_str(inside);
+            rest = &body[close..];
+            if let Some(after) = rest.strip_prefix('"') {
+                out.push('"');
+                rest = after;
+            }
+        }
+        let end = rest.find([separator, '\n', '\r']).unwrap_or(rest.len());
+        let plain = &rest[..end];
+        if !quoted && safe_cell(plain.trim_start()) != plain.trim_start() {
+            out.push('\'');
+        }
+        out.push_str(plain);
+        rest = &rest[end..];
+        let Some(next) = rest.chars().next() else {
+            return out;
+        };
+        out.push(next);
+        rest = &rest[next.len_utf8()..];
     }
 }
 
@@ -707,8 +786,13 @@ fn delimited(text: &str, separator: char, excel_bom: bool) -> String {
     let found = sheets(text);
     let table = found.iter().find(|s| s.header);
     let Some(table) = table else {
-        // Text that is no table, already in the shape asked for or not, stays as written.
-        return format!("{}{inner}", if excel_bom { "\u{FEFF}" } else { "" });
+        // Text that is no table, already in the shape asked for or not, stays as written,
+        // its formula-like fields made text.
+        return format!(
+            "{}{}",
+            if excel_bom { "\u{FEFF}" } else { "" },
+            guard_fields(&inner, separator)
+        );
     };
     let mut out = String::from(if excel_bom { "\u{FEFF}" } else { "" });
     for row in &table.rows {
@@ -1748,6 +1832,72 @@ mod tests {
             string("a.csv", "```\nx,y\n1,2\n```"),
             "\u{FEFF}x,y\r\n1,2\r\n"
         );
+    }
+
+    /// Repro 2026-12-12 R11: every CSV/TSV/XLSX the app writes, with a field that starts
+    /// like a formula. A ragged `.csv` (no table to rebuild) was saved as written, its
+    /// `=HYPERLINK` a live formula in Excel; the results table quoted it, which Excel runs
+    /// as well.
+    #[test]
+    fn every_table_writer_guards_formulas() {
+        let live = |text: &str, sep: char| -> Vec<String> {
+            text.trim_start_matches('\u{FEFF}')
+                .lines()
+                .flat_map(|l| {
+                    if sep == ',' {
+                        csv_line(l)
+                    } else {
+                        l.split('\t').map(str::to_string).collect()
+                    }
+                })
+                .filter(|c| c.starts_with(['=', '+', '@']) || c.starts_with("-x"))
+                .collect()
+        };
+        let ragged = "a,b,c\n=HYPERLINK(\"http://x\"),2\n\"=1+1\",\"x, y\"\n-x\n-5,ok";
+        let mut node =
+            crate::node::PromptNode::new(1, "=t".to_string(), "p".to_string(), true, [0.0, 0.0]);
+        node.output = "=1+1".to_string();
+        let writers: Vec<(&str, String, char)> = vec![
+            (
+                "csv table",
+                string("a.csv", "| a | b |\n|---|---|\n| =x | @y |"),
+                ',',
+            ),
+            ("csv ragged", string("a.csv", ragged), ','),
+            (
+                "csv fenced ragged",
+                string("a.csv", &format!("```\n{ragged}\n```")),
+                ',',
+            ),
+            (
+                "tsv table",
+                string("a.tsv", "| a | b |\n|---|---|\n| =x | +y |"),
+                '\t',
+            ),
+            ("tsv ragged", string("a.tsv", "a\tb\tc\n=1+1\t2"), '\t'),
+            (
+                "results csv",
+                crate::share::results_table(std::slice::from_ref(&node), false, false),
+                ',',
+            ),
+        ];
+        for (name, text, sep) in &writers {
+            assert!(live(text, *sep).is_empty(), "{name}: {text:?}");
+        }
+        // Numbers and plain words stay as written; quoting and line ends too.
+        assert_eq!(
+            guard_fields("-5,ok\r\n\"x, y\",\"=a\"", ','),
+            "-5,ok\r\n\"x, y\",\"'=a\""
+        );
+        assert_eq!(guard_fields("표가 아닌 글", '\t'), "표가 아닌 글");
+        // An xlsx writes text cells as inline strings: text to Excel, never a formula.
+        let sheet = sheet_xml(&Sheet {
+            name: "s".into(),
+            rows: vec![vec!["=1+1".into()]],
+            header: false,
+        });
+        assert!(sheet.contains("t=\"inlineStr\""), "{sheet}");
+        assert!(!sheet.contains("<f>"), "{sheet}");
     }
 
     #[test]

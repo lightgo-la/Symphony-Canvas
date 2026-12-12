@@ -625,11 +625,18 @@ pub fn chunk_text(text: &str, size: usize) -> Vec<((u32, u32), String)> {
 
 /// One file read for the index: its entry and chunks, or why it was skipped.
 fn read_file(path: &Path, size: usize) -> Result<(String, Pieces), String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let sha = crate::skills::sha256_hex(&bytes);
     let is_pdf = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    // Its size first: a folder's file of gigabytes was read whole (for its hash) before
+    // the 20 MB / 64 MB limits turned it away, in the plan's count as well.
+    let limit = if is_pdf {
+        crate::pdftext::MAX_PDF_BYTES
+    } else {
+        crate::attach::max_bytes(&path.to_string_lossy())
+    };
+    let bytes = crate::attach::read_capped(path, limit)?;
+    let sha = crate::skills::sha256_hex(&bytes);
     let text = if is_pdf {
         crate::pdftext::extract(path)?
     } else {
@@ -1173,6 +1180,29 @@ pub(crate) mod tests {
             let _ = std::fs::remove_file(p.with_extension("vec"));
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    /// Repro 2026-12-12 R5: a file past its limit is turned away by its size, before it
+    /// is read (it was read whole for its hash, then refused), in the plan and the build.
+    #[test]
+    fn a_file_past_its_limit_is_skipped_unread() {
+        let dir = temp_dir("huge");
+        let huge = dir.join("큰.txt");
+        std::fs::write(&huge, b"").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&huge)
+            .unwrap()
+            .set_len(crate::attach::max_bytes("큰.txt") + 1)
+            .unwrap();
+        std::fs::write(dir.join("작은.txt"), "작은 문서").unwrap();
+        let err = read_file(&huge, 800).unwrap_err();
+        assert!(err.contains("MB보다 큽니다"), "{err}");
+        let mut cfg = KbConfig::new(&format!("huge{}", std::process::id()));
+        cfg.folders = vec![dir.display().to_string()];
+        let p = plan(&cfg, None);
+        assert_eq!((p.files, p.changed, p.skipped), (2, 1, 1), "{p:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A build that fails part way keeps what it finished: the next one embeds only the

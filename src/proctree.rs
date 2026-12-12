@@ -23,11 +23,28 @@ pub(crate) fn spawn_in_tree(
     cmd: &mut Command,
     flags: u32,
 ) -> std::io::Result<(Child, Option<ProcessTree>)> {
+    spawn_in_tree_limited(cmd, flags, None)
+}
+
+/// `spawn_in_tree`, each process of the tree held to `memory` bytes (committed memory):
+/// one that asks for more is refused it, and fails instead of taking the PC's memory.
+#[cfg(windows)]
+pub(crate) fn spawn_in_tree_limited(
+    cmd: &mut Command,
+    flags: u32,
+    memory: Option<usize>,
+) -> std::io::Result<(Child, Option<ProcessTree>)> {
     use std::os::windows::process::CommandExt as _;
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     cmd.creation_flags(flags | CREATE_SUSPENDED);
     let mut child = cmd.spawn()?;
-    let tree = ProcessTree::attach(&child);
+    let tree = ProcessTree::attach_limited(&child, memory);
+    // A child that must be held to a limit does not run without one.
+    if memory.is_some() && tree.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::other("could not limit the process"));
+    }
     if !resume(child.id()) {
         let _ = child.kill();
         let _ = child.wait();
@@ -47,6 +64,40 @@ pub(crate) fn spawn_in_tree(
     let child = cmd.spawn()?;
     let tree = ProcessTree::attach(&child);
     Ok((child, tree))
+}
+
+/// On Linux the child's heap and private mappings are held to `memory` (RLIMIT_DATA): an
+/// allocation past it fails, as under the Windows job limit. macOS does not hold mappings
+/// to that limit, so there a child's bounds are its caller's (input size, time).
+#[cfg(not(windows))]
+pub(crate) fn spawn_in_tree_limited(
+    cmd: &mut Command,
+    flags: u32,
+    memory: Option<usize>,
+) -> std::io::Result<(Child, Option<ProcessTree>)> {
+    #[cfg(target_os = "linux")]
+    if let Some(bytes) = memory {
+        use std::os::unix::process::CommandExt as _;
+        let bytes = bytes as libc::rlim_t;
+        let limit = libc::rlimit {
+            rlim_cur: bytes,
+            rlim_max: bytes,
+        };
+        // SAFETY: runs in the child between fork and exec, and only calls setrlimit, which is
+        // async-signal-safe, on a value copied in.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setrlimit(libc::RLIMIT_DATA, &limit) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = memory;
+    spawn_in_tree(cmd, flags)
 }
 
 /// Resumes every thread of process `pid` (a suspended start has one). False when none was.
@@ -103,13 +154,20 @@ impl ProcessTree {
     /// Puts `child` in a new kill-on-close job. None when the OS refused; the caller then
     /// still kills the child itself.
     #[cfg(windows)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn attach(child: &Child) -> Option<Self> {
+        Self::attach_limited(child, None)
+    }
+
+    /// `attach`, with each process of the job held to `memory` bytes when given.
+    #[cfg(windows)]
+    pub(crate) fn attach_limited(child: &Child, memory: Option<usize>) -> Option<Self> {
         use std::os::windows::io::AsRawHandle as _;
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
         };
         // SAFETY: plain Win32 calls on a handle created here and the child's own process handle;
         // the job handle is closed on every failure path and otherwise owned by the result.
@@ -120,6 +178,10 @@ impl ProcessTree {
             }
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if let Some(bytes) = memory {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+                info.ProcessMemoryLimit = bytes;
+            }
             let set = SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
@@ -212,6 +274,32 @@ mod unix_tests {
         let _ = child.kill();
         let _ = child.wait();
     }
+
+    /// On Linux a limited child has its data limit (the PDF reader's child is held to one);
+    /// one started without keeps the app's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_limited_child_has_the_data_limit() {
+        let limit_kb = |memory: Option<usize>| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "ulimit -d"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let (mut child, _tree) = spawn_in_tree_limited(&mut cmd, 0, memory).unwrap();
+            let mut out = String::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut out)
+                .unwrap();
+            assert!(child.wait().unwrap().success(), "it still runs");
+            out.trim().to_string()
+        };
+        assert_eq!(limit_kb(Some(256 * 1024 * 1024)), "262144");
+        assert_ne!(limit_kb(None), "262144");
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -241,6 +329,42 @@ mod tests {
             .unwrap();
         assert!(child.wait().unwrap().success());
         assert!(out.contains("ready"), "{out}");
+    }
+
+    /// A tree started with a memory limit has it on its job (the PDF reader's child is
+    /// held to one); one started without has none.
+    #[test]
+    fn a_limited_tree_holds_its_processes_to_the_memory_limit() {
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        };
+        let limit = |tree: &ProcessTree| {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            // SAFETY: the job handle is open while `tree` lives; the struct is sized as asked.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    tree.job,
+                    JobObjectExtendedLimitInformation,
+                    &mut info as *mut _ as *mut core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0);
+            (info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0)
+                .then_some(info.ProcessMemoryLimit)
+        };
+        for memory in [Some(256 * 1024 * 1024), None] {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/c", "echo ready"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let (mut child, tree) = spawn_in_tree_limited(&mut cmd, NO_WINDOW, memory).unwrap();
+            assert_eq!(limit(tree.as_ref().expect("in a job")), memory);
+            assert!(child.wait().unwrap().success(), "it still runs");
+        }
     }
 
     /// cmd.exe starts ping as a grandchild that shares the stdout pipe. Killing cmd alone leaves

@@ -1,0 +1,4 @@
+# `llm::Usage` keeps each prompt-size price tier apart (a tier applies per call), which
+# makes the model errors that carry a call's usage larger than clippy's default 128 bytes.
+# They are made once per failed network call; moving them costs nothing that matters.
+large-error-threshold = 256

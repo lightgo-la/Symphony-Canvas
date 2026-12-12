@@ -68,7 +68,6 @@ pub(crate) struct Report<'a> {
     pub(crate) byline: &'a str,
     /// (name, value) facts, two pairs to a row.
     pub(crate) facts: &'a [(String, String)],
-    pub(crate) text: &'a str,
     pub(crate) sources: &'a [SourceRow],
     /// [intro section, "section", "content", "sources", "#", "title", "date", "address"]
     pub(crate) words: [&'a str; 8],
@@ -180,10 +179,21 @@ pub(crate) fn fill_accent(pal: &Palette) -> Color32 {
     }
 }
 
-/// Draws the report. The answer's own text is selectable everywhere.
-pub(crate) fn show(ui: &mut egui::Ui, pal: &Palette, r: &Report) -> egui::Response {
+/// A report's title and sections, as `sections` reads them: kept by a caller that draws
+/// the same text on every frame.
+pub(crate) type Parsed = (Option<String>, Vec<Section>);
+
+/// Draws the report from its text parsed with `sections(text, r.words[0])`, which the
+/// caller keeps between frames (parsed here on every frame, long answers made the window
+/// slow). The answer's own text is selectable everywhere.
+pub(crate) fn show_parsed(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    r: &Report,
+    parsed: &Parsed,
+) -> egui::Response {
     let look = Look::new(ui, pal, r.size, r.design);
-    let (title, sections) = sections(r.text, r.words[0]);
+    let (title, sections) = (parsed.0.clone(), parsed.1.as_slice());
     let title = title.unwrap_or_else(|| r.fallback_title.to_string());
     if look.paper {
         // A design is shown as its page: white paper with a soft shadow.
@@ -199,11 +209,11 @@ pub(crate) fn show(ui: &mut egui::Ui, pal: &Palette, r: &Report) -> egui::Respon
             })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                draw(ui, &look, &title, &sections, r);
+                draw(ui, &look, &title, sections, r);
             });
         return inner.response;
     }
-    let inner = ui.vertical(|ui| draw(ui, &look, &title, &sections, r));
+    let inner = ui.vertical(|ui| draw(ui, &look, &title, sections, r));
     inner.response
 }
 

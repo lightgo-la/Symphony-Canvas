@@ -56,7 +56,9 @@ impl Rate {
     }
 }
 
-/// Rate of `model` for a call made at `at` whose prompt had `prompt_tokens` tokens.
+/// Rate of `model` for a call made at `at` whose prompt had `prompt_tokens` tokens. A
+/// prompt-size threshold here must be one of `llm::LONG_PROMPT` (summed usage keeps its
+/// calls apart only at those sizes).
 pub fn rate(model: &str, prompt_tokens: u64, at: DateTime<Utc>) -> Option<Rate> {
     let model = model.trim();
     Some(match model {
@@ -130,13 +132,19 @@ pub fn rate(model: &str, prompt_tokens: u64, at: DateTime<Utc>) -> Option<Rate> 
 
 /// Estimated USD cost of `usage` on `model`, or None when the model has no known price.
 pub fn cost(model: &str, usage: &Usage, at: DateTime<Utc>) -> Option<f64> {
-    // A prompt-size tier is decided per request: summed usage of many calls is averaged.
-    let per_call = usage.prompt() / usage.calls.max(1);
-    let r = rate(model, per_call, at)?;
-    let per_million = usage.input as f64 * r.input
-        + usage.cache_read as f64 * r.cache_read
-        + usage.cache_write as f64 * r.cache_write
-        + usage.output as f64 * r.output;
+    // An unknown model has no price, used or not.
+    rate(model, 0, at)?;
+    // A prompt-size tier is decided per request: each range of prompt sizes the calls
+    // fell in (`Usage::tier_parts`) at its own rate. Within one range every call is priced
+    // alike, so its average stands for each of them.
+    let mut per_million = 0.0;
+    for part in usage.tier_parts() {
+        let r = rate(model, part.prompt() / part.calls.max(1), at)?;
+        per_million += part.input as f64 * r.input
+            + part.cache_read as f64 * r.cache_read
+            + part.cache_write as f64 * r.cache_write
+            + part.output as f64 * r.output;
+    }
     Some(per_million / 1_000_000.0 + usage.searches as f64 * search_fee(model))
 }
 
@@ -247,6 +255,8 @@ mod tests {
             reasoning: 0,
             calls: 1,
             searches: 0,
+            long: Default::default(),
+            audio_ms: 0,
         };
         // Opus 5.5: 4 + 0.20 (5% read) + 5 (1.25x write) + 20.
         let c = cost("claude-opus-5-5", &u, at(2026, 11, 3, 0)).unwrap();

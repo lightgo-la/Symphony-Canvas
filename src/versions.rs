@@ -23,7 +23,6 @@ const RUNTIME: &[&str] = &[
     "feedback",
     "branch_taken",
     "branch_skipped",
-    "error_inputs",
     "last_fingerprint",
     "reused",
     "answered_by",
@@ -198,6 +197,120 @@ fn prune(dir: &std::path::Path) {
     }
 }
 
+/// Document folders kept per history root (versions, evaluation results) besides the
+/// current one: every fresh start made a new id, and their folders were never removed.
+pub const KEEP_DOCS: usize = 30;
+/// Most a history root may hold; the oldest documents' folders go first.
+pub const MAX_ROOT_BYTES: u64 = 1 << 30;
+
+/// The folders holding every document's history: `<save>-versions` and `<save>-evals`.
+fn history_roots() -> Vec<PathBuf> {
+    let Some(store) = crate::store::store_path() else {
+        return Vec::new();
+    };
+    let Some(stem) = store.file_stem().map(|s| s.to_string_lossy().to_string()) else {
+        return Vec::new();
+    };
+    ["versions", "evals"]
+        .iter()
+        .map(|kind| store.with_file_name(format!("{stem}-{kind}")))
+        .collect()
+}
+
+/// Bytes of the files under `dir` (one level of subfolders deep is enough here: versions
+/// are files in the document folder, evaluation runs one folder further down).
+fn folder_bytes(dir: &std::path::Path, depth: u32) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() && depth > 0 => folder_bytes(&e.path(), depth - 1),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Keeps the newest `KEEP_DOCS` document folders of each history root, and drops the
+/// oldest ones while a root holds more than `MAX_ROOT_BYTES`. The current document's
+/// folder is never removed.
+pub fn prune_old_documents(current: &str) {
+    for root in history_roots() {
+        prune_root(&root, current, KEEP_DOCS, MAX_ROOT_BYTES);
+    }
+}
+
+fn prune_root(root: &std::path::Path, current: &str, keep: usize, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut docs: Vec<(std::time::SystemTime, PathBuf, u64)> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| e.file_name().to_string_lossy() != current)
+        .map(|e| {
+            let at = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            let path = e.path();
+            let bytes = folder_bytes(&path, 2);
+            (at, path, bytes)
+        })
+        .collect();
+    // Newest first.
+    docs.sort_by_key(|d| std::cmp::Reverse(d.0));
+    let current_bytes = if current.is_empty() {
+        0
+    } else {
+        folder_bytes(&root.join(current), 2)
+    };
+    let mut total = current_bytes;
+    for (i, (_, path, bytes)) in docs.iter().enumerate() {
+        // The current document counts as one of the kept.
+        if i + 1 >= keep || total + bytes > max_bytes {
+            let _ = std::fs::remove_dir_all(path);
+        } else {
+            total += bytes;
+        }
+    }
+}
+
+/// Starts document `to` with a copy of document `from`'s history ("save as" made it a
+/// document of its own). Hard links where the disk allows: versions never change once
+/// written.
+pub fn fork_history(from: &str, to: &str) {
+    for root in history_roots() {
+        let (src, dst) = (root.join(from), root.join(to));
+        if from.is_empty() || to.is_empty() || !src.is_dir() || dst.exists() {
+            continue;
+        }
+        copy_tree(&src, &dst, 2);
+    }
+}
+
+fn copy_tree(src: &std::path::Path, dst: &std::path::Path, depth: u32) {
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return;
+    };
+    if std::fs::create_dir_all(dst).is_err() {
+        return;
+    }
+    for e in entries.flatten() {
+        let (from, to) = (e.path(), dst.join(e.file_name()));
+        match e.file_type() {
+            Ok(t) if t.is_dir() && depth > 0 => copy_tree(&from, &to, depth - 1),
+            // A copy where a hard link cannot be made (another disk, FAT).
+            Ok(t) if t.is_file() && std::fs::hard_link(&from, &to).is_err() => {
+                let _ = std::fs::copy(&from, &to);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The document's versions, newest first.
 pub fn list(doc_id: &str) -> Vec<std::sync::Arc<Version>> {
     let Some(dir) = dir(doc_id) else {
@@ -302,11 +415,15 @@ pub fn diff(old: &[PromptNode], new: &[PromptNode]) -> Vec<String> {
                 show(n.provider, &n.model)
             ));
         }
-        let mut oi = o.inputs.clone();
-        let mut ni = n.inputs.clone();
-        oi.sort_unstable();
-        ni.sort_unstable();
-        if oi != ni {
+        // A link turned into an error path (or back) is a change of links too.
+        let links = |p: &PromptNode| {
+            let mut i = p.inputs.clone();
+            let mut e = p.error_inputs.clone();
+            i.sort_unstable();
+            e.sort_unstable();
+            (i, e)
+        };
+        if links(o) != links(n) {
             out.push(format!("~ '{name}': 연결"));
         }
         if o.enabled != n.enabled {
@@ -320,7 +437,14 @@ pub fn diff(old: &[PromptNode], new: &[PromptNode]) -> Vec<String> {
             if let Some(map) = v.as_object_mut() {
                 for k in LOOK.iter().chain(
                     [
-                        "title", "mode", "prompt", "system", "provider", "model", "inputs",
+                        "title",
+                        "mode",
+                        "prompt",
+                        "system",
+                        "provider",
+                        "model",
+                        "inputs",
+                        "error_inputs",
                         "enabled",
                     ]
                     .iter(),
@@ -406,6 +530,66 @@ mod tests {
         assert!(d.iter().any(|l| l.starts_with("+ 'C'")), "{d:?}");
         assert!(d.iter().any(|l| l.starts_with("− 'B'")), "{d:?}");
         assert!(diff(&old, &old).is_empty());
+    }
+
+    /// Old documents' history folders go (by count and by size), never the current one's;
+    /// a forked document starts with a copy of the history.
+    #[test]
+    fn old_document_folders_are_pruned_and_forks_copied() {
+        let root = crate::store::TestDir::new("pc_hist_prune");
+        let make = |name: &str, bytes: usize| {
+            let d = root.path().join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("v.json"), vec![b'x'; bytes]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        };
+        make("cur", 10);
+        for name in ["a", "b", "c", "d"] {
+            make(name, 10);
+        }
+        // Count: the current one plus the two newest others.
+        prune_root(root.path(), "cur", 3, u64::MAX);
+        let left = |root: &std::path::Path| {
+            let mut v: Vec<String> = std::fs::read_dir(root)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(left(root.path()), ["c", "cur", "d"]);
+        // Size: room for the current one and one more.
+        prune_root(root.path(), "cur", 30, 25);
+        assert_eq!(left(root.path()), ["cur", "d"]);
+        // Copying a document's history keeps the original.
+        copy_tree(&root.path().join("d"), &root.path().join("e"), 2);
+        assert!(root.path().join("e").join("v.json").exists());
+        assert!(root.path().join("d").join("v.json").exists());
+    }
+
+    /// A "run only on failure" link is part of the canvas: a version keeps it (restored,
+    /// it was a normal link), it makes a new version, and the history names it.
+    #[test]
+    fn a_version_keeps_error_paths() {
+        let a = node(1, "A", "a");
+        let mut b = node(2, "B", "b");
+        b.add_input(1);
+        let plain = vec![a.clone(), b.clone()];
+        b.error_inputs = vec![1];
+        let errored = vec![a, b];
+        let v = of(&errored, &[]);
+        let back = v.cards();
+        let b2 = back.iter().find(|n| n.id == 2).unwrap();
+        assert_eq!(b2.inputs, vec![1], "setup: the link itself came back");
+        assert_eq!(
+            b2.error_inputs,
+            vec![1],
+            "restoring a version turned the error path into a normal link"
+        );
+        assert_ne!(of(&plain, &[]).hash, v.hash, "an error path is a change");
+        let d = diff(&plain, &errored);
+        assert!(d.iter().any(|l| l.contains("'B': 연결")), "{d:?}");
     }
 
     /// A version is parsed once and handed out shared after that; one that changed on

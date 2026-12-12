@@ -99,6 +99,11 @@ pub struct MemoFonts {
     undo_held: bool,
 }
 
+/// The font search box of one place the font list shows (see `MemoFonts::font_list`).
+pub(crate) fn font_filter_id(salt: &'static str) -> egui::Id {
+    egui::Id::unique(("memo-font-filter", salt))
+}
+
 impl Default for MemoFonts {
     fn default() -> Self {
         let (tx, rx) = channel();
@@ -331,15 +336,23 @@ impl MemoFonts {
         });
         ui.separator();
         ui.label(t(lang, "글꼴"));
-        self.font_list(ui, lang, style);
+        self.font_list(ui, lang, style, "format-window");
         ui.separator();
         if ui.button(t(lang, "기본값으로")).clicked() {
             *style = MemoStyle::default();
         }
     }
 
-    /// The searchable font list. True when a row was clicked.
-    fn font_list(&mut self, ui: &mut egui::Ui, lang: Lang, style: &mut MemoStyle) -> bool {
+    /// The searchable font list. True when a row was clicked. `salt` tells its places apart:
+    /// the format window and the editing bar's list can be open together, and one search
+    /// box id for both made them fight over focus and typing.
+    pub(crate) fn font_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: Lang,
+        style: &mut MemoStyle,
+        salt: &'static str,
+    ) -> bool {
         let mut picked = false;
         match &self.catalog {
             None => {
@@ -351,7 +364,7 @@ impl MemoFonts {
             Some(list) => {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
-                        .id(egui::Id::unique("memo-font-filter"))
+                        .id(font_filter_id(salt))
                         .desired_width(f32::INFINITY)
                         .hint_text(t(lang, "글꼴 검색")),
                 );
@@ -392,6 +405,7 @@ impl MemoFonts {
     }
 
     /// The editing bar's font choice. Reading the installed fonts starts when it first opens.
+    /// (Its search box is `font_filter_id("note-bar")`.)
     /// True when a font was picked.
     fn font_combo(&mut self, ui: &mut egui::Ui, lang: Lang, style: &mut MemoStyle) -> bool {
         let shown = match &self.catalog {
@@ -413,7 +427,7 @@ impl MemoFonts {
             .show_ui(ui, |ui| {
                 self.start_scan();
                 ui.set_min_width(240.0);
-                picked = self.font_list(ui, lang, style);
+                picked = self.font_list(ui, lang, style, "note-bar");
                 if picked {
                     ui.close();
                 }
@@ -908,6 +922,43 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The format window's font list and the editing bar's can be open at once: their
+    /// search boxes are two widgets, not one id drawn twice.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn two_open_font_lists_have_their_own_search_boxes() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut fonts = MemoFonts::default();
+        fonts.use_catalog_of_malgun();
+        let mut style = MemoStyle::default();
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(crate::theme::test_pass(
+                &ctx,
+                egui::RawInput::default(),
+                |ctx| {
+                    egui::Area::new(egui::Id::unique("font-lists")).show(ctx, |ui| {
+                        ui.push_id("window", |ui| {
+                            fonts.font_list(ui, Lang::Ko, &mut style, "format-window");
+                        });
+                        ui.push_id("bar", |ui| {
+                            fonts.font_list(ui, Lang::Ko, &mut style, "note-bar");
+                        });
+                    });
+                },
+            ));
+        }
+        let update = out.unwrap().platform_output.accesskit_update.unwrap();
+        let boxes = update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::TextInput)
+            .count();
+        assert_eq!(boxes, 2, "one search box per list");
+        assert_ne!(font_filter_id("format-window"), font_filter_id("note-bar"));
+    }
 
     /// A real font from this PC, the one the app itself falls back on.
     #[cfg(target_os = "windows")]

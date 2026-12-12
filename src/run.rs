@@ -50,13 +50,16 @@ pub(crate) enum JobError {
     /// A failure after calls that were billed (an agent's earlier steps): the error, and
     /// what those calls used. Taken apart when the result is metered.
     Spent(Box<JobError>, crate::llm::Usage),
+    /// `Spent` for calls to several models (a sub-canvas), already priced call by call:
+    /// priced again at the node's own model, an Opus call cost a Haiku price.
+    SpentPriced(Box<JobError>, crate::llm::Usage, Option<f64>),
 }
 
 impl JobError {
     /// Converts to a display message.
     pub(crate) fn display(&self, lang: Lang) -> String {
         match self {
-            JobError::Spent(inner, _) => inner.display(lang),
+            JobError::Spent(inner, _) | JobError::SpentPriced(inner, _, _) => inner.display(lang),
             JobError::MissingKey => {
                 t(lang, "API 키가 없습니다. 설정에서 키를 입력하세요.").to_string()
             }
@@ -91,7 +94,7 @@ impl JobError {
     /// Checks whether this is a transient failure that may succeed on retry: the network,
     /// a time-out, a rate limit (429), a request time-out (408) or a server error (5xx).
     pub(crate) fn is_retryable(&self) -> bool {
-        if let JobError::Spent(inner, _) = self {
+        if let JobError::Spent(inner, _) | JobError::SpentPriced(inner, _, _) = self {
             return inner.is_retryable();
         }
         matches!(
@@ -109,7 +112,7 @@ impl JobError {
     /// a time-out (the request may have been taken and billed) or a malformed request.
     pub(crate) fn falls_back(&self) -> bool {
         match self {
-            JobError::Spent(inner, _) => inner.falls_back(),
+            JobError::Spent(inner, _) | JobError::SpentPriced(inner, _, _) => inner.falls_back(),
             JobError::MissingKey | JobError::Network(_) | JobError::Throttled(..) => true,
             JobError::ApiStatus(401 | 402 | 403 | 404 | 408 | 429 | 500..=599, _) => true,
             JobError::ApiStatus(_, body) => SPENT_CODES.iter().any(|c| body.contains(c)),
@@ -121,7 +124,7 @@ impl JobError {
     /// Seconds the server asked to wait before the next try.
     pub(crate) fn retry_after(&self) -> Option<u64> {
         match self {
-            JobError::Spent(inner, _) => inner.retry_after(),
+            JobError::Spent(inner, _) | JobError::SpentPriced(inner, _, _) => inner.retry_after(),
             JobError::Throttled(_, _, secs) => Some(*secs),
             _ => None,
         }
@@ -213,7 +216,9 @@ pub(crate) fn usage_summary(lang: Lang, nodes: &[PromptNode], ids: &[usize]) -> 
     let (mut any, mut unpriced) = (false, false);
     // A set: `ids.contains` per node was 500 x 500 a frame.
     let ids: std::collections::HashSet<usize> = ids.iter().copied().collect();
-    for node in nodes.iter().filter(|n| ids.contains(&n.id)) {
+    // A reused answer cost nothing this run: its card keeps the run that made it, whose
+    // cost was shown as this run's.
+    for node in nodes.iter().filter(|n| ids.contains(&n.id) && !n.reused) {
         if let Some(u) = &node.last_usage {
             any = true;
             total.add(u);
@@ -247,7 +252,8 @@ pub(crate) fn usage_compact(nodes: &[PromptNode], ids: &[usize]) -> Option<Strin
     let mut unpriced = false;
     // A set: `ids.contains` per node was 500 x 500 a frame.
     let ids: std::collections::HashSet<usize> = ids.iter().copied().collect();
-    for node in nodes.iter().filter(|n| ids.contains(&n.id)) {
+    // Reused answers left out, as in `usage_summary`.
+    for node in nodes.iter().filter(|n| ids.contains(&n.id) && !n.reused) {
         if let Some(u) = &node.last_usage {
             any = true;
             total.add(u);
@@ -951,6 +957,43 @@ fn run_claude_batch(
 /// Longest time limit a node may set for itself, in seconds.
 pub(crate) const NODE_TIMEOUT_MAX: u64 = 3600;
 
+/// Tries a rate-limited map item gets on top of its first.
+const MAP_THROTTLE_TRIES: u32 = 3;
+/// Longest wait between them, whatever the server asked.
+const MAP_THROTTLE_WAIT_MAX: Duration = Duration::from_secs(60);
+
+/// One map item: a rate limit or overload is waited out (as long as the server asked, at
+/// most a minute) and tried again a few times. Several items at once on one key are what
+/// trips a limit, and without this each of them stayed an error in the output.
+fn map_item(
+    client: &dyn LlmClient,
+    req: &LlmRequest,
+    cancel: &AtomicBool,
+) -> Result<crate::llm::LlmOutput, JobError> {
+    let mut tries = 0;
+    loop {
+        let out = client.generate_full(req).map_err(JobError::from);
+        let wait = match &out {
+            Err(e) if tries < MAP_THROTTLE_TRIES => match e.retry_after() {
+                Some(secs) => Duration::from_secs(secs.max(1)).min(MAP_THROTTLE_WAIT_MAX),
+                None if matches!(e, JobError::ApiStatus(429 | 529, _)) => {
+                    Duration::from_secs(2u64 << tries)
+                }
+                None => return out,
+            },
+            _ => return out,
+        };
+        tries += 1;
+        let start = Instant::now();
+        while start.elapsed() < wait {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(JobError::Cancelled);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 /// The map worker: `MAP_WORKERS` threads take items in turn until all are done or `cancel`
 /// is raised. Failed items stay in the output as errors; only all failing fails the node.
 pub(crate) fn run_map(
@@ -979,7 +1022,7 @@ pub(crate) fn run_map(
                     let Some(req) = reqs.get(i) else {
                         return;
                     };
-                    let out = client.generate_full(req).map_err(JobError::from);
+                    let out = map_item(client, req, cancel);
                     if let Ok(mut slot) = slots[i].lock() {
                         *slot = Some(out);
                     }
@@ -1149,12 +1192,18 @@ pub(crate) fn run_local(
                     .map(|path| format!("[저장됨] {path}")),
             )
         }
-        NodeMode::Http => done(
-            crate::exec::fill_env(spec)
-                .and_then(|s| crate::exec::render_http_vars(&s, inputs, &ctx.vars))
-                .and_then(|s| crate::exec::parse_http(&s))
-                .and_then(|req| crate::web::http_call(&req, ctx.allow_private, ctx.timeout)),
-        ),
+        NodeMode::Http => {
+            // The spec is filled before it is read, so a message quoting a line or the
+            // address quoted the `{{env:…}}` values filled into it: they are hidden.
+            let secrets = crate::exec::env_values(spec);
+            done(
+                crate::exec::fill_env(spec)
+                    .and_then(|s| crate::exec::render_http_vars(&s, inputs, &ctx.vars))
+                    .and_then(|s| crate::exec::parse_http(&s))
+                    .and_then(|req| crate::web::http_call(&req, ctx.allow_private, ctx.timeout))
+                    .map_err(|e| crate::exec::mask_secrets(&e, &secrets)),
+            )
+        }
         NodeMode::Notify => {
             let text = if spec.trim().is_empty() {
                 Ok(crate::exec::joined(inputs))
@@ -1342,6 +1391,7 @@ impl App {
             )),
             Provider::Local => Arc::new(crate::llm::OllamaClient::new(endpoint, timeout)),
             Provider::OpenAi => Arc::new(crate::llm::OpenAiClient::new(endpoint, key, timeout)),
+            Provider::Gnani => Arc::new(crate::gnani::GnaniClient::new(endpoint, key, timeout)),
         }
     }
 
@@ -1485,6 +1535,44 @@ impl App {
         self.key_for(self.config.provider)
     }
 
+    /// Values that must never show in a node's error: the keys this app holds (typed for
+    /// the session, saved, or in the providers' environment variables), the search and
+    /// telemetry tokens, and the `SYMPHONY_*` environment values a spec can fill in.
+    pub(crate) fn known_secrets(&self) -> Vec<String> {
+        let mut out: Vec<String> = Provider::ALL
+            .into_iter()
+            .filter_map(|p| self.key_for(p))
+            .collect();
+        out.extend(
+            Provider::ALL
+                .into_iter()
+                .filter(|p| !p.key_env().is_empty())
+                .filter_map(|p| std::env::var(p.key_env()).ok()),
+        );
+        out.extend(
+            [
+                &self.config.brave_key,
+                &self.config.tavily_key,
+                &self.config.serper_key,
+                &self.config.mcp_serve_token,
+            ]
+            .into_iter()
+            .cloned(),
+        );
+        out.extend(
+            crate::otel::parse_headers(&self.config.otel_headers)
+                .into_iter()
+                .map(|(_, v)| v),
+        );
+        out.extend(
+            std::env::vars()
+                .filter(|(k, _)| k.starts_with(crate::exec::ENV_PREFIX))
+                .map(|(_, v)| v),
+        );
+        out.retain(|s| !s.trim().is_empty());
+        out
+    }
+
     /// Effective key of provider `p` (session input > saved key); None falls back to its env var.
     /// The settings a job runs with: the config, plus the DeepSeek key typed for this
     /// session for DeepSeek search.
@@ -1518,18 +1606,26 @@ impl App {
     /// provider nor any of its fallbacks has one. Asked before a run starts, so a run with
     /// no key does not pile up one "no API key" error per node.
     pub(crate) fn missing_keys(&self, targets: &[usize]) -> Vec<Provider> {
+        // The left menu asks every frame for all ON cards: a set of targets, and each
+        // provider's readiness (a key lookup and an environment read) once, not per card.
+        let targets: HashSet<usize> = targets.iter().copied().collect();
+        let ready: Vec<(Provider, bool)> = Provider::ALL
+            .into_iter()
+            .map(|p| (p, self.provider_ready(p)))
+            .collect();
+        let is_ready = |p: Provider| {
+            ready
+                .iter()
+                .find(|(q, _)| *q == p)
+                .map_or_else(|| self.provider_ready(p), |(_, ok)| *ok)
+        };
         let mut out = Vec::new();
         for node in self.nodes.iter().filter(|n| targets.contains(&n.id)) {
             if !node.mode.calls_provider() {
                 continue;
             }
             let own = node.provider.unwrap_or(self.config.provider);
-            if self.provider_ready(own)
-                || node
-                    .fallbacks
-                    .iter()
-                    .any(|f| self.provider_ready(f.provider))
-            {
+            if is_ready(own) || node.fallbacks.iter().any(|f| is_ready(f.provider)) {
                 continue;
             }
             if !out.contains(&own) {
@@ -1683,7 +1779,15 @@ impl App {
             return;
         }
         if node.mode == NodeMode::Audio {
-            self.spawn_media(node_id, MediaKind::Audio);
+            if node.tts_engine == crate::speech::TtsEngine::Gnani {
+                self.spawn_gnani_speech(node_id);
+            } else {
+                self.spawn_media(node_id, MediaKind::Audio);
+            }
+            return;
+        }
+        if node.mode == NodeMode::Transcribe {
+            self.spawn_transcribe(node_id);
             return;
         }
         if node.mode == NodeMode::Python {
@@ -2349,6 +2453,16 @@ impl App {
                 return Some(crate::runctl::Hold::Caller);
             }
         }
+        // A web search or crawl sends its own prompt to the search service or the pages:
+        // with a caller's values in it, those leave this PC unseen.
+        if self.config.outside_text_gate
+            && node.sends_own_prompt_out()
+            && !node.trust_inputs
+            && (self.runctl.caller_filled == Some(id)
+                || self.uses_caller_vars(&node.prompt, &node.system))
+        {
+            return Some(crate::runctl::Hold::Caller);
+        }
         // A sub-canvas gets the caller's values as its run variables, and its own POST,
         // Python or notification nodes used them without anyone asked.
         if self.config.outside_text_gate
@@ -2446,11 +2560,10 @@ impl App {
             }
         };
         // The inputs too: an input that ran again while it waited is not what was approved.
-        let shown = (
-            node.prompt.clone(),
-            node.system.clone(),
-            crate::exec::joined(&crate::node::direct_inputs(node, &self.nodes)),
-        );
+        // Built by the same function `release_held` compares with: storing the unfilled
+        // prompt here while the release compared the filled one held a node with
+        // `{{var.x}}` again after every approval.
+        let shown = self.held_snapshot(node);
         let (tx, rx) = mpsc::channel();
         self.approvals.insert(node_id, (tx, draft, Vec::new()));
         self.runctl.auto_paused.remove(&node_id);
@@ -2581,6 +2694,20 @@ impl App {
         }
     }
 
+    /// What a held node is approved with: its prompt and system with the run variables
+    /// filled in (as it runs), and its direct inputs. One function for the hold and the
+    /// release, so the two can never be built differently.
+    fn held_snapshot(&self, node: &PromptNode) -> (String, String, String) {
+        let vars = self.active_vars();
+        let fill =
+            |text: &str| crate::runctl::fill_vars(text, &vars).unwrap_or_else(|_| text.to_string());
+        (
+            fill(&node.prompt),
+            fill(&node.system),
+            crate::exec::joined(&crate::node::direct_inputs(node, &self.nodes)),
+        )
+    }
+
     /// A person let a held node through: it starts now, as it would have. `cleared`: the
     /// person saw what it is given, so it is not asked again; otherwise (the canvas was
     /// trusted) outside text in its inputs may still hold it.
@@ -2591,17 +2718,11 @@ impl App {
         // it asks again instead of running.
         // What was shown had the run variables filled in, as the node runs.
         let shown = self.runctl.held_text.remove(&node_id);
-        let vars = self.active_vars();
-        let fill =
-            |text: &str| crate::runctl::fill_vars(text, &vars).unwrap_or_else(|_| text.to_string());
         let same = self
             .nodes
             .iter()
             .find(|n| n.id == node_id)
-            .is_some_and(|n| {
-                let given = crate::exec::joined(&crate::node::direct_inputs(n, &self.nodes));
-                shown.as_ref() == Some(&(fill(&n.prompt), fill(&n.system), given))
-            });
+            .is_some_and(|n| shown.as_ref() == Some(&self.held_snapshot(n)));
         if cleared && same {
             self.runctl.cleared.insert(node_id);
         }
@@ -2814,9 +2935,13 @@ impl App {
                     model: out.model,
                     cost: out.cost,
                 },
-                Err(_) if timed_out.load(Ordering::Relaxed) => JobResult::Error(JobError::Timeout),
-                Err(e) if e == "취소됨" => JobResult::Error(JobError::Cancelled),
-                Err(e) => JobResult::Error(JobError::Other(e)),
+                // What its calls spent goes with the error: a failure after paid calls
+                // is still paid for.
+                Err(e) if timed_out.load(Ordering::Relaxed) => JobResult::Error(match e.usage {
+                    Some(u) => JobError::SpentPriced(Box::new(JobError::Timeout), u, e.cost),
+                    None => JobError::Timeout,
+                }),
+                Err(e) => JobResult::Error(e.into_job_error()),
             }
         });
         self.pending.insert(
@@ -3266,6 +3391,7 @@ impl App {
         self.span_ids
             .insert(node_id, (trace_id.clone(), span_id.clone()));
         let endpoint = self.config.otel_endpoint.clone();
+        let otel_headers = self.config.otel_headers.clone();
         let content = self.config.otel_content;
         let (ptx, prx) = mpsc::channel();
         let rx = spawn_job(format!("job-agent-{node_id}"), move || {
@@ -3292,6 +3418,7 @@ impl App {
             let traced = crate::otel::TracedTools {
                 inner: tools,
                 endpoint,
+                headers: otel_headers,
                 trace_id,
                 parent: span_id,
                 content,
@@ -4069,6 +4196,9 @@ impl App {
             .clamp(1, crate::store::MAX_CONCURRENT) as usize;
         if p == Provider::Local {
             per.min(LOCAL_CONCURRENT)
+        } else if p == Provider::Gnani {
+            // Its plans allow one request at once per key.
+            1
         } else {
             per
         }
@@ -4248,7 +4378,7 @@ impl App {
 
     /// One pass of `launch_ready`: over the whole queue, or over `only` (in queue order).
     fn launch_pass(&mut self, finished: Option<usize>, view: &BatchView, only: Option<Vec<usize>>) {
-        let groups = self.seq_groups();
+        let groups = self.seq_groups_in(Some(view));
         // Only a sequential run continues one at a time (one per group, with groups).
         let limit = match (self.batch.scope(), self.run_mode()) {
             (BatchScope::Compare, _) | (_, RunMode::Parallel | RunMode::Chain) => usize::MAX,
@@ -4267,26 +4397,43 @@ impl App {
         // before it ends (a refusal, a reused or replayed answer cost nothing).
         self.runctl.pass_spent.set(None);
         self.runctl.in_pass = true;
+        // The groups that have a node running, waiting to try again or a judge waiting:
+        // worked out once a pass and kept up as nodes start. Asked per ready node, each
+        // question went over the whole queue (nodes² a pass).
+        let mut busy: Option<HashSet<usize>> =
+            groups.as_ref().map(|g| self.busy_groups(finished, g));
+        let cap = self
+            .config
+            .max_concurrent
+            .clamp(1, crate::store::MAX_CONCURRENT) as usize;
         for id in self.ready_in(true, view, only.as_deref()) {
             if started >= limit || !self.batch.is_active() {
                 break;
             }
-            // Asked again for each node: a node that ended at once may have started the
-            // next one of its group already.
-            if let Some(g) = &groups
-                && let Some(group) = g.get(&id)
-                && self.busy_in_batch(finished, Some((g, *group)))
+            let group = groups.as_ref().and_then(|g| g.get(&id).copied());
+            if let (Some(group), Some(busy)) = (group, &busy)
+                && busy.contains(&group)
             {
                 continue;
             }
-            if let Some(node) = view.node(&self.nodes, id)
-                && !self.slot_free_for(node, &used)
-            {
-                continue;
+            if let Some(node) = view.node(&self.nodes, id) {
+                // Every slot taken: only steps that take none can still start.
+                if used.jobs.len() >= cap && self.takes_slot(node) {
+                    continue;
+                }
+                if !self.slot_free_for(node, &used) {
+                    continue;
+                }
             }
             self.launch_in_batch(id);
             if let Some(node) = view.node(&self.nodes, id) {
                 self.count_slot(&mut used, node);
+            }
+            // Still going (not ended at once): its group waits for it.
+            if let (Some(group), Some(busy)) = (group, &mut busy)
+                && (self.pending.contains_key(&id) || self.runctl.retry.contains_key(&id))
+            {
+                busy.insert(group);
             }
             started += 1;
         }
@@ -4309,20 +4456,63 @@ impl App {
 
     /// A sequential run whose separate groups run side by side: the group of each batch
     /// node (nodes linked to each other in the batch, see `sched::groups`).
+    #[cfg(test)]
     pub(crate) fn seq_groups(&self) -> Option<std::collections::HashMap<usize, usize>> {
+        self.seq_groups_in(None)
+    }
+
+    /// `seq_groups` with a pass's lookups: each queued node found through the view, not by
+    /// a scan of the canvas (nodes² a pass).
+    fn seq_groups_in(
+        &self,
+        view: Option<&BatchView>,
+    ) -> Option<std::collections::HashMap<usize, usize>> {
         if !self.config.seq_groups
             || self.run_mode() != RunMode::Sequential
             || self.batch.scope() == BatchScope::Compare
         {
             return None;
         }
+        let built;
+        let view = match view {
+            Some(v) => v,
+            None => {
+                built = self.batch_view();
+                &built
+            }
+        };
         Some(crate::sched::groups(self.batch.queue(), |id| {
-            self.nodes
-                .iter()
-                .find(|n| n.id == id)
+            view.node(&self.nodes, id)
                 .map(|n| n.inputs.clone())
                 .unwrap_or_default()
         }))
+    }
+
+    /// The groups (of `groups`) with a batch node other than `finished` running or waiting
+    /// to try again, or a judge waiting on its inputs: `busy_in_batch` for every group at
+    /// once.
+    fn busy_groups(
+        &self,
+        finished: Option<usize>,
+        groups: &std::collections::HashMap<usize, usize>,
+    ) -> HashSet<usize> {
+        let mut busy = HashSet::new();
+        for id in self.batch.queue() {
+            if Some(*id) != finished
+                && (self.pending.contains_key(id) || self.runctl.retry.contains_key(id))
+                && let Some(g) = groups.get(id)
+            {
+                busy.insert(*g);
+            }
+        }
+        for (judge, waits) in &self.judge_wait {
+            for id in std::iter::once(judge).chain(waits.iter()) {
+                if let Some(g) = groups.get(id) {
+                    busy.insert(*g);
+                }
+            }
+        }
+        busy
     }
 
     /// Whether a batch node other than `finished` runs or waits to try again, or a judge
@@ -4584,8 +4774,23 @@ impl App {
             if !self.pending.contains_key(&id) {
                 self.end_attempts(id, false);
                 self.fail_unstarted(id);
+                // After: writing the failure clears the card's usage.
+                self.settle_carried(id);
                 self.settle_judge_waits(id);
             }
+        }
+    }
+
+    /// The node's run ended without an answer that takes them: what its earlier tries
+    /// spent is put on the node now. Left carried, it was added to the next run's first
+    /// answer (and that run's budget).
+    fn settle_carried(&mut self, id: usize) {
+        let Some((u, cost)) = self.runctl.carried.remove(&id) else {
+            return;
+        };
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+            node.last_usage = Some(u);
+            node.last_cost = cost;
         }
     }
 
@@ -5116,21 +5321,33 @@ impl App {
     /// Whether a node can go to a discount batch: a Claude answer of the plain kind (no
     /// files, images, skills or tools; nothing streamed or post-processed).
     pub(crate) fn batchable(&self, node: &PromptNode) -> bool {
+        // An allow list of the modes that are exactly one model call with the node's own
+        // prompt: the batch sends only that call. An exclusion list let a new mode slip in
+        // (a knowledge answer went without its retrieval).
+        let one_call = matches!(
+            node.mode,
+            NodeMode::Normal
+                | NodeMode::Summarize
+                | NodeMode::TranslateEn
+                | NodeMode::TranslateKo
+                | NodeMode::Polish
+                | NodeMode::Bullets
+                | NodeMode::Table
+                | NodeMode::Expand
+                | NodeMode::Critique
+                | NodeMode::Questions
+                | NodeMode::ExplainCode
+                | NodeMode::WriteCode
+                | NodeMode::Email
+                | NodeMode::Sns
+                | NodeMode::Title
+                | NodeMode::Keywords
+                | NodeMode::Plan
+                | NodeMode::ProsCons
+                | NodeMode::Eli5
+        );
         self.node_provider(node) == Provider::Claude
-            && node.mode.calls_provider()
-            && !matches!(
-                node.mode,
-                NodeMode::Agent
-                    | NodeMode::Image
-                    | NodeMode::Audio
-                    | NodeMode::Judge
-                    | NodeMode::Map
-                    | NodeMode::SubCanvas
-                    | NodeMode::Extract
-                    | NodeMode::AiSearch
-                    | NodeMode::WebAnswer
-                    | NodeMode::DataAnswer
-            )
+            && one_call
             && node.hosted_skills.is_empty()
             && node.skills.is_empty()
             && node.attachments.is_empty()
@@ -5299,10 +5516,15 @@ impl App {
         }
     }
 
-    /// `budget_spent`, for a node that would spend (local steps cost nothing).
+    /// `budget_spent`, for a node that would spend: one that calls the AI provider. A run
+    /// slot is the wrong key: HTTP, notifications, Python and web searches take one and cost
+    /// nothing here, and a spent budget skipped them (and the steps after them).
     fn over_budget(&self, id: usize) -> Option<String> {
         let node = self.nodes.iter().find(|n| n.id == id)?;
-        if !node.mode.takes_slot() {
+        // Images and speech are made without a key or a bill (see `media`).
+        let spends =
+            node.mode.calls_provider() && !matches!(node.mode, NodeMode::Image | NodeMode::Audio);
+        if !spends {
             return None;
         }
         self.budget_spent()
@@ -5447,7 +5669,11 @@ impl App {
                 _ => None,
             },
         };
-        crate::otel::send(&self.config.otel_endpoint, crate::otel::run_body(&run));
+        crate::otel::send(
+            &self.config.otel_endpoint,
+            &self.config.otel_headers,
+            crate::otel::run_body(&run),
+        );
     }
 
     /// Runs `wanted` (those that can run) as a "selected" batch with the current mode.
@@ -5896,7 +6122,7 @@ impl App {
                 .map(|u| format!("{}@{}", u.name, u.hash))
                 .collect(),
         };
-        crate::otel::export(&self.config.otel_endpoint, span);
+        crate::otel::export(&self.config.otel_endpoint, &self.config.otel_headers, span);
     }
 
     /// Stashes one generation of output before overwriting and stamps the completion time.
@@ -5990,6 +6216,7 @@ impl App {
                             t(lang, "[오류] {e}").replace("{e}", &JobError::Timeout.display(lang));
                         node.last_secs = Some(elapsed);
                     }
+                    self.settle_carried(id);
                 }
                 JobKind::Tool { .. } => {
                     // A manual tool call is not a batch step: like its normal result, it must not advance the batch.
@@ -6056,6 +6283,16 @@ impl App {
                     .map(|c| if half { c * BATCH_PRICE } else { c });
                 (JobResult::Error(*inner), Some((u, cost)), Some(model))
             }
+            // Priced call by call already (a sub-canvas's calls to several models).
+            JobResult::Error(JobError::SpentPriced(inner, u, cost)) => {
+                let model = self
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| self.node_model(n))
+                    .unwrap_or_default();
+                (JobResult::Error(*inner), Some((u, cost)), Some(model))
+            }
             // No answer, but the tokens were billed: priced and kept like an answer's.
             JobResult::Error(JobError::NoAnswer(msg, Some(u))) => {
                 let model = self
@@ -6097,6 +6334,11 @@ impl App {
                         let rules = crate::runctl::fill_vars(&node.prompt, &vars)
                             .unwrap_or_else(|_| node.prompt.clone());
                         node.branch_taken = crate::exec::choose_branch(&rules, &text).ok();
+                    }
+                    // A map with a failed item is not an answer to reuse: with its
+                    // fingerprint kept, "reuse unchanged" kept the error text for good.
+                    if node.mode == NodeMode::Map && crate::exec::map_has_failed_item(&text) {
+                        node.last_fingerprint = None;
                     }
                     Self::stash_output(node);
                     node.output = text;
@@ -6156,13 +6398,17 @@ impl App {
                 } else {
                     String::new()
                 };
+                // An error can quote what the server or a proxy echoed back, a key among
+                // it: the card, its records and the alarm keep it.
+                let secrets = self.known_secrets();
+                let shown = crate::exec::mask_secrets(&e.display(lang), &secrets);
                 if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
                     Self::stash_output(node);
                     node.output = if matches!(e, JobError::Rejected) {
-                        t(lang, "[거절됨] {e}").replace("{e}", &e.display(lang))
+                        t(lang, "[거절됨] {e}").replace("{e}", &shown)
                     } else {
                         t(lang, "[오류] {e}{hint}")
-                            .replace("{e}", &e.display(lang))
+                            .replace("{e}", &shown)
                             .replace("{hint}", &format!("{after}{retry_hint}"))
                     };
                     node.last_secs = Some(elapsed);
@@ -6672,6 +6918,18 @@ impl App {
     /// Lands finished connects and tool-list refreshes. Called every frame from `poll_jobs`.
     pub(crate) fn poll_mcp(&mut self) {
         let lang = self.config.lang;
+        // A server that died (its output ended) is let go: it shows as disconnected and
+        // connecting starts it again (it stayed "connected", refusing to reconnect).
+        for name in self.mcp.drop_dead() {
+            self.mcp_tools.retain(|t| t.server != name);
+            self.mcp_skills
+                .retain(|s| s.origin != crate::skills::Origin::Mcp(name.clone()));
+            self.mcp_status = t(
+                lang,
+                "MCP '{name}' 서버가 끝나 연결을 끊었습니다. 다시 연결하세요.",
+            )
+            .replace("{name}", &name);
+        }
         let names: Vec<String> = self.mcp_connecting.keys().cloned().collect();
         for name in names {
             let got = match self.mcp_connecting[&name].try_recv() {
@@ -7351,7 +7609,7 @@ impl App {
         let zoom = self.zoom;
         let z = zoom.max(0.001);
         let layout = crate::blueprint::flow_layout(&plan);
-        let card = [330.0_f32, 470.0_f32];
+        let card = [crate::node::TILE_W, crate::node::TILE_H];
         let block = [
             layout.iter().map(|p| p[0]).fold(0.0, f32::max) + card[0],
             layout.iter().map(|p| p[1]).fold(0.0, f32::max) + card[1],
@@ -8071,5 +8329,571 @@ mod tests {
         assert!(!batch_error_lasts(&LlmError::Api(503, "x".into())));
         assert!(!batch_error_lasts(&LlmError::Timeout));
         assert!(!batch_error_lasts(&LlmError::Transport("x".into())));
+    }
+
+    // ── 2026-12-12 run fixes ────────────────────────────────────────
+
+    fn wait_pending_gone(app: &mut App, id: usize) {
+        let start = Instant::now();
+        while app.pending.contains_key(&id) {
+            assert!(start.elapsed() < Duration::from_secs(20), "job hung");
+            std::thread::sleep(Duration::from_millis(10));
+            app.poll_jobs();
+        }
+    }
+
+    /// R1: an HTTP node with `{{var.x}}` held for a caller's value runs once approved,
+    /// instead of being held again (the hold stored the prompt unfilled, the release
+    /// compared it filled).
+    #[test]
+    fn approved_http_with_a_caller_variable_is_not_held_again() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+        app.add_node(
+            "보내기".to_string(),
+            "POST http://127.0.0.1:9/{{var.where}}".to_string(),
+            true,
+        );
+        let id = app.nodes[0].id;
+        app.nodes[0].mode = NodeMode::Http;
+        app.nodes[0].auto_retries = Some(0);
+        app.config.outside_text_gate = true;
+        app.runctl.vars_override = Some(vec![crate::store::RunVar {
+            name: "where".to_string(),
+            value: "x".to_string(),
+        }]);
+        app.spawn_generate(id);
+        assert_eq!(
+            app.runctl.held.get(&id),
+            Some(&crate::runctl::Hold::Caller),
+            "setup: not held"
+        );
+        app.decide_approval(id, true);
+        let held_again = app.runctl.held.get(&id).cloned();
+        let waits = app.approvals.contains_key(&id);
+        app.cancel_all();
+        assert!(
+            held_again.is_none() && !waits,
+            "approved by the person but held again: {held_again:?}"
+        );
+    }
+
+    /// R1: the same with outside text in the input and a document variable in the spec;
+    /// the control without a variable was already released.
+    #[test]
+    fn approved_http_with_outside_text_and_a_variable_is_not_held_again() {
+        for spec in [
+            "POST http://127.0.0.1:9/{{var.where}}\n\n{{input}}",
+            "POST http://127.0.0.1:9/x\n\n{{input}}",
+        ] {
+            let ctx = egui::Context::default();
+            let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+            app.add_node("crawl".to_string(), "https://example.org".to_string(), true);
+            app.nodes[0].mode = NodeMode::WebCrawl;
+            app.nodes[0].output = "외부 글".to_string();
+            app.add_node("post".to_string(), spec.to_string(), true);
+            app.nodes[1].mode = NodeMode::Http;
+            app.nodes[1].auto_retries = Some(0);
+            app.nodes[1].inputs = vec![1];
+            app.vars = vec![crate::store::RunVar {
+                name: "where".to_string(),
+                value: "x".to_string(),
+            }];
+            app.config.outside_text_gate = true;
+            app.spawn_generate(2);
+            assert!(
+                matches!(
+                    app.runctl.held.get(&2),
+                    Some(crate::runctl::Hold::Outside(_))
+                ),
+                "setup: not held ({spec})"
+            );
+            app.decide_approval(2, true);
+            let held_again = app.runctl.held.get(&2).cloned();
+            let waits = app.approvals.contains_key(&2);
+            app.cancel_all();
+            assert!(
+                held_again.is_none() && !waits,
+                "{spec}: approved but held again: {held_again:?}"
+            );
+        }
+    }
+
+    /// R2: the discount batch takes only nodes that are one plain model call; a knowledge
+    /// answer (its retrieval would be skipped) and every other mode stay out.
+    #[test]
+    fn only_plain_model_calls_go_to_the_discount_batch() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+        app.add_node("답".to_string(), "예산은?".to_string(), true);
+        let mut n = app.nodes[0].clone();
+        n.provider = Some(Provider::Claude);
+        for mode in NodeMode::ALL {
+            n.mode = mode;
+            let plain = mode == NodeMode::Normal
+                || (mode.system_preset().is_some()
+                    && !matches!(mode, NodeMode::DataAnswer | NodeMode::WebAnswer));
+            assert_eq!(app.batchable(&n), plain, "{mode:?}");
+        }
+        n.mode = NodeMode::Unknown;
+        assert!(!app.batchable(&n), "a mode this version does not know");
+    }
+
+    /// R16: a map with a failed item keeps no reusable fingerprint ("reuse unchanged"
+    /// would keep the error text).
+    #[test]
+    fn a_map_with_a_failed_item_is_not_reused() {
+        struct FailBad;
+        impl crate::llm::LlmClient for FailBad {
+            fn name(&self) -> &str {
+                "fail-bad"
+            }
+            fn generate(&self, req: &LlmRequest) -> Result<String, LlmError> {
+                if req.prompt.contains("bad") {
+                    Err(LlmError::BadResponse("깨진 응답".to_string()))
+                } else {
+                    Ok(format!("답 {}", req.prompt))
+                }
+            }
+        }
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+        app.config.reuse_unchanged = true;
+        app.add_node("목록".to_string(), "a\nbad".to_string(), true);
+        app.nodes[0].mode = NodeMode::Template;
+        app.nodes[0].output = "a\nbad".to_string();
+        app.add_node("각각".to_string(), "{{item}}".to_string(), true);
+        app.nodes[1].mode = NodeMode::Map;
+        app.nodes[1].inputs = vec![1];
+        app.spawn_generate(2);
+        assert!(app.pending.contains_key(&2), "setup: {}", app.status);
+        assert!(app.runctl.fingerprints.contains_key(&2), "setup");
+        let items = vec!["a".to_string(), "bad".to_string()];
+        let reqs: Vec<LlmRequest> = items
+            .iter()
+            .map(|i| LlmRequest::new(i.clone(), vec![], "m".to_string()))
+            .collect();
+        let result = run_map(
+            &FailBad,
+            &items,
+            &reqs,
+            2,
+            &AtomicBool::new(false),
+            Lang::Ko,
+            |_, _| {},
+        );
+        let (tx, rx) = mpsc::channel();
+        app.pending.get_mut(&2).unwrap().rx = rx;
+        tx.send(result).unwrap();
+        wait_pending_gone(&mut app, 2);
+        let n = app.nodes.iter().find(|n| n.id == 2).unwrap().clone();
+        app.cancel_all();
+        assert!(
+            n.output.contains("[오류]") && n.output.contains("답 a"),
+            "setup: {}",
+            n.output
+        );
+        assert!(
+            n.last_fingerprint.is_none(),
+            "a map with a failed item kept a reusable fingerprint: {}",
+            n.output
+        );
+    }
+
+    /// R16: a rate-limited item is tried again after the wait the server asked for.
+    #[test]
+    fn a_throttled_map_item_is_tried_again() {
+        struct ThrottleOnce(std::sync::atomic::AtomicUsize);
+        impl crate::llm::LlmClient for ThrottleOnce {
+            fn name(&self) -> &str {
+                "throttle-once"
+            }
+            fn generate(&self, req: &LlmRequest) -> Result<String, LlmError> {
+                if req.prompt == "b" && self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(LlmError::Throttled(429, "slow down".to_string(), 1));
+                }
+                Ok(format!("답 {}", req.prompt))
+            }
+        }
+        let items = vec!["a".to_string(), "b".to_string()];
+        let reqs: Vec<LlmRequest> = items
+            .iter()
+            .map(|i| LlmRequest::new(i.clone(), vec![], "m".to_string()))
+            .collect();
+        let client = ThrottleOnce(Default::default());
+        let started = Instant::now();
+        let got = run_map(
+            &client,
+            &items,
+            &reqs,
+            2,
+            &AtomicBool::new(false),
+            Lang::Ko,
+            |_, _| {},
+        );
+        let JobResult::Llm { text, .. } = got else {
+            panic!("not an answer");
+        };
+        assert!(
+            text.contains("답 b") && !text.contains("[오류]"),
+            "the throttled item was not tried again: {text}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(900), "waited");
+    }
+
+    /// A spent budget stops paid model work only: an HTTP, notify, Python or web search
+    /// step costs nothing and still runs.
+    #[test]
+    fn a_spent_budget_leaves_free_steps_running() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+        app.add_node("n".to_string(), "p".to_string(), true);
+        app.config.budget_tokens = 1;
+        app.runctl.extra_tokens = 10;
+        app.batch = BatchState::Running {
+            queue: vec![1],
+            done: Vec::new(),
+            failed: Vec::new(),
+            scope: BatchScope::All,
+        };
+        for (mode, spends) in [
+            (NodeMode::Normal, true),
+            (NodeMode::WebAnswer, true),
+            (NodeMode::Http, false),
+            (NodeMode::Notify, false),
+            (NodeMode::Python, false),
+            (NodeMode::WebSearch, false),
+            (NodeMode::WebCrawl, false),
+            (NodeMode::Image, false),
+            (NodeMode::Template, false),
+        ] {
+            app.nodes[0].mode = mode;
+            assert_eq!(app.over_budget(1).is_some(), spends, "{mode:?}");
+        }
+        app.batch = BatchState::Idle;
+    }
+
+    /// Reused answers cost nothing this run: the run's summary leaves out their old cost.
+    #[test]
+    fn reused_answers_are_not_this_runs_cost() {
+        let mut a = PromptNode::new(1, "a".into(), "a".into(), true, [0.0, 0.0]);
+        let mut b = PromptNode::new(2, "b".into(), "b".into(), true, [0.0, 0.0]);
+        for n in [&mut a, &mut b] {
+            n.last_usage = Some(crate::llm::Usage {
+                input: 1000,
+                output: 1000,
+                calls: 1,
+                ..Default::default()
+            });
+            n.last_cost = Some(1.0);
+        }
+        b.reused = true;
+        let nodes = [a, b];
+        let long = usage_summary(Lang::Ko, &nodes, &[1, 2]).unwrap();
+        assert!(
+            long.contains("$1.00") && long.contains("1,000→1,000"),
+            "{long}"
+        );
+        let short = usage_compact(&nodes, &[1, 2]).unwrap();
+        assert!(short.starts_with("$1.00"), "{short}");
+    }
+
+    /// A node that timed out for good, or whose retry could not start, keeps what its
+    /// earlier tries spent; carried on, it was added to the next run's first answer.
+    #[test]
+    fn earlier_tries_are_paid_on_the_node_when_it_ends_without_an_answer() {
+        let spent = || {
+            (
+                crate::llm::Usage {
+                    output: 100,
+                    calls: 1,
+                    ..Default::default()
+                },
+                Some(0.5),
+            )
+        };
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+        app.add_node("n".to_string(), "p".to_string(), true);
+        let id = app.nodes[0].id;
+        app.nodes[0].auto_retries = Some(0);
+        app.runctl.carried.insert(id, spent());
+        let (_tx, rx) = mpsc::channel();
+        app.pending.insert(
+            id,
+            PendingJob {
+                rx,
+                progress: None,
+                started: Instant::now() - Duration::from_secs(5),
+                timeout: Duration::from_secs(1),
+                kind: JobKind::Generate,
+                cancel: None,
+            },
+        );
+        assert!(app.poll_one(id), "setup: timed out");
+        // `poll_jobs` drops a finished job.
+        app.pending.remove(&id);
+        assert!(!app.runctl.carried.contains_key(&id), "timeout: carried on");
+        assert_eq!(
+            app.nodes[0].last_cost,
+            Some(0.5),
+            "timeout: not on the node"
+        );
+        // A retry that cannot start (a mode this version cannot run).
+        app.nodes[0].last_cost = None;
+        app.nodes[0].mode = NodeMode::Unknown;
+        app.runctl.carried.insert(id, spent());
+        app.runctl.retry.insert(
+            id,
+            crate::runctl::RetryWait {
+                due: Instant::now() - Duration::from_secs(1),
+            },
+        );
+        app.fire_due_retries();
+        assert!(!app.pending.contains_key(&id), "setup: it did not start");
+        assert!(
+            !app.runctl.carried.contains_key(&id),
+            "start failure: carried on"
+        );
+        assert_eq!(app.nodes[0].last_cost, Some(0.5), "start failure");
+    }
+
+    /// Image generation sends its prompt and inputs to a third-party service: outside text
+    /// holds it like an HTTP node, and a canvas from elsewhere asks first.
+    #[test]
+    fn an_image_node_is_held_for_outside_text_and_untrusted_canvases() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+        app.add_node("crawl".to_string(), "https://example.org".to_string(), true);
+        app.nodes[0].mode = NodeMode::WebCrawl;
+        app.nodes[0].output = "외부 글".to_string();
+        app.add_node("그림".to_string(), "그려줘".to_string(), true);
+        app.nodes[1].mode = NodeMode::Image;
+        app.nodes[1].inputs = vec![1];
+        app.config.outside_text_gate = true;
+        app.untrusted = false;
+        assert_eq!(
+            app.hold_reason(2),
+            Some(crate::runctl::Hold::Outside(1)),
+            "outside text"
+        );
+        app.nodes[1].inputs.clear();
+        assert_eq!(app.hold_reason(2), None, "own prompt only");
+        app.untrusted = true;
+        assert_eq!(
+            app.hold_reason(2),
+            Some(crate::runctl::Hold::Untrusted),
+            "canvas from elsewhere"
+        );
+        // A web search sends its own prompt out: a caller's value in it holds it.
+        app.untrusted = false;
+        app.add_node("검색".to_string(), "{{var.q}} 소식".to_string(), true);
+        app.nodes[2].mode = NodeMode::WebSearch;
+        assert_eq!(app.hold_reason(3), None, "no caller values");
+        app.runctl.vars_override = Some(vec![crate::store::RunVar {
+            name: "q".to_string(),
+            value: "x".to_string(),
+        }]);
+        assert_eq!(app.hold_reason(3), Some(crate::runctl::Hold::Caller));
+        app.runctl.vars_override = None;
+    }
+
+    /// R14: an HTTP spec's parse error does not quote the `{{env:SYMPHONY_*}}` value
+    /// filled into it.
+    #[test]
+    fn an_http_error_never_shows_an_env_secret() {
+        let name = "SYMPHONY_T1212_TOKEN";
+        // SAFETY: a name no other test uses.
+        unsafe { std::env::set_var(name, "sk-test-T1212-SECRET") };
+        let spec =
+            format!("POST https://example.invalid/\nAuthorization Bearer {{{{env:{name}}}}}");
+        let ctx = LocalCtx {
+            file_dir: std::path::PathBuf::new(),
+            allow_private: false,
+            timeout: Duration::from_secs(1),
+            alarm: Default::default(),
+            vars: Vec::new(),
+        };
+        let got = run_local(
+            NodeMode::Http,
+            &spec,
+            &[],
+            &[],
+            &ctx,
+            &AtomicBool::new(false),
+        );
+        unsafe { std::env::remove_var(name) };
+        let JobResult::Error(e) = got else {
+            panic!("setup: the header line has no ':'");
+        };
+        let shown = e.display(Lang::En);
+        assert!(!shown.contains("T1212-SECRET"), "{shown}");
+        assert!(shown.contains("***"), "{shown}");
+    }
+
+    /// R14: a node's error output never shows a stored provider key.
+    #[test]
+    fn node_errors_mask_the_stored_keys() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+        app.add_node("n".to_string(), "p".to_string(), true);
+        let id = app.nodes[0].id;
+        app.nodes[0].auto_retries = Some(0);
+        app.session_key = "sk-ant-T1212-KEY-0123456789".to_string();
+        let (tx, rx) = mpsc::channel();
+        app.pending.insert(
+            id,
+            PendingJob {
+                rx,
+                progress: None,
+                started: Instant::now(),
+                timeout: Duration::from_secs(60),
+                kind: JobKind::Generate,
+                cancel: None,
+            },
+        );
+        tx.send(JobResult::Error(JobError::Other(
+            "proxy said: bad key sk-ant-T1212-KEY-0123456789".to_string(),
+        )))
+        .unwrap();
+        app.poll_one(id);
+        let out = app.nodes[0].output.clone();
+        assert!(out.contains("[오류]"), "setup: {out}");
+        assert!(!out.contains("T1212-KEY"), "{out}");
+    }
+
+    /// R15: a sub-canvas that failed after paid calls puts their cost, priced call by call,
+    /// on its node (not re-priced at the node's own model).
+    #[test]
+    fn a_failed_sub_canvas_costs_its_node_what_it_spent() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+        app.add_node("하위".to_string(), "x.json".to_string(), true);
+        let id = app.nodes[0].id;
+        app.nodes[0].mode = NodeMode::SubCanvas;
+        app.nodes[0].auto_retries = Some(0);
+        let (tx, rx) = mpsc::channel();
+        app.pending.insert(
+            id,
+            PendingJob {
+                rx,
+                progress: None,
+                started: Instant::now(),
+                timeout: Duration::from_secs(60),
+                kind: JobKind::Generate,
+                cancel: None,
+            },
+        );
+        let failed = crate::subcanvas::SubError {
+            message: "'n2': [오류] 깨진 응답".to_string(),
+            usage: Some(crate::llm::Usage {
+                output: 1_000_000,
+                calls: 1,
+                ..Default::default()
+            }),
+            cost: Some(20.0),
+        };
+        tx.send(JobResult::Error(failed.into_job_error())).unwrap();
+        app.poll_one(id);
+        let n = &app.nodes[0];
+        assert!(n.output.contains("[오류]"), "{}", n.output);
+        assert_eq!(n.last_cost, Some(20.0));
+        assert_eq!(n.last_usage.map(|u| u.output), Some(1_000_000));
+    }
+
+    /// R4: a model on the canvas MCP server cannot answer a person-only approval: the code
+    /// is not in canvas_get_run, and tools/call does not reach names outside the list.
+    #[test]
+    fn an_mcp_caller_cannot_answer_a_person_only_approval() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+        app.config.mode = RunMode::Chain;
+        app.add_node("초안".to_string(), "초안 글".to_string(), true);
+        app.add_node("승인".to_string(), "사람만 승인".to_string(), true);
+        app.add_node("보내기".to_string(), "보냄: {{input}}".to_string(), true);
+        app.nodes[0].mode = NodeMode::Template;
+        app.nodes[1].mode = NodeMode::Approve;
+        app.nodes[2].mode = NodeMode::Template;
+        app.nodes[1].add_input(1);
+        app.nodes[2].add_input(2);
+        app.config.mcp_serve = true;
+        app.config.mcp_serve_port = 0;
+        app.config.mcp_approvals = true;
+        app.serve_canvas(&ctx);
+        let port = app.canvas_server.as_ref().expect("server").port;
+        let token = app.config.mcp_serve_token.clone();
+        let worker = std::thread::spawn(move || {
+            let post = |name: &str, args: serde_json::Value| -> serde_json::Value {
+                let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": args}});
+                let text = reqwest::blocking::Client::new()
+                    .post(format!("http://127.0.0.1:{port}/mcp"))
+                    .bearer_auth(&token)
+                    .json(&body)
+                    .send()
+                    .unwrap()
+                    .text()
+                    .unwrap();
+                serde_json::from_str(&text).unwrap()
+            };
+            let _ = post("canvas_run", serde_json::json!({}));
+            let start = Instant::now();
+            let mut report = serde_json::Value::Null;
+            while start.elapsed() < Duration::from_secs(20) {
+                let r = post("canvas_get_run", serde_json::json!({}));
+                let text = r["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                report = serde_json::from_str(&text).unwrap_or_default();
+                if report["status"] == "waiting_approval" {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // With the code if one was handed out: the internal route stays closed anyway.
+            let code = report["asks"][0]["code"]
+                .as_str()
+                .unwrap_or("x")
+                .to_string();
+            let answered = post(
+                "approval/answer",
+                serde_json::json!({"node": 2, "code": code, "approve": true}),
+            );
+            (report, answered)
+        });
+        let start = Instant::now();
+        while !worker.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(60), "hung");
+            app.pump_canvas_calls();
+            app.poll_jobs();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (report, answered) = worker.join().unwrap();
+        let still_waiting = app.approvals.contains_key(&2);
+        app.cancel_all();
+        drop(app);
+        if let Some(store) = crate::store::store_path() {
+            let stem = store.file_stem().unwrap().to_string_lossy().to_string();
+            for extra in ["runs", "versions"] {
+                let _ = std::fs::remove_dir_all(store.with_file_name(format!("{stem}-{extra}")));
+            }
+            let _ = std::fs::remove_file(&store);
+            if let Some(dir) = store.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+        assert_eq!(report["status"], "waiting_approval", "setup: {report}");
+        assert!(
+            report["asks"]
+                .as_array()
+                .is_none_or(|a| a.iter().all(|ask| ask.get("code").is_none())),
+            "canvas_get_run handed out the one-time code: {report}"
+        );
+        assert!(still_waiting, "approved over MCP: {answered}");
+        assert!(
+            answered["error"].is_object(),
+            "an unlisted tool name was accepted: {answered}"
+        );
     }
 }

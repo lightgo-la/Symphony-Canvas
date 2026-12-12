@@ -49,7 +49,39 @@ const BLOCKED_EXTENSIONS: &[&str] = &[
     // shows a folder (a library or search connector reaching for a network share).
     "py",
     "pyw",
+    "pyz",
+    "pyzw",
+    "pyc",
+    "pyo",
     "pth",
+    // PowerShell's and the old Monad shell's own files, and other kinds Windows hands to a
+    // program that runs what is in them (help, packages, Access, shortcuts of the web).
+    "ps1xml",
+    "ps2",
+    "ps2xml",
+    "psc2",
+    "msh",
+    "msh1",
+    "msh2",
+    "mshxml",
+    "msh1xml",
+    "msh2xml",
+    "vb",
+    "shs",
+    "shb",
+    "hlp",
+    "ins",
+    "isp",
+    "xbap",
+    "appx",
+    "appxbundle",
+    "msix",
+    "msixbundle",
+    "appinstaller",
+    "diagcab",
+    "mde",
+    "ade",
+    "adp",
     "library-ms",
     "searchconnector-ms",
     "theme",
@@ -395,11 +427,20 @@ fn spelled(raw: &str, folders: &KnownFolders) -> Result<PathBuf, String> {
         "다운로드" | "downloads" => Some(&folders.downloads),
         _ => None,
     };
-    Ok(real_path(&match base {
+    let (folder, inside) = match base {
         Some(_) if tail.is_empty() => return Err("저장 위치에 파일 이름이 없습니다".to_string()),
-        Some(base) => base.join(native(tail)),
-        None => folders.desktop.join(native(&text)),
-    }))
+        Some(base) => (base, tail),
+        None => (&folders.desktop, text.as_str()),
+    };
+    let path = real_path(&folder.join(native(inside)));
+    // A place named by its folder stays in that folder: `바탕화면\..\AppData\Roaming\pip\
+    // pip.ini` folded to a file outside it (settings another program runs by).
+    if !path_in_any(&path, std::slice::from_ref(folder)) {
+        return Err(format!(
+            "'{text}': '..'로 그 폴더 밖에 저장할 수 없습니다. 드라이브부터 전체 경로를 쓰세요"
+        ));
+    }
+    Ok(path)
 }
 
 /// The real file a location names, or why the node must not write there.
@@ -834,7 +875,10 @@ pub fn save_all(paths: &[PathBuf], text: &str, title: &str) -> Result<String, St
     for path in paths {
         let made = match &media {
             Some(source) => copy_media(source, path),
-            None => crate::filegen::render(path, text, title).and_then(|bytes| write(path, &bytes)),
+            // Laid out by the app: a model's HTML, SVG or XHTML kept as written ran its
+            // scripts when opened, and what the model wrote may come from a web page.
+            None => crate::filegen::render_as_text(path, text, title)
+                .and_then(|bytes| write(path, &bytes)),
         };
         match made {
             Ok(done) => written.push(format!("[저장됨] {done}")),
@@ -1042,6 +1086,64 @@ mod tests {
         let full = std::env::temp_dir().join("pc_never_made/보고서.docx");
         let said = format!("{}로 저장해줘", full.display());
         assert_eq!(targets(&said, "t").unwrap(), [real_path(&full)]);
+    }
+
+    /// Repro 2026-12-12: a zipped Python app (`.pyz` runs on a double-click) and other
+    /// kinds Windows runs were saved; `..` after a named folder left it.
+    #[test]
+    fn repro_1212_more_runnable_kinds_and_dot_dot_are_refused() {
+        for name in [
+            "app.pyz",
+            "app.PYZW",
+            "m.pyc",
+            "t.ps1xml",
+            "p.msix",
+            "i.appinstaller",
+            "x.settingcontent-ms",
+            "l.library-ms",
+            "s.url",
+            "k.lnk",
+            "a.appref-ms",
+        ] {
+            let err = target(&format!("바탕화면/{name}")).unwrap_err();
+            assert!(err.contains("실행될 수 있는"), "{name}: {err}");
+        }
+        for raw in [
+            r"바탕화면\..\AppData\Roaming\pip\pip.ini",
+            "문서/a/../../b.txt",
+            "../밖.txt",
+            r"다운로드\..\..\x.md",
+        ] {
+            let err = target(raw).unwrap_err();
+            assert!(err.contains("'..'"), "{raw}: {err}");
+        }
+        // `..` that stays inside is a place in that folder.
+        let folders = known_folders();
+        assert_eq!(
+            lower(&target("문서/a/../b.txt").unwrap()),
+            lower(&real_path(&folders.documents.join("b.txt")))
+        );
+    }
+
+    /// Repro 2026-12-12: the system output node saved the model's HTML (and SVG, XHTML)
+    /// as written, its scripts able to run when the file was opened.
+    #[test]
+    fn repro_1212_pages_the_model_wrote_are_saved_as_text() {
+        let root = stand_in("documents").join("pages");
+        cleanup(&root);
+        let page = "<!doctype html><html><body><script>alert(1)</script>답</body></html>";
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
+        for (name, text) in [("a.html", page), ("b.xhtml", page), ("c.svg", svg)] {
+            let path = root.join(name);
+            save_all(std::slice::from_ref(&path), text, "제목").unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(!saved.contains("<script"), "{name}: {saved}");
+            assert!(
+                saved.contains("&lt;script&gt;"),
+                "{name}: shown as text: {saved}"
+            );
+        }
+        cleanup(&root);
     }
 
     /// Another spelling of the (stand-in) Startup folder is the same folder.

@@ -150,6 +150,15 @@ fn auto_approve_line(ui: &mut egui::Ui, lang: Lang, left: Option<Duration>) -> b
     pressed
 }
 
+/// A recording length as "m:ss" or "h:mm:ss", the same in either language.
+fn clock_text(ms: u64) -> String {
+    let s = (ms + 500) / 1000;
+    match (s / 3600, (s % 3600) / 60, s % 60) {
+        (0, m, sec) => format!("{m}:{sec:02}"),
+        (h, m, sec) => format!("{h}:{m:02}:{sec:02}"),
+    }
+}
+
 /// Hover text for a card's usage: the token split and how the cost was estimated.
 fn usage_detail(lang: crate::i18n::Lang, u: &crate::llm::Usage) -> String {
     t(
@@ -176,6 +185,7 @@ fn provider_color(p: crate::store::Provider) -> Color32 {
         Provider::DeepSeek => Color32::from_rgb(13, 148, 136),
         Provider::Local => Color32::from_rgb(101, 120, 50),
         Provider::OpenAi => Color32::from_rgb(64, 64, 64),
+        Provider::Gnani => Color32::from_rgb(190, 24, 93),
     }
 }
 
@@ -1110,6 +1120,138 @@ pub(crate) fn menu_grip_id() -> Id {
     Id::unique("menu-edge-grip")
 }
 
+/// Cards outside `moving` that overlap one of its cards (canvas rects). One pass with a set
+/// and a bounding-box test: looking each moving card up in the list for every other card
+/// took (n-k)*k*n steps, seconds on 5,000 cards with 1,000 selected.
+pub(crate) fn overlapping_neighbours(rects: &[(usize, [f32; 4])], moving: &[usize]) -> Vec<usize> {
+    let moving_set: std::collections::HashSet<usize> = moving.iter().copied().collect();
+    let moving_rects: Vec<[f32; 4]> = rects
+        .iter()
+        .filter(|(id, _)| moving_set.contains(id))
+        .map(|(_, r)| *r)
+        .collect();
+    let Some(bbox) = moving_rects.iter().copied().reduce(|a, b| {
+        [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ]
+    }) else {
+        return Vec::new();
+    };
+    rects
+        .iter()
+        .filter(|(id, _)| !moving_set.contains(id))
+        .filter(|(_, r)| rects_overlap(bbox, *r, 0.0))
+        .filter(|(_, r)| moving_rects.iter().any(|m| rects_overlap(*m, *r, 0.0)))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// The step every card of a moving selection takes: `step` cut back on each axis to what
+/// the most constrained card allows (`allowed` gives one card's clamped step). Clamped one
+/// by one at a wall or the panel edge, the cards stopped at different places and the
+/// selection lost its shape.
+pub(crate) fn common_step(step: [f32; 2], allowed: impl Iterator<Item = [f32; 2]>) -> [f32; 2] {
+    let mut out = step;
+    for d in allowed {
+        for a in 0..2 {
+            out[a] = if step[a] >= 0.0 {
+                out[a].min(d[a]).max(0.0)
+            } else {
+                out[a].max(d[a]).min(0.0)
+            };
+        }
+    }
+    out
+}
+
+/// The title bar's hover fill and the title's color (None: the theme's) on a card. On a
+/// card color of its own the fill is that color shifted a little toward its ink: the
+/// theme's light hover fill under a white title on a dark card read about 1.1:1. An OFF
+/// card's dimmed title is made to read on the card's color, not only the theme's panels.
+pub(crate) fn title_bar_colors(
+    card_bg: Option<Color32>,
+    card_ink: Option<Color32>,
+    theme_soft: Color32,
+    hot: bool,
+    enabled: bool,
+) -> (Color32, Option<Color32>) {
+    let Some(bg) = card_bg else {
+        let title = (!enabled).then(|| legible(INK_SUB));
+        return (theme_soft, title);
+    };
+    let ink = card_ink.unwrap_or_else(|| on_fill(bg));
+    let fill = crate::theme::mix(bg, ink, 0.12);
+    let under = if hot { fill } else { bg };
+    let title = reads_on(if enabled { ink } else { INK_SUB }, under);
+    (fill, Some(title))
+}
+
+/// `pref` moved toward black or white, whichever stands out more on `under`, until it reads
+/// (4.5:1). Always reachable: on any color one of the two gives at least 4.58:1 (white alone
+/// gave 4.4:1 on a mid grey).
+fn reads_on(pref: Color32, under: Color32) -> Color32 {
+    let extreme = if contrast(Color32::WHITE, under) >= contrast(Color32::BLACK, under) {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
+    let mut t = 0.0_f32;
+    loop {
+        let c = crate::theme::mix(pref, extreme, t);
+        if t >= 1.0 || contrast(c, under) >= 4.5 {
+            return c;
+        }
+        t = (t + 0.05).min(1.0);
+    }
+}
+
+/// All results joined (`combined_or_hint`), rebuilt only when an output changed: the
+/// combined windows joined every output again on every frame.
+pub(crate) fn cached_combined(
+    ctx: &egui::Context,
+    nodes: &[crate::node::PromptNode],
+    lang: Lang,
+) -> std::sync::Arc<String> {
+    let key = (crate::node::outputs_signature(nodes), lang == Lang::En);
+    let id = Id::unique("combined-results-cache");
+    if let Some((k, text)) = ctx.data(|d| d.get_temp::<((u64, bool), std::sync::Arc<String>)>(id))
+        && k == key
+    {
+        return text;
+    }
+    let text = std::sync::Arc::new(crate::node::combined_or_hint(nodes, lang));
+    ctx.data_mut(|d| d.insert_temp(id, (key, text.clone())));
+    text
+}
+
+/// `text` as an output window shows it: at most `WINDOW_CHARS` of it, from its end when
+/// `from_end` (a live view following new text), with a note when something was left out.
+pub(crate) fn window_cut(lang: Lang, text: &str, from_end: bool) -> (&str, Option<String>) {
+    let max = crate::node::WINDOW_CHARS;
+    let (shown, cut) = if from_end {
+        crate::node::tail(text, max)
+    } else {
+        crate::node::head(text, max)
+    };
+    let note = cut.then(|| {
+        let key = if from_end {
+            "(마지막 {n}자만 보입니다 — 전체는 복사하세요)"
+        } else {
+            "(처음 {n}자만 보입니다 — 전체는 복사하세요)"
+        };
+        t(lang, key).replace("{n}", &max.to_string())
+    });
+    (shown, note)
+}
+
+/// Where the canvas tips end on screen (frame memory, set while they show).
+pub(crate) fn canvas_tips_bottom_id() -> Id {
+    Id::unique("canvas-tips-bottom")
+}
+
 impl App {
     pub(crate) fn render_menu(&mut self, root: &mut egui::Ui) {
         let ctx = &root.ctx().clone();
@@ -1300,8 +1442,9 @@ impl App {
                                 let prev_mode = self.config.mode;
                                 // The mode's explanation on hover: it took four lines here.
                                 let mode_hint = self.config.mode.hint(lang);
-                                // The name goes below when it does not fit beside the list: in a
-                                // wide font it was broken into one letter per line.
+                                // The label wraps below the list when the menu is narrow: as
+                                // the ComboBox's own label it got the leftover few pixels and
+                                // broke into one letter per line.
                                 ui.horizontal_wrapped(|ui| {
                                     let list = egui::ComboBox::from_id_salt("run-mode")
                                         .selected_text(self.config.mode.label(lang))
@@ -1468,6 +1611,20 @@ impl App {
                                 {
                                     self.blueprint_open = true;
                                     self.blueprint_status.clear();
+                                }
+                                if side_button(ui, true, t(lang, "녹음으로 문서 만들기"))
+                                    .on_hover_text(t(
+                                        lang,
+                                        "음성 → 텍스트 → 회의록 정리 → 워드 저장(문서 폴더) 노드 셋을 연결해 만듭니다",
+                                    ))
+                                    .clicked()
+                                {
+                                    let [first, ..] = self.add_recording_doc_template(None);
+                                    if let Some(pos) =
+                                        self.nodes.iter().find(|n| n.id == first).map(|n| n.pos)
+                                    {
+                                        self.reveal(pos);
+                                    }
                                 }
                             });
                         egui::CollapsingHeader::new(t(lang, "화면"))
@@ -3001,6 +3158,10 @@ impl App {
         if menu_item(ui, true, t(lang, "여기에 메모지 추가"), "") {
             self.add_note(at);
         }
+        if ui.button(t(lang, "녹음으로 문서 만들기")).clicked() {
+            self.add_recording_doc_template(at);
+            ui.close();
+        }
         let clip = self.clip.clone();
         if ui
             .add_enabled(clip.is_some(), egui::Button::new(t(lang, "붙여넣기")))
@@ -3105,12 +3266,14 @@ impl App {
             }));
             return;
         }
+        // Only what is shown is copied each frame; the whole output only on "copy" (it was
+        // cloned every frame, megabytes for a long answer).
         let (shown, cut) = crate::node::head(&node.output, 1500);
+        let shown = shown.to_string();
         let color = match state {
             Outcome::Error => Some(crate::theme::err_ink()),
             _ => None,
         };
-        let output = node.output.clone();
         output_frame(&ctx).show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt(("selected-output", *id))
@@ -3127,9 +3290,12 @@ impl App {
                 });
         });
         let mut open_big = false;
+        let id = *id;
         ui.horizontal_wrapped(|ui| {
             if ui.button(t(lang, "복사")).clicked() {
-                ctx.copy_text(output.clone());
+                if let Some(n) = self.nodes.iter().find(|n| n.id == id) {
+                    ctx.copy_text(n.output.clone());
+                }
                 self.status = t(lang, "출력을 복사했습니다.").to_string();
             }
             if ui
@@ -3141,7 +3307,7 @@ impl App {
             }
         });
         if open_big {
-            self.open_output_window(*id);
+            self.open_output_window(id);
         }
     }
 
@@ -4105,6 +4271,7 @@ impl App {
                 let bare_canvas = canvas_color(self.config.theme, self.config.canvas_bg);
                 let on_canvas = Some((bare_canvas, on_fill(bare_canvas)));
                 if self.nodes.len() < 4 {
+                    let mut bottom = ui.cursor().top();
                     crate::theme::with_subtle_on(on_canvas, || {
                         for tip in [
                             "빈 곳 드래그: 캔버스 이동 · 설정에서 AI·MCP 연결",
@@ -4112,9 +4279,11 @@ impl App {
                             "휠: 확대/축소 · 긴 글 위는 내용 스크롤",
                             "Shift+드래그: 박스 선택 · 선 ×·카드 ×: 연결 끊기 · Delete: 선택 삭제",
                         ] {
-                            ui.label(subtle(t(lang, tip)));
+                            bottom = ui.label(subtle(t(lang, tip))).rect.bottom();
                         }
                     });
+                    // The first-run cards are laid out below this (they covered the tips).
+                    ctx.data_mut(|d| d.insert_temp(canvas_tips_bottom_id(), bottom));
                 }
                 // Empty-canvas hint: nudge to add a node when there are none
                 if self.nodes.is_empty() {
@@ -4401,10 +4570,9 @@ impl App {
             }
         }
         // Selected-card marker: shows what is picked even with the results panel closed.
-        for sel in self.selected.iter().copied() {
-            if let Some(node) = self.nodes.iter().find(|n| n.id == sel)
-                && let Some(r) = node.last_rect
-            {
+        // One pass over the cards (finding each selected one in the list was k*n a frame).
+        for node in self.nodes.iter().filter(|n| self.selected.contains(&n.id)) {
+            if let Some(r) = node.last_rect {
                 let rr = egui::Rect::from_min_max(
                     egui::Pos2::new(r[0] - 3.0, r[1] - 3.0),
                     egui::Pos2::new(r[2] + 3.0, r[3] + 3.0),
@@ -5103,14 +5271,19 @@ impl App {
         }
         match self.results_win_mode {
             crate::state::ResultsWinMode::Combined => {
-                let text = crate::node::combined_or_hint(&self.nodes, lang);
-                let body = output_text(&text, self.config.text_size, self.config.text_mono);
+                // Joined once per change, and only its end laid out (it follows new text).
+                let all = cached_combined(ctx, &self.nodes, lang);
+                let (text, note) = window_cut(lang, &all, true);
+                let body = output_text(text, self.config.text_size, self.config.text_mono);
                 output_frame(ctx).show(ui, |ui| {
                     egui::ScrollArea::both()
                         .auto_shrink([false, false])
                         .scroll_source(text_scroll_source())
                         .stick_to_bottom(follow)
                         .show(ui, |ui| {
+                            if let Some(note) = &note {
+                                ui.label(subtle(note.as_str()));
+                            }
                             let label = if wrap {
                                 ui.add(egui::Label::new(body).wrap().selectable(true))
                             } else {
@@ -5122,7 +5295,7 @@ impl App {
                                 &mut self.config,
                                 busy,
                                 all_offer,
-                                &text,
+                                text,
                             );
                             settings_changed |= changed;
                             if let Some(act) = act {
@@ -5133,15 +5306,36 @@ impl App {
             }
             crate::state::ResultsWinMode::PerNode => {
                 let ids = self.filter_result_nodes(self.results_win_filter);
+                // Like the results panel: a row out of sight whose height is known takes its
+                // space only (every row laid out its whole answer every frame).
+                let heights_id = Id::unique("live-results-row-heights");
+                let known: HashMap<usize, f32> =
+                    ctx.data(|d| d.get_temp(heights_id)).unwrap_or_default();
+                let mut heights: HashMap<usize, f32> = HashMap::with_capacity(ids.len());
+                let at: HashMap<usize, usize> = self
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.id, i))
+                    .collect();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .scroll_source(text_scroll_source())
                     .stick_to_bottom(follow)
                     .show(ui, |ui| {
+                        let view = ui.clip_rect().expand(200.0);
                         for id in ids {
-                            let Some(node) = self.nodes.iter().find(|n| n.id == id) else {
+                            let Some(node) = at.get(&id).and_then(|&i| self.nodes.get(i)) else {
                                 continue;
                             };
+                            let top = ui.cursor().min.y;
+                            if let Some(h) = known.get(&id).copied()
+                                && (top + h < view.min.y || top > view.max.y)
+                            {
+                                ui.allocate_space(egui::vec2(ui.available_width(), h));
+                                heights.insert(id, h);
+                                continue;
+                            }
                             ui.horizontal(|ui| {
                                 let dot = if node.enabled { "●" } else { "○" };
                                 // The same states as the results list: an error or a skip
@@ -5198,8 +5392,9 @@ impl App {
                             if node.output.is_empty() {
                                 ui.label(subtle(t(lang, "(출력 없음)")));
                             } else {
+                                let (shown, note) = window_cut(lang, &node.output, false);
                                 let body = output_text(
-                                    &node.output,
+                                    shown,
                                     self.config.text_size,
                                     self.config.text_mono,
                                 );
@@ -5209,13 +5404,16 @@ impl App {
                                     } else {
                                         ui.add(egui::Label::new(body).selectable(true))
                                     };
+                                    if let Some(note) = &note {
+                                        ui.label(subtle(note.as_str()));
+                                    }
                                     let (act, changed) = crate::liveai::result_menu(
                                         &label,
                                         lang,
                                         &mut self.config,
                                         busy,
                                         offer_for(node),
-                                        &node.output,
+                                        shown,
                                     );
                                     settings_changed |= changed;
                                     if let Some(act) = act {
@@ -5224,8 +5422,10 @@ impl App {
                                 });
                             }
                             ui.separator();
+                            heights.insert(id, (ui.cursor().min.y - top).max(1.0));
                         }
                     });
+                ctx.data_mut(|d| d.insert_temp(heights_id, heights));
             }
         }
         if settings_changed {
@@ -5285,8 +5485,9 @@ impl App {
         // Collect in-card scroll-area screen rects: (node id, [x0, y0, x1, y1]).
         // Moved into self.scroll_zones at frame end (for wheel-zoom checks).
         let mut scroll_rects: Vec<(usize, [f32; 4])> = Vec::new();
-        // Multi-select move deltas: (node id, [dx, dy]) in canvas coords. Applied after the loop.
-        let mut group_moves: Vec<(usize, [f32; 2])> = Vec::new();
+        // Multi-select move: (dragged card, its position before, its step) in canvas coords.
+        // The others follow after the loop.
+        let mut group_move: Option<(usize, [f32; 2], [f32; 2])> = None;
         // Card ids dropped this frame. Declumped after the loop.
         let mut released: Vec<usize> = Vec::new();
         // Changed size only: the snap on release is for cards that moved.
@@ -5384,7 +5585,10 @@ impl App {
                 let scale = if overview { zoom } else { shown_z };
                 let est =
                     egui::Rect::from_min_size(origin, egui::vec2(size[0] * scale, size[1] * scale));
-                let keep = busy
+                // A running card out of view is not laid out either: each one laid out its
+                // growing answer every frame. One waiting for approval still is (rare, and
+                // its buttons are what the person is looking for).
+                let keep = waiting
                     || self.editing_title == Some(node_id)
                     || self.linking == Some(node_id)
                     // One card: its editor may be open. Ctrl+A on a big canvas laid out every card.
@@ -5607,11 +5811,18 @@ impl App {
                         // Light up blue on hover to show it can be grabbed.
                         // Must be drawn before the contents so it doesn't cover the text.
                         let bar_hot = bar.hovered() || bar.dragged();
+                        let (bar_fill, title_ink) = title_bar_colors(
+                            card_bg,
+                            card_ink,
+                            palette(self.config.theme).soft,
+                            bar_hot,
+                            node.enabled,
+                        );
                         if bar_hot {
                             ui.painter().rect_filled(
                                 bar_rect,
                                 egui::CornerRadius::same(6),
-                                palette(self.config.theme).soft,
+                                bar_fill,
                             );
                         }
                         // Three dots mark the handle instead of a glyph missing from the font
@@ -5637,7 +5848,7 @@ impl App {
                                 let dot_color = if waiting {
                                     WAIT_AMBER
                                 } else if !node.enabled {
-                                    legible(INK_SUB)
+                                    card_bg.map_or_else(|| legible(INK_SUB), |bg| reads_on(INK_SUB, bg))
                                 } else {
                                     match outcome(lang, &node.output) {
                                         Outcome::Error => crate::theme::err_ink(),
@@ -5695,10 +5906,8 @@ impl App {
                                 } else {
                                     let full = node.title.clone();
                                     let mut rt = egui::RichText::new(full.clone()).strong();
-                                    if !node.enabled {
-                                        rt = rt.color(legible(INK_SUB));
-                                    } else if let Some(ink) = card_ink {
-                                        // Bold text reads the theme's bright color, not ink.
+                                    // Bold text reads the theme's bright color, not ink.
+                                    if let Some(ink) = title_ink {
                                         rt = rt.color(ink);
                                     }
                                     // As much of the title as the bar has room for, with "…":
@@ -5902,11 +6111,7 @@ impl App {
                             // walls), or the selection's shape drifts.
                             if self.selected.contains(&node_id) && self.selected.len() > 1 {
                                 let step = [node.pos[0] - pre[0], node.pos[1] - pre[1]];
-                                for oid in self.selected.iter().copied() {
-                                    if oid != node_id {
-                                        group_moves.push((oid, step));
-                                    }
-                                }
+                                group_move = Some((node_id, pre, step));
                             }
                             self.status = t(lang, "'{}' 이동 중…").replace("{}", &node.title);
                         } else if bar.hovered() {
@@ -5930,19 +6135,7 @@ impl App {
                                 } else {
                                     vec![node_id]
                                 };
-                            let overlapped: Vec<usize> = canvas_rects
-                                .iter()
-                                .filter(|(id, _)| !sel_here.contains(id))
-                                .filter(|(_, r)| {
-                                    sel_here.iter().any(|sid| {
-                                        canvas_rects
-                                            .iter()
-                                            .find(|(i, _)| i == sid)
-                                            .is_some_and(|(_, sr)| rects_overlap(*sr, *r, 0.0))
-                                    })
-                                })
-                                .map(|(id, _)| *id)
-                                .collect();
+                            let overlapped = overlapping_neighbours(&canvas_rects, &sel_here);
                             self.drop_baseline = Some((sel_here, overlapped));
                             actions.push((node_id, NodeAction::Front));
                         }
@@ -6059,6 +6252,11 @@ impl App {
                             let memo_editing = memo_wanted
                                 || held_on_bar
                                 || ui.memory(|m| m.has_focus(memo_field));
+                            // The bar's rect is the editor's: kept after it closed, a press
+                            // at that old spot brought the editor back and took the keyboard.
+                            if !memo_editing {
+                                ui.data_mut(|d| d.remove::<Option<egui::Rect>>(memo_bar));
+                            }
                             if memo_editing || !node.memo.trim().is_empty() {
                                 let base = ui.style().text_styles[&egui::TextStyle::Body].size;
                                 let font = self.memo_fonts.font_id(
@@ -6081,7 +6279,17 @@ impl App {
                                         resp.request_focus();
                                         self.memo_focus = None;
                                     }
-                                    ui.data_mut(|d| d.insert_temp(memo_bar, overflow));
+                                    // Only the scroll bar's strip at the box's right edge: the
+                                    // whole box matched presses on the text too.
+                                    let strip = overflow.map(|r| {
+                                        let s = &ui.spacing().scroll;
+                                        let w = s.bar_width + s.bar_inner_margin + s.bar_outer_margin;
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(r.right() - w, r.top()),
+                                            egui::pos2(r.right() + w, r.bottom()),
+                                        )
+                                    });
+                                    ui.data_mut(|d| d.insert_temp(memo_bar, strip));
                                     if resp.gained_focus() {
                                         text_armed = true;
                                     }
@@ -6119,8 +6327,10 @@ impl App {
 
                             // Data modes keep their file button on the card: files are what
                             // they work on.
-                            let data_mode =
-                                matches!(node.mode, NodeMode::DataProfile | NodeMode::DataAnswer);
+                            let data_mode = matches!(
+                                node.mode,
+                                NodeMode::DataProfile | NodeMode::DataAnswer | NodeMode::Transcribe
+                            );
                             if node.mode.takes_files() && (data_mode || !node.attachments.is_empty())
                             {
                                 let names: Vec<String> = node
@@ -6138,13 +6348,21 @@ impl App {
                                         ))
                                         .on_hover_text(names.join("\n"));
                                     }
+                                    let hint = if node.mode == NodeMode::Transcribe {
+                                        t(
+                                            lang,
+                                            "녹음 파일(wav·mp3·m4a 등)을 골라 받아 적습니다. 카드에 끌어다 놓아도 됩니다",
+                                        )
+                                    } else {
+                                        t(
+                                            lang,
+                                            "CSV·TSV·xlsx·JSON 파일을 골라 분석합니다. 파일을 카드에 끌어다 놓아도 됩니다",
+                                        )
+                                    };
                                     if data_mode
                                         && ui
                                             .small_button(t(lang, "파일 추가"))
-                                            .on_hover_text(t(
-                                                lang,
-                                                "CSV·TSV·xlsx·JSON 파일을 골라 분석합니다. 파일을 카드에 끌어다 놓아도 됩니다",
-                                            ))
+                                            .on_hover_text(hint)
                                             .clicked()
                                     {
                                         self.file_dialogs.ask(FileFor::AttachFiles(node_id), lang);
@@ -7235,11 +7453,21 @@ impl App {
                                     stat.push_str(&format!(" · {:.1}{}", s, t(lang, "초")));
                                 }
                                 if let Some(u) = &node.last_usage {
-                                    stat.push_str(&format!(
-                                        " · {} · {}",
-                                        crate::pricing::format_tokens(u),
-                                        crate::pricing::format_cost(node.last_cost)
-                                    ));
+                                    if u.audio_ms > 0 {
+                                        // A speech service billed per hour: the length heard.
+                                        stat.push_str(&t(lang, " · 녹음 {d} · {cost}")
+                                            .replace("{d}", &clock_text(u.audio_ms))
+                                            .replace(
+                                                "{cost}",
+                                                &crate::pricing::format_cost(node.last_cost),
+                                            ));
+                                    } else {
+                                        stat.push_str(&format!(
+                                            " · {} · {}",
+                                            crate::pricing::format_tokens(u),
+                                            crate::pricing::format_cost(node.last_cost)
+                                        ));
+                                    }
                                 }
                                 if let Some(done) = node.last_done {
                                     stat.push_str(&format!(" · {}", Self::ago_text(lang, done)));
@@ -7251,10 +7479,18 @@ impl App {
                             }
                             // While it runs, the answer so far (streaming providers send it in pieces).
                             if busy {
+                                // Its end only: the whole buffer was copied and laid out every
+                                // frame, growing with each token.
                                 let live = self
                                     .streams
                                     .get(&node_id)
-                                    .and_then(|s| s.lock().ok().map(|t| t.clone()))
+                                    .and_then(|s| {
+                                        s.lock().ok().map(|t| {
+                                            crate::node::tail(&t, crate::node::PREVIEW_CHARS)
+                                                .0
+                                                .to_string()
+                                        })
+                                    })
                                     .unwrap_or_default();
                                 if !live.is_empty() {
                                     let live_box = egui::ScrollArea::vertical()
@@ -7353,7 +7589,13 @@ impl App {
                                 // Confine the handle inside the card so it never outgrows the card at low zoom.
                                 // Never narrower than the corner itself: at low zoom or a narrow card the
                                 // handle shrank to 0 px and width could only come back through undo.
-                                let grip_w = (card_w - 120.0 * z_ui).max(24.0 * z_ui);
+                                // The rest of the row, not a fixed card_w - 120: with the label
+                                // (wider in English) that ran 50-75 px past the card's width,
+                                // so cards laid on the 330 px grid overlapped from the start.
+                                let grip_w = ui
+                                    .available_width()
+                                    .min(card_w - 120.0 * z_ui)
+                                    .max(24.0 * z_ui);
                                 let (grip_rect, _spacer) = ui.allocate_exact_size(
                                     egui::vec2(grip_w, (16.0 * z_ui).max(10.0)),
                                     Sense::hover(),
@@ -7659,15 +7901,24 @@ impl App {
                 d.x / zoom.max(crate::zoom::MIN_ZOOM),
                 d.y / zoom.max(crate::zoom::MIN_ZOOM),
             ];
-            let ids: Vec<usize> = if self.selected.contains(&grabbed) {
+            // A set: `contains` on a list of 1,000 selected for each of 5,000 cards per frame.
+            let ids: std::collections::HashSet<usize> = if self.selected.contains(&grabbed) {
                 self.selected.iter().copied().collect()
             } else {
-                vec![grabbed]
+                [grabbed].into_iter().collect()
             };
             let board = self.config.board_limit();
+            // One step for all, so the selection keeps its shape at the board's edge.
+            let common = common_step(
+                step,
+                self.nodes.iter().filter(|n| ids.contains(&n.id)).map(|n| {
+                    let wanted = [n.pos[0] + step[0], n.pos[1] + step[1]];
+                    let at = clamp_board_step(n.pos, wanted, n.estimated_size(), board);
+                    [at[0] - n.pos[0], at[1] - n.pos[1]]
+                }),
+            );
             for n in self.nodes.iter_mut().filter(|n| ids.contains(&n.id)) {
-                let wanted = [n.pos[0] + step[0], n.pos[1] + step[1]];
-                n.pos = clamp_board_step(n.pos, wanted, n.estimated_size(), board);
+                n.pos = [n.pos[0] + common[0], n.pos[1] + common[1]];
             }
             self.dirty = true;
         }
@@ -7693,28 +7944,38 @@ impl App {
         for (id, r) in scroll_rects {
             self.scroll_zones.entry(id).or_default().push(r);
         }
-        // Apply multi-select moves (the dragged card already moved inside the loop).
-        if !group_moves.is_empty() {
-            for (oid, step) in group_moves {
-                if let Some(other) = self.nodes.iter_mut().find(|n| n.id == oid) {
-                    let pre = other.pos;
-                    other.pos[0] += step[0];
-                    other.pos[1] += step[1];
-                    let z = self.zoom.max(0.001);
-                    let size = other
+        // Apply the multi-select move (the dragged card already moved inside the loop): one
+        // step for the whole selection, cut back by its most constrained card.
+        if let Some((lead, lead_pre, step)) = group_move {
+            let z = self.zoom.max(0.001);
+            let (board, central, canvas, zoom) = (
+                self.config.board_limit(),
+                self.central_rect,
+                self.canvas,
+                self.zoom,
+            );
+            let selected = &self.selected;
+            let allowed = self
+                .nodes
+                .iter()
+                .filter(|n| n.id != lead && selected.contains(&n.id))
+                .map(|n| {
+                    let size = n
                         .last_rect
                         .map(|r| [(r[2] - r[0]) / z, (r[3] - r[1]) / z])
                         .unwrap_or([320.0, 420.0]);
-                    other.pos = clamp_board_step(pre, other.pos, size, self.config.board_limit());
-                    other.pos = clamp_panel_x_step(
-                        pre,
-                        other.pos,
-                        size[0] * z,
-                        self.central_rect,
-                        self.canvas,
-                        self.zoom,
-                    );
-                }
+                    let wanted = [n.pos[0] + step[0], n.pos[1] + step[1]];
+                    let at = clamp_board_step(n.pos, wanted, size, board);
+                    let at = clamp_panel_x_step(n.pos, at, size[0] * z, central, canvas, zoom);
+                    [at[0] - n.pos[0], at[1] - n.pos[1]]
+                });
+            let common = common_step(step, allowed);
+            for n in self.nodes.iter_mut().filter(|n| selected.contains(&n.id)) {
+                n.pos = if n.id == lead {
+                    [lead_pre[0] + common[0], lead_pre[1] + common[1]]
+                } else {
+                    [n.pos[0] + common[0], n.pos[1] + common[1]]
+                };
             }
             self.dirty = true;
         }
@@ -7730,10 +7991,11 @@ impl App {
                 released.clone()
             };
             if self.config.snap_grid {
+                let fixed_set: std::collections::HashSet<usize> = fixed.iter().copied().collect();
                 for n in self
                     .nodes
                     .iter_mut()
-                    .filter(|n| fixed.contains(&n.id) && !resized.contains(&n.id))
+                    .filter(|n| fixed_set.contains(&n.id) && !resized.contains(&n.id))
                 {
                     n.pos = crate::node::snap_to_grid(n.pos, crate::node::SNAP_STEP);
                 }
@@ -7742,8 +8004,14 @@ impl App {
             if let Some((_, pre_overlapped)) = self.drop_baseline.take() {
                 let moves = declump(&canvas_rects, &fixed, &pre_overlapped, 0.0);
                 if !moves.is_empty() {
+                    let at: HashMap<usize, usize> = self
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| (n.id, i))
+                        .collect();
                     for (id, pos) in moves {
-                        if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
+                        if let Some(n) = at.get(&id).and_then(|&i| self.nodes.get_mut(i)) {
                             let pre = n.pos;
                             n.pos = pos;
                             let size = n.canvas_size(self.zoom);
@@ -8016,6 +8284,75 @@ mod group_edge_tests {
         let outer = [0.0, 0.0, 100.0, 100.0];
         assert!(rect_inside([10.0, 10.0, 90.0, 90.0], outer));
         assert!(!rect_inside([10.0, 10.0, 110.0, 90.0], outer));
+    }
+}
+
+#[cfg(test)]
+mod card_color_tests {
+    use super::*;
+
+    /// On any card color, the title reads (4.5:1) on the bar as drawn: resting, hovered
+    /// (white on the theme's light hover fill was ~1.1:1), and dimmed for an OFF card.
+    #[test]
+    fn a_card_title_reads_on_its_own_color_hovered_or_not() {
+        let soft = Color32::from_rgb(219, 234, 254);
+        for bg in [
+            Color32::from_rgb(15, 23, 42),
+            Color32::BLACK,
+            Color32::WHITE,
+            Color32::from_rgb(254, 243, 199),
+            Color32::from_rgb(120, 120, 120),
+            Color32::from_rgb(190, 24, 93),
+            Color32::from_rgb(34, 197, 94),
+        ] {
+            let ink = if contrast(INK, bg) >= 4.5 {
+                INK
+            } else {
+                on_fill(bg)
+            };
+            for (hot, enabled) in [(false, true), (true, true), (false, false), (true, false)] {
+                let (fill, title) = title_bar_colors(Some(bg), Some(ink), soft, hot, enabled);
+                let under = if hot { fill } else { bg };
+                let title = title.expect("a color of its own");
+                assert!(
+                    contrast(title, under) >= 4.5,
+                    "{bg:?} hot={hot} on={enabled}: {:.2}",
+                    contrast(title, under)
+                );
+            }
+        }
+        // No color of its own: the theme's fill and title, as before.
+        assert_eq!(title_bar_colors(None, None, soft, true, true), (soft, None));
+    }
+
+    /// Moving a selection: the one step every card can take.
+    #[test]
+    fn a_selection_takes_the_step_its_most_held_card_allows() {
+        let all = common_step(
+            [30.0, -20.0],
+            [[30.0, -20.0], [12.0, -20.0], [30.0, -5.0]].into_iter(),
+        );
+        assert_eq!(all, [12.0, -5.0]);
+        assert_eq!(common_step([30.0, 0.0], std::iter::empty()), [30.0, 0.0]);
+        assert_eq!(
+            common_step([-8.0, 4.0], [[0.0, 4.0]].into_iter()),
+            [0.0, 4.0]
+        );
+    }
+
+    /// The cards a moving selection overlaps, found without per-card list searches.
+    #[test]
+    fn neighbours_overlapping_a_selection() {
+        let rects = vec![
+            (1, [0.0, 0.0, 100.0, 100.0]),
+            (2, [50.0, 50.0, 150.0, 150.0]),
+            (3, [500.0, 500.0, 600.0, 600.0]),
+            (4, [90.0, 0.0, 200.0, 40.0]),
+        ];
+        assert_eq!(overlapping_neighbours(&rects, &[1]), vec![2, 4]);
+        assert_eq!(overlapping_neighbours(&rects, &[1, 2]), vec![4]);
+        assert!(overlapping_neighbours(&rects, &[]).is_empty());
+        assert!(overlapping_neighbours(&rects, &[3]).is_empty());
     }
 }
 

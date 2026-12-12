@@ -93,7 +93,8 @@ impl App {
             .map(|(_, k)| k.name.as_str())
             .collect();
         if let Err(e) = knowledge::rename_index(old, &name, &others) {
-            self.status = t(lang, "색인을 새 이름으로 옮기지 못했습니다: {e}").replace("{e}", &e);
+            self.status = t(lang, "색인을 새 이름으로 옮기지 못했습니다: {e}")
+                .replace("{e}", &crate::i18n::translated(lang, &e));
         }
         self.mark_dirty();
     }
@@ -285,7 +286,7 @@ impl App {
             match crate::exec::render_template(spec, &inputs) {
                 Ok(q) => q,
                 Err(e) => {
-                    self.status = format!("{}: {e}", node.title);
+                    self.status = format!("{}: {}", node.title, crate::i18n::translated(lang, &e));
                     return;
                 }
             }

@@ -121,6 +121,32 @@ fn tool_list() -> serde_json::Value {
     ])
 }
 
+/// A tool `tool_list` offers (the only names a `tools/call` from outside may use).
+fn listed_tool(name: &str) -> bool {
+    tool_list()
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|t| t["name"] == name))
+}
+
+/// A run report as it leaves this app: each approval it asks about without its one-time
+/// code. The code answers the approval; handed to the caller (a model), the model could
+/// approve what only a person may. Only a question to the caller's person (`input_required`)
+/// carries it, in the state the client sends back.
+fn without_codes(text: String) -> String {
+    let Ok(mut report) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return text;
+    };
+    let Some(asks) = report.get_mut("asks").and_then(|a| a.as_array_mut()) else {
+        return text;
+    };
+    for ask in asks {
+        if let Some(map) = ask.as_object_mut() {
+            map.remove("code");
+        }
+    }
+    serde_json::to_string_pretty(&report).unwrap_or(text)
+}
+
 /// Starts listening on 127.0.0.1:`port` (0 = any free port). `wake` is called after a tool
 /// call was queued, so the app runs a frame to answer it.
 pub fn start(
@@ -213,11 +239,26 @@ fn read_request(stream: &mut TcpStream) -> Result<(String, String), String> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let deadline = std::time::Instant::now() + REQUEST_DEADLINE;
+    // Each read may wait only for what is left of the deadline: with the socket's own
+    // time-out a sender that went quiet held the connection 10 s past it.
+    let read = |stream: &mut TcpStream, chunk: &mut [u8]| -> Result<usize, String> {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err("요청이 너무 느립니다".to_string());
+        }
+        let _ = stream.set_read_timeout(Some(left));
+        stream.read(chunk).map_err(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                "요청이 너무 느립니다".to_string()
+            }
+            _ => e.to_string(),
+        })
+    };
     loop {
         if std::time::Instant::now() > deadline {
             return Err("요청이 너무 느립니다".to_string());
         }
-        let n = stream.read(&mut chunk).map_err(|e| e.to_string())?;
+        let n = read(stream, &mut chunk)?;
         if n == 0 {
             return Err("요청이 끝나기 전에 연결이 닫혔습니다".to_string());
         }
@@ -236,7 +277,7 @@ fn read_request(stream: &mut TcpStream) -> Result<(String, String), String> {
                 if std::time::Instant::now() > deadline {
                     return Err("요청이 너무 느립니다".to_string());
                 }
-                let n = stream.read(&mut chunk).map_err(|e| e.to_string())?;
+                let n = read(stream, &mut chunk)?;
                 if n == 0 {
                     break;
                 }
@@ -409,6 +450,12 @@ fn answer(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
+            // Only what tools/list offers: the app also answers internal routes (an
+            // approval's answer, skills), and a model calling one by name approved an
+            // approval that only a person may answer.
+            if !listed_tool(&tool) {
+                return (200, rpc_error(id, -32602, &format!("unknown tool: {tool}")));
+            }
             if tool == "canvas_run" && args.get("wait").is_some() {
                 run_and_wait(&msg, args, can_ask(&msg, modern), calls, wake)
             } else {
@@ -418,7 +465,7 @@ fn answer(
                 }
                 wake();
                 let (text, is_error) = match wait.recv_timeout(Duration::from_secs(15)) {
-                    Ok(Ok(text)) => (text, false),
+                    Ok(Ok(text)) => (without_codes(text), false),
                     Ok(Err(e)) => (e, true),
                     Err(_) => ("the app did not answer in time".to_string(), true),
                 };
@@ -610,7 +657,7 @@ fn hook(
             .and_then(|v| v["status"].as_str().map(str::to_string))
             .unwrap_or_default();
         if !matches!(state.as_str(), "running" | "waiting_approval") {
-            return (200, report);
+            return (200, without_codes(report));
         }
     }
     (202, started)
@@ -696,14 +743,14 @@ fn run_and_wait(
         let report: serde_json::Value = serde_json::from_str(&last).unwrap_or_default();
         let status = report["status"].as_str().unwrap_or("");
         if !matches!(status, "running" | "waiting_approval") {
-            return tool_text(last, false);
+            return tool_text(without_codes(last), false);
         }
         if can_ask && let Some(ask) = report["asks"].get(0) {
             return input_required(&run_id, ask);
         }
         if std::time::Instant::now() >= deadline {
             // Still going: the caller follows it with canvas_get_run.
-            return tool_text(last, false);
+            return tool_text(without_codes(last), false);
         }
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -810,6 +857,73 @@ mod tests {
             start.elapsed() < Duration::from_secs(5),
             "{:?}",
             start.elapsed()
+        );
+    }
+
+    /// A sender that goes quiet after its headers is cut off at the request's deadline,
+    /// not after the socket's longer read time-out on top.
+    #[test]
+    fn a_silent_sender_is_cut_off_at_the_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(b"POST /mcp HTTP/1.1\r\ncontent-length: 100\r\n\r\n");
+            // Holds the connection open, silent, until the test ends.
+            let _ = done_rx.recv_timeout(Duration::from_secs(30));
+        });
+        let (mut conn, _) = listener.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let start = std::time::Instant::now();
+        let got = read_request(&mut conn);
+        let took = start.elapsed();
+        let _ = done_tx.send(());
+        assert!(got.is_err(), "{got:?}");
+        assert!(took < REQUEST_DEADLINE + Duration::from_secs(1), "{took:?}");
+    }
+
+    /// Only the listed tools are reachable from outside: an internal route such as the
+    /// approval answer is refused, and a run's report goes out without the one-time codes.
+    #[test]
+    fn outside_callers_reach_only_the_listed_tools() {
+        let (tx, rx) = mpsc::channel::<CanvasCall>();
+        std::thread::spawn(move || {
+            for call in rx {
+                let reply = match call.tool.as_str() {
+                    "canvas_get_run" => {
+                        serde_json::json!({"run_id": "r", "status": "waiting_approval",
+                        "asks": [{"node": 2, "title": "승인", "text": "t", "code": "SECRET-CODE"}]})
+                        .to_string()
+                    }
+                    other => format!("reached {other}"),
+                };
+                let _ = call.reply.send(Ok(reply));
+            }
+        });
+        let call = |name: &str| {
+            let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": {"node": 2, "code": "SECRET-CODE", "approve": true}}});
+            let head = "POST /mcp HTTP/1.1\r\nauthorization: Bearer T";
+            let (status, out) = answer(head, &body.to_string(), "T", &tx, &|| {});
+            (
+                status,
+                serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+            )
+        };
+        for name in ["approval/answer", "skills/get", "nope"] {
+            let (_, out) = call(name);
+            assert!(out["error"].is_object(), "{name}: {out}");
+        }
+        let (_, out) = call("canvas_get_run");
+        let text = out["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("SECRET-CODE"), "{text}");
+        let report: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            report["asks"][0]["node"], 2,
+            "the ask itself stays: {report}"
         );
     }
 

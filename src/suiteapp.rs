@@ -85,10 +85,17 @@ impl App {
                 // was turned off came back on and started paid runs again.
                 c.sched = now.sched.clone();
                 c.watch_files = now.watch_files;
+                // What the person decided since stays: a "trust inputs" turned off came
+                // back on (and outside text ran past its check), removed files came back
+                // to be sent to the model.
+                c.trust_inputs = now.trust_inputs;
+                c.attachments = now.attachments.clone();
             } else {
-                // A card the version brings back does not start running by itself.
+                // A card the version brings back does not start running by itself, nor
+                // runs past the outside-text check before someone looks at it again.
                 c.sched.enabled = false;
                 c.watch_files = false;
+                c.trust_inputs = false;
             }
         }
         self.next_id = self
@@ -182,8 +189,8 @@ impl App {
         let Some(suite) = self.extras.suites.get(i).cloned() else {
             return;
         };
-        let rows = match evals::load_rows(&suite.dataset) {
-            Ok(rows) => rows,
+        let (rows, total) = match evals::load_rows(&suite.dataset) {
+            Ok(loaded) => (loaded.rows, loaded.total),
             Err(e) => {
                 self.status = crate::i18n::translated(lang, &e);
                 return;
@@ -237,6 +244,13 @@ impl App {
             stop: false,
         });
         self.tick_suite();
+        // Said after the first row's status, which would hide it.
+        if total > evals::MAX_ROWS {
+            let note = t(lang, "데이터셋 {total}행 중 앞 {n}행만 평가합니다.")
+                .replace("{total}", &total.to_string())
+                .replace("{n}", &evals::MAX_ROWS.to_string());
+            self.status = format!("{} · {note}", self.status);
+        }
     }
 
     /// Called every frame: grades the row whose batch ended and starts the next.

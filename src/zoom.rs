@@ -1,7 +1,10 @@
 //! Canvas wheel-zoom math. Pure functions detached from egui widgets, so unit-testable.
 
-/// Zoom lower bound. A safety net against 0/negative/infinity; no practical upper bound.
+/// Zoom lower bound. A safety net against 0/negative/infinity.
 pub const MIN_ZOOM: f32 = 0.001;
+/// Zoom upper bound (10,000%). Unbounded, Ctrl+= held or a wheel spun on overflowed to
+/// infinity, which was saved as `null` and the file then failed to load.
+pub const MAX_ZOOM: f32 = 100.0;
 
 /// One wheel-delta unit. Based on egui `raw_scroll_delta` (screen pt).
 const WHEEL_UNIT: f32 = 50.0;
@@ -13,10 +16,11 @@ pub fn zoom_factor_for_wheel(wheel: f32) -> f32 {
     ZOOM_BASE.powf(wheel / WHEEL_UNIT)
 }
 
-/// Normalizes a zoom factor. No upper bound; only fixes <=0, NaN, and infinity.
+/// Normalizes a zoom factor into `MIN_ZOOM..=MAX_ZOOM`; NaN and infinity become 1.
+/// Every zoom change (wheel, pinch, keys, fit) goes through here.
 pub fn clamp_zoom(zoom: f32) -> f32 {
     if zoom.is_finite() {
-        zoom.max(MIN_ZOOM)
+        zoom.clamp(MIN_ZOOM, MAX_ZOOM)
     } else {
         1.0
     }
@@ -97,13 +101,24 @@ mod tests {
     }
 
     #[test]
-    fn zoom_has_no_upper_limit_and_guards_invalid() {
+    fn zoom_is_bounded_and_guards_invalid() {
         assert_eq!(clamp_zoom(100.0), 100.0);
+        assert_eq!(clamp_zoom(1.0e6), MAX_ZOOM);
+        assert_eq!(clamp_zoom(f32::MAX), MAX_ZOOM);
         assert_eq!(clamp_zoom(1.5), 1.5);
         assert_eq!(clamp_zoom(0.0), MIN_ZOOM);
         assert_eq!(clamp_zoom(-5.0), MIN_ZOOM);
         assert_eq!(clamp_zoom(f32::NAN), 1.0);
         assert_eq!(clamp_zoom(f32::INFINITY), 1.0);
+        // Ctrl+= held (or a wheel spun) went on to infinity, saved as null: the file no
+        // longer loaded.
+        assert_eq!(clamp_zoom(1e30), MAX_ZOOM);
+        let (mut canvas, mut zoom) = ([0.0, 0.0], 1.0);
+        for _ in 0..2000 {
+            (canvas, zoom) = step_zoom_at_point(canvas, zoom, 1.2, [600.0, 350.0]);
+        }
+        assert!(zoom <= MAX_ZOOM && zoom.is_finite(), "{zoom}");
+        assert!(canvas.iter().all(|c| c.is_finite()), "{canvas:?}");
     }
 
     #[test]
@@ -150,6 +165,24 @@ mod tests {
         let after = [(600.0 - canvas[0]) / zoom, (350.0 - canvas[1]) / zoom];
         assert!((before[0] - after[0]).abs() < 1e-4);
         assert!((before[1] - after[1]).abs() < 1e-4);
+    }
+
+    /// A held zoom-in key or wheel steps the zoom past any bound without the cap; with it
+    /// the zoom and the pan offset stay finite and the anchor point stays put.
+    #[test]
+    fn repeated_zoom_steps_stop_at_the_cap() {
+        let (mut canvas, mut zoom) = ([10.0_f32, 20.0], 1.0_f32);
+        for _ in 0..2_000 {
+            (canvas, zoom) = step_zoom_at_point(canvas, zoom, 1.25, [600.0, 350.0]);
+        }
+        assert_eq!(zoom, MAX_ZOOM);
+        assert!(canvas.iter().all(|c| c.is_finite()), "{canvas:?}");
+        let (after, again) = step_zoom_at_point(canvas, zoom, 1.25, [600.0, 350.0]);
+        assert_eq!(
+            (after, again),
+            (canvas, zoom),
+            "at the cap a step changes nothing"
+        );
     }
 
     #[test]

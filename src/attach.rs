@@ -29,17 +29,71 @@ const MAX_TOTAL_XML_BYTES: usize = if cfg!(test) {
     256 * 1024 * 1024
 };
 
-/// Counts what a document's parts unpacked to.
-#[derive(Default)]
-struct Unpacked(usize);
+/// Most text one office document is read to. A sheet can name one shared string from any
+/// number of cells and pad a row out to 1,024 columns: a 2 KB workbook of one 600 KB string
+/// in 200 cells came to 117 MB of text before the 200,000-character cut applied.
+const MAX_OFFICE_TEXT: usize = 4 * 1024 * 1024;
 
-impl Unpacked {
-    fn add(&mut self, xml: &str) -> Result<(), String> {
-        self.0 += xml.len();
-        if self.0 > MAX_TOTAL_XML_BYTES {
-            return Err("문서의 내용이 너무 큽니다".to_string());
+/// A budget for what a reader builds from input someone else made (an attached file, a
+/// document in a knowledge folder). Such input can be small and still unpack or expand
+/// without end, so every reader of it checks a size before reading (see `read_capped`) and
+/// spends from a budget as it builds, stopping once the budget is gone.
+pub(crate) struct Budget {
+    left: usize,
+}
+
+impl Budget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self { left: limit }
+    }
+
+    /// Takes `n` bytes from the budget; false (and nothing taken) when they do not fit.
+    pub(crate) fn take(&mut self, n: usize) -> bool {
+        match self.left.checked_sub(n) {
+            Some(left) => {
+                self.left = left;
+                true
+            }
+            None => false,
         }
-        Ok(())
+    }
+
+    /// `take`, as the error a document too large to read gives.
+    fn spend(&mut self, n: usize) -> Result<(), String> {
+        if self.take(n) {
+            Ok(())
+        } else {
+            Err("문서의 내용이 너무 큽니다".to_string())
+        }
+    }
+}
+
+/// The file at `path`, read only when it is at most `limit` bytes: its size is asked first,
+/// so a file of gigabytes is refused before any of it is in memory, and the read stops past
+/// the limit for a file that grew in between.
+pub(crate) fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let name = file_name(&path.to_string_lossy());
+    checked_size(&path.to_string_lossy(), &name, limit)?;
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("{name}: 파일을 읽지 못했습니다 ({e})"))?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{name}: 파일을 읽지 못했습니다 ({e})"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "{name}: 파일이 {}MB보다 큽니다",
+            limit / 1024 / 1024
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The most bytes of a file read for its text, by its kind (PDFs are read elsewhere).
+pub(crate) fn max_bytes(path: &str) -> u64 {
+    match kind_of(path) {
+        Kind::Office(_) => MAX_OFFICE_BYTES,
+        _ => MAX_TEXT_BYTES,
     }
 }
 /// All of a node's PDFs together: base64 grows them by a third, and requests have size limits.
@@ -80,7 +134,12 @@ enum Kind {
     Office(Office),
     Pdf,
     Image,
+    /// A recording: read as text it was noise sent to the model.
+    Audio,
 }
+
+/// What a model node says about a recording given to it.
+const AUDIO_REFUSAL: &str = "음성 파일입니다 — 음성 → 텍스트 노드에 넣으세요";
 
 fn extension(path: &str) -> String {
     Path::new(path)
@@ -97,6 +156,7 @@ fn kind_of(path: &str) -> Kind {
         "hwpx" => Kind::Office(Office::Hangul),
         "pdf" => Kind::Pdf,
         "png" | "jpg" | "jpeg" | "gif" | "webp" => Kind::Image,
+        ext if crate::speech::AUDIO_EXTENSIONS.contains(&ext) => Kind::Audio,
         _ => Kind::Text,
     }
 }
@@ -157,6 +217,7 @@ fn load(paths: &[String]) -> Result<Loaded, String> {
             return Err(format!("{name}: {why}"));
         }
         let text = match kind_of(path) {
+            Kind::Audio => return Err(format!("{name}: {AUDIO_REFUSAL}")),
             Kind::Image => {
                 out.images.push(ImageInput::from_file(Path::new(path))?);
                 continue;
@@ -176,13 +237,11 @@ fn load(paths: &[String]) -> Result<Loaded, String> {
                 });
                 continue;
             }
-            Kind::Text => {
-                checked_size(path, &name, MAX_TEXT_BYTES)?;
-                decode(&read(path)?).map_err(|e| format!("{name}: {e}"))?
-            }
+            Kind::Text => decode(&read_capped(Path::new(path), MAX_TEXT_BYTES)?)
+                .map_err(|e| format!("{name}: {e}"))?,
             Kind::Office(format) => {
-                checked_size(path, &name, MAX_OFFICE_BYTES)?;
-                office_text(&read(path)?, format).map_err(|e| format!("{name}: {e}"))?
+                office_text(&read_capped(Path::new(path), MAX_OFFICE_BYTES)?, format)
+                    .map_err(|e| format!("{name}: {e}"))?
             }
         };
         if text.trim().is_empty() {
@@ -221,7 +280,9 @@ pub fn text_of(path: &str, bytes: &[u8]) -> Result<String, String> {
         return Err(why.to_string());
     }
     let text = match kind_of(path) {
-        Kind::Image | Kind::Pdf => return Err("글자로 읽지 않는 형식입니다".to_string()),
+        Kind::Image | Kind::Pdf | Kind::Audio => {
+            return Err("글자로 읽지 않는 형식입니다".to_string());
+        }
         Kind::Text if bytes.len() as u64 > MAX_TEXT_BYTES => {
             return Err("파일이 너무 큽니다".to_string());
         }
@@ -255,8 +316,8 @@ fn checked_size(path: &str, name: &str, limit: u64) -> Result<u64, String> {
 }
 
 /// Text in UTF-8 or UTF-16 (with a byte order mark), else the Korean legacy encoding Excel
-/// and Notepad still save in.
-fn decode(bytes: &[u8]) -> Result<String, String> {
+/// and Notepad still save in. Evaluation datasets are read with it too.
+pub(crate) fn decode(bytes: &[u8]) -> Result<String, String> {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return Ok(String::from_utf8_lossy(rest).into_owned());
     }
@@ -326,10 +387,10 @@ fn numbered(zip: &mut Zip<'_>, prefix: &str, label: &str) -> Result<String, Stri
         return Err("문서에서 내용을 찾지 못했습니다".to_string());
     }
     let mut out = String::new();
-    let mut unpacked = Unpacked::default();
+    let mut unpacked = Budget::new(MAX_TOTAL_XML_BYTES);
     for (n, name) in parts {
         let xml = entry(zip, &name)?;
-        unpacked.add(&xml)?;
+        unpacked.spend(xml.len())?;
         out.push_str(&format!("[{label} {n}]\n"));
         out.push_str(&xml_text(&xml));
         out.push('\n');
@@ -399,16 +460,20 @@ fn excel_text(zip: &mut Zip<'_>) -> Result<String, String> {
     static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bname="([^"]*)""#).unwrap());
     static SI: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?s)<si\b[^>]*?(?:/>|>(.*?)</si>)").unwrap());
+    // The shared strings count toward what the document unpacked to, like its sheets.
+    let mut unpacked = Budget::new(MAX_TOTAL_XML_BYTES);
     let shared: Vec<String> = match entry(zip, "xl/sharedStrings.xml") {
-        Ok(xml) => SI
-            .captures_iter(&xml)
-            .map(|c| {
-                c.get(1)
-                    .map_or(String::new(), |m| xml_text(m.as_str()))
-                    .trim_end_matches('\n')
-                    .to_string()
-            })
-            .collect(),
+        Ok(xml) => {
+            unpacked.spend(xml.len())?;
+            SI.captures_iter(&xml)
+                .map(|c| {
+                    c.get(1)
+                        .map_or(String::new(), |m| xml_text(m.as_str()))
+                        .trim_end_matches('\n')
+                        .to_string()
+                })
+                .collect()
+        }
         // A workbook of numbers only has none.
         Err(_) => Vec::new(),
     };
@@ -433,7 +498,8 @@ fn excel_text(zip: &mut Zip<'_>) -> Result<String, String> {
         .unwrap_or_default();
     let base_1904 = workbook.contains("date1904=\"1\"") || workbook.contains("date1904=\"true\"");
     let mut out = String::new();
-    let mut unpacked = Unpacked::default();
+    // What the sheets expand to: every cell that names a shared string copies it.
+    let mut room = Budget::new(MAX_OFFICE_TEXT);
     for (i, (name, target)) in sheets.iter().enumerate() {
         let path = match target {
             // Not a worksheet (a chart sheet, a dialog sheet): no cells to read.
@@ -446,10 +512,25 @@ fn excel_text(zip: &mut Zip<'_>) -> Result<String, String> {
         let Ok(xml) = entry(zip, &path) else {
             continue;
         };
-        unpacked.add(&xml)?;
-        out.push_str(&format!("[시트 {name}]\n"));
-        out.push_str(&sheet_rows(&xml, &shared, &dates, base_1904));
-        out.push('\n');
+        unpacked.spend(xml.len())?;
+        let head = format!("[시트 {name}]\n");
+        let mut fitted = room.take(head.len() + 1);
+        if fitted {
+            out.push_str(&head);
+            let (rows, all) = sheet_rows(&xml, &shared, &dates, base_1904, &mut room);
+            out.push_str(&rows);
+            out.push('\n');
+            fitted = all;
+        }
+        if !fitted {
+            // Cut, and said so in the text: the model, or a search of the knowledge base,
+            // must not take the first part for the whole workbook.
+            out.push_str(&format!(
+                "[문서가 너무 커서 앞 {}MB만 읽었습니다]\n",
+                MAX_OFFICE_TEXT / 1024 / 1024
+            ));
+            break;
+        }
     }
     if out.is_empty() {
         return Err("문서에서 시트를 찾지 못했습니다".to_string());
@@ -596,7 +677,15 @@ fn excel_date(serial: f64, base_1904: bool) -> Option<String> {
     })
 }
 
-fn sheet_rows(xml: &str, shared: &[String], dates: &[Shown], base_1904: bool) -> String {
+/// The sheet's rows as tab-separated lines, as far as `room` allows; false with them when
+/// it ran out (the rest of the sheet is not read).
+fn sheet_rows(
+    xml: &str,
+    shared: &[String],
+    dates: &[Shown],
+    base_1904: bool,
+    room: &mut Budget,
+) -> (String, bool) {
     static ROW: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?s)<row\b[^>]*?>(.*?)</row>").unwrap());
     static CELL: LazyLock<Regex> =
@@ -614,11 +703,24 @@ fn sheet_rows(xml: &str, shared: &[String], dates: &[Shown], base_1904: bool) ->
             let body = cell.get(2).map_or("", |m| m.as_str());
             let raw = VALUE.captures(body).map(|v| unescape(&v[1]));
             let kind = TYPE.captures(attrs).map(|t| t[1].to_string());
-            let value = match kind.as_deref() {
-                Some("s") => raw
+            let shared_one = || {
+                raw.as_deref()
                     .and_then(|v| v.parse::<usize>().ok())
-                    .and_then(|i| shared.get(i).cloned())
-                    .unwrap_or_default(),
+                    .and_then(|i| shared.get(i))
+            };
+            // Counted before it is copied: the copy itself is what grew without end.
+            let pad = REF
+                .captures(attrs)
+                .map_or(0, |r| column_index(&r[1]).saturating_sub(line.len()));
+            let size = match kind.as_deref() {
+                Some("s") => shared_one().map_or(0, String::len),
+                _ => body.len(),
+            };
+            if !room.take(size + pad + 1) {
+                return (out, false);
+            }
+            let value = match kind.as_deref() {
+                Some("s") => shared_one().cloned().unwrap_or_default(),
                 Some("inlineStr") => xml_text(body).trim_end_matches('\n').to_string(),
                 Some("b") => match raw.as_deref() {
                     Some("1") => "TRUE".to_string(),
@@ -666,7 +768,7 @@ fn sheet_rows(xml: &str, shared: &[String], dates: &[Shown], base_1904: bool) ->
             out.push('\n');
         }
     }
-    out
+    (out, true)
 }
 
 /// 0 for A, 25 for Z, 26 for AA. Capped, so a bad file can't ask for a huge row.
@@ -686,9 +788,20 @@ impl crate::state::App {
         let mut note = None;
         let mut added = 0;
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+            // A speech-to-text node takes recordings only; every other node none.
+            let wants_audio = node.mode == crate::node::NodeMode::Transcribe;
             for path in paths {
+                let audio = kind_of(&path) == Kind::Audio;
                 if let Some(why) = refusal(&path) {
                     note = Some(format!("{}: {}", file_name(&path), t(lang, why)));
+                } else if audio && !wants_audio {
+                    note = Some(format!("{}: {}", file_name(&path), t(lang, AUDIO_REFUSAL)));
+                } else if wants_audio && !audio {
+                    note = Some(format!(
+                        "{}: {}",
+                        file_name(&path),
+                        t(lang, "음성 → 텍스트 노드는 녹음 파일만 받습니다")
+                    ));
                 } else if node.attachments.contains(&path) {
                     continue;
                 } else if node.attachments.len() >= MAX_ATTACHMENTS {
@@ -722,10 +835,14 @@ impl crate::state::App {
         at: Option<[f32; 2]>,
     ) {
         let lang = self.config.lang;
+        // Recordings make (or go to) a speech-to-text node instead.
+        let audio = !paths.is_empty() && paths.iter().all(|p| kind_of(p) == Kind::Audio);
         let target = hit.filter(|id| {
-            self.nodes
-                .iter()
-                .any(|n| n.id == *id && n.mode.takes_files())
+            self.nodes.iter().any(|n| {
+                n.id == *id
+                    && n.mode.takes_files()
+                    && (audio == (n.mode == crate::node::NodeMode::Transcribe))
+            })
         });
         if let Some(id) = target {
             self.push_undo();
@@ -735,28 +852,40 @@ impl crate::state::App {
         let id = self.next_id;
         let title = match paths.as_slice() {
             [one] => file_name(one),
+            _ if audio => t(lang, "음성 → 텍스트").to_string(),
             _ => t(lang, "데이터 분석").to_string(),
         };
         // add_node takes the undo snapshot itself.
         self.add_node(title, String::new(), true);
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
-            node.mode = crate::node::NodeMode::DataProfile;
+            node.mode = if audio {
+                crate::node::NodeMode::Transcribe
+            } else {
+                crate::node::NodeMode::DataProfile
+            };
             if let Some(pos) = at {
                 node.pos = pos;
             }
         }
         self.attach_files(id, paths);
-        self.status = t(
-            lang,
-            "데이터 분석 노드를 만들었습니다. 실행하면 파일의 통계를 계산합니다.",
-        )
+        self.status = if audio {
+            t(
+                lang,
+                "음성 → 텍스트 노드를 만들었습니다. 실행하면 녹음을 받아 적습니다.",
+            )
+        } else {
+            t(
+                lang,
+                "데이터 분석 노드를 만들었습니다. 실행하면 파일의 통계를 계산합니다.",
+            )
+        }
         .to_string();
         self.mark_dirty();
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
@@ -775,16 +904,127 @@ mod tests {
         out.finish().unwrap().into_inner()
     }
 
+    /// A folder of the test thread's own, removed with everything in it when the thread
+    /// ends (each test runs on a thread of its own): left behind, a full run kept about
+    /// 30 MB of test files in the temp folder every time.
+    pub(crate) struct TestDir(pub(crate) std::path::PathBuf);
+
+    impl TestDir {
+        pub(crate) fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "symphony-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    thread_local! {
+        static DIR: TestDir = TestDir::new("attach");
+    }
+
     fn temp(name: &str, bytes: &[u8]) -> String {
-        let dir = std::env::temp_dir().join(format!(
-            "symphony-attach-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        path.display().to_string()
+        DIR.with(|dir| {
+            let path = dir.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.display().to_string()
+        })
+    }
+
+    /// The test folder goes when its guard does, files and all.
+    #[test]
+    fn the_test_folder_is_removed_with_its_guard() {
+        let dir = TestDir::new("attach-guard");
+        let path = dir.0.clone();
+        std::fs::write(path.join("a.txt"), "x").unwrap();
+        drop(dir);
+        assert!(!path.exists(), "{}", path.display());
+        // The thread's own folder ends with the thread.
+        let seen = std::thread::spawn(|| std::path::PathBuf::from(temp("b.txt", b"y")))
+            .join()
+            .unwrap();
+        assert!(!seen.exists() && !seen.parent().unwrap().exists());
+    }
+
+    /// Repro 2026-12-12 R5: one shared string named by every cell was copied per cell
+    /// (and the cells padded to their columns) before any limit applied: a 2 KB workbook
+    /// came to 117 MB of text. What a sheet expands to is held to a budget, and the cut
+    /// is said in the text.
+    #[test]
+    fn repro_1212_05_xlsx_shared_string_amplification() {
+        let big = "A".repeat(600 * 1024);
+        let shared = format!(
+            r#"<?xml version="1.0"?><sst xmlns="x" count="1" uniqueCount="1"><si><t>{big}</t></si></sst>"#
+        );
+        let mut rows = String::new();
+        for r in 1..=200 {
+            rows.push_str(&format!(
+                r#"<row r="{r}"><c r="A{r}" t="s"><v>0</v></c></row>"#
+            ));
+        }
+        let sheet = format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="x"><sheetData>{rows}</sheetData></worksheet>"#
+        );
+        let workbook = r#"<?xml version="1.0"?><workbook xmlns="x"><sheets><sheet name="S" sheetId="1"/></sheets></workbook>"#;
+        let bytes = zip_of(&[
+            ("xl/workbook.xml", workbook),
+            ("xl/sharedStrings.xml", &shared),
+            ("xl/worksheets/sheet1.xml", &sheet),
+        ]);
+        let file_kb = bytes.len() / 1024;
+        match text_of("amp.xlsx", &bytes) {
+            Err(_) => {}
+            Ok(text) => {
+                assert!(
+                    text.len() < 5 * 1024 * 1024,
+                    "a {file_kb} KB xlsx unpacked to {} MB of text",
+                    text.len() / 1024 / 1024
+                );
+                assert!(text.contains("앞 4MB만 읽었습니다"), "the cut is said");
+            }
+        }
+        // Columns far to the right pad within the budget too.
+        let wide: String = (1..=5_000)
+            .map(|r| format!(r#"<row r="{r}"><c r="ZZZ{r}"><v>1</v></c></row>"#))
+            .collect();
+        let bytes = zip_of(&[
+            ("xl/workbook.xml", workbook),
+            (
+                "xl/worksheets/sheet1.xml",
+                &format!("<sheetData>{wide}</sheetData>"),
+            ),
+        ]);
+        let text = text_of("wide.xlsx", &bytes).unwrap();
+        assert!(text.len() <= MAX_OFFICE_TEXT + 100, "{}", text.len());
+    }
+
+    /// A file's size is asked before it is read: a file too large is refused without
+    /// reading it (the knowledge index read every file whole, then checked).
+    #[test]
+    fn a_file_too_large_is_refused_before_it_is_read() {
+        let path = std::path::PathBuf::from(temp("huge.txt", b""));
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_TEXT_BYTES + 1)
+            .unwrap();
+        let err = read_capped(&path, MAX_TEXT_BYTES).unwrap_err();
+        assert!(err.contains("MB보다 큽니다"), "{err}");
+        assert_eq!(max_bytes("a.xlsx"), MAX_OFFICE_BYTES);
+        assert_eq!(max_bytes("a.csv"), MAX_TEXT_BYTES);
+        let small = std::path::PathBuf::from(temp("small.txt", b"abc"));
+        assert_eq!(read_capped(&small, 3).unwrap(), b"abc");
+        let mut budget = Budget::new(5);
+        assert!(budget.take(3) && !budget.take(3) && budget.take(2) && !budget.take(1));
     }
 
     fn request() -> LlmRequest {

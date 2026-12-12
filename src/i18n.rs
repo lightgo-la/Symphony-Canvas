@@ -17,6 +17,86 @@ impl Lang {
             Self::En => "English",
         }
     }
+
+    /// The language a first run starts in: Korean on a Korean system, English anywhere
+    /// else. Defaulting to Korean gave an English user a Korean first screen and samples.
+    pub fn of_system() -> Self {
+        #[cfg(test)]
+        if let Some(fake) = FAKE_LOCALE.with(|f| f.borrow().clone()) {
+            return Self::from_locale(&fake);
+        }
+        Self::from_locale(&system_locale())
+    }
+
+    /// `locale` as a BCP 47 / POSIX tag ("ko-KR", "ko_KR.UTF-8", "en-US").
+    pub fn from_locale(locale: &str) -> Self {
+        let primary = locale
+            .split(['-', '_', '.', '@'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if primary == "ko" { Self::Ko } else { Self::En }
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A system language for the tests on this thread (any machine's own would decide them).
+    pub(crate) static FAKE_LOCALE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The user's UI language tag, "" when unknown.
+#[cfg(windows)]
+fn system_locale() -> String {
+    // kernel32, linked by std on every Windows target: declared here rather than through
+    // a new windows-sys feature. The UI language, not the regional format: a Korean
+    // Windows with US number formats still reads Korean menus.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    // SAFETY: takes no arguments and only returns a LANGID.
+    let langid = unsafe { GetUserDefaultUILanguage() };
+    // The primary language is the low 10 bits; LANG_KOREAN is 0x12.
+    if langid & 0x3ff == 0x12 {
+        "ko".to_string()
+    } else {
+        "en".to_string()
+    }
+}
+
+#[cfg(not(windows))]
+fn system_locale() -> String {
+    let set = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.trim().is_empty());
+    // An app opened from the Finder gets no LANG: the Mac keeps its language in the
+    // global defaults ("ko-KR", "en-US", first the one the menus are in).
+    #[cfg(target_os = "macos")]
+    if set.is_none() {
+        let read = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "-g", "AppleLanguages"])
+            .output();
+        if let Ok(out) = read
+            && out.status.success()
+        {
+            return first_apple_language(&String::from_utf8_lossy(&out.stdout));
+        }
+    }
+    set.unwrap_or_default()
+}
+
+/// The first entry of `defaults read -g AppleLanguages`: `(\n    "ko-KR",\n    "en-US"\n)`.
+#[cfg(any(target_os = "macos", test))]
+fn first_apple_language(list: &str) -> String {
+    list.split([',', '(', ')', '\n'])
+        .map(|s| s.trim().trim_matches('"').trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string()
 }
 
 /// Look up a UI string. `key` is the Korean source text.
@@ -429,6 +509,10 @@ const EN_RUNTIME: &[(&str, &str)] = &[
         "'{text}': write the full path, starting with the drive",
     ),
     (
+        "'{text}': '..'로 그 폴더 밖에 저장할 수 없습니다. 드라이브부터 전체 경로를 쓰세요",
+        "'{text}': '..' cannot leave that folder. Write the full path, starting with the drive",
+    ),
+    (
         "'{text}': 경로에 ':'를 쓸 수 없습니다",
         "'{text}': ':' cannot be used in a path",
     ),
@@ -659,6 +743,39 @@ const EN_RUNTIME: &[(&str, &str)] = &[
         "한국어 Windows 음성이 없습니다. Windows 설정 > 시간 및 언어 > 음성에서 추가하세요",
         "No Korean Windows voice is installed. Add one in Windows Settings > Time & language > Speech",
     ),
+    // Gnani speech and the speech-to-text engines (gnani.rs, transcribe.rs).
+    (
+        "Gnani 음성은 한국어를 읽지 못합니다 — 이 노드의 음성 엔진을 Windows 음성으로 바꾸세요",
+        "Gnani voices cannot read Korean — set this node's voice engine to the Windows voice",
+    ),
+    (
+        "받아 적을 녹음이 없습니다 — 이 노드에 음성 파일을 넣거나 오디오 노드를 연결하세요",
+        "Nothing to transcribe — put a recording on this node or link an audio node into it",
+    ),
+    (
+        "인식된 말이 없습니다 (무음이거나 너무 짧은 녹음입니다)",
+        "No speech was recognized (silence, or too short a recording)",
+    ),
+    (
+        "RTZR 키(client_id·client_secret)가 없습니다 — 설정 › 모델 › 음성 → 텍스트에서 넣으세요",
+        "No RTZR credentials (client_id, client_secret) — enter them in Settings › Model › Speech to text",
+    ),
+    (
+        "CLOVA Speech의 Invoke URL·Secret Key가 없습니다 — 설정 › 모델 › 음성 → 텍스트에서 넣으세요",
+        "No CLOVA Speech Invoke URL or Secret Key — enter them in Settings › Model › Speech to text",
+    ),
+    (
+        "{name}: 음성 파일입니다 — 음성 → 텍스트 노드에 넣으세요",
+        "{name}: a recording — give it to a speech-to-text node",
+    ),
+    (
+        "'{title}': 음성 → 텍스트 노드는 하위 캔버스 안에서 실행할 수 없습니다",
+        "'{title}': a speech-to-text node cannot run inside a sub-canvas",
+    ),
+    (
+        "'{title}': Gnani 음성은 하위 캔버스 안에서 쓸 수 없습니다 — Windows 음성으로 바꾸세요",
+        "'{title}': Gnani voices cannot be used inside a sub-canvas — switch to the Windows voice",
+    ),
     (
         "설치된 macOS 음성이 없습니다. 시스템 설정 > 손쉬운 사용의 음성 항목에서 추가하세요",
         "No macOS voice is installed. Add one in System Settings > Accessibility, under its speech settings",
@@ -678,6 +795,10 @@ const EN_RUNTIME: &[(&str, &str)] = &[
     (
         "음성 합성에는 espeak-ng가 필요합니다. 터미널에서 '{cmd}'로 설치하세요",
         "Speech needs espeak-ng. Install it in a terminal: '{cmd}'",
+    ),
+    (
+        "글이 너무 깁니다: {n}자. 소리로 읽는 글은 {MAX_SPEECH_CHARS}자까지입니다. 글을 나눠 주세요",
+        "The text is too long: {n} characters. Up to {MAX_SPEECH_CHARS} characters are read aloud. Split the text",
     ),
     (
         "입력 파일을 쓰지 못했습니다: {e}",
@@ -1166,6 +1287,15 @@ const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("· 저장된 키: 없음", "· saved key: none"),
     ("· 저장된 키: 있음", "· saved key: set"),
+    ("저장된 키 지우기", "Delete saved key"),
+    (
+        "이 제공자의 키만 지웁니다. 다른 제공자의 키는 그대로입니다.",
+        "Deletes only this provider's key. The other providers' keys stay.",
+    ),
+    (
+        "이 제공자의 저장된 키를 지웠습니다.",
+        "Deleted this provider's saved key.",
+    ),
     ("MCP 서버 (stdio)", "MCP servers (stdio)"),
     ("MCP 연결", "MCP"),
     (
@@ -1191,6 +1321,29 @@ const EN_TABLE: &[(&str, &str)] = &[
         "저장 파일을 읽지 못해 따로 보관했습니다: {path} ({e})",
         "Couldn't read the save file, so it was set aside: {path} ({e})",
     ),
+    (
+        "저장 파일을 읽지 못해 백업에서 불러왔습니다. 읽지 못한 파일은 따로 보관했습니다: {path} ({e})",
+        "Couldn't read the save file, so the backup was loaded. The unreadable file was set aside: {path} ({e})",
+    ),
+    (
+        "저장 파일을 읽지 못했고 따로 보관하지도 못해 자동 저장을 멈췄습니다: {path} ({e})",
+        "Couldn't read the save file or set it aside, so autosave is stopped: {path} ({e})",
+    ),
+    // The message box when the window cannot open (main.rs).
+    (
+        "Symphony Canvas 창을 열지 못했습니다.",
+        "Symphony Canvas could not open its window.",
+    ),
+    (
+        "이 PC의 그래픽 드라이버가 앱이 그리는 데 쓰는 OpenGL 2.0 이상을 주지 않습니다. 그래픽 드라이버를 업데이트하거나, 원격 데스크톱·가상 머신이면 3D 가속을 켠 뒤 다시 시작하세요.",
+        "This PC's graphics driver does not provide OpenGL 2.0 or later, which the app draws with. Update the graphics driver (in a remote desktop or a virtual machine, turn on 3D acceleration) and start again.",
+    ),
+    (
+        "Arm 프로세서(Snapdragon 등) PC라면 Microsoft Store에서 'OpenCL, OpenGL, and Vulkan Compatibility Pack'(apps.microsoft.com/detail/9nqpsl29bfff)을 설치한 뒤 다시 실행하세요.",
+        "On a PC with an Arm processor (such as Snapdragon), install 'OpenCL, OpenGL, and Vulkan Compatibility Pack' from the Microsoft Store (apps.microsoft.com/detail/9nqpsl29bfff), then start the app again.",
+    ),
+    ("자세한 내용: {e}", "Details: {e}"),
+    ("기록: {path}", "Log: {path}"),
     ("기능", "Tools"),
     ("닫기", "Close"),
     ("도구 목록 새로고침", "Refresh tools"),
@@ -1276,6 +1429,96 @@ const EN_TABLE: &[(&str, &str)] = &[
         "DeepSeek 추론(생각) 켜기",
         "Turn on DeepSeek reasoning (thinking)",
     ),
+    // Settings › Model › speech (speech_ui.rs).
+    (
+        "음성 → 텍스트 (녹음 받아 적기)",
+        "Speech to text (transcribing recordings)",
+    ),
+    ("준비됨", "ready"),
+    ("키 없음", "no key"),
+    (" · 한국어 미지원", " · no Korean"),
+    (
+        "엔진별 설정·키 (Gnani.ai 음성 포함)",
+        "Engine settings and keys (Gnani.ai speech too)",
+    ),
+    ("기본 엔진:", "Default engine:"),
+    ("말하는 언어:", "Spoken language:"),
+    (
+        "ISO 639-1 (ko·en·ja…). OpenAI·Gemini·RTZR whisper에 보냅니다. CLOVA와 Gnani는 아래 각자의 언어를 씁니다",
+        "ISO 639-1 (ko, en, ja …). Sent to OpenAI, Gemini and RTZR whisper. CLOVA and Gnani use their own language below",
+    ),
+    ("화자 구분", "Tell speakers apart"),
+    (
+        "녹취록을 '화자 1: …' 줄로 나눕니다 (OpenAI는 화자를 나누지 않습니다)",
+        "Splits the transcript into '화자 1: …' (speaker) lines (OpenAI does not tell speakers apart)",
+    ),
+    (
+        "녹음은 고른 회사의 서버로 올라갑니다. 다른 사람이 만든 캔버스는 올리기 전에 묻습니다.",
+        "Recordings are uploaded to the chosen company's servers. A canvas someone else made asks before uploading.",
+    ),
+    (
+        "RTZR (리턴제로) — 한국어 특화",
+        "RTZR (ReturnZero) — Korean first",
+    ),
+    ("분야:", "Domain:"),
+    (
+        "시간당 약 1,000원(처음 600분 무료) · 4시간·2GB까지 · 키는 이 PC에 암호화해 보관하고 내보내기·공유에서 뺍니다.",
+        "About KRW 1,000 an hour (first 600 minutes free) · up to 4 h and 2 GB · the credentials are kept encrypted on this PC and left out of exports and sharing.",
+    ),
+    (
+        "Naver CLOVA Speech (장문 인식)",
+        "Naver CLOVA Speech (long-form recognition)",
+    ),
+    ("언어:", "Language:"),
+    (
+        "콘솔 빌더 › 설정 › 연동 정보의 값입니다. 한국 리전 전용 · 2GB·6시간까지 · 단가는 문서에 없어 비용을 계산하지 않습니다.",
+        "The values from the console's Builder › Settings › Integration. Korea region only · up to 2 GB and 6 h · the price is not published, so no cost is computed.",
+    ),
+    (
+        "언어 모델 설정의 OpenAI 키를 씁니다 · 분당 $0.0045 · 25MB까지(긴 WAV는 나눠 보냄) · 화자를 나누지 않습니다.",
+        "Uses the OpenAI key from the language model settings · $0.0045 a minute · up to 25 MB (long WAVs are sent in pieces) · no speaker labels.",
+    ),
+    (
+        "비우면 언어 모델 설정의 Gemini 모델",
+        "empty: the Gemini model of the language model settings",
+    ),
+    (
+        "언어 모델 설정의 Gemini 키를 씁니다 · 오디오 1초에 32토큰으로 과금 · 20MB가 넘으면 Files API로 올린 뒤 지웁니다.",
+        "Uses the Gemini key from the language model settings · billed at 32 tokens per second of audio · over 20 MB the file goes through the Files API and is deleted after.",
+    ),
+    (
+        "Gnani.ai 음성 (읽기·받아 적기)",
+        "Gnani.ai speech (reading out and transcribing)",
+    ),
+    (
+        "Gnani.ai는 한국어를 지원하지 않습니다 (인도 언어와 en-IN만). 한국어 녹음은 RTZR·CLOVA·OpenAI·Gemini를 쓰세요.",
+        "Gnani.ai does not support Korean (Indian languages and en-IN only). For Korean recordings use RTZR, CLOVA, OpenAI or Gemini.",
+    ),
+    (
+        "Gnani 키는 위 '언어 모델'의 API 키 칸을 씁니다.",
+        "The Gnani key is the API key box of 'Language model' above.",
+    ),
+    ("Gnani API 키:", "Gnani API key:"),
+    (
+        "· Gnani 키: 있음 (언어 모델과 같은 키)",
+        "· Gnani key: set (same key as the language model)",
+    ),
+    ("· Gnani 키: 없음", "· Gnani key: none"),
+    ("읽기 모델:", "Voice model:"),
+    ("목소리:", "Voice:"),
+    ("읽기 언어:", "Reading language:"),
+    ("속도:", "Speed:"),
+    ("받아 적기 모델:", "Transcript model:"),
+    ("받아 적기 언어:", "Transcript language:"),
+    ("형식:", "Format:"),
+    (
+        "화자 수 (화자 구분 시):",
+        "Speakers (when telling them apart):",
+    ),
+    (
+        "키 하나로 언어 모델·읽기·받아 적기를 함께 씁니다. 요청은 1초에 1건, 동시에 1건만 보냅니다 · 무료 요금제는 하루 10만 토큰 · 읽기 1만 자당 ₹18 · 받아 적기 시간당 ₹20 (원화·달러 비용에는 들어가지 않습니다).",
+        "One key serves the language model, reading out and transcripts. Requests go one a second, one at a time · the Free plan has 100K tokens a day · reading INR 18 per 10,000 characters · transcripts INR 20 an hour (not part of the USD cost shown).",
+    ),
     ("추론 강도:", "Reasoning level:"),
     ("복사했습니다: {text}", "Copied: {text}"),
     ("맵 크기 제한 없음", "Unlimited map size"),
@@ -1308,6 +1551,22 @@ const EN_TABLE: &[(&str, &str)] = &[
     (
         "데이터 분석 노드를 만들었습니다. 실행하면 파일의 통계를 계산합니다.",
         "Made a data analysis node. Run it to compute the files' statistics.",
+    ),
+    (
+        "녹음 파일(wav·mp3·m4a 등)을 골라 받아 적습니다. 카드에 끌어다 놓아도 됩니다",
+        "Pick recordings (wav, mp3, m4a …) to transcribe. You can also drop them on the card",
+    ),
+    (
+        "음성 → 텍스트 노드를 만들었습니다. 실행하면 녹음을 받아 적습니다.",
+        "Made a speech-to-text node. Run it to transcribe the recordings.",
+    ),
+    (
+        "음성 파일입니다 — 음성 → 텍스트 노드에 넣으세요",
+        "This is a recording — give it to a speech-to-text node",
+    ),
+    (
+        "음성 → 텍스트 노드는 녹음 파일만 받습니다",
+        "A speech-to-text node takes recordings only",
     ),
     ("템플릿", "Template"),
     ("합치기", "Merge"),
@@ -1553,6 +1812,7 @@ const EN_TABLE: &[(&str, &str)] = &[
         "가격 모르는 모델 포함",
         "includes models with no known price",
     ),
+    ("멈춘 요청은 추정치", "stopped requests are estimated"),
     (
         "이번 세션 AI 분석: 요청 {n}개 · 토큰 {tokens} · {usd}",
         "AI analysis this session: {n} requests · {tokens} tokens · {usd}",
@@ -1931,8 +2191,28 @@ const EN_TABLE: &[(&str, &str)] = &[
         "This canvas will be replaced by the file. Ctrl+Z brings it back.",
     ),
     (
+        "지금 캔버스가 파일 내용으로 바뀝니다. 저장하지 않은 내용이 있습니다 (바뀌기 전 캔버스는 설정 폴더에 5개까지 보관됩니다).",
+        "This canvas will be replaced by the file, and it has unsaved changes (the last 5 replaced canvases are kept in the settings folder).",
+    ),
+    ("저장하고 열기", "Save and open"),
+    ("저장 없이 열기", "Open without saving"),
+    (
         "실행 중인 작업 {n}개가 멈춥니다.",
         "{n} running jobs will stop.",
+    ),
+    (
+        "진행 중인 실행이 멈춥니다.",
+        "The run in progress will stop.",
+    ),
+    ("다른 곳에서 바뀐 파일입니다", "The file changed elsewhere"),
+    (
+        "이 캔버스를 열거나 저장한 뒤 파일이 바뀌었습니다 (다른 PC, 동기화 폴더). 덮어쓰면 그 변경은 사라집니다.",
+        "The file changed after this canvas opened or saved it (another PC, a synced folder). Overwriting it loses that change.",
+    ),
+    ("덮어쓰기", "Overwrite"),
+    (
+        "문서 파일이 다른 곳에서 바뀌었습니다. 덮어쓸지 골라 주세요.",
+        "The document file changed elsewhere. Choose whether to overwrite it.",
     ),
     (
         "간격이 0이면 실행되지 않습니다",
@@ -1986,6 +2266,10 @@ const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("MCP '{name}' 연결 실패: {e}", "MCP '{name}' failed: {e}"),
     ("MCP '{name}' 연결됨.", "MCP '{name}' connected."),
+    (
+        "MCP '{name}' 서버가 끝나 연결을 끊었습니다. 다시 연결하세요.",
+        "MCP '{name}': the server ended, so it was disconnected. Connect it again.",
+    ),
     ("MCP '{name}' 연결 중…", "Connecting MCP '{name}'…"),
     ("도구 목록을 불러오는 중…", "Loading tool lists…"),
     ("내보내기 실패: {e}", "Export failed: {e}"),
@@ -2065,8 +2349,8 @@ const EN_TABLE: &[(&str, &str)] = &[
         "API key (empty: {env} env var)",
     ),
     (
-        "검색 API 키는 설정 파일에 평문으로 보관되고, 내보내기 파일에서는 빠집니다.",
-        "Search API keys are stored in plain text in the config file and left out of exports.",
+        "검색 API 키는 이 PC의 사용자 계정으로 암호화(DPAPI)해 설정 파일에 보관하고, 내보내기 파일에서는 빠집니다.",
+        "Search API keys are kept in the settings file encrypted for this PC's user account (DPAPI), and left out of exports.",
     ),
     (
         "DuckDuckGo는 키 없이 씁니다 (결과 페이지를 읽음).",
@@ -2640,6 +2924,33 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("프롬프트", "Prompt"),
     ("(이미지 불러오는 중…)", "(loading image…)"),
     ("오디오", "Audio"),
+    ("음성 → 텍스트", "Speech → text"),
+    (" · 녹음 {d} · {cost}", " · recording {d} · {cost}"),
+    (
+        "인식을 도울 낱말 (선택, 한 줄에 하나):",
+        "Words to expect (optional, one per line):",
+    ),
+    ("예: 회의록\n분기 실적", "e.g. minutes\nquarterly results"),
+    ("음성 엔진:", "Voice engine:"),
+    ("Windows 음성", "Windows voice"),
+    ("받아 적기 엔진:", "Transcript engine:"),
+    ("녹음 파일", "Recordings"),
+    (
+        "노드 '{title}' 받아 적는 중… ({engine})",
+        "Node '{title}' transcribing… ({engine})",
+    ),
+    ("녹음으로 문서 만들기", "Document from a recording"),
+    (
+        "음성 → 텍스트 → 회의록 정리 → 워드 저장(문서 폴더) 노드 셋을 연결해 만듭니다",
+        "Adds three linked nodes: speech → text → meeting minutes → Word file (Documents folder)",
+    ),
+    ("녹음 → 텍스트", "Recording → text"),
+    ("회의록 정리", "Meeting minutes"),
+    ("회의록 저장", "Save the minutes"),
+    (
+        "녹음으로 문서 만들기: 첫 노드에 녹음 파일을 넣고 실행하세요. 저장은 '시스템 출력'을 켠 뒤 폴더를 승인해야 합니다.",
+        "Document from a recording: put a recording on the first node and run. Saving needs 'System output' on and the folder approved.",
+    ),
     ("요약", "Summarize"),
     ("영어로 번역", "Translate to EN"),
     ("한국어로 번역", "Translate to KO"),
@@ -3808,6 +4119,10 @@ const EN_TABLE: &[(&str, &str)] = &[
         "Send tool arguments and results too",
     ),
     (
+        "수집기에 보낼 헤더 (이름=값, 쉼표로 구분). 이 PC에 암호화해 두고 내보내기에는 넣지 않습니다",
+        "Headers for the collector (name=value, comma-separated). Kept encrypted on this PC and never exported",
+    ),
+    (
         "에이전트의 도구 호출 스팬에 인자와 결과(각 4,000자까지)를 넣습니다. 비밀이 섞일 수 있습니다",
         "Puts arguments and results (up to 4,000 characters each) into the agent's tool call spans. They may hold secrets",
     ),
@@ -3839,6 +4154,78 @@ const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("색인 작업이 멈췄습니다", "The indexing job stopped"),
     ("지식 묶음 '{name}': {e}", "Knowledge base '{name}': {e}"),
+    // What the knowledge index and its embedding client return (knowledge.rs).
+    ("저장 위치를 알 수 없습니다", "The save location is unknown"),
+    (
+        "{}: 이미 있는 색인을 덮어쓰지 않습니다",
+        "{}: an existing index is not overwritten",
+    ),
+    (
+        "지식 묶음 '{name}'의 색인이 없습니다. 설정에서 색인을 만드세요",
+        "Knowledge base '{name}' has no index. Build it in Settings",
+    ),
+    (
+        "색인을 읽지 못했습니다: {e}",
+        "Could not read the index: {e}",
+    ),
+    (
+        "색인 벡터를 읽지 못했습니다: {e}",
+        "Could not read the index vectors: {e}",
+    ),
+    (
+        "색인이 손상되었습니다. 다시 만드세요",
+        "The index is damaged. Build it again",
+    ),
+    (
+        "{}에는 임베딩 API가 없습니다 (Ollama·OpenAI·Gemini를 쓰세요)",
+        "{} has no embedding API (use Ollama, OpenAI or Gemini)",
+    ),
+    ("{} 키가 없습니다", "No {} key"),
+    ("임베딩 요청 실패: {e}", "Embedding request failed: {e}"),
+    (
+        "임베딩 API 오류({status}): {}",
+        "Embedding API error ({status}): {}",
+    ),
+    (
+        "임베딩 응답 해석 실패: {e}",
+        "Could not read the embedding response: {e}",
+    ),
+    (
+        "임베딩 응답에 벡터가 없습니다",
+        "The embedding response has no vectors",
+    ),
+    (
+        "임베딩 수가 맞지 않습니다 ({}개 보냄, {}개 받음)",
+        "The embedding count does not match ({} sent, {} received)",
+    ),
+    (
+        "임베딩 응답 형식이 다릅니다",
+        "The embedding response has another shape",
+    ),
+    (
+        "벡터 길이가 다릅니다 ({} ≠ {}). 모델을 바꿨다면 색인을 지우고 다시 만드세요",
+        "The vector lengths differ ({} ≠ {}). If you changed the model, delete the index and build it again",
+    ),
+    (
+        "색인을 만들지 못했습니다 (벡터 수가 맞지 않음)",
+        "Could not build the index (the vector count does not match)",
+    ),
+    (
+        "검색할 글이 비어 있습니다",
+        "The text to search for is empty",
+    ),
+    (
+        "지식 묶음 '{name}'에 읽은 글이 없습니다",
+        "Knowledge base '{name}' has no text read yet",
+    ),
+    (
+        "지식 묶음 '{name}'의 색인은 다른 임베딩 모델({})로 만들어졌습니다. 설정에서 색인을 다시 만드세요",
+        "Knowledge base '{name}' was indexed with another embedding model ({}). Build the index again in Settings",
+    ),
+    (
+        "임베딩 응답이 비어 있습니다",
+        "The embedding response is empty",
+    ),
     (
         "노드 '{title}': 지식 묶음을 고르세요 (설정 → 지식 묶음)",
         "Node '{title}': pick a knowledge base (Settings → Knowledge bases)",
@@ -3899,6 +4286,10 @@ const EN_TABLE: &[(&str, &str)] = &[
     (
         "스위트 예상 ${usd} · {tok}토큰(행 {n}개)이 상한을 넘어 시작하지 않습니다.",
         "The suite's estimate of ${usd} · {tok} tokens ({n} rows) is over the limit, so it does not start.",
+    ),
+    (
+        "데이터셋 {total}행 중 앞 {n}행만 평가합니다.",
+        "Only the first {n} of the dataset's {total} rows are evaluated.",
     ),
     (
         "평가 스위트를 멈췄습니다: {e}",
@@ -4311,6 +4702,14 @@ const EN_TABLE: &[(&str, &str)] = &[
         "(앞부분만 보입니다 — 전체는 크게 보기)",
         "(Only the beginning is shown — see all with 'View large')",
     ),
+    (
+        "(처음 {n}자만 보입니다 — 전체는 복사하세요)",
+        "(Only the first {n} characters are shown — copy to get all of it)",
+    ),
+    (
+        "(마지막 {n}자만 보입니다 — 전체는 복사하세요)",
+        "(Only the last {n} characters are shown — copy to get all of it)",
+    ),
     ("이 노드의 출력을 창으로", "This node's output in a window"),
     ("출력을 복사했습니다.", "Copied the output."),
     ("화면 크기", "Interface size"),
@@ -4374,6 +4773,19 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("이 스킬 폴더 빼기", "Remove this skill folder"),
     ("이 검사 지우기", "Delete this check"),
     ("데이터셋 파일 고르기", "Pick the dataset file"),
+    // What reading an evaluation dataset returns (evals.rs).
+    ("데이터셋 파일을 고르세요", "Pick a dataset file"),
+    (
+        "데이터셋을 읽지 못했습니다: {e}",
+        "Could not read the dataset: {e}",
+    ),
+    ("데이터셋에 행이 없습니다", "The dataset has no rows"),
+    ("데이터셋이 비어 있습니다", "The dataset is empty"),
+    (
+        "{}번째 줄이 JSON이 아닙니다: {e}",
+        "Line {} is not JSON: {e}",
+    ),
+    ("{}번째 줄이 객체가 아닙니다", "Line {} is not an object"),
     ("글자 작게", "Smaller text"),
     ("글자 크게", "Bigger text"),
     ("자동 승인됨", "Auto-approved"),
@@ -4536,6 +4948,173 @@ mod tests {
             "프롬프트가 비어 있습니다"
         );
         assert_eq!(translated(Lang::En, "서버가 보낸 글"), "서버가 보낸 글");
+    }
+
+    /// Korean string literals in `src` that are the message of `Err(…)`, `format!(…)`,
+    /// `ok_or(…)` or `ok_or_else(|| …)`, outside comments and the test module, with their
+    /// line numbers. Escapes are read as Rust does (a `\` line break drops the indent).
+    fn message_literals(src: &str) -> Vec<(String, usize)> {
+        let end = [
+            "\n#[cfg(test)]\nmod tests",
+            "\n#[cfg(test)]\npub(crate) mod tests",
+        ]
+        .iter()
+        .filter_map(|m| src.find(m))
+        .min()
+        .unwrap_or(src.len());
+        let src = &src[..end];
+        let b = src.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            // Char literals ('"') and raw strings are not messages here; step over them.
+            if b[i] == b'\'' && b.get(i + 2) == Some(&b'\'') {
+                i += 3;
+                continue;
+            }
+            if b[i] == b'\'' && b.get(i + 1) == Some(&b'\\') && b.get(i + 3) == Some(&b'\'') {
+                i += 4;
+                continue;
+            }
+            if b[i] != b'"' {
+                i += 1;
+                continue;
+            }
+            let raw = i > 0 && (b[i - 1] == b'r' || b[i - 1] == b'#');
+            let (start, mut j) = (i, i + 1);
+            let mut text = String::new();
+            while j < b.len() && b[j] != b'"' {
+                if b[j] == b'\\' && !raw {
+                    match b.get(j + 1) {
+                        Some(b'n') => text.push('\n'),
+                        Some(b'"') => text.push('"'),
+                        Some(b'\\') => text.push('\\'),
+                        Some(b'\n') => {
+                            j += 2;
+                            while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+                                j += 1;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    j += 2;
+                    continue;
+                }
+                let ch = src[j..].chars().next().unwrap();
+                text.push(ch);
+                j += ch.len_utf8();
+            }
+            i = j + 1;
+            if raw || !text.chars().any(|c| ('가'..='힣').contains(&c)) {
+                continue;
+            }
+            let before = src[..start].trim_end();
+            if ["Err(", "format!(", "ok_or(", "||"]
+                .iter()
+                .any(|opener| before.ends_with(opener))
+            {
+                out.push((text, src[..start].matches('\n').count() + 1));
+            }
+        }
+        out
+    }
+
+    /// The messages of the modules whose errors are shown in the UI through `translated`
+    /// (knowledge bases, evaluation datasets) each have an English entry: without one an
+    /// English user read Korean. Static and exact: a new message without an entry fails here.
+    #[test]
+    fn korean_messages_shown_through_translation_have_english() {
+        const FILES: &[&str] = &["knowledge.rs", "evals.rs", "kbapp.rs", "suiteapp.rs"];
+        // Text written for a model, not shown to a person.
+        const FOR_THE_MODEL: &[&str] = &["[{}] {} · {}–{}줄 · {:.2}\n{}"];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut missing = Vec::new();
+        let mut seen = 0;
+        for file in FILES {
+            let text = std::fs::read_to_string(dir.join(file))
+                .unwrap()
+                .replace("\r\n", "\n");
+            for (message, line) in message_literals(&text) {
+                seen += 1;
+                if en(&message).is_none() && !FOR_THE_MODEL.contains(&message.as_str()) {
+                    missing.push(format!("{file}:{line}: {message}"));
+                }
+            }
+        }
+        assert!(seen >= 20, "the scan found only {seen} messages");
+        assert!(missing.is_empty(), "영어 번역이 없는 메시지: {missing:#?}");
+        // A filled-in message reads in English around its values.
+        assert_eq!(
+            translated(Lang::En, "3번째 줄이 JSON이 아닙니다: expected value"),
+            "Line 3 is not JSON: expected value"
+        );
+        assert_eq!(
+            translated(Lang::En, "임베딩 수가 맞지 않습니다 (4개 보냄, 3개 받음)"),
+            "The embedding count does not match (4 sent, 3 received)"
+        );
+    }
+
+    #[test]
+    fn the_message_scan_reads_rust_strings() {
+        let src = "fn a() {\n    // Err(\"주석\")\n    let q = '\"';\n    return Err(\"첫째\".into());\n    x.ok_or_else(|| format!(\"둘째 {e}\"));\n    y.map(|_| \"셋째\");\n    Err(\"이어진 \\\n        글\")\n}\n";
+        let found: Vec<String> = message_literals(src).into_iter().map(|(m, _)| m).collect();
+        assert_eq!(found, ["첫째", "둘째 {e}", "이어진 글"]);
+    }
+
+    #[test]
+    fn a_first_run_reads_korean_only_on_a_korean_system() {
+        for (tag, want) in [
+            ("ko-KR", Lang::Ko),
+            ("ko_KR.UTF-8", Lang::Ko),
+            ("KO", Lang::Ko),
+            ("en-US", Lang::En),
+            ("ja_JP.UTF-8", Lang::En),
+            ("C", Lang::En),
+            ("", Lang::En),
+        ] {
+            assert_eq!(Lang::from_locale(tag), want, "{tag:?}");
+        }
+        // A Mac opened from the Finder: the first of its languages decides.
+        let mac = "(\n    \"ko-KR\",\n    \"en-US\"\n)\n";
+        assert_eq!(super::first_apple_language(mac), "ko-KR");
+        assert_eq!(super::first_apple_language("(\n    en,\n    ko\n)"), "en");
+        assert_eq!(super::first_apple_language("()"), "");
+    }
+
+    /// First run (no save file) on an English system: the app, and the sample cards it
+    /// makes, start in English. A saved configuration keeps its language.
+    #[test]
+    fn a_first_run_starts_in_the_system_language_and_a_saved_one_keeps_its_own() {
+        let path = crate::store::store_path().unwrap();
+        let _ = std::fs::remove_file(&path);
+        FAKE_LOCALE.with(|f| *f.borrow_mut() = Some("en-US".into()));
+        let ctx = eframe::egui::Context::default();
+        let app = crate::state::App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        assert_eq!(app.config.lang, Lang::En);
+        assert!(
+            app.nodes
+                .iter()
+                .any(|n| n.title == t(Lang::En, "아이디어 1")),
+            "samples in English: {:?}",
+            app.nodes.iter().map(|n| &n.title).collect::<Vec<_>>()
+        );
+        // Saved in Korean, opened on the same English system: still Korean.
+        let mut doc = app.snapshot();
+        doc.config.lang = Lang::Ko;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::store::save_to(&path, &doc).unwrap();
+        let again = crate::state::App::new(&eframe::CreationContext::_new_kittest(ctx));
+        FAKE_LOCALE.with(|f| *f.borrow_mut() = None);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(crate::store::backup_path(&path));
+        assert_eq!(again.config.lang, Lang::Ko);
     }
 
     #[test]

@@ -82,6 +82,11 @@ pub struct Schedule {
     /// Moves each run out of DeepSeek's weekday peak hours, to when its prices are halved.
     #[serde(default)]
     pub offpeak_only: bool,
+    /// The day a schedule with no start date was switched on ("YYYY-MM-DD"), saved: its
+    /// "every N days" counts from it. Memory-only, a restart counted from the launch day
+    /// and ran again the next morning. Cleared by `reset` (an edit starts a new cycle).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub anchor_day: String,
     /// Last fired time. Memory-only; not persisted.
     #[serde(skip)]
     pub last_run: Option<DateTime<Local>>,
@@ -173,12 +178,18 @@ impl Schedule {
         }
         // No date is "the day it was switched on", not "today" asked again at every check:
         // every 3 days ran daily, and a once already missed ran the next day.
+        let anchored = (self.date.trim().is_empty() && !self.anchor_day.is_empty())
+            .then(|| parse_target(&self.anchor_day, &self.time, now))
+            .flatten();
         let day_of = if self.date.trim().is_empty() {
             self.armed_at.unwrap_or(now)
         } else {
             now
         };
-        let base = parse_target(&self.date, &self.time, day_of)?;
+        let base = match anchored {
+            Some(base) => base,
+            None => parse_target(&self.date, &self.time, day_of)?,
+        };
         // Slots at or before this moment were already run, or predate this session.
         let floor = self.last_run.or(self.armed_at).unwrap_or(now);
         let slot = match self.repeat {
@@ -306,6 +317,7 @@ impl Schedule {
     pub fn reset(&mut self) {
         self.last_run = None;
         self.armed_at = None;
+        self.anchor_day.clear();
         self.runs_done = 0;
     }
 
@@ -313,10 +325,17 @@ impl Schedule {
     pub fn tick(&mut self, now: DateTime<Local>) -> bool {
         if !self.enabled {
             self.armed_at = None;
+            self.anchor_day.clear();
             return false;
         }
         if self.armed_at.is_none() {
             self.armed_at = Some(now);
+        }
+        // The day it was switched on is kept with the settings (they are saved when it
+        // fires), so the cycle goes on over a restart.
+        if self.date.trim().is_empty() && self.anchor_day.is_empty() {
+            let day = self.armed_at.unwrap_or(now).date_naive();
+            self.anchor_day = day.format("%Y-%m-%d").to_string();
         }
         let Some(due) = self.next_due(now) else {
             return false;
@@ -1003,5 +1022,56 @@ mod tests {
         assert_eq!(back.runs_done, 2);
         let fresh: NodeSched = serde_json::from_str("{}").unwrap();
         assert_eq!(fresh.runs_done, 0);
+    }
+
+    /// R13: "every 3 days" with no start date keeps its cycle over a restart (the day it
+    /// was switched on was memory only, so the cycle started again from each launch).
+    #[test]
+    fn every_n_days_without_a_date_survives_a_restart() {
+        use chrono::TimeZone;
+        let at = |d: u32, h: u32, m: u32| {
+            Local
+                .with_ymd_and_hms(2026, 3, d, h, m, 0)
+                .single()
+                .unwrap()
+        };
+        let mut s = Schedule {
+            enabled: true,
+            date: String::new(),
+            time: "09:00".to_string(),
+            repeat: SchedRepeat::EveryDays,
+            every_days: 3,
+            ..Default::default()
+        };
+        assert!(!s.tick(at(10, 8, 0)), "day 1 before 09:00");
+        assert!(
+            s.tick(at(10, 9, 0) + TimeDelta::seconds(30)),
+            "setup: day 1 09:00 runs"
+        );
+        // Restart: saved and read back.
+        let json = serde_json::to_string(&s).unwrap();
+        let mut s: Schedule = serde_json::from_str(&json).unwrap();
+        assert!(!s.tick(at(11, 8, 0)), "day 2 launch");
+        assert!(
+            !s.tick(at(11, 9, 0) + TimeDelta::seconds(30)),
+            "day 2 09:00"
+        );
+        assert!(
+            !s.tick(at(12, 9, 0) + TimeDelta::seconds(30)),
+            "day 3 09:00"
+        );
+        assert!(
+            s.tick(at(13, 9, 0) + TimeDelta::seconds(30)),
+            "day 4 09:00 is the next"
+        );
+        // An edit starts the cycle over from the next tick.
+        s.reset();
+        let json = serde_json::to_string(&s).unwrap();
+        let mut s: Schedule = serde_json::from_str(&json).unwrap();
+        assert!(!s.tick(at(14, 8, 0)));
+        assert!(
+            s.tick(at(14, 9, 0) + TimeDelta::seconds(30)),
+            "re-anchored on day 5"
+        );
     }
 }

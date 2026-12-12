@@ -303,20 +303,17 @@ pub fn wait_duration(
     spec: &str,
     now: chrono::DateTime<chrono::Local>,
 ) -> Result<std::time::Duration, String> {
-    use chrono::{Duration as CDuration, NaiveTime, TimeZone};
+    use chrono::{NaiveTime, TimeZone};
     let s = spec.trim().to_lowercase();
     let secs: i64 = if matches!(s.as_str(), "할인" | "offpeak" | "off-peak") {
         (crate::schedule::deepseek_offpeak_from(now) - now).num_seconds()
     } else if let Ok(t) = NaiveTime::parse_from_str(&s, "%H:%M") {
-        let today = now.date_naive().and_time(t);
-        let mut at = chrono::Local
-            .from_local_datetime(&today)
-            .earliest()
-            .ok_or("그 시각을 이 시간대에서 찾을 수 없습니다")?;
-        if at <= now {
-            at += CDuration::days(1);
-        }
-        (at - now).num_seconds()
+        secs_until_clock(now.naive_local(), now.timestamp(), t, |w| {
+            chrono::Local
+                .from_local_datetime(&w)
+                .earliest()
+                .map(|at| at.timestamp())
+        })?
     } else {
         let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
         let n: i64 = num
@@ -333,6 +330,28 @@ pub fn wait_duration(
         return Err("대기는 하루(24시간)까지입니다".to_string());
     }
     Ok(std::time::Duration::from_secs(secs as u64))
+}
+
+/// Seconds from `now` (its wall time and its instant) to the next `t` on the wall clock:
+/// today's, or tomorrow's once today's has passed. `resolve` turns a wall time into an
+/// instant (None in a gap the clocks skip).
+pub(crate) fn secs_until_clock(
+    now_wall: chrono::NaiveDateTime,
+    now_ts: i64,
+    t: chrono::NaiveTime,
+    resolve: impl Fn(chrono::NaiveDateTime) -> Option<i64>,
+) -> Result<i64, String> {
+    let missing = || "그 시각을 이 시간대에서 찾을 수 없습니다".to_string();
+    if let Some(today) = resolve(now_wall.date().and_time(t))
+        && today > now_ts
+    {
+        return Ok(today - now_ts);
+    }
+    // Tomorrow's own wall time: today's instant plus 24 hours was an hour off across a
+    // change to or from summer time.
+    let tomorrow = now_wall.date().succ_opt().ok_or_else(missing)?;
+    let at = resolve(tomorrow.and_time(t)).ok_or_else(missing)?;
+    Ok(at - now_ts)
 }
 
 // ── Files ───────────────────────────────────────────────────────
@@ -540,7 +559,34 @@ pub fn render_http_vars(
         None => (spec, None),
     };
     let one_line = |s: &str| s.replace(['\r', '\n'], " ");
-    let mut out = render_with_vars(head, inputs, vars, &one_line)?;
+    // The request line: a value in the address is percent-encoded (`&`, `#`, `+`, `/`
+    // in an answer added parameters, cut the address or climbed the path). A placeholder
+    // that starts the address is the address itself (a link from an input): kept whole.
+    let (line, headers) = match head.split_once('\n') {
+        Some((l, h)) => (l, Some(h)),
+        None => (head, None),
+    };
+    let (method, url) = match line.trim_start().split_once(char::is_whitespace) {
+        Some((m, u)) if m.chars().all(|c| c.is_ascii_alphabetic()) => {
+            (&line[..line.len() - u.len()], u)
+        }
+        _ => ("", line),
+    };
+    let lead = url.trim_start();
+    let (whole, rest) = match lead.strip_prefix("{{").and_then(|r| r.find("}}")) {
+        Some(end) => lead.split_at(end + 4),
+        None => ("", lead),
+    };
+    let mut out = method.to_string();
+    out.push_str(&url[..url.len() - lead.len()]);
+    out.push_str(&render_with_vars(whole, inputs, vars, &one_line)?);
+    out.push_str(&render_with_vars(rest, inputs, vars, &|s: &str| {
+        crate::media::url_encode(s)
+    })?);
+    if let Some(headers) = headers {
+        out.push('\n');
+        out.push_str(&render_with_vars(headers, inputs, vars, &one_line)?);
+    }
     if let Some(body) = body {
         let json = body.trim_start().starts_with(['{', '[']);
         let filled = if json {
@@ -560,6 +606,49 @@ pub fn render_http_vars(
 /// Environment variables a spec may use: only these, so a node from an imported file or
 /// a blueprint cannot read the provider keys out of the environment.
 pub const ENV_PREFIX: &str = "SYMPHONY_";
+
+/// The values of the `{{env:…}}` variables `spec` names that are set (and may be filled).
+pub fn env_values(spec: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = spec;
+    while let Some(start) = rest.find("{{env:") {
+        let after = &rest[start + 6..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        let name = after[..end].trim();
+        if name.starts_with(ENV_PREFIX)
+            && let Ok(v) = std::env::var(name)
+            && !v.is_empty()
+        {
+            out.push(v);
+        }
+        rest = &after[end + 2..];
+    }
+    out
+}
+
+/// Shortest value `mask_secrets` hides: a shorter one ("1", "on") would blank ordinary
+/// words all over a message.
+const SECRET_MIN: usize = 6;
+
+/// `text` with every one of `secrets` replaced by `***` (longest first, so a key that
+/// contains another is hidden whole).
+pub fn mask_secrets(text: &str, secrets: &[String]) -> String {
+    let mut sorted: Vec<&str> = secrets
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| s.chars().count() >= SECRET_MIN)
+        .collect();
+    sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut out = text.to_string();
+    for s in sorted {
+        if out.contains(s) {
+            out = out.replace(s, "***");
+        }
+    }
+    out
+}
 
 /// Fills `{{env:NAME}}` from the environment (NAME must start with `SYMPHONY_`). Runs on
 /// the spec as written, before the inputs go in, so input text cannot ask for a variable.
@@ -644,12 +733,28 @@ pub fn map_output(items: &[String], results: &[Result<String, String>]) -> Strin
             let more = if item.chars().count() > 60 { "…" } else { "" };
             let body = match r {
                 Ok(text) => text.trim_end().to_string(),
-                Err(e) => format!("[오류] {e}"),
+                Err(e) => format!("{MAP_ITEM_ERROR}{e}"),
             };
             format!("### {}. {head}{more}\n{body}", i + 1)
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// How `map_output` starts a failed item's body.
+const MAP_ITEM_ERROR: &str = "[오류] ";
+
+/// A map output with an item that failed (a heading line followed by the error mark). An
+/// answer that itself starts so is taken as failed too, which only costs a reuse.
+pub fn map_has_failed_item(output: &str) -> bool {
+    let mut after_heading = false;
+    for line in output.lines() {
+        if after_heading && line.starts_with(MAP_ITEM_ERROR) {
+            return true;
+        }
+        after_heading = line.starts_with("### ");
+    }
+    false
 }
 
 // ── Branch ──────────────────────────────────────────────────────
@@ -1442,5 +1547,59 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
         assert_eq!(body["text"], vars[0].value.as_str());
         assert!(!spec.contains("INPUT"), "a value was read again: {spec}");
+    }
+
+    /// A value filled into the address is percent-encoded: `&`, `#`, `+` and `../` in an
+    /// answer stayed live and added parameters, cut the address or climbed the path. A
+    /// placeholder that is the whole address (a link from the input) is kept as it is.
+    #[test]
+    fn values_in_the_address_are_percent_encoded() {
+        let inputs = [InputDoc {
+            title: "q".to_string(),
+            text: "a&b=1#c+d ../e".to_string(),
+        }];
+        let spec = "GET https://api.example.com/find/{{input}}?q={{input}}\nX-Note: {{input}}";
+        let req = parse_http(&render_http_vars(spec, &inputs, &[]).unwrap()).unwrap();
+        assert_eq!(
+            req.url,
+            "https://api.example.com/find/a%26b%3D1%23c%2Bd%20..%2Fe?q=a%26b%3D1%23c%2Bd%20..%2Fe"
+        );
+        assert_eq!(req.headers[0].1, "a&b=1#c+d ../e", "headers are not URLs");
+        let link = [InputDoc {
+            title: "u".to_string(),
+            text: "https://example.org/a?b=1".to_string(),
+        }];
+        let req = parse_http(&render_http_vars("GET {{input}}", &link, &[]).unwrap()).unwrap();
+        assert_eq!(req.url, "https://example.org/a?b=1");
+        let req =
+            parse_http(&render_http_vars("POST {{input}}/x?y={{1}}", &link, &[]).unwrap()).unwrap();
+        assert_eq!(
+            req.url,
+            "https://example.org/a?b=1/x?y=https%3A%2F%2Fexample.org%2Fa%3Fb%3D1"
+        );
+    }
+
+    /// A clock-time wait lands on the next such time on the wall clock: across a change to
+    /// summer time "tomorrow 09:00" is 23 hours away, not 24.
+    #[test]
+    fn a_clock_wait_follows_the_wall_clock_over_a_time_change() {
+        use chrono::{NaiveDate, NaiveTime};
+        let day = |d: u32, h: u32| {
+            NaiveDate::from_ymd_opt(2026, 3, d)
+                .unwrap()
+                .and_hms_opt(h, 0, 0)
+                .unwrap()
+        };
+        // The clocks go forward an hour at 02:00 on the 29th.
+        let resolve = |w: chrono::NaiveDateTime| {
+            let plain = w.and_utc().timestamp();
+            Some(if w >= day(29, 2) { plain - 3600 } else { plain })
+        };
+        let now = day(28, 10);
+        let now_ts = resolve(now).unwrap();
+        let nine = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+        assert_eq!(secs_until_clock(now, now_ts, nine, resolve), Ok(22 * 3600));
+        let eleven = NaiveTime::from_hms_opt(11, 0, 0).unwrap();
+        assert_eq!(secs_until_clock(now, now_ts, eleven, resolve), Ok(3600));
     }
 }
