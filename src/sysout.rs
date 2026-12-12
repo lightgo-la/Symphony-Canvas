@@ -302,7 +302,7 @@ fn path_in_any(path: &Path, folders: &[PathBuf]) -> bool {
 }
 
 /// `\\?\C:\x` → `C:\x`, the way `canonicalize` returns it.
-fn strip_verbatim(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
     let text = path.display().to_string();
     if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{unc}"))

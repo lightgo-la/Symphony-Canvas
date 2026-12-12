@@ -2171,10 +2171,19 @@ mod tests {
         // The template's own target is the Documents folder (a stand-in in tests).
         let docs = crate::sysout::targets(MINUTES_TARGET, "회의록 저장").unwrap();
         assert_eq!(docs.len(), 1);
+        // Targets come back resolved (macOS /var → /private/var, a Windows 8.3 TEMP such as
+        // RUNNER~1 → its long name), so the temp folder is compared resolved as well.
+        let temp = std::env::temp_dir();
+        let real_temp = temp
+            .canonicalize()
+            .map(crate::sysout::strip_verbatim)
+            .unwrap_or_else(|_| temp.clone());
         assert!(
-            docs[0].starts_with(std::env::temp_dir()),
-            "{}",
-            docs[0].display()
+            docs[0].starts_with(&temp) || docs[0].starts_with(&real_temp),
+            "{} not in {} ({})",
+            docs[0].display(),
+            temp.display(),
+            real_temp.display()
         );
         assert!(
             docs[0]

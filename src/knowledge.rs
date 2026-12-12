@@ -325,7 +325,11 @@ fn save(name: &str, index: &Index) -> Result<(), String> {
     let vec_path = path.with_extension("vec");
     write_atomic(&vec_path, &raw)?;
     let json = serde_json::to_vec(index).map_err(|e| e.to_string())?;
-    write_atomic(&path, &json)
+    write_atomic(&path, &json)?;
+    // A save in the same clock tick as the last one may leave the files' modified times
+    // as they were, so the kept copy goes with every save, not only when the times differ.
+    forget_loaded(name);
+    Ok(())
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -943,6 +947,13 @@ type Loaded = (
     std::sync::Arc<Index>,
 );
 
+/// Drops the kept copy of a base, after it was written again.
+fn forget_loaded(name: &str) {
+    if let Ok(mut kept) = LOADED.lock() {
+        kept.retain(|(n, _, _)| n != name);
+    }
+}
+
 /// `load`, kept while its files stay the same.
 pub fn load_shared(name: &str) -> Result<std::sync::Arc<Index>, String> {
     let path = index_path(name).ok_or("저장 위치를 알 수 없습니다")?;
@@ -1180,6 +1191,45 @@ pub(crate) mod tests {
             let _ = std::fs::remove_file(p.with_extension("vec"));
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    /// Built again in the same clock tick (the files' modified times as before, as on a
+    /// coarse clock): the next query reads the new index, not the copy kept from before.
+    /// It failed on a CI runner, where the rebuild with another model was still compared
+    /// as the first one.
+    #[test]
+    fn a_base_built_again_in_the_same_tick_is_read_again() {
+        let dir = temp_dir("tick");
+        std::fs::write(dir.join("회의.txt"), "다음 회의는 화요일").unwrap();
+        let mut cfg = KbConfig::new(&format!("tick{}", std::process::id()));
+        cfg.folders = vec![dir.display().to_string()];
+        let none = AtomicBool::new(false);
+        build(&cfg, &WordEmbedder, &none, &|_, _| {}).unwrap();
+        let first = load_shared(&cfg.name).unwrap();
+        let path = index_path(&cfg.name).unwrap();
+        let vecs = path.with_extension("vec");
+        let modified = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+        let before = [
+            (path.clone(), modified(&path)),
+            (vecs.clone(), modified(&vecs)),
+        ];
+        cfg.model = "other".to_string();
+        build(&cfg, &WordEmbedder, &none, &|_, _| {}).unwrap();
+        for (p, t) in &before {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(*t)
+                .unwrap();
+            assert_eq!(modified(p), *t);
+        }
+        let second = load_shared(&cfg.name).unwrap();
+        assert_ne!(first.model, second.model);
+        assert_eq!(second.model, cfg.model());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_file(vecs);
+        let _ = std::fs::remove_file(path);
     }
 
     /// Repro 2026-12-12 R5: a file past its limit is turned away by its size, before it

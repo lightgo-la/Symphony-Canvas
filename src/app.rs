@@ -8609,7 +8609,9 @@ pub(crate) mod tests {
             assert!(polls < 200, "one step a poll");
             app.poll_jobs();
         }
-        assert!(polls <= 60, "{polls} polls for 200 steps");
+        // At least two steps a poll: one a poll was the fault (200). A busy CI runner took
+        // 63, so a tighter bound measured its load rather than this.
+        assert!(polls < 100, "{polls} polls for 200 steps");
         assert!(app.nodes.iter().all(|n| n.output == "고정된 답"));
     }
 
