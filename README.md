@@ -7,11 +7,12 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 > **A zero-lag, local-first Rust desktop canvas for orchestrating multi-provider LLM pipelines, bidirectional MCP agents, local RAG knowledge bases, dataset evaluation suites, and native Office/HWPX/PDF report generation — engineered to scale smoothly to 5,000+ nodes.**
-
+<img width="2224" height="1120" alt="SymphonyCanvas" src="https://github.com/user-attachments/assets/41010797-4bc1-4495-b898-0490bee23c0a" />
 <details>
 <summary><b>🇰🇷 한국어 요약 (Korean Overview)</b></summary>
 
 <br>
+
 
 **Symphony Canvas**는 Electron이나 웹 래퍼 없이 순수 **Rust (`egui` / `eframe 0.37`)**로 구현된 로컬 우선(Local-First) 노드형 AI 오케스트레이션 데스크톱 앱입니다.
 
