@@ -21,6 +21,7 @@ mod filedialog;
 mod filegen;
 mod fonts;
 mod gnani;
+mod gui;
 mod http;
 mod i18n;
 mod inspector;
@@ -36,6 +37,7 @@ mod mcpwire;
 mod media;
 mod memofont;
 mod memory;
+mod menupage;
 mod node;
 mod nodeimage;
 mod otel;
@@ -47,6 +49,7 @@ mod proctree;
 mod qc;
 mod reportdesign;
 mod reportview;
+mod rightpage;
 mod run;
 mod runctl;
 mod runui;
@@ -71,6 +74,7 @@ mod transcribe;
 mod usability;
 mod versions;
 mod web;
+mod winreg;
 mod zoom;
 
 /// The PATH an app started from the Finder gets has only the system's own folders: `npx`,
@@ -174,8 +178,10 @@ fn main() -> eframe::Result<()> {
         "Symphony Canvas",
         options,
         Box::new(|cc| {
-            let font_name = fonts::install(&cc.egui_ctx);
             let mut app = app::App::new(cc);
+            // The fonts of the saved language (a Chinese or Japanese UI has its own).
+            let font_name = fonts::install_for(&cc.egui_ctx, app.config.lang);
+            app.fonts_lang = Some(app.config.lang);
             app.note_font(&font_name);
             Ok(Box::new(app))
         }),

@@ -180,15 +180,22 @@ impl App {
         let mut problem = None;
         // Above the cards: hidden behind one, the server's tool call waited unseen.
         self.stage_modal_rect(ctx, "mcp-ask");
-        egui::Window::new(t(lang, "MCP 서버의 질문"))
-            .id(egui::Id::unique("mcp-ask"))
-            .order(egui::Order::Foreground)
-            .collapsible(false)
-            .default_width(420.0)
-            .show(ctx, |ui| {
-                ui.label(egui::RichText::new(
-                    t(lang, "'{server}' 서버가 묻습니다").replace("{server}", &server),
-                ).strong());
+        let asking = t(lang, "'{server}' 서버가 묻습니다").replace("{server}", &server);
+        // Waits for an answer: no close button (the form's own buttons answer).
+        let mut open = true;
+        crate::gui::Shell::new(
+            "mcp-ask",
+            crate::gui::Icon::Question,
+            t(lang, "MCP 서버의 질문"),
+            lang,
+            self.config.theme,
+        )
+        .subtitle(&asking)
+        .size(460.0, 360.0)
+        .min_size(340.0, 200.0)
+        .scroll()
+        .no_close()
+        .show(ctx, &mut open, |ui| {
                 if let Some(m) = params["message"].as_str() {
                     ui.add(egui::Label::new(m).wrap());
                 }

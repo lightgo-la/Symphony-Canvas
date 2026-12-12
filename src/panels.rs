@@ -11,8 +11,8 @@ use crate::mcp::McpServerConfig;
 use crate::state::{App, SettingsTab};
 use crate::store::Provider;
 use crate::theme::{
-    META_BLUE, Theme, brand_title, hud_rule, output_frame, output_text, palette, section_title,
-    subtle, text_scroll_source, theme_button,
+    META_BLUE, Theme, bold, output_frame, output_text, palette, section_title, subtle,
+    text_scroll_source, theme_button,
 };
 
 /// One-click blueprint descriptions (i18n keys).
@@ -282,35 +282,36 @@ impl App {
         // Open modals only: records the previous-frame rect as an overlay (to block wheel zoom).
         self.stage_modal_rect(ctx, "modal-settings");
         let mut open = true;
-        // Content height within the screen (title bar and frame take ~60 px).
-        let max_h = (ctx.content_rect().height() - 60.0).max(200.0);
-        egui::Window::new(t(lang, "설정"))
-            .id(egui::Id::unique("modal-settings"))
-            .order(egui::Order::Foreground)
-            .open(&mut open)
-            .resizable(true)
-            .default_size([500.0, 560.0_f32.min(max_h)])
-            .min_size([380.0, 300.0_f32.min(max_h)])
-            .max_size([700.0, 800.0_f32.min(max_h)])
-            // Taller than a 500 px window: without scrolling its lower sections were cut off.
-            .vscroll(true)
-            .show(ctx, |ui| {
-                // One tab per kind of setting: the AI tab held eleven sections in one scroll.
-                ui.horizontal_wrapped(|ui| {
-                    for tab in SettingsTab::ALL {
-                        ui.selectable_value(&mut self.settings_tab, tab, tab.label(lang));
-                    }
+        // The shell keeps it inside the screen; the body scrolls below the tabs.
+        crate::gui::Shell::new(
+            "modal-settings",
+            crate::gui::Icon::Gear,
+            t(lang, "설정"),
+            lang,
+            self.config.theme,
+        )
+        .subtitle(t(lang, "AI·키·연결과 앱 설정"))
+        .size(520.0, 580.0)
+        .min_size(380.0, 300.0)
+        .show(ctx, &mut open, |ui| {
+            // One tab per kind of setting: the AI tab held eleven sections in one scroll.
+            crate::menupage::settings_tab_strip(
+                ui,
+                lang,
+                self.config.theme,
+                &mut self.settings_tab,
+            );
+            ui.add_space(4.0);
+            ui.separator();
+            // Scrolls so content is not clipped on small screens.
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.settings_tab_body(ui, self.settings_tab, ctx);
+                    ui.add_space(6.0);
+                    ui.label(subtle(t(lang, "설정은 바뀌는 대로 저장됩니다.")));
                 });
-                ui.separator();
-                // Scrolls so content is not clipped on small screens.
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        self.settings_tab_body(ui, self.settings_tab, ctx);
-                        ui.add_space(6.0);
-                        ui.label(subtle(t(lang, "설정은 바뀌는 대로 저장됩니다.")));
-                    });
-            });
+        });
         self.show_settings = open;
     }
 
@@ -381,9 +382,12 @@ impl App {
             let prev_lang = self.config.lang;
             egui::ComboBox::from_id_salt("app-lang")
                 .selected_text(self.config.lang.label())
+                .height(360.0)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.config.lang, Lang::Ko, Lang::Ko.label());
-                    ui.selectable_value(&mut self.config.lang, Lang::En, Lang::En.label());
+                    // Each language in its own name and script.
+                    for each in Lang::ALL {
+                        ui.selectable_value(&mut self.config.lang, each, each.label());
+                    }
                 });
             ui.label(t(lang, "테마"));
             let prev_theme = self.config.theme;
@@ -448,81 +452,87 @@ impl App {
         }
         let lang = self.config.lang;
         let mut open = true;
-        egui::Window::new(t(lang, "단축키"))
-            .id(egui::Id::unique("shortcuts-window"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(420.0)
-            .show(ctx, |ui| {
-                let groups: [(&str, &[(&str, &str)]); 4] = [
-                    (
-                        "파일·실행",
-                        &[
-                            ("Ctrl+S", "문서 파일에 저장"),
-                            ("Ctrl+Shift+S", "다른 이름으로 저장"),
-                            ("Ctrl+O", "열기"),
-                            ("Ctrl+Enter", "켜진 노드 모두 실행"),
-                            ("Shift+Enter", "선택한 노드 실행"),
-                            ("Esc ×2 · Shift+Esc", "실행 모두 취소"),
-                            ("Ctrl+,", "설정"),
-                        ],
-                    ),
-                    (
-                        "노드",
-                        &[
-                            ("Ctrl+N", "새 노드"),
-                            ("Ctrl+D", "선택 복제"),
-                            ("F2", "선택한 노드 제목 편집"),
-                            ("F8", "다음 실패한 노드로"),
-                            ("Delete ×2", "선택 삭제"),
-                            ("L", "선택한 노드를 차례로 연결"),
-                            ("Ctrl+G", "선택을 그룹으로"),
-                            (
-                                "Ctrl+A · Ctrl+C · Ctrl+X · Ctrl+V",
-                                "모두 선택·복사·잘라내기·붙여넣기",
-                            ),
-                            ("Ctrl+Z · Ctrl+Y", "되돌리기·다시 하기"),
-                        ],
-                    ),
-                    (
-                        "보기",
-                        &[
-                            ("F", "선택으로 이동 (없으면 전체 보기)"),
-                            ("Ctrl+＋ · Ctrl+− · Ctrl+0", "확대·축소·100%"),
-                            ("Ctrl+휠", "포인터 자리에서 확대·축소"),
-                            ("방향키 (Shift: 크게)", "캔버스 이동"),
-                            ("빈 곳·가운데 버튼 드래그", "캔버스 이동"),
-                            ("Shift+드래그", "박스 선택"),
-                            ("Ctrl+R", "결과 패널 열기·닫기"),
-                            ("Ctrl+F", "노드 검색"),
-                        ],
-                    ),
-                    (
-                        "연결",
-                        &[
-                            ("출력 동그라미 드래그", "연결 만들기"),
-                            ("선 가운데 클릭", "연결 끊기"),
-                            ("선 우클릭", "연결 메뉴"),
-                            ("우클릭 · Esc", "연결 모드 취소"),
-                        ],
-                    ),
-                ];
-                for (title, rows) in groups {
-                    ui.label(section_title(t(lang, title)));
-                    egui::Grid::new(("shortcut-grid", title))
-                        .num_columns(2)
-                        .spacing([16.0, 4.0])
-                        .show(ui, |ui| {
-                            for (keys, what) in rows {
-                                ui.label(egui::RichText::new(t(lang, keys)).monospace());
-                                ui.label(t(lang, what));
-                                ui.end_row();
-                            }
-                        });
-                    ui.add_space(6.0);
-                }
-            });
+        // Above the cards (it lay under them), and scrolled on a short window.
+        self.stage_modal_rect(ctx, "shortcuts-window");
+        crate::gui::Shell::new(
+            "shortcuts-window",
+            crate::gui::Icon::Keyboard,
+            t(lang, "단축키"),
+            lang,
+            self.config.theme,
+        )
+        .subtitle(t(lang, "키보드로 하는 모든 동작"))
+        .size(460.0, 560.0)
+        .scroll()
+        .show(ctx, &mut open, |ui| {
+            let groups: [(&str, &[(&str, &str)]); 4] = [
+                (
+                    "파일·실행",
+                    &[
+                        ("Ctrl+S", "문서 파일에 저장"),
+                        ("Ctrl+Shift+S", "다른 이름으로 저장"),
+                        ("Ctrl+O", "열기"),
+                        ("Ctrl+Enter", "켜진 노드 모두 실행"),
+                        ("Shift+Enter", "선택한 노드 실행"),
+                        ("Esc ×2 · Shift+Esc", "실행 모두 취소"),
+                        ("Ctrl+,", "설정"),
+                    ],
+                ),
+                (
+                    "노드",
+                    &[
+                        ("Ctrl+N", "새 노드"),
+                        ("Ctrl+D", "선택 복제"),
+                        ("F2", "선택한 노드 제목 편집"),
+                        ("F8", "다음 실패한 노드로"),
+                        ("Delete ×2", "선택 삭제"),
+                        ("L", "선택한 노드를 차례로 연결"),
+                        ("Ctrl+G", "선택을 그룹으로"),
+                        (
+                            "Ctrl+A · Ctrl+C · Ctrl+X · Ctrl+V",
+                            "모두 선택·복사·잘라내기·붙여넣기",
+                        ),
+                        ("Ctrl+Z · Ctrl+Y", "되돌리기·다시 하기"),
+                    ],
+                ),
+                (
+                    "보기",
+                    &[
+                        ("F", "선택으로 이동 (없으면 전체 보기)"),
+                        ("Ctrl+＋ · Ctrl+− · Ctrl+0", "확대·축소·100%"),
+                        ("Ctrl+휠", "포인터 자리에서 확대·축소"),
+                        ("방향키 (Shift: 크게)", "캔버스 이동"),
+                        ("빈 곳·가운데 버튼 드래그", "캔버스 이동"),
+                        ("Shift+드래그", "박스 선택"),
+                        ("Ctrl+R", "결과 패널 열기·닫기"),
+                        ("Ctrl+F", "노드 검색"),
+                    ],
+                ),
+                (
+                    "연결",
+                    &[
+                        ("출력 동그라미 드래그", "연결 만들기"),
+                        ("선 가운데 클릭", "연결 끊기"),
+                        ("선 우클릭", "연결 메뉴"),
+                        ("우클릭 · Esc", "연결 모드 취소"),
+                    ],
+                ),
+            ];
+            for (title, rows) in groups {
+                ui.label(section_title(t(lang, title)));
+                egui::Grid::new(("shortcut-grid", title))
+                    .num_columns(2)
+                    .spacing([16.0, 4.0])
+                    .show(ui, |ui| {
+                        for (keys, what) in rows {
+                            ui.label(egui::RichText::new(t(lang, keys)).monospace());
+                            ui.label(t(lang, what));
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(6.0);
+            }
+        });
         if !open {
             self.shortcuts_open = false;
         }
@@ -538,49 +548,67 @@ impl App {
         self.stage_modal_rect(ctx, "modal-about");
         let mut open = true;
         let mut close_req = false;
-        egui::Window::new(t(lang, "정보"))
-            .id(egui::Id::unique("modal-about"))
-            .order(egui::Order::Foreground)
-            .open(&mut open)
-            .resizable(false)
-            .default_size([380.0, 340.0])
-            .show(ctx, |ui| {
-                ui.label(brand_title(
-                    "Symphony Canvas",
-                    palette(self.config.theme).brand,
-                ));
-                ui.label(subtle(format!(
-                    "{} {}",
-                    t(lang, "버전"),
-                    env!("CARGO_PKG_VERSION")
-                )));
-                ui.separator();
-                ui.label(t(
-                    lang,
-                    "노드형 멀티 프롬프트 캔버스 (Claude·OpenAI·Gemini·DeepSeek·Meta·Ollama + MCP)",
-                ));
-                ui.label(subtle(t(lang, "라이선스: Apache-2.0")));
-                ui.label(subtle(t(
-                    lang,
-                    "API 키는 '이 PC에 키 저장'을 켤 때만 디스크에 저장됩니다.",
-                )));
-                ui.label(subtle(t(
-                    lang,
-                    "언급된 타사 상표는 호환성 표시용이며 제휴 관계가 아닙니다.",
-                )));
-                ui.separator();
-                if ui.button(t(lang, "오픈소스 라이선스 고지")).clicked() {
-                    self.notices_open = true;
-                    close_req = true;
-                }
-                if ui.button(t(lang, "단축키 보기 (F1)")).clicked() {
-                    self.shortcuts_open = true;
-                    close_req = true;
-                }
-                if ui.button(t(lang, "닫기")).clicked() {
-                    close_req = true;
-                }
-            });
+        let pal = palette(self.config.theme);
+        let version = format!("{} {}", t(lang, "버전"), env!("CARGO_PKG_VERSION"));
+        crate::gui::Shell::new(
+            "modal-about",
+            crate::gui::Icon::Info,
+            "Symphony Canvas",
+            lang,
+            self.config.theme,
+        )
+        .subtitle(&version)
+        .size(420.0, 360.0)
+        .fixed()
+        .scroll()
+        .show(ctx, &mut open, |ui| {
+            ui.label(t(
+                lang,
+                "노드형 멀티 프롬프트 캔버스 (Claude·OpenAI·Gemini·DeepSeek·Meta·Ollama + MCP)",
+            ));
+            ui.label(subtle(t(lang, "라이선스: Apache-2.0")));
+            ui.label(subtle(t(
+                lang,
+                "API 키는 '이 PC에 키 저장'을 켤 때만 디스크에 저장됩니다.",
+            )));
+            ui.label(subtle(t(
+                lang,
+                "언급된 타사 상표는 호환성 표시용이며 제휴 관계가 아닙니다.",
+            )));
+            ui.add_space(8.0);
+            if crate::gui::action_row(
+                ui,
+                &pal,
+                crate::gui::Icon::Doc,
+                t(lang, "오픈소스 라이선스 고지"),
+                t(lang, "함께 쓰는 크레이트·글꼴의 라이선스 전문"),
+                false,
+            )
+            .clicked()
+            {
+                self.notices_open = true;
+                close_req = true;
+            }
+            ui.add_space(4.0);
+            if crate::gui::action_row(
+                ui,
+                &pal,
+                crate::gui::Icon::Keyboard,
+                t(lang, "단축키 보기 (F1)"),
+                t(lang, "키보드로 하는 모든 동작"),
+                false,
+            )
+            .clicked()
+            {
+                self.shortcuts_open = true;
+                close_req = true;
+            }
+            if crate::gui::footer(ui, &pal, &[(t(lang, "닫기"), crate::gui::Weight::Plain)])
+                .is_some()
+            {
+                close_req = true;
+            }
+        });
         if close_req {
             open = false;
         }
@@ -599,51 +627,53 @@ impl App {
         self.stage_modal_rect(ctx, "notices-window");
         let lang = self.config.lang;
         let mut open = true;
-        egui::Window::new(t(lang, "오픈소스 라이선스 고지"))
-            .id(egui::Id::unique("notices-window"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_size([640.0, 520.0])
-            .min_size([420.0, 280.0])
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button(t(lang, "전체 복사")).clicked() {
-                        ctx.copy_text(THIRD_PARTY_NOTICES.to_string());
-                        self.status =
-                            t(lang, "오픈소스 라이선스 고지문을 클립보드에 복사했습니다.")
-                                .to_string();
-                    }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.notices_filter)
-                            .id(egui::Id::unique("notices-filter"))
-                            .desired_width(f32::INFINITY)
-                            .hint_text(t(lang, "크레이트·폰트·라이선스 검색")),
-                    );
-                });
-                ui.separator();
-                let query = self.notices_filter.trim().to_ascii_lowercase();
-                let filtered: Vec<&str>;
-                let shown: &[&str] = if query.is_empty() {
-                    &LINES
-                } else {
-                    filtered = LINES
-                        .iter()
-                        .copied()
-                        .filter(|line| line.to_ascii_lowercase().contains(&query))
-                        .collect();
-                    &filtered
-                };
-                let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(14.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("notices-scroll")
-                    .auto_shrink([false, false])
-                    .show_rows(ui, row_h, shown.len(), |ui, range| {
-                        for &line in &shown[range] {
-                            ui.label(egui::RichText::new(line).monospace());
-                        }
-                    });
+        crate::gui::Shell::new(
+            "notices-window",
+            crate::gui::Icon::Doc,
+            t(lang, "오픈소스 라이선스 고지"),
+            lang,
+            self.config.theme,
+        )
+        .subtitle(t(lang, "함께 쓰는 크레이트·글꼴의 라이선스 전문"))
+        .size(640.0, 520.0)
+        .min_size(420.0, 280.0)
+        .show(ctx, &mut open, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button(t(lang, "전체 복사")).clicked() {
+                    ctx.copy_text(THIRD_PARTY_NOTICES.to_string());
+                    self.status =
+                        t(lang, "오픈소스 라이선스 고지문을 클립보드에 복사했습니다.").to_string();
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.notices_filter)
+                        .id(egui::Id::unique("notices-filter"))
+                        .desired_width(f32::INFINITY)
+                        .hint_text(t(lang, "크레이트·폰트·라이선스 검색")),
+                );
             });
+            ui.separator();
+            let query = self.notices_filter.trim().to_ascii_lowercase();
+            let filtered: Vec<&str>;
+            let shown: &[&str] = if query.is_empty() {
+                &LINES
+            } else {
+                filtered = LINES
+                    .iter()
+                    .copied()
+                    .filter(|line| line.to_ascii_lowercase().contains(&query))
+                    .collect();
+                &filtered
+            };
+            let row_h = ui.text_style_height(&egui::TextStyle::Monospace).max(14.0);
+            egui::ScrollArea::vertical()
+                .id_salt("notices-scroll")
+                .auto_shrink([false, false])
+                .show_rows(ui, row_h, shown.len(), |ui, range| {
+                    for &line in &shown[range] {
+                        ui.label(egui::RichText::new(line).monospace());
+                    }
+                });
+        });
         if !open {
             self.notices_open = false;
         }
@@ -680,15 +710,18 @@ impl App {
         // Some(true): save first; Some(false): open without saving.
         let mut choice: Option<bool> = None;
         let mut cancelled = false;
-        egui::Window::new(t(lang, "이 파일을 열까요?"))
-            .id(egui::Id::unique("modal-open-confirm"))
-            .order(egui::Order::Foreground)
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .default_size([360.0, 150.0])
-            .show(ctx, |ui| {
-                ui.add(egui::Label::new(name).truncate());
+        let pal = palette(self.config.theme);
+        crate::gui::Shell::new(
+            "modal-open-confirm",
+            crate::gui::Icon::Open,
+            t(lang, "이 파일을 열까요?"),
+            lang,
+            self.config.theme,
+        )
+        .size(420.0, 180.0)
+        .confirm()
+        .show(ctx, &mut open, |ui| {
+                ui.add(egui::Label::new(bold(egui::RichText::new(name))).truncate());
                 ui.label(if unsaved {
                     t(
                         lang,
@@ -701,22 +734,33 @@ impl App {
                     )
                 });
                 self.stop_warning(ui);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if unsaved {
-                        if ui.button(t(lang, "저장하고 열기")).clicked() {
-                            choice = Some(true);
-                        }
-                        if ui.button(t(lang, "저장 없이 열기")).clicked() {
-                            choice = Some(false);
-                        }
-                    } else if ui.button(t(lang, "열기")).clicked() {
-                        choice = Some(false);
+                use crate::gui::Weight::{Danger, Plain, Primary};
+                if unsaved {
+                    match crate::gui::footer(
+                        ui,
+                        &pal,
+                        &[
+                            (t(lang, "저장하고 열기"), Primary),
+                            (t(lang, "저장 없이 열기"), Danger),
+                            (t(lang, "취소"), Plain),
+                        ],
+                    ) {
+                        Some(0) => choice = Some(true),
+                        Some(1) => choice = Some(false),
+                        Some(_) => cancelled = true,
+                        None => {}
                     }
-                    if ui.button(t(lang, "취소")).clicked() {
-                        cancelled = true;
+                } else {
+                    match crate::gui::footer(
+                        ui,
+                        &pal,
+                        &[(t(lang, "열기"), Primary), (t(lang, "취소"), Plain)],
+                    ) {
+                        Some(0) => choice = Some(false),
+                        Some(_) => cancelled = true,
+                        None => {}
                     }
-                });
+                }
             });
         match choice {
             Some(true) if !self.config.doc_path.is_empty() => {
@@ -753,25 +797,38 @@ impl App {
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let mut open = true;
         let (mut overwrite, mut save_as, mut cancelled) = (false, false, false);
-        egui::Window::new(t(lang, "다른 곳에서 바뀐 파일입니다"))
-            .id(egui::Id::unique("modal-overwrite-confirm"))
-            .order(egui::Order::Foreground)
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .default_size([380.0, 150.0])
-            .show(ctx, |ui| {
-                ui.add(egui::Label::new(name).truncate());
+        let pal = palette(self.config.theme);
+        crate::gui::Shell::new(
+            "modal-overwrite-confirm",
+            crate::gui::Icon::Warn,
+            t(lang, "다른 곳에서 바뀐 파일입니다"),
+            lang,
+            self.config.theme,
+        )
+        .size(440.0, 180.0)
+        .confirm()
+        .show(ctx, &mut open, |ui| {
+                ui.add(egui::Label::new(bold(egui::RichText::new(name))).truncate());
                 ui.label(t(
                     lang,
                     "이 캔버스를 열거나 저장한 뒤 파일이 바뀌었습니다 (다른 PC, 동기화 폴더). 덮어쓰면 그 변경은 사라집니다.",
                 ));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    overwrite = ui.button(t(lang, "덮어쓰기")).clicked();
-                    save_as = ui.button(t(lang, "다른 이름으로 저장")).clicked();
-                    cancelled = ui.button(t(lang, "취소")).clicked();
-                });
+                use crate::gui::Weight::{Danger, Plain, Primary};
+                // The safe way out is the first choice: a copy keeps both versions.
+                match crate::gui::footer(
+                    ui,
+                    &pal,
+                    &[
+                        (t(lang, "다른 이름으로 저장"), Primary),
+                        (t(lang, "덮어쓰기"), Danger),
+                        (t(lang, "취소"), Plain),
+                    ],
+                ) {
+                    Some(0) => save_as = true,
+                    Some(1) => overwrite = true,
+                    Some(_) => cancelled = true,
+                    None => {}
+                }
             });
         if overwrite {
             self.overwrite_confirm = None;
@@ -793,28 +850,35 @@ impl App {
         let mut open = true;
         let mut choice: Option<bool> = None;
         let mut close_req = false;
-        egui::Window::new(t(lang, "새로 시작할까요?"))
-            .id(egui::Id::unique("modal-new-confirm"))
-            .order(egui::Order::Foreground)
-            .open(&mut open)
-            .resizable(false)
-            .default_size([360.0, 180.0])
-            .show(ctx, |ui| {
-                ui.label(t(lang, "저장하지 않은 내용이 사라집니다."));
-                self.stop_warning(ui);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button(t(lang, "저장하고 새로 만들기")).clicked() {
-                        choice = Some(true);
-                    }
-                    if ui.button(t(lang, "저장하지 않고 새로 만들기")).clicked() {
-                        choice = Some(false);
-                    }
-                    if ui.button(t(lang, "취소")).clicked() {
-                        close_req = true;
-                    }
-                });
-            });
+        let pal = palette(self.config.theme);
+        crate::gui::Shell::new(
+            "modal-new-confirm",
+            crate::gui::Icon::NewPage,
+            t(lang, "새로 시작할까요?"),
+            lang,
+            self.config.theme,
+        )
+        .size(440.0, 180.0)
+        .confirm()
+        .show(ctx, &mut open, |ui| {
+            ui.label(t(lang, "저장하지 않은 내용이 사라집니다."));
+            self.stop_warning(ui);
+            use crate::gui::Weight::{Danger, Plain, Primary};
+            match crate::gui::footer(
+                ui,
+                &pal,
+                &[
+                    (t(lang, "저장하고 새로 만들기"), Primary),
+                    (t(lang, "저장하지 않고 새로 만들기"), Danger),
+                    (t(lang, "취소"), Plain),
+                ],
+            ) {
+                Some(0) => choice = Some(true),
+                Some(1) => choice = Some(false),
+                Some(_) => close_req = true,
+                None => {}
+            }
+        });
         if close_req {
             open = false;
         }
@@ -1748,91 +1812,113 @@ impl App {
             .unwrap_or_default();
         self.stage_modal_rect(ctx, "modal-tool");
         let mut open = true;
-        egui::Window::new(t(lang, "도구 실행 — {title}").replace("{title}", &title))
-            .id(egui::Id::unique("modal-tool"))
-            .order(egui::Order::Foreground)
-            .open(&mut open)
-            .resizable(true)
-            .default_size([380.0, 300.0])
-            .show(ctx, |ui| {
-                let connected = self.mcp.connected_names();
-                if connected.is_empty() {
-                    ui.label(subtle(t(
-                        lang,
-                        "연결된 MCP 서버가 없습니다. 설정 → MCP 연결에서 서버를 연결하세요.",
-                    )));
-                    return;
-                }
-                if self.tool_server.is_empty() || !connected.contains(&self.tool_server) {
-                    self.tool_server = connected[0].clone();
-                    self.tool_name.clear();
-                }
-                egui::ComboBox::from_label(t(lang, "서버"))
-                    .selected_text(&self.tool_server)
-                    .show_ui(ui, |ui| {
-                        for name in &connected {
-                            ui.selectable_value(&mut self.tool_server, name.clone(), name);
-                        }
-                    });
-                let names: Vec<String> = self
-                    .mcp_tools
-                    .iter()
-                    .filter(|t| t.server == self.tool_server)
-                    .map(|t| t.name.clone())
-                    .collect();
-                if names.is_empty() {
-                    ui.label(subtle(t(
-                        lang,
-                        "이 서버의 도구 목록이 없습니다. 설정에서 새로고침하세요.",
-                    )));
-                } else {
-                    if self.tool_name.is_empty() || !names.contains(&self.tool_name) {
-                        self.tool_name = names[0].clone();
-                    }
-                    egui::ComboBox::from_label(t(lang, "도구"))
-                        .selected_text(&self.tool_name)
-                        .show_ui(ui, |ui| {
-                            for name in &names {
-                                ui.selectable_value(&mut self.tool_name, name.clone(), name);
-                            }
-                        });
-                    if let Some(desc) = self
-                        .mcp_tools
-                        .iter()
-                        .find(|t| t.server == self.tool_server && t.name == self.tool_name)
-                        .map(|t| t.description.clone())
-                        && !desc.is_empty()
-                    {
-                        ui.label(subtle(&desc));
-                    }
-                }
-                ui.label(t(lang, "인자 (JSON 객체):"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.tool_args)
-                        .desired_width(340.0)
-                        .hint_text("{}"),
-                );
-                ui.horizontal(|ui| {
-                    if theme_button(ui, t(lang, "도구 실행"), palette(self.config.theme).accent)
-                        .clicked()
-                        && self.spawn_tool_call(
-                            node_id,
-                            self.tool_server.clone(),
-                            self.tool_name.clone(),
-                            self.tool_args.clone(),
-                        )
-                    {
-                        self.tool_menu_for = None;
-                    }
-                    if ui.button(t(lang, "닫기")).clicked() {
-                        self.tool_menu_for = None;
-                    }
-                });
+        let pal = palette(self.config.theme);
+        crate::gui::Shell::new(
+            "modal-tool",
+            crate::gui::Icon::Wrench,
+            t(lang, "도구 실행"),
+            lang,
+            self.config.theme,
+        )
+        .subtitle(&title)
+        .size(440.0, 340.0)
+        .min_size(340.0, 220.0)
+        .show(ctx, &mut open, |ui| {
+            let connected = self.mcp.connected_names();
+            if connected.is_empty() {
                 ui.label(subtle(t(
                     lang,
-                    "결과는 노드의 컨텍스트로 첨부되어 다음 생성에 함께 전송됩니다.",
+                    "연결된 MCP 서버가 없습니다. 설정 → MCP 연결에서 서버를 연결하세요.",
                 )));
-            });
+                return;
+            }
+            if self.tool_server.is_empty() || !connected.contains(&self.tool_server) {
+                self.tool_server = connected[0].clone();
+                self.tool_name.clear();
+            }
+            let names: Vec<String> = self
+                .mcp_tools
+                .iter()
+                .filter(|t| t.server == self.tool_server)
+                .map(|t| t.name.clone())
+                .collect();
+            if !names.is_empty() && (self.tool_name.is_empty() || !names.contains(&self.tool_name))
+            {
+                self.tool_name = names[0].clone();
+            }
+            // A label column and a field column, as a form.
+            egui::Grid::new("tool-form")
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(t(lang, "서버"));
+                    egui::ComboBox::from_id_salt("tool-server")
+                        .selected_text(&self.tool_server)
+                        .show_ui(ui, |ui| {
+                            for name in &connected {
+                                ui.selectable_value(&mut self.tool_server, name.clone(), name);
+                            }
+                        });
+                    ui.end_row();
+                    if !names.is_empty() {
+                        ui.label(t(lang, "도구"));
+                        egui::ComboBox::from_id_salt("tool-name")
+                            .selected_text(&self.tool_name)
+                            .show_ui(ui, |ui| {
+                                for name in &names {
+                                    ui.selectable_value(&mut self.tool_name, name.clone(), name);
+                                }
+                            });
+                        ui.end_row();
+                    }
+                });
+            if names.is_empty() {
+                ui.label(subtle(t(
+                    lang,
+                    "이 서버의 도구 목록이 없습니다. 설정에서 새로고침하세요.",
+                )));
+            } else if let Some(desc) = self
+                .mcp_tools
+                .iter()
+                .find(|t| t.server == self.tool_server && t.name == self.tool_name)
+                .map(|t| t.description.clone())
+                && !desc.is_empty()
+            {
+                ui.label(subtle(&desc));
+            }
+            ui.add_space(4.0);
+            ui.label(t(lang, "인자 (JSON 객체):"));
+            ui.add(
+                egui::TextEdit::multiline(&mut self.tool_args)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .code_editor()
+                    .hint_text("{}"),
+            );
+            ui.label(subtle(t(
+                lang,
+                "결과는 노드의 컨텍스트로 첨부되어 다음 생성에 함께 전송됩니다.",
+            )));
+            use crate::gui::Weight::{Plain, Primary};
+            match crate::gui::footer(
+                ui,
+                &pal,
+                &[(t(lang, "도구 실행"), Primary), (t(lang, "닫기"), Plain)],
+            ) {
+                Some(0) => {
+                    if self.spawn_tool_call(
+                        node_id,
+                        self.tool_server.clone(),
+                        self.tool_name.clone(),
+                        self.tool_args.clone(),
+                    ) {
+                        self.tool_menu_for = None;
+                    }
+                }
+                Some(_) => self.tool_menu_for = None,
+                None => {}
+            }
+        });
         if !open {
             self.tool_menu_for = None;
         }
@@ -1851,26 +1937,30 @@ impl App {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         let mut open = true;
-        egui::Window::new(t(lang, "블루프린트 — 프롬프트로 노드 만들기"))
-            .id(egui::Id::unique("modal-blueprint"))
-            .order(egui::Order::Foreground)
-            .open(&mut open)
-            .resizable(true)
-            .default_size([560.0, 600.0])
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("blueprint-scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        self.blueprint_request_ui(ui);
-                        if self.blueprint_preview.is_some() {
-                            ui.separator();
-                            self.blueprint_preview_ui(ui);
-                        }
+        crate::gui::Shell::new(
+            "modal-blueprint",
+            crate::gui::Icon::Sparkle,
+            t(lang, "블루프린트"),
+            lang,
+            self.config.theme,
+        )
+        .subtitle(t(lang, "프롬프트로 노드 여러 개 만들기"))
+        .size(580.0, 620.0)
+        .min_size(380.0, 300.0)
+        .show(ctx, &mut open, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("blueprint-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.blueprint_request_ui(ui);
+                    if self.blueprint_preview.is_some() {
                         ui.separator();
-                        self.blueprint_library_ui(ui);
-                    });
-            });
+                        self.blueprint_preview_ui(ui);
+                    }
+                    ui.separator();
+                    self.blueprint_library_ui(ui);
+                });
+        });
         if !open {
             self.blueprint_open = false;
         }
@@ -2287,11 +2377,8 @@ impl App {
         let (output, note) = (shown.to_string(), note);
         let image_path = node.image_path.clone();
         let pal = palette(self.config.theme);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("●").color(pal.accent).size(14.0));
-            ui.label(section_title(&title));
-        });
-        hud_rule(ui, pal.accent);
+        let chars = t(lang, "{n}자").replace("{n}", &node.output.chars().count().to_string());
+        crate::gui::window_header(ui, &pal, crate::gui::Icon::Doc, &title, &chars, |_| {});
         // View options: font size and monospace. Shares settings with the live results view.
         let text_cfg_before = (self.config.text_size, self.config.text_mono);
         ui.horizontal_wrapped(|ui| {
@@ -2373,35 +2460,38 @@ impl App {
         self.stage_modal_rect(ctx, "modal-combined-zoom");
         let mut open = true;
         let mut close_clicked = false;
-        egui::Window::new(t(lang, "전체 결과 — 전문"))
-            .id(egui::Id::unique("modal-combined-zoom"))
-            .order(egui::Order::Foreground)
-            .open(&mut open)
-            .resizable(true)
-            .default_size([620.0, 440.0])
-            .min_size([360.0, 240.0])
-            .show(ctx, |ui| {
-                // Keeps content inside the scroll area so the window does not fill the screen.
-                // Users resize freely by dragging corners (no max size).
-                egui::ScrollArea::both()
-                    .auto_shrink([false, false])
-                    .max_height((ui.available_height() - 40.0).max(120.0))
-                    .show(ui, |ui| {
-                        ui.add(egui::Label::new(text).wrap().selectable(true));
-                        if let Some(note) = &note {
-                            ui.label(subtle(note.as_str()));
-                        }
-                    });
-                ui.horizontal(|ui| {
-                    if ui.button(t(lang, "전체 복사")).clicked() {
-                        ctx.copy_text(all.to_string());
-                        self.status = t(lang, "전체 결과를 복사했습니다.").to_string();
-                    }
-                    if ui.button(t(lang, "닫기")).clicked() {
-                        close_clicked = true;
+        crate::gui::Shell::new(
+            "modal-combined-zoom",
+            crate::gui::Icon::Doc,
+            t(lang, "전체 결과 — 전문"),
+            lang,
+            self.config.theme,
+        )
+        .subtitle(t(lang, "모든 노드의 출력을 한 글로"))
+        .size(640.0, 460.0)
+        .min_size(360.0, 240.0)
+        .show(ctx, &mut open, |ui| {
+            // Keeps content inside the scroll area so the window does not fill the screen.
+            // Users resize freely by dragging corners (no max size).
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .max_height((ui.available_height() - 40.0).max(120.0))
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(text).wrap().selectable(true));
+                    if let Some(note) = &note {
+                        ui.label(subtle(note.as_str()));
                     }
                 });
+            ui.horizontal(|ui| {
+                if ui.button(t(lang, "전체 복사")).clicked() {
+                    ctx.copy_text(all.to_string());
+                    self.status = t(lang, "전체 결과를 복사했습니다.").to_string();
+                }
+                if ui.button(t(lang, "닫기")).clicked() {
+                    close_clicked = true;
+                }
             });
+        });
         if !open || close_clicked {
             self.show_combined_zoom = false;
         }

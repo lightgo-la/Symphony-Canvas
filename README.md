@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-dca282.svg?logo=rust)](https://www.rust-lang.org/)
 [![GUI](https://img.shields.io/badge/GUI-egui_%2F_eframe_0.37-007ec6.svg)](https://github.com/emilk/egui)
 [![MCP](https://img.shields.io/badge/MCP-2026--07--28_Client_%26_Server-6e56cf.svg)](https://modelcontextprotocol.io/)
-[![Tests](https://img.shields.io/badge/Tests-1%2C073_Passing_%2B_40k_QC-2ea043.svg)](#-8-development--quality-assurance)
+[![Tests](https://img.shields.io/badge/Tests-1%2C233_Passing_%2B_40k_QC-2ea043.svg)](#-8-development--quality-assurance)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 > **A zero-lag, local-first Rust desktop canvas for orchestrating multi-provider LLM pipelines, bidirectional MCP agents, local RAG knowledge bases, dataset evaluation suites, and native Office/HWPX/PDF report generation — engineered to scale smoothly to 5,000+ nodes.**
@@ -22,6 +22,7 @@
 - **양방향 MCP & 에이전트 스킬 (`SKILL.md`):** 로컬(`stdio`) 및 원격(`Streamable HTTP`) MCP 서버 호출뿐 아니라 **캔버스 자체를 로컬 MCP 서버 및 웹훅(`/hook`)으로 노출**해 Claude Code 등 외부 에이전트에서 캔버스를 제어할 수 있습니다. SHA-256 매니페스트 승인 기반 `SKILL.md`, 스킬 A/B 벤치마크, 초안 자동 생성을 지원합니다.
 - **로컬 하이브리드 RAG·기억·실시간 팩트체크:** 내 문서 폴더(`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, 코드/텍스트)를 로컬 색인해 의미+키워드 결합 검색으로 답변하고, 결과물에 대해 웹 근거 기반 주장별 팩트체크·교차 검증·오류 진단을 수행합니다.
 - **네이티브 문서 생성 & 보안 신뢰 경계:** 마크다운/표 출력을 실제 **Word(`.docx`), Excel(`.xlsx`), PowerPoint(`.pptx`), 한글(`.hwpx`), PDF, HTML, RTF**로 바로 내보내며, 외부 입력 오염 추적(Taint Tracking) 승인 게이트와 OS 사용자별 키 암호화(Windows DPAPI · macOS 키체인 · Linux 키링)·프로세스 트리 격리를 기본 탑재했습니다.
+- **아이콘 레일 화면과 34개 언어:** 왼쪽 레일(실행·파일·만들기·노드·편집·화면·설정)과 오른쪽 레일(결과·선택 노드·AI 분석·공유)이 기능을 카드·타일 페이지로 펼치고, 모든 기능 창이 같은 틀을 씁니다. 화면은 한국어·영어와 중국어(간체·번체)·일본어·스페인어·프랑스어·독일어·베트남어 등 34개 언어로 바꿀 수 있습니다(영어·한국어 외에는 기계 번역).
 - **지원 OS:** Windows 10/11 (64비트, x64·ARM64), macOS 11 이상 (Apple Silicon·Intel 공용), Linux 64비트: Ubuntu 22.04 이상, RHEL 9 이상(Rocky·AlmaLinux), Fedora 44 이상, Alpine 3.22 이상, Arch.
 - **라이선스:** `Apache-2.0` ([LICENSE](LICENSE), [NOTICE](NOTICE), 제3자 및 내장 폰트 고지 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) / 앱 내 **정보 → 오픈소스 라이선스 고지** 탑재).
 
@@ -42,7 +43,9 @@
 - **📚 Local Hybrid RAG, Canvas Memory & Grounded Live AI:** Index local folders (`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, Markdown, code) for hybrid semantic + lexical retrieval; persist cross-run key-value `Canvas Memory`; run web- and memory-grounded **Fact Checks**, **Dual-AI Cross-Checks**, **Executive Reports**, **Error Diagnoses**, and **Run-to-Run Diffs** on live outputs.
 - **📄 Native Office, Hanword (`.hwpx`) & PDF Generation:** Convert markdown, tables, or JSON directly into styled **Word (`.docx`)**, **Excel (`.xlsx`)**, **PowerPoint (`.pptx`)**, **Korean Hanword (`.hwpx`, KS X 6101)**, **PDF**, **HTML** (CSP-locked), **RTF**, **CSV/TSV**, and **JSON**, complete with a visual **Report Designer**.
 - **🧪 Local Evaluation Suites, Semantic Versioning & FinOps:** Run dataset-driven regression suites (`{{var.column}}` bindings, deterministic assertions + LLM judge grading), compare run-semantic canvas snapshots, estimate batch token costs upfront, enforce hard USD budget caps, submit 50%-off provider Batch API jobs, and configure escalating model fallback chains.
-- **🛡️ Taint-Tracked Security & Accessibility:** **Windows DPAPI**, the **macOS Keychain** or the **Linux keyring** encrypts saved secrets per OS user (or keep keys strictly in volatile RAM); untrusted canvases and external web/file inputs are **taint-tracked** and pause for explicit human approval before any side-effect node (`Http`, `Notify`, `FileWrite`, `SystemWrite`, `Python`); child processes end with their whole tree (**Windows Job Objects**, process groups on macOS and Linux); **34 themes**, **KO/EN bilingual UI**, and **AccessKit** screen-reader support come built in.
+- **🛡️ Taint-Tracked Security & Accessibility:** **Windows DPAPI**, the **macOS Keychain** or the **Linux keyring** encrypts saved secrets per OS user (or keep keys strictly in volatile RAM); untrusted canvases and external web/file inputs are **taint-tracked** and pause for explicit human approval before any side-effect node (`Http`, `Notify`, `FileWrite`, `SystemWrite`, `Python`); child processes end with their whole tree (**Windows Job Objects**, process groups on macOS and Linux); **34 themes**, a **UI in 34 languages**, and **AccessKit** screen-reader support come built in.
+- **🧭 Icon Rails & Feature Pages:** A left rail (Run, File, Make, Node, Edit, View, Settings) and a right rail (Results, Selected node, AI analysis, Share) open each function as a page of cards and tiles beside the canvas; pressing the open icon again folds the page away. Every feature window shares one frame (painted icon header, weighted footer buttons, one Esc/close registry), and narrow windows give room to the canvas first.
+- **🌐 34 UI Languages:** Korean, English, Simplified and Traditional Chinese, Japanese, Spanish, French, German, Portuguese, Russian, Italian, Turkish, Vietnamese, Indonesian, Malay, Polish, Ukrainian, Dutch, Filipino, Swahili, Romanian, Czech, Greek, Hungarian, Swedish, Uzbek, Azerbaijani, Danish, Finnish, Norwegian, Slovak, Bulgarian, Croatian and Serbian. The first run follows the system language; each language draws with a system font that has its script (Chinese and Japanese with their own Han shapes). Languages other than Korean and English are machine translations, checked for every key, placeholder and line break; corrections are welcome.
 
 ---
 
@@ -50,7 +53,7 @@
 
 ```mermaid
 flowchart LR
-    UI["egui 0.37 Native Canvas<br/>(34 Themes · KO/EN · AccessKit)"]
+    UI["egui 0.37 Native Canvas<br/>(34 Themes · 34 Languages · AccessKit)"]
     SCHED["Topological Scheduler & Run Control<br/>(Retries · Budget Cap · Cache · Versions)"]
     TAINT["Taint & Approval Gate<br/>(Untrusted Canvas / External Input Guard)"]
     WORKERS["Background OS Worker Threads"]
@@ -186,7 +189,7 @@ Press **`F1`** anytime in the app to open the complete shortcut reference.
 
 ---
 
-## 📁 7. Project Structure (67 Modules)
+## 📁 7. Project Structure (69 Modules)
 
 ```text
 src/
@@ -196,6 +199,10 @@ src/
 ├── state.rs         Application state, undo/redo stack, modal/overlay management
 ├── node.rs          Pure graph model, 49 NodeModes, cycle detection, topological sort
 ├── cards.rs         Immediate-mode canvas, node cards, ports, links, groups, minimap
+├── menupage.rs      Left icon rail & feature pages (run, file, make, node, edit, view, settings)
+├── rightpage.rs     Right icon rail & pages (results, selected node, AI analysis, share)
+├── gui.rs           Shared painted icons, cards, tiles, rows & the feature-window shell
+├── winreg.rs        Registry of every feature window (kind, Esc rule, open & close)
 ├── inspector.rs     Right-panel selected-node editor & shared option controls
 ├── panels.rs        Settings, About, Third-Party Notices viewer, Blueprint & Tool modals
 ├── run.rs           Multi-threaded job execution (LLM, Agent, MCP, Python, Web, RAG)
@@ -222,6 +229,7 @@ src/
 ├── knowledge.rs     Local document chunker, embedder & hybrid semantic+lexical index
 ├── kbapp.rs         Background Knowledge Base builder, cost check & node integration
 ├── memory.rs        Persistent cross-run key-value Canvas Memory (`remember` / `recall`)
+├── http.rs         Shared blocking HTTP client cache (one per timeout)
 ├── web.rs           Search APIs (Brave, Tavily, Serper, DeepSeek, DDG) & SSRF-safe crawler
 ├── liveai.rs        Grounded AI over live outputs (Fact Check, Dual-AI, Report, Diagnosis)
 ├── liveground.rs    Source policies, domain caps, claim extraction & deterministic checks
@@ -245,11 +253,11 @@ src/
 ├── store.rs         JSON autosave/restore & credential-stripped sharing export
 ├── proctree.rs      Child-process tree lifecycle (Windows Job Objects, process groups)
 ├── filedialog.rs    Non-blocking threaded native file/folder dialogs
-├── fonts.rs         OS Korean system font registration & full UI glyph coverage test
+├── fonts.rs         Per-language system font chains & glyph coverage tests for every language
 ├── memofont.rs      Async installed-font catalog & rich per-note/memo text styling
 ├── copytext.rs      Universal right-click copy & text-field context menus
 ├── theme.rs         34 built-in color themes & WCAG contrast helpers
-├── i18n.rs          Complete Korean/English bilingual dictionary & key-coverage verifier
+├── i18n.rs          Korean-keyed UI dictionary, 34 languages (`src/locales/*.json`) & key verifier
 ├── zoom.rs          Cursor-anchored wheel-zoom & marquee selection math
 ├── usability.rs     10,000-scenario randomized graph & state invariant test suite
 ├── qc.rs            30,000-case randomized QC suites (blueprints, placements, UI frames)
@@ -260,11 +268,11 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete KO/EN translation key coverage, Windows, macOS and Ubuntu font glyph coverage, and **1,210 automated tests** (including **40,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **1,233 automated tests** (including **40,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (1,210 unit + usability + QC tests)
+cargo t                                  # Full test suite (1,233 unit + usability + QC tests)
 cargo t -- qc_                           # Run 30k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check

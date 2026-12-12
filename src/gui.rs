@@ -1,0 +1,1623 @@
+//! Shared GUI pieces: painted icons, cards, tiles and rows. The menu's pages and the
+//! feature windows draw with these so they read as one app.
+use eframe::egui::{
+    self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2,
+};
+
+use crate::theme::*;
+
+/// The icons the menu draws. Painted as shapes, not font glyphs: a glyph missing from the
+/// installed fonts shows as a box, and tests (which have no fonts) cannot see that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Icon {
+    Folder,
+    Open,
+    Play,
+    AddBox,
+    Eye,
+    Nodes,
+    Pencil,
+    Gear,
+    Save,
+    SaveAs,
+    NewPage,
+    Share,
+    Undo,
+    Redo,
+    Trash,
+    Sparkle,
+    Mic,
+    Info,
+    Grid,
+    Collapse,
+    Expand,
+    Chip,
+    Gauge,
+    Check,
+    Globe,
+    Book,
+    Bell,
+    Plug,
+    Contrast,
+    Close,
+    Warn,
+    Clock,
+    Layers,
+    Bookmark,
+    ListCheck,
+    Braces,
+    Keyboard,
+    Wrench,
+    Question,
+    TextFormat,
+    Doc,
+    Pulse,
+    Chart,
+    Copy,
+    Mail,
+}
+
+/// Points of an arc around `c` (radius `r`, angles in radians, y down).
+fn arc(c: Pos2, r: f32, a0: f32, a1: f32, n: usize) -> Vec<Pos2> {
+    (0..=n)
+        .map(|i| {
+            let a = a0 + (a1 - a0) * i as f32 / n as f32;
+            pos2(c.x + r * a.cos(), c.y + r * a.sin())
+        })
+        .collect()
+}
+
+/// Draws `icon` inside `rect` in `color`.
+pub(crate) fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    p.extend(icon_shapes(rect, icon, color));
+}
+
+/// The shapes of `icon` drawn inside `rect`.
+fn icon_shapes(rect: Rect, icon: Icon, color: Color32) -> Vec<egui::Shape> {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) / 2.0;
+    let st = Stroke::new((s * 0.15).max(1.3), color);
+    let at = |x: f32, y: f32| pos2(c.x + x * s, c.y + y * s);
+    let line = |pts: Vec<Pos2>| egui::Shape::line(pts, st);
+    let closed = |pts: Vec<Pos2>| egui::Shape::closed_line(pts, st);
+    let filled = |pts: Vec<Pos2>| egui::Shape::convex_polygon(pts, color, Stroke::NONE);
+    let floppy = |s2: f32, dx: f32, dy: f32| {
+        let at = |x: f32, y: f32| pos2(c.x + (x * s2 + dx) * s, c.y + (y * s2 + dy) * s);
+        vec![
+            closed(vec![
+                at(-0.8, -0.8),
+                at(0.5, -0.8),
+                at(0.8, -0.5),
+                at(0.8, 0.8),
+                at(-0.8, 0.8),
+            ]),
+            closed(vec![
+                at(-0.45, -0.8),
+                at(0.35, -0.8),
+                at(0.35, -0.35),
+                at(-0.45, -0.35),
+            ]),
+            closed(vec![
+                at(-0.5, 0.15),
+                at(0.5, 0.15),
+                at(0.5, 0.8),
+                at(-0.5, 0.8),
+            ]),
+        ]
+    };
+    let shapes: Vec<egui::Shape> = match icon {
+        Icon::Folder => vec![closed(vec![
+            at(-0.85, -0.6),
+            at(-0.25, -0.6),
+            at(-0.1, -0.4),
+            at(0.85, -0.4),
+            at(0.85, 0.7),
+            at(-0.85, 0.7),
+        ])],
+        Icon::Open => vec![
+            line(vec![
+                at(0.65, -0.15),
+                at(0.65, -0.4),
+                at(-0.1, -0.4),
+                at(-0.25, -0.6),
+                at(-0.85, -0.6),
+                at(-0.85, 0.7),
+            ]),
+            closed(vec![
+                at(-0.85, 0.7),
+                at(-0.55, -0.1),
+                at(0.95, -0.1),
+                at(0.65, 0.7),
+            ]),
+        ],
+        Icon::Play => vec![filled(vec![at(-0.5, -0.78), at(0.8, 0.0), at(-0.5, 0.78)])],
+        Icon::AddBox => vec![
+            egui::Shape::rect_stroke(
+                Rect::from_min_max(at(-0.8, -0.8), at(0.8, 0.8)),
+                CornerRadius::same((s * 0.35) as u8),
+                st,
+                egui::StrokeKind::Middle,
+            ),
+            line(vec![at(0.0, -0.42), at(0.0, 0.42)]),
+            line(vec![at(-0.42, 0.0), at(0.42, 0.0)]),
+        ],
+        Icon::Eye => {
+            let n = 14;
+            let mut pts: Vec<Pos2> = (0..=n)
+                .map(|i| {
+                    let f = i as f32 / n as f32;
+                    at(-0.92 + 1.84 * f, -0.58 * (f * std::f32::consts::PI).sin())
+                })
+                .collect();
+            pts.extend((1..n).rev().map(|i| {
+                let f = i as f32 / n as f32;
+                at(-0.92 + 1.84 * f, 0.58 * (f * std::f32::consts::PI).sin())
+            }));
+            vec![closed(pts), egui::Shape::circle_filled(c, s * 0.27, color)]
+        }
+        Icon::Nodes => vec![
+            line(vec![at(-0.55, -0.5), at(0.55, -0.5)]),
+            line(vec![at(-0.55, -0.5), at(0.0, 0.55)]),
+            line(vec![at(0.55, -0.5), at(0.0, 0.55)]),
+            egui::Shape::circle_filled(at(-0.55, -0.5), s * 0.28, color),
+            egui::Shape::circle_filled(at(0.55, -0.5), s * 0.28, color),
+            egui::Shape::circle_filled(at(0.0, 0.55), s * 0.28, color),
+        ],
+        Icon::Pencil => vec![
+            closed(vec![
+                at(-0.82, 0.82),
+                at(-0.66, 0.34),
+                at(0.44, -0.76),
+                at(0.76, -0.44),
+                at(-0.34, 0.66),
+            ]),
+            line(vec![at(0.2, -0.52), at(0.52, -0.2)]),
+        ],
+        Icon::Gear => {
+            let mut v: Vec<egui::Shape> = (0..8)
+                .map(|k| {
+                    let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                    egui::Shape::line_segment(
+                        [
+                            pos2(c.x + 0.5 * s * a.cos(), c.y + 0.5 * s * a.sin()),
+                            pos2(c.x + 0.9 * s * a.cos(), c.y + 0.9 * s * a.sin()),
+                        ],
+                        Stroke::new(s * 0.28, color),
+                    )
+                })
+                .collect();
+            v.push(egui::Shape::circle_stroke(
+                c,
+                s * 0.52,
+                Stroke::new(s * 0.22, color),
+            ));
+            v
+        }
+        Icon::Save => floppy(1.0, 0.0, 0.0),
+        Icon::SaveAs => {
+            let mut v = floppy(0.72, -0.22, -0.22);
+            v.push(egui::Shape::line_segment(
+                [at(0.15, 0.95), at(0.95, 0.15)],
+                Stroke::new(s * 0.26, color),
+            ));
+            v
+        }
+        Icon::NewPage => vec![
+            closed(vec![
+                at(-0.62, -0.88),
+                at(0.25, -0.88),
+                at(0.65, -0.48),
+                at(0.65, 0.88),
+                at(-0.62, 0.88),
+            ]),
+            line(vec![at(0.0, -0.2), at(0.0, 0.5)]),
+            line(vec![at(-0.35, 0.15), at(0.35, 0.15)]),
+        ],
+        Icon::Share => vec![
+            line(vec![
+                at(-0.8, 0.1),
+                at(-0.8, 0.8),
+                at(0.8, 0.8),
+                at(0.8, 0.1),
+            ]),
+            line(vec![at(0.0, 0.42), at(0.0, -0.85)]),
+            line(vec![at(-0.4, -0.45), at(0.0, -0.85), at(0.4, -0.45)]),
+        ],
+        Icon::Undo | Icon::Redo => {
+            let flip = if icon == Icon::Redo { -1.0 } else { 1.0 };
+            let pi = std::f32::consts::PI;
+            let pts: Vec<Pos2> = arc(at(0.05 * flip, 0.1), 0.6 * s, pi, 2.25 * pi, 14)
+                .into_iter()
+                .map(|p| pos2(c.x + (p.x - c.x) * flip, p.y))
+                .collect();
+            let tip = pos2(pts[0].x, pts[0].y + 0.12 * s);
+            vec![
+                line(pts),
+                line(vec![
+                    pos2(tip.x - 0.32 * s, tip.y - 0.32 * s),
+                    tip,
+                    pos2(tip.x + 0.32 * s, tip.y - 0.32 * s),
+                ]),
+            ]
+        }
+        Icon::Trash => vec![
+            line(vec![at(-0.8, -0.55), at(0.8, -0.55)]),
+            line(vec![
+                at(-0.25, -0.55),
+                at(-0.2, -0.82),
+                at(0.2, -0.82),
+                at(0.25, -0.55),
+            ]),
+            closed(vec![
+                at(-0.6, -0.55),
+                at(0.6, -0.55),
+                at(0.45, 0.85),
+                at(-0.45, 0.85),
+            ]),
+            line(vec![at(-0.18, -0.25), at(-0.15, 0.55)]),
+            line(vec![at(0.18, -0.25), at(0.15, 0.55)]),
+        ],
+        Icon::Sparkle => vec![
+            filled(vec![
+                at(-0.2, -0.9),
+                at(0.02, -0.12),
+                at(-0.2, 0.66),
+                at(-0.42, -0.12),
+            ]),
+            filled(vec![
+                at(-0.95, -0.12),
+                at(-0.2, -0.32),
+                at(0.55, -0.12),
+                at(-0.2, 0.08),
+            ]),
+            filled(vec![
+                at(0.6, 0.25),
+                at(0.7, 0.55),
+                at(0.6, 0.85),
+                at(0.5, 0.55),
+            ]),
+            filled(vec![
+                at(0.3, 0.55),
+                at(0.6, 0.45),
+                at(0.9, 0.55),
+                at(0.6, 0.65),
+            ]),
+        ],
+        Icon::Mic => vec![
+            egui::Shape::rect_stroke(
+                Rect::from_min_max(at(-0.32, -0.88), at(0.32, 0.22)),
+                CornerRadius::same((s * 0.32) as u8),
+                st,
+                egui::StrokeKind::Middle,
+            ),
+            line(arc(at(0.0, -0.05), 0.58 * s, 0.0, std::f32::consts::PI, 12)),
+            line(vec![at(0.0, 0.53), at(0.0, 0.85)]),
+            line(vec![at(-0.35, 0.85), at(0.35, 0.85)]),
+        ],
+        Icon::Info => vec![
+            egui::Shape::circle_stroke(c, s * 0.85, st),
+            egui::Shape::circle_filled(at(0.0, -0.42), s * 0.11, color),
+            line(vec![at(0.0, -0.12), at(0.0, 0.5)]),
+        ],
+        Icon::Grid => [(-0.8, -0.8), (0.12, -0.8), (-0.8, 0.12), (0.12, 0.12)]
+            .into_iter()
+            .map(|(x, y)| {
+                egui::Shape::rect_stroke(
+                    Rect::from_min_size(at(x, y), vec2(0.68 * s, 0.68 * s)),
+                    CornerRadius::same(2),
+                    st,
+                    egui::StrokeKind::Middle,
+                )
+            })
+            .collect(),
+        Icon::Collapse | Icon::Expand => {
+            let h = if icon == Icon::Collapse { 0.32 } else { 0.62 };
+            [-0.85, 0.15]
+                .into_iter()
+                .map(|y| {
+                    let y = if icon == Icon::Collapse {
+                        y + 0.15
+                    } else {
+                        y - 0.05
+                    };
+                    egui::Shape::rect_stroke(
+                        Rect::from_min_size(at(-0.8, y), vec2(1.6 * s, h * s)),
+                        CornerRadius::same(2),
+                        st,
+                        egui::StrokeKind::Middle,
+                    )
+                })
+                .collect()
+        }
+        Icon::Chip => {
+            let mut v = vec![egui::Shape::rect_stroke(
+                Rect::from_min_max(at(-0.55, -0.55), at(0.55, 0.55)),
+                CornerRadius::same(2),
+                st,
+                egui::StrokeKind::Middle,
+            )];
+            for k in [-0.3_f32, 0.0, 0.3] {
+                v.push(line(vec![at(k, -0.55), at(k, -0.88)]));
+                v.push(line(vec![at(k, 0.55), at(k, 0.88)]));
+                v.push(line(vec![at(-0.55, k), at(-0.88, k)]));
+                v.push(line(vec![at(0.55, k), at(0.88, k)]));
+            }
+            v
+        }
+        Icon::Gauge => {
+            let pi = std::f32::consts::PI;
+            vec![
+                line(arc(at(0.0, 0.3), 0.8 * s, pi, 2.0 * pi, 16)),
+                line(vec![at(0.0, 0.3), at(0.45, -0.25)]),
+                egui::Shape::circle_filled(at(0.0, 0.3), s * 0.14, color),
+            ]
+        }
+        Icon::Check => vec![
+            egui::Shape::circle_stroke(c, s * 0.85, st),
+            line(vec![at(-0.4, 0.02), at(-0.1, 0.32), at(0.45, -0.3)]),
+        ],
+        Icon::Globe => {
+            let pi = std::f32::consts::PI;
+            let meridian: Vec<Pos2> = (0..24)
+                .map(|i| {
+                    let a = i as f32 / 24.0 * 2.0 * pi;
+                    at(0.38 * a.cos(), 0.85 * a.sin())
+                })
+                .collect();
+            vec![
+                egui::Shape::circle_stroke(c, s * 0.85, st),
+                closed(meridian),
+                line(vec![at(-0.85, 0.0), at(0.85, 0.0)]),
+            ]
+        }
+        Icon::Book => vec![
+            closed(vec![
+                at(0.0, -0.6),
+                at(-0.88, -0.78),
+                at(-0.88, 0.62),
+                at(0.0, 0.8),
+            ]),
+            closed(vec![
+                at(0.0, -0.6),
+                at(0.88, -0.78),
+                at(0.88, 0.62),
+                at(0.0, 0.8),
+            ]),
+        ],
+        Icon::Bell => {
+            let pi = std::f32::consts::PI;
+            let mut pts = vec![at(-0.75, 0.52), at(-0.52, 0.25)];
+            pts.extend(arc(at(0.0, -0.22), 0.52 * s, pi, 2.0 * pi, 12));
+            pts.extend([at(0.52, 0.25), at(0.75, 0.52)]);
+            vec![
+                closed(pts),
+                egui::Shape::circle_filled(at(0.0, 0.74), s * 0.15, color),
+            ]
+        }
+        Icon::Plug => vec![
+            line(vec![at(-0.3, -0.92), at(-0.3, -0.45)]),
+            line(vec![at(0.3, -0.92), at(0.3, -0.45)]),
+            closed(vec![
+                at(-0.62, -0.45),
+                at(0.62, -0.45),
+                at(0.62, 0.05),
+                at(0.2, 0.45),
+                at(-0.2, 0.45),
+                at(-0.62, 0.05),
+            ]),
+            line(vec![at(0.0, 0.45), at(0.0, 0.92)]),
+        ],
+        Icon::Contrast => {
+            let pi = std::f32::consts::PI;
+            vec![
+                egui::Shape::circle_stroke(c, s * 0.85, st),
+                filled(arc(c, 0.85 * s, -0.5 * pi, 0.5 * pi, 16)),
+            ]
+        }
+        Icon::Close => vec![
+            line(vec![at(-0.62, -0.62), at(0.62, 0.62)]),
+            line(vec![at(0.62, -0.62), at(-0.62, 0.62)]),
+        ],
+        Icon::Warn => vec![
+            closed(vec![at(0.0, -0.88), at(0.9, 0.78), at(-0.9, 0.78)]),
+            line(vec![at(0.0, -0.32), at(0.0, 0.25)]),
+            egui::Shape::circle_filled(at(0.0, 0.52), s * 0.1, color),
+        ],
+        Icon::Clock => vec![
+            egui::Shape::circle_stroke(c, s * 0.85, st),
+            line(vec![at(0.0, -0.5), at(0.0, 0.0), at(0.38, 0.25)]),
+        ],
+        Icon::Layers => vec![
+            closed(vec![
+                at(0.0, -0.85),
+                at(0.88, -0.38),
+                at(0.0, 0.08),
+                at(-0.88, -0.38),
+            ]),
+            line(vec![at(-0.88, 0.05), at(0.0, 0.5), at(0.88, 0.05)]),
+            line(vec![at(-0.88, 0.42), at(0.0, 0.88), at(0.88, 0.42)]),
+        ],
+        Icon::Bookmark => vec![closed(vec![
+            at(-0.55, -0.88),
+            at(0.55, -0.88),
+            at(0.55, 0.88),
+            at(0.0, 0.42),
+            at(-0.55, 0.88),
+        ])],
+        Icon::ListCheck => vec![
+            line(vec![at(-0.88, -0.55), at(-0.68, -0.35), at(-0.35, -0.75)]),
+            line(vec![at(-0.88, 0.35), at(-0.68, 0.55), at(-0.35, 0.15)]),
+            line(vec![at(-0.1, -0.52), at(0.88, -0.52)]),
+            line(vec![at(-0.1, 0.38), at(0.88, 0.38)]),
+        ],
+        Icon::Braces => vec![
+            line(vec![
+                at(-0.3, -0.85),
+                at(-0.55, -0.75),
+                at(-0.55, -0.15),
+                at(-0.85, 0.0),
+                at(-0.55, 0.15),
+                at(-0.55, 0.75),
+                at(-0.3, 0.85),
+            ]),
+            line(vec![
+                at(0.3, -0.85),
+                at(0.55, -0.75),
+                at(0.55, -0.15),
+                at(0.85, 0.0),
+                at(0.55, 0.15),
+                at(0.55, 0.75),
+                at(0.3, 0.85),
+            ]),
+        ],
+        Icon::Keyboard => {
+            let mut v = vec![egui::Shape::rect_stroke(
+                Rect::from_min_max(at(-0.92, -0.55), at(0.92, 0.6)),
+                CornerRadius::same(2),
+                st,
+                egui::StrokeKind::Middle,
+            )];
+            for x in [-0.55_f32, -0.18, 0.18, 0.55] {
+                v.push(egui::Shape::circle_filled(at(x, -0.18), s * 0.08, color));
+            }
+            v.push(line(vec![at(-0.45, 0.25), at(0.45, 0.25)]));
+            v
+        }
+        Icon::Wrench => vec![
+            line(vec![at(-0.75, 0.75), at(0.1, -0.1)]),
+            line(arc(at(0.38, -0.38), 0.42 * s, 2.4, 6.6, 12)),
+        ],
+        Icon::Question => {
+            let pi = std::f32::consts::PI;
+            let mut hook = arc(at(0.0, -0.28), 0.32 * s, pi, 2.4 * pi, 10);
+            hook.push(at(0.0, 0.2));
+            vec![
+                egui::Shape::circle_stroke(c, s * 0.85, st),
+                line(hook),
+                egui::Shape::circle_filled(at(0.0, 0.5), s * 0.1, color),
+            ]
+        }
+        Icon::TextFormat => vec![
+            line(vec![at(-0.7, 0.4), at(0.0, -0.85), at(0.7, 0.4)]),
+            line(vec![at(-0.38, -0.12), at(0.38, -0.12)]),
+            line(vec![at(-0.85, 0.82), at(0.85, 0.82)]),
+        ],
+        Icon::Doc => vec![
+            closed(vec![
+                at(-0.62, -0.88),
+                at(0.25, -0.88),
+                at(0.65, -0.48),
+                at(0.65, 0.88),
+                at(-0.62, 0.88),
+            ]),
+            line(vec![at(-0.32, -0.15), at(0.35, -0.15)]),
+            line(vec![at(-0.32, 0.18), at(0.35, 0.18)]),
+            line(vec![at(-0.32, 0.5), at(0.15, 0.5)]),
+        ],
+        Icon::Pulse => vec![line(vec![
+            at(-0.92, 0.1),
+            at(-0.45, 0.1),
+            at(-0.25, -0.6),
+            at(0.05, 0.7),
+            at(0.28, -0.2),
+            at(0.45, 0.1),
+            at(0.92, 0.1),
+        ])],
+        Icon::Copy => vec![
+            egui::Shape::rect_stroke(
+                Rect::from_min_max(at(-0.3, -0.3), at(0.85, 0.85)),
+                CornerRadius::same(2),
+                st,
+                egui::StrokeKind::Middle,
+            ),
+            line(vec![
+                at(0.3, -0.55),
+                at(0.3, -0.85),
+                at(-0.85, -0.85),
+                at(-0.85, 0.3),
+                at(-0.55, 0.3),
+            ]),
+        ],
+        Icon::Mail => vec![
+            egui::Shape::rect_stroke(
+                Rect::from_min_max(at(-0.9, -0.62), at(0.9, 0.62)),
+                CornerRadius::same(2),
+                st,
+                egui::StrokeKind::Middle,
+            ),
+            line(vec![at(-0.9, -0.62), at(0.0, 0.1), at(0.9, -0.62)]),
+        ],
+        Icon::Chart => vec![
+            line(vec![at(-0.85, -0.85), at(-0.85, 0.85), at(0.88, 0.85)]),
+            filled(vec![
+                at(-0.55, 0.85),
+                at(-0.55, 0.1),
+                at(-0.25, 0.1),
+                at(-0.25, 0.85),
+            ]),
+            filled(vec![
+                at(0.0, 0.85),
+                at(0.0, -0.5),
+                at(0.3, -0.5),
+                at(0.3, 0.85),
+            ]),
+            filled(vec![
+                at(0.52, 0.85),
+                at(0.52, -0.1),
+                at(0.8, -0.1),
+                at(0.8, 0.85),
+            ]),
+        ],
+    };
+    shapes
+}
+
+/// `text` fitted to `max_w` at `size` or smaller (down to `TEXT_FIT_MIN`), then cut with
+/// "…": a rail's short label ("Αποτελέσματα", "Programmazione") must not run past it.
+pub(crate) fn fit_text(
+    painter: &egui::Painter,
+    text: &str,
+    max_w: f32,
+    size: f32,
+) -> (String, f32) {
+    let width = |t: &str, s: f32| {
+        painter
+            .layout_no_wrap(t.to_string(), egui::FontId::proportional(s), Color32::WHITE)
+            .size()
+            .x
+    };
+    let mut s = size;
+    while s > TEXT_FIT_MIN && width(text, s) > max_w {
+        s -= 0.5;
+    }
+    if width(text, s) <= max_w {
+        return (text.to_string(), s);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for keep in (1..chars.len()).rev() {
+        let cut: String = chars[..keep].iter().collect::<String>() + "…";
+        if width(&cut, s) <= max_w {
+            return (cut, s);
+        }
+    }
+    ("…".to_string(), s)
+}
+
+/// The smallest a fitted label gets before it is cut.
+const TEXT_FIT_MIN: f32 = 9.0;
+
+/// How a tile reads: plain, a warning (loses work), or the page's primary action.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tone {
+    Plain,
+    Warn,
+    /// What it opens is open now.
+    Open,
+}
+
+const TILE_TEXT: f32 = 13.5;
+const TILE_PAD: f32 = 8.0;
+const TILE_ICON: f32 = 22.0;
+const TILE_GAP: f32 = 6.0;
+/// The narrowest a tile is laid out: below it the tiles of a row stack.
+const TILE_MIN_W: f32 = 72.0;
+
+/// The label of a tile, centered and wrapped to its width.
+fn tile_galley(ui: &egui::Ui, w: f32, label: &str, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(
+        label.to_string(),
+        egui::FontId::proportional(TILE_TEXT),
+        color,
+        (w - TILE_PAD * 2.0).max(10.0),
+    );
+    job.halign = egui::Align::Center;
+    ui.painter().layout_job(job)
+}
+
+fn tile_height(ui: &egui::Ui, w: f32, label: &str) -> f32 {
+    TILE_PAD * 2.0 + TILE_ICON + 6.0 + tile_galley(ui, w, label, Color32::WHITE).size().y
+}
+
+/// One square action tile: an icon over its name. `h` is the row's height, so tiles in a
+/// row line up whatever their labels wrap to.
+pub(crate) fn tile(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    (w, h): (f32, f32),
+    icon: Icon,
+    label: &str,
+    tone: Tone,
+    enabled: bool,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    if ui.is_rect_visible(rect) {
+        let fill = if !enabled {
+            pal.soft
+        } else if resp.is_pointer_button_down_on() {
+            mix(pal.soft, pal.accent, 0.32)
+        } else if resp.hovered() {
+            mix(pal.soft, pal.accent, 0.16)
+        } else if tone == Tone::Open {
+            mix(pal.soft, pal.accent, 0.22)
+        } else {
+            pal.soft
+        };
+        let edge = if (resp.hovered() && enabled) || tone == Tone::Open {
+            pal.accent
+        } else {
+            mix(pal.faint, pal.accent, 0.2)
+        };
+        let ink = match tone {
+            Tone::Warn => warn_ink(ui),
+            Tone::Plain | Tone::Open => ui.visuals().text_color(),
+        };
+        let ink = legible_on(ink, fill);
+        let ink = if enabled {
+            ink
+        } else {
+            ink.gamma_multiply(0.45)
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(10),
+            fill,
+            Stroke::new(1.0, edge),
+            egui::StrokeKind::Inside,
+        );
+        let icon_rect = Rect::from_center_size(
+            pos2(rect.center().x, rect.top() + TILE_PAD + TILE_ICON / 2.0),
+            vec2(TILE_ICON, TILE_ICON),
+        );
+        let icon_ink = if tone != Tone::Warn && enabled {
+            legible_on(pal.accent, fill)
+        } else {
+            ink
+        };
+        paint_icon(painter, icon_rect, icon, icon_ink);
+        let galley = tile_galley(ui, w, label, ink);
+        let top = icon_rect.bottom() + 6.0;
+        let x = rect.center().x - galley.rect.center().x;
+        painter.galley(pos2(x, top), galley, ink);
+    }
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Lays out `n` tiles in rows as wide as the space allows; `add(ui, i, size)` adds tile `i`.
+pub(crate) fn tile_rows(
+    ui: &mut egui::Ui,
+    labels: &[&str],
+    mut add: impl FnMut(&mut egui::Ui, usize, (f32, f32)),
+) {
+    let avail = ui.available_width();
+    let cols = (((avail + TILE_GAP) / (TILE_MIN_W + TILE_GAP)).floor() as usize)
+        .clamp(1, labels.len().max(1));
+    let w = ((avail - TILE_GAP * (cols as f32 - 1.0)) / cols as f32).floor();
+    for (row, chunk) in labels.chunks(cols).enumerate() {
+        let h = chunk
+            .iter()
+            .map(|l| tile_height(ui, w, l))
+            .fold(0.0_f32, f32::max);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = TILE_GAP;
+            for (k, _) in chunk.iter().enumerate() {
+                add(ui, row * cols + k, (w, h));
+            }
+        });
+        ui.add_space(TILE_GAP - ui.spacing().item_spacing.y);
+    }
+}
+
+/// A full-width action row: an icon plate, a name and a line saying what it does.
+pub(crate) fn action_row(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    icon: Icon,
+    title: &str,
+    detail: &str,
+    selected: bool,
+) -> egui::Response {
+    let w = ui.available_width();
+    let plate = 34.0;
+    let text_w = (w - TILE_PAD * 2.0 - plate - 10.0).max(20.0);
+    let ink = ui.visuals().text_color();
+    let title_g = egui::WidgetText::from(bold(RichText::new(title).size(TEXT_BODY - 0.5)))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Wrap),
+            text_w,
+            egui::TextStyle::Body,
+        );
+    let detail_g = egui::WidgetText::from(RichText::new(detail).size(TEXT_SMALL)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        text_w,
+        egui::TextStyle::Body,
+    );
+    let text_h = title_g.size().y + 2.0 + detail_g.size().y;
+    let h = text_h.max(plate) + TILE_PAD * 2.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.is_pointer_button_down_on() {
+            mix(pal.window, pal.accent, 0.22)
+        } else if selected {
+            mix(pal.window, pal.accent, 0.14)
+        } else if resp.hovered() {
+            mix(pal.window, pal.accent, 0.08)
+        } else {
+            pal.window
+        };
+        let edge = if selected || resp.hovered() {
+            pal.accent
+        } else {
+            mix(pal.faint, pal.accent, 0.2)
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(10),
+            fill,
+            Stroke::new(1.0, edge),
+            egui::StrokeKind::Inside,
+        );
+        let plate_rect = Rect::from_min_size(
+            pos2(rect.left() + TILE_PAD, rect.center().y - plate / 2.0),
+            vec2(plate, plate),
+        );
+        painter.rect_filled(plate_rect, CornerRadius::same(8), pal.accent);
+        paint_icon(painter, plate_rect.shrink(8.0), icon, on_fill(pal.accent));
+        let x = plate_rect.right() + 10.0;
+        let top = rect.center().y - text_h / 2.0;
+        let detail_y = top + title_g.size().y + 2.0;
+        painter.galley(pos2(x, top), title_g, legible_on(ink, fill));
+        painter.galley(pos2(x, detail_y), detail_g, legible_on(subtle_ink(), fill));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A radio choice as a full-width row.
+pub(crate) fn choice_row(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    selected: bool,
+    label: &str,
+) -> egui::Response {
+    let w = ui.available_width();
+    let g = egui::WidgetText::from(RichText::new(label).size(TEXT_BODY - 1.0)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        (w - 40.0).max(20.0),
+        egui::TextStyle::Body,
+    );
+    let h = g.size().y.max(18.0) + 12.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label));
+    if ui.is_rect_visible(rect) {
+        let fill = if selected {
+            mix(pal.window, pal.accent, 0.14)
+        } else if resp.hovered() {
+            mix(pal.window, pal.accent, 0.07)
+        } else {
+            pal.window
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(8), fill);
+        let dot = pos2(rect.left() + 16.0, rect.center().y);
+        let ring = legible_on(pal.accent, fill);
+        painter.circle_stroke(dot, 7.0, Stroke::new(1.5, ring));
+        if selected {
+            painter.circle_filled(dot, 4.0, ring);
+        }
+        let ink = legible_on(ui.visuals().text_color(), fill);
+        painter.galley(
+            pos2(rect.left() + 32.0, rect.center().y - g.size().y / 2.0),
+            g,
+            ink,
+        );
+    }
+    resp
+}
+
+/// A rounded card holding one group of a page, with a small title.
+pub(crate) fn group<R>(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    title: &str,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let inner = egui::Frame::new()
+        .fill(pal.window)
+        .stroke(Stroke::new(1.0, mix(pal.faint, pal.accent, 0.2)))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if !title.is_empty() {
+                ui.label(bold(RichText::new(title).size(TEXT_SMALL + 0.5)).color(subtle_ink()));
+                ui.add_space(2.0);
+            }
+            add(ui)
+        })
+        .inner;
+    ui.add_space(8.0);
+    inner
+}
+
+/// How much a button weighs in a row of choices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Weight {
+    /// The expected, safe choice: filled with the accent.
+    Primary,
+    /// Loses something: outlined in the warning color.
+    Danger,
+    Plain,
+}
+
+/// A button of the given weight, 30 px tall like the rest of a footer.
+pub(crate) fn weighted_button(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    text: &str,
+    weight: Weight,
+    enabled: bool,
+) -> egui::Response {
+    let button = match weight {
+        Weight::Primary => egui::Button::new(bold(RichText::new(text).color(on_fill(pal.accent))))
+            .fill(pal.accent)
+            .stroke(Stroke::new(1.0, pal.accent)),
+        Weight::Danger => {
+            let ink = warn_ink(ui);
+            egui::Button::new(RichText::new(text).color(ink)).stroke(Stroke::new(1.3, ink))
+        }
+        Weight::Plain => egui::Button::new(text),
+    };
+    ui.add_enabled(enabled, button.min_size(vec2(0.0, 30.0)))
+}
+
+/// A row of choices at the foot of a window, the first one rightmost (where the eye ends),
+/// wrapping onto more rows when the window is narrow. The index of the one clicked.
+pub(crate) fn footer(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    buttons: &[(&str, Weight)],
+) -> Option<usize> {
+    ui.add_space(10.0);
+    let mut hit = None;
+    let gap = 8.0;
+    let pad = ui.spacing().button_padding.x * 2.0 + 4.0;
+    let widths: Vec<f32> = buttons
+        .iter()
+        .map(|(text, _)| {
+            egui::WidgetText::from(bold(RichText::new(*text)))
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Button,
+                )
+                .size()
+                .x
+                + pad
+        })
+        .collect();
+    let total = widths.iter().sum::<f32>() + gap * (buttons.len().saturating_sub(1)) as f32;
+    let room = ui.available_width();
+    if total <= room {
+        // One row of known height, right-aligned: a wrapping right-to-left layout took the
+        // whole height of the window and lost its last buttons.
+        ui.allocate_ui_with_layout(
+            vec2(room, 30.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (i, (text, weight)) in buttons.iter().enumerate() {
+                    if weighted_button(ui, pal, text, *weight, true).clicked() {
+                        hit = Some(i);
+                    }
+                }
+            },
+        );
+    } else {
+        // Too narrow for a row: one full-width button under another, the first on top.
+        for (i, (text, weight)) in buttons.iter().enumerate() {
+            let resp = ui
+                .allocate_ui_with_layout(
+                    vec2(room, 30.0),
+                    egui::Layout::top_down_justified(egui::Align::Center),
+                    |ui| weighted_button(ui, pal, text, *weight, true),
+                )
+                .inner;
+            if resp.clicked() {
+                hit = Some(i);
+            }
+        }
+    }
+    hit
+}
+
+/// A square button showing only an icon; `label` is its accessible name and tooltip.
+pub(crate) fn icon_button(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    icon: Icon,
+    label: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if ui.is_rect_visible(rect) {
+        let under = ui.visuals().window_fill;
+        let fill = if resp.is_pointer_button_down_on() {
+            mix(under, pal.accent, 0.3)
+        } else if resp.hovered() {
+            mix(under, pal.accent, 0.15)
+        } else {
+            under
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+        let ink = legible_on(ui.visuals().text_color(), fill);
+        paint_icon(ui.painter(), rect.shrink(7.0), icon, ink);
+    }
+    resp.on_hover_text(label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// One row of a list beside its details: a title, a line under it, and a mark for the one
+/// picked.
+pub(crate) fn list_row(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    selected: bool,
+    title: &str,
+    detail: &str,
+) -> egui::Response {
+    let w = ui.available_width();
+    let text_w = (w - 20.0).max(20.0);
+    let title_g = egui::WidgetText::from(bold(RichText::new(title).size(TEXT_BODY - 1.0)))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            text_w,
+            egui::TextStyle::Body,
+        );
+    let detail_g = (!detail.is_empty()).then(|| {
+        egui::WidgetText::from(RichText::new(detail).size(TEXT_SMALL)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Wrap),
+            text_w,
+            egui::TextStyle::Body,
+        )
+    });
+    let h = title_g.size().y + detail_g.as_ref().map_or(0.0, |g| g.size().y + 2.0) + 12.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, title));
+    if ui.is_rect_visible(rect) {
+        let under = ui.visuals().window_fill;
+        let fill = if selected {
+            mix(under, pal.accent, 0.16)
+        } else if resp.hovered() {
+            mix(under, pal.accent, 0.07)
+        } else {
+            under
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(8), fill);
+        if selected {
+            let bar =
+                Rect::from_min_size(rect.min + vec2(0.0, 6.0), vec2(3.0, rect.height() - 12.0));
+            painter.rect_filled(bar, CornerRadius::same(2), pal.accent);
+        }
+        let x = rect.left() + 12.0;
+        let top = rect.top() + 6.0;
+        let ink = legible_on(ui.visuals().text_color(), fill);
+        let title_h = title_g.size().y;
+        painter.galley(pos2(x, top), title_g, ink);
+        if let Some(g) = detail_g {
+            painter.galley(
+                pos2(x, top + title_h + 2.0),
+                g,
+                legible_on(subtle_ink(), fill),
+            );
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The body frame of a separate OS window: the fill, with room around the content (the
+/// old square frame drew a hard accent border on the window's own edge).
+pub(crate) fn os_frame(fill: Color32) -> egui::Frame {
+    egui::Frame::new().fill(fill).inner_margin(Margin::same(14))
+}
+
+/// The header of a window drawn in its own body (the OS windows): an icon plate, a title
+/// and a line under it, then a hairline. `right` adds controls at the right end.
+pub(crate) fn window_header(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    icon: Icon,
+    title: &str,
+    subtitle: &str,
+    right: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        let (plate, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+        ui.painter()
+            .rect_filled(plate, CornerRadius::same(9), pal.accent);
+        paint_icon(ui.painter(), plate.shrink(7.5), icon, on_fill(pal.accent));
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.add(
+                egui::Label::new(bold(RichText::new(title).size(TEXT_SECTION + 1.0))).truncate(),
+            );
+            if !subtitle.is_empty() {
+                ui.add(egui::Label::new(subtle(subtitle).size(TEXT_SMALL)).truncate());
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+    });
+    ui.add_space(6.0);
+    let w = ui.available_width();
+    let (line, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(line, CornerRadius::ZERO, mix(pal.faint, pal.accent, 0.25));
+    ui.add_space(6.0);
+}
+
+/// One choice of several, as joined segments. True when the choice changed.
+pub(crate) fn segmented<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    value: &mut T,
+    items: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    let galleys: Vec<_> = items
+        .iter()
+        .map(|(_, label)| {
+            egui::WidgetText::from(RichText::new(*label).size(TEXT_SMALL + 0.5)).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Body,
+            )
+        })
+        .collect();
+    let h = galleys.iter().map(|g| g.size().y).fold(16.0_f32, f32::max) + 10.0;
+    let w: f32 = galleys.iter().map(|g| g.size().x + 20.0).sum();
+    let (outer, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    ui.painter()
+        .rect_filled(outer, CornerRadius::same(8), pal.soft);
+    let mut x = outer.left();
+    for ((item, label), g) in items.iter().zip(galleys) {
+        let seg = Rect::from_min_size(pos2(x, outer.top()), vec2(g.size().x + 20.0, h));
+        x = seg.right();
+        let resp = ui.interact(seg, ui.scope_id().with(("segment", *label)), Sense::click());
+        let on = *value == *item;
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, *label));
+        let fill = if on {
+            pal.accent
+        } else if resp.hovered() {
+            mix(pal.soft, pal.accent, 0.16)
+        } else {
+            pal.soft
+        };
+        if on || resp.hovered() {
+            ui.painter()
+                .rect_filled(seg.shrink(2.0), CornerRadius::same(6), fill);
+        }
+        let ink = if on {
+            on_fill(pal.accent)
+        } else {
+            legible_on(ui.visuals().text_color(), fill)
+        };
+        let size = g.size();
+        ui.painter().galley(seg.center() - size / 2.0, g, ink);
+        if resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+            && !on
+        {
+            *value = *item;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// A count over its name, as a tile that can be picked (a results filter). `ink` colours
+/// the count (red for failures). `label` is the accessible name ("실패 2").
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stat_tile(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    w: f32,
+    count: &str,
+    name: &str,
+    label: &str,
+    ink: Option<Color32>,
+    selected: bool,
+) -> egui::Response {
+    let count_g = egui::WidgetText::from(bold(RichText::new(count).size(TEXT_HEADING)))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        );
+    let name_g = egui::WidgetText::from(RichText::new(name).size(TEXT_SMALL)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (w - 12.0).max(10.0),
+        egui::TextStyle::Body,
+    );
+    let h = count_g.size().y + name_g.size().y + 14.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    if ui.is_rect_visible(rect) {
+        let fill = if selected {
+            mix(pal.soft, pal.accent, 0.22)
+        } else if resp.hovered() {
+            mix(pal.soft, pal.accent, 0.12)
+        } else {
+            pal.soft
+        };
+        let edge = if selected {
+            pal.accent
+        } else {
+            mix(pal.faint, pal.accent, 0.2)
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(10),
+            fill,
+            Stroke::new(1.0, edge),
+            egui::StrokeKind::Inside,
+        );
+        let text = ui.visuals().text_color();
+        let count_ink = legible_on(ink.unwrap_or(text), fill);
+        let (cs, ns) = (count_g.size(), name_g.size());
+        let top = rect.top() + 7.0;
+        ui.painter()
+            .galley(pos2(rect.center().x - cs.x / 2.0, top), count_g, count_ink);
+        ui.painter().galley(
+            pos2(rect.center().x - ns.x / 2.0, top + cs.y),
+            name_g,
+            legible_on(subtle_ink(), fill),
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// An on/off chip with an icon. True when clicked.
+pub(crate) fn toggle_chip(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    on: bool,
+    icon: Icon,
+    label: &str,
+) -> egui::Response {
+    let g = egui::WidgetText::from(RichText::new(label).size(TEXT_SMALL + 0.5)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let size = vec2(g.size().x + 16.0 + 6.0 + 18.0, g.size().y.max(16.0) + 10.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, label));
+    if ui.is_rect_visible(rect) {
+        let fill = if on {
+            pal.accent
+        } else if resp.hovered() {
+            mix(pal.soft, pal.accent, 0.16)
+        } else {
+            pal.soft
+        };
+        let ink = if on {
+            on_fill(pal.accent)
+        } else {
+            legible_on(ui.visuals().text_color(), fill)
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+        let icon_rect = Rect::from_center_size(
+            pos2(rect.left() + 9.0 + 8.0, rect.center().y),
+            vec2(15.0, 15.0),
+        );
+        paint_icon(ui.painter(), icon_rect, icon, ink);
+        let gs = g.size();
+        ui.painter().galley(
+            pos2(icon_rect.right() + 6.0, rect.center().y - gs.y / 2.0),
+            g,
+            ink,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A feature window, all built the same way: above the cards, inside the screen, with a
+/// header of an icon, a title and a line saying what it is for, and a close button.
+pub(crate) struct Shell<'a> {
+    id: &'static str,
+    icon: Icon,
+    title: &'a str,
+    subtitle: Option<&'a str>,
+    size: egui::Vec2,
+    min: Option<egui::Vec2>,
+    resizable: bool,
+    scroll: bool,
+    closable: bool,
+    confirm: bool,
+    pos: Option<Pos2>,
+    lang: crate::i18n::Lang,
+    theme: Theme,
+}
+
+impl<'a> Shell<'a> {
+    pub(crate) fn new(
+        id: &'static str,
+        icon: Icon,
+        title: &'a str,
+        lang: crate::i18n::Lang,
+        theme: Theme,
+    ) -> Self {
+        Self {
+            id,
+            icon,
+            title,
+            subtitle: None,
+            size: vec2(440.0, 320.0),
+            min: None,
+            resizable: true,
+            scroll: false,
+            closable: true,
+            confirm: false,
+            pos: None,
+            lang,
+            theme,
+        }
+    }
+
+    pub(crate) fn subtitle(mut self, text: &'a str) -> Self {
+        self.subtitle = (!text.is_empty()).then_some(text);
+        self
+    }
+
+    pub(crate) fn size(mut self, w: f32, h: f32) -> Self {
+        self.size = vec2(w, h);
+        self
+    }
+
+    pub(crate) fn min_size(mut self, w: f32, h: f32) -> Self {
+        self.min = Some(vec2(w, h));
+        self
+    }
+
+    pub(crate) fn fixed(mut self) -> Self {
+        self.resizable = false;
+        self
+    }
+
+    /// The body scrolls inside the window (for bodies with no scroll area of their own).
+    pub(crate) fn scroll(mut self) -> Self {
+        self.scroll = true;
+        self
+    }
+
+    /// No close button: the window waits for an answer.
+    pub(crate) fn no_close(mut self) -> Self {
+        self.closable = false;
+        self
+    }
+
+    /// A question to answer: fixed width, in the middle of the screen.
+    pub(crate) fn confirm(mut self) -> Self {
+        self.confirm = true;
+        self.resizable = false;
+        self
+    }
+
+    pub(crate) fn at(mut self, pos: Pos2) -> Self {
+        self.pos = Some(pos);
+        self
+    }
+
+    /// Shows the window while `open`; the close button sets it false.
+    pub(crate) fn show<R>(
+        self,
+        ctx: &egui::Context,
+        open: &mut bool,
+        add: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> Option<R> {
+        if !*open {
+            return None;
+        }
+        let pal = palette(self.theme);
+        let screen = ctx.content_rect();
+        // Inside the screen at the smallest window (800x500), whatever was asked for.
+        let max = vec2(
+            (screen.width() - 24.0).max(240.0),
+            (screen.height() - 24.0).max(160.0),
+        );
+        let style = ctx.global_style();
+        let frame = egui::Frame::window(&style)
+            .fill(pal.window)
+            .stroke(Stroke::new(1.0, mix(pal.faint, pal.accent, 0.3)))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(14));
+        let mut win = egui::Window::new(self.title)
+            .id(egui::Id::unique(self.id))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .frame(frame);
+        if self.resizable {
+            win = win
+                .resizable(true)
+                .max_size(max)
+                .default_size(self.size.min(max));
+            if let Some(min) = self.min {
+                win = win.min_size(min.min(max));
+            }
+        } else {
+            // As tall as its content (up to the screen), and of a set width: a right-aligned
+            // footer would stretch it, and a set height hid the footer below a scroll.
+            let w = self.size.x.min(max.x);
+            win = win.auto_sized().max_size(max).min_width(w).max_width(w);
+        }
+        if self.confirm {
+            // Its top middle, not its centre: the height is only known after the first
+            // frames, and a centred dialog moved under the pointer while it settled.
+            win = win.pivot(egui::Align2::CENTER_TOP).default_pos(pos2(
+                screen.center().x,
+                screen.top() + screen.height() * 0.22,
+            ));
+        } else if let Some(pos) = self.pos {
+            win = win.default_pos(pos);
+        }
+        if self.scroll {
+            win = win.vscroll(true);
+        }
+        let mut close = false;
+        let (title, subtitle, icon, closable, lang) = (
+            self.title,
+            self.subtitle,
+            self.icon,
+            self.closable,
+            self.lang,
+        );
+        let shown = win.show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let (plate, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(plate, CornerRadius::same(9), pal.accent);
+                paint_icon(ui.painter(), plate.shrink(7.5), icon, on_fill(pal.accent));
+                // Painted, not labels: a drag on the header moves the window.
+                let room = if closable { 36.0 } else { 0.0 };
+                let text_w = (ui.available_width() - room).max(60.0);
+                let title_g =
+                    egui::WidgetText::from(bold(RichText::new(title).size(TEXT_SECTION + 1.0)))
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Wrap),
+                            text_w,
+                            egui::TextStyle::Body,
+                        );
+                let sub_g = subtitle.map(|s| {
+                    egui::WidgetText::from(RichText::new(s).size(TEXT_SMALL)).into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Wrap),
+                        text_w,
+                        egui::TextStyle::Body,
+                    )
+                });
+                let text_h = title_g.size().y + sub_g.as_ref().map_or(0.0, |g| g.size().y + 1.0);
+                let (rect, head) =
+                    ui.allocate_exact_size(vec2(text_w, text_h.max(32.0)), Sense::hover());
+                head.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
+                let top = rect.center().y - text_h / 2.0;
+                let title_h = title_g.size().y;
+                let ink = legible_on(ui.visuals().text_color(), pal.window);
+                ui.painter().galley(pos2(rect.left(), top), title_g, ink);
+                if let Some(g) = sub_g {
+                    ui.painter().galley(
+                        pos2(rect.left(), top + title_h + 1.0),
+                        g,
+                        legible_on(subtle_ink(), pal.window),
+                    );
+                }
+                if closable
+                    && icon_button(ui, &pal, Icon::Close, crate::i18n::t(lang, "창 닫기")).clicked()
+                {
+                    close = true;
+                }
+            });
+            ui.add_space(6.0);
+            let w = ui.available_width();
+            let (line, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+            ui.painter()
+                .rect_filled(line, CornerRadius::ZERO, mix(pal.faint, pal.accent, 0.25));
+            ui.add_space(6.0);
+            add(ui)
+        });
+        if close {
+            *open = false;
+        }
+        shown.and_then(|r| r.inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ICONS: [Icon; 45] = [
+        Icon::Copy,
+        Icon::Mail,
+        Icon::Close,
+        Icon::Warn,
+        Icon::Clock,
+        Icon::Layers,
+        Icon::Bookmark,
+        Icon::ListCheck,
+        Icon::Braces,
+        Icon::Keyboard,
+        Icon::Wrench,
+        Icon::Question,
+        Icon::TextFormat,
+        Icon::Doc,
+        Icon::Pulse,
+        Icon::Chart,
+        Icon::Folder,
+        Icon::Open,
+        Icon::Play,
+        Icon::AddBox,
+        Icon::Eye,
+        Icon::Nodes,
+        Icon::Pencil,
+        Icon::Gear,
+        Icon::Save,
+        Icon::SaveAs,
+        Icon::NewPage,
+        Icon::Share,
+        Icon::Undo,
+        Icon::Redo,
+        Icon::Trash,
+        Icon::Sparkle,
+        Icon::Mic,
+        Icon::Info,
+        Icon::Grid,
+        Icon::Collapse,
+        Icon::Expand,
+        Icon::Chip,
+        Icon::Gauge,
+        Icon::Check,
+        Icon::Globe,
+        Icon::Book,
+        Icon::Bell,
+        Icon::Plug,
+        Icon::Contrast,
+    ];
+
+    /// Too narrow for a row, a footer stacks its buttons (first on top) and each one still
+    /// answers with its own index. The tests' contexts have no CJK font, so the windows'
+    /// own footers fit a row there and never took this path.
+    #[test]
+    fn a_narrow_footer_stacks_its_buttons_and_each_still_answers() {
+        let ctx = egui::Context::default();
+        let pal = palette(Theme::Light);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0));
+        let top = pos2(20.0, 20.0);
+        let labels = [
+            ("A long first choice", Weight::Primary),
+            ("A long second choice", Weight::Danger),
+            ("Cancel", Weight::Plain),
+        ];
+        let pass = |events: Vec<egui::Event>| {
+            let mut hit = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = crate::theme::test_pass(&ctx, raw, |ctx| {
+                egui::Area::new(egui::Id::unique("footer-test"))
+                    .fixed_pos(top)
+                    .show(ctx, |ui| {
+                        ui.set_max_width(110.0);
+                        ui.set_min_width(110.0);
+                        hit = footer(ui, &pal, &labels);
+                    });
+            });
+            hit
+        };
+        let click = |at: Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            pass(vec![egui::Event::PointerMoved(at)]);
+            pass(vec![button(true)]);
+            pass(vec![button(false)])
+        };
+        pass(vec![]);
+        pass(vec![]);
+        let row = 30.0 + ctx.global_style().spacing.item_spacing.y;
+        // Under the 10 px gap above the footer, one row per button.
+        for i in 0..labels.len() {
+            let at = pos2(top.x + 55.0, top.y + 10.0 + 15.0 + i as f32 * row);
+            assert_eq!(click(at), Some(i), "row {i}");
+        }
+    }
+
+    /// A rail label fits its width: a short one is left as it is, a long one gets smaller,
+    /// and one too long even at the least size is cut with "…".
+    #[test]
+    fn rail_labels_fit_their_width() {
+        let ctx = egui::Context::default();
+        let _ = crate::theme::test_pass(&ctx, egui::RawInput::default(), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            let width = |t: &str, s: f32| {
+                p.layout_no_wrap(t.to_string(), egui::FontId::proportional(s), Color32::WHITE)
+                    .size()
+                    .x
+            };
+            assert_eq!(fit_text(&p, "Run", 46.0, 11.5), ("Run".to_string(), 11.5));
+            let (text, size) = fit_text(&p, "Επεξεργασία", 46.0, 11.5);
+            assert!(width(&text, size) <= 46.0, "{text} at {size}");
+            assert!(size < 11.5);
+            let (cut, at) = fit_text(&p, "Programmazione avanzata dei nodi", 46.0, 11.5);
+            assert!(cut.ends_with('…') && width(&cut, at) <= 46.0, "{cut}");
+            assert_eq!(at, TEXT_FIT_MIN);
+        });
+    }
+
+    /// Every icon draws something, and nothing past its box (a stroke's half-width aside).
+    #[test]
+    fn every_icon_paints_inside_its_box() {
+        for size in [20.0_f32, 24.0, 34.0] {
+            let rect = Rect::from_min_size(pos2(100.0, 100.0), vec2(size, size));
+            let slack = rect.expand(size * 0.15 + 1.0);
+            for icon in ICONS {
+                let shapes = icon_shapes(rect, icon, Color32::BLACK);
+                assert!(!shapes.is_empty(), "{icon:?} drew nothing");
+                for shape in &shapes {
+                    let b = shape.visual_bounding_rect();
+                    assert!(b.is_positive(), "{icon:?} has an empty shape");
+                    assert!(slack.contains_rect(b), "{icon:?} at {size} spills: {b:?}");
+                }
+            }
+        }
+    }
+}

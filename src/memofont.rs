@@ -893,16 +893,20 @@ impl App {
             let at = ctx.pointer_latest_pos().unwrap_or(egui::pos2(200.0, 120.0))
                 + egui::vec2(16.0, 16.0);
             let fonts = &mut self.memo_fonts;
-            egui::Window::new(t(lang, "글자 서식"))
-                .id(egui::Id::unique("memo-format"))
-                // Above the cards: clicking a card must not bury the window under it.
-                .order(egui::Order::Foreground)
-                .open(&mut open)
-                .resizable(false)
-                .collapsible(false)
-                .default_pos(at)
-                .default_width(290.0)
-                .show(ctx, |ui| fonts.controls(ui, lang, &mut style, default_size));
+            // Above the cards (the shell's order): clicking a card must not bury it.
+            crate::gui::Shell::new(
+                "memo-format",
+                crate::gui::Icon::TextFormat,
+                t(lang, "글자 서식"),
+                lang,
+                self.config.theme,
+            )
+            .size(320.0, 360.0)
+            .fixed()
+            .at(at)
+            .show(ctx, &mut open, |ui| {
+                fonts.controls(ui, lang, &mut style, default_size)
+            });
             self.apply_memo_style(ctx, target, style);
             if !open {
                 self.memo_format = None;

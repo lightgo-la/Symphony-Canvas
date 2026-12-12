@@ -19,6 +19,21 @@ fn text_focused(ctx: &egui::Context) -> bool {
     focused.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
 }
 
+/// The AI window's first size: 900x720, or 90% of the monitor where that is smaller.
+fn ai_window_size(ctx: &egui::Context) -> [f32; 2] {
+    let monitor = ctx
+        .input(|i| i.viewport().monitor_size)
+        .unwrap_or(egui::vec2(1280.0, 800.0));
+    ai_size_for(monitor)
+}
+
+fn ai_size_for(monitor: egui::Vec2) -> [f32; 2] {
+    [
+        900.0_f32.min(monitor.x * 0.9).max(520.0),
+        720.0_f32.min(monitor.y * 0.9).max(380.0),
+    ]
+}
+
 /// How long a status message reads as new before it fades to the secondary color.
 const STATUS_FRESH: std::time::Duration = std::time::Duration::from_secs(8);
 
@@ -211,6 +226,13 @@ impl App {
         // The app has its own Ctrl+Plus/Minus/0 canvas zoom; egui's built-in one would
         // also rescale the whole UI on the same keys.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        // A Chinese or Japanese UI draws with its own fonts: picked when the language changes.
+        // Not in tests: their contexts have no fonts, and loading them each time is slow.
+        #[cfg(not(test))]
+        if self.fonts_lang != Some(self.config.lang) {
+            crate::fonts::install_for(ctx, self.config.lang);
+            self.fonts_lang = Some(self.config.lang);
+        }
 
         // A new or opened document starts with fresh widget memory: ids are per node id, and
         // node ids restart at 1, so old text-edit undo history and open sections carried over.
@@ -929,7 +951,6 @@ impl App {
         self.render_minimap(ctx);
         self.render_zoom_bar(ctx);
         self.render_offscreen_marks(ctx);
-        self.render_result_tab(ctx);
         self.render_cards(ctx);
         // Links and ports from where the cards are now, not where they were last frame.
         self.paint_canvas_overlay(ctx);
@@ -967,7 +988,7 @@ impl App {
                     let pal = palette(self.config.theme);
                     let inner = crate::liveai::esc_is_inner(vctx);
                     egui::CentralPanel::default()
-                        .frame(hud_panel_frame(pal.result, pal.accent))
+                        .frame(crate::gui::os_frame(pal.result))
                         .show(vui, |ui| {
                             self.render_results_window(vctx, ui);
                         });
@@ -992,7 +1013,7 @@ impl App {
                     let pal = palette(self.config.theme);
                     let inner = crate::liveai::esc_is_inner(vctx);
                     egui::CentralPanel::default()
-                        .frame(hud_panel_frame(pal.window, pal.accent))
+                        .frame(crate::gui::os_frame(pal.window))
                         .show(vui, |ui| {
                             self.render_output_window(vctx, ui);
                         });
@@ -1006,9 +1027,10 @@ impl App {
                 egui::ViewportId(egui::Id::unique("live_ai_window")),
                 egui::ViewportBuilder::default()
                     .with_title(t(lang, "AI 분석 결과"))
-                    // Room for a four-column table beside the design editor.
-                    .with_inner_size([900.0, 720.0])
-                    .with_min_inner_size([560.0, 400.0]),
+                    // Room for a four-column table beside the design editor, but never past
+                    // the screen (900x720 opened larger than an 800x500 main window).
+                    .with_inner_size(ai_window_size(ctx))
+                    .with_min_inner_size([520.0, 380.0]),
                 |vui, _class| {
                     let vctx = &vui.ctx().clone();
                     let pal = palette(self.config.theme);
@@ -1018,7 +1040,7 @@ impl App {
                     // has closed itself by the end of the frame).
                     let inner = crate::liveai::esc_is_inner(vctx);
                     egui::CentralPanel::default()
-                        .frame(hud_panel_frame(pal.window, pal.accent))
+                        .frame(crate::gui::os_frame(pal.window))
                         .show(vui, |ui| {
                             self.render_live_ai_window(vctx, ui);
                         });
@@ -1702,6 +1724,25 @@ pub(crate) mod tests {
         panic!("{name} never came into view");
     }
 
+    /// Opens a page of the left menu by clicking its button on the rail.
+    fn open_page(
+        app: &mut App,
+        frame: &mut eframe::Frame,
+        ctx: &egui::Context,
+        page: crate::menupage::MenuPage,
+    ) {
+        if app.menu_page == Some(page) {
+            return;
+        }
+        let name = page.label(app.config.lang);
+        let at = all_widgets(app, frame, ctx, |n| n.label() == Some(name))
+            .into_iter()
+            .find(|p| p.x < crate::menupage::RAIL_W)
+            .unwrap_or_else(|| panic!("no {name} on the rail"));
+        click_at(app, frame, ctx, at);
+        assert_eq!(app.menu_page, Some(page), "the rail did not open {name}");
+    }
+
     fn wheel_at(at: egui::Pos2, lines: f32) -> Vec<egui::Event> {
         vec![
             egui::Event::PointerMoved(at),
@@ -1837,7 +1878,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn align_button_in_the_side_menu_keeps_its_section_open() {
+    fn align_button_on_the_node_page_stays_after_a_click() {
         let ctx = egui::Context::default();
         let (mut app, mut frame) = headless_app(&ctx);
         run_frame(&mut app, &mut frame, &ctx, vec![]);
@@ -1847,6 +1888,7 @@ pub(crate) mod tests {
         app.nodes[1].pos = [640.0, 400.0];
         app.selected = app.nodes.iter().map(|n| n.id).collect();
         settle(&mut app, &mut frame, &ctx);
+        open_page(&mut app, &mut frame, &ctx, crate::menupage::MenuPage::Node);
         scroll_menu_to(&mut app, &mut frame, &ctx, "왼쪽");
         click_named(&mut app, &mut frame, &ctx, "왼쪽");
         settle(&mut app, &mut frame, &ctx);
@@ -1856,8 +1898,386 @@ pub(crate) mod tests {
         );
         assert!(
             any_widget(&mut app, &mut frame, &ctx, |n| n.label() == Some("왼쪽")).is_some(),
-            "the section folded"
+            "the page went away"
         );
+    }
+
+    /// The open page's rail button folds the page and gives its width to the canvas; the
+    /// next press opens it again at the same width.
+    #[test]
+    fn the_rail_folds_and_reopens_the_page() {
+        use crate::menupage::{MenuPage, RAIL_W};
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        settle(&mut app, &mut frame, &ctx);
+        assert_eq!(
+            app.menu_page,
+            Some(MenuPage::Run),
+            "a first run opens the run page"
+        );
+        let open_edge = app.central_rect.unwrap()[0];
+        assert_eq!(open_edge, RAIL_W + 224.0);
+        let name = MenuPage::Run.label(app.config.lang);
+        let tab = all_widgets(&mut app, &mut frame, &ctx, |n| n.label() == Some(name))
+            .into_iter()
+            .find(|p| p.x < RAIL_W)
+            .expect("run on the rail");
+        click_at(&mut app, &mut frame, &ctx, tab);
+        assert_eq!(app.menu_page, None);
+        assert_eq!(
+            app.central_rect.unwrap()[0],
+            RAIL_W,
+            "the canvas took the room"
+        );
+        assert!(
+            any_widget(&mut app, &mut frame, &ctx, |n| n.label()
+                == Some("▶ ON 전체 실행"))
+            .is_none(),
+            "the folded page still draws"
+        );
+        click_at(&mut app, &mut frame, &ctx, tab);
+        assert_eq!(app.menu_page, Some(MenuPage::Run));
+        assert_eq!(app.central_rect.unwrap()[0], open_edge);
+        // Another page's button switches pages and keeps the width.
+        open_page(&mut app, &mut frame, &ctx, MenuPage::File);
+        assert_eq!(app.central_rect.unwrap()[0], open_edge);
+        for name in [
+            "저장",
+            "다른 이름으로",
+            "열기",
+            "새로 시작",
+            "공유용 내보내기 (키 제외)",
+        ] {
+            assert!(
+                any_widget(&mut app, &mut frame, &ctx, |n| n.label() == Some(name)).is_some(),
+                "{name} is not on the file page"
+            );
+        }
+        // A tile is a button: "new" asks first.
+        click_named(&mut app, &mut frame, &ctx, "새로 시작");
+        assert!(app.new_confirm_open, "the new tile did nothing");
+    }
+
+    /// Clicks the right rail's button of `page`.
+    fn click_right_rail(
+        app: &mut App,
+        frame: &mut eframe::Frame,
+        ctx: &egui::Context,
+        page: crate::rightpage::RightPage,
+    ) {
+        let name = page.label(app.config.lang);
+        let at = all_widgets(app, frame, ctx, |n| {
+            n.role() == egui::accesskit::Role::Tab && n.label() == Some(name)
+        })
+        .into_iter()
+        .find(|p| p.x >= app.right_rail_left)
+        .unwrap_or_else(|| panic!("no {name} on the right rail"));
+        click_at(app, frame, ctx, at);
+    }
+
+    /// The right rail: the open page's button folds it (the canvas takes the room), the
+    /// next press opens it again, and another button switches pages.
+    #[test]
+    fn the_right_rail_folds_and_switches_pages() {
+        use crate::rightpage::RightPage;
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.add_node("a".to_string(), "p".to_string(), true);
+        app.results_open = true;
+        settle(&mut app, &mut frame, &ctx);
+        assert!(app.results_open);
+        assert_eq!(app.results_tab, RightPage::Results);
+        let open_edge = app.central_rect.unwrap()[2];
+        click_right_rail(&mut app, &mut frame, &ctx, RightPage::Results);
+        assert!(!app.results_open, "the open page's button did not fold it");
+        assert!(
+            (app.central_rect.unwrap()[2] - app.right_rail_left).abs() <= 1.0,
+            "the canvas did not take the room"
+        );
+        click_right_rail(&mut app, &mut frame, &ctx, RightPage::Results);
+        assert!(app.results_open);
+        assert!((app.central_rect.unwrap()[2] - open_edge).abs() <= 1.0);
+        click_right_rail(&mut app, &mut frame, &ctx, RightPage::Share);
+        assert_eq!(app.results_tab, RightPage::Share);
+        for name in ["전체 복사", "메일", "문서 저장", "실패만 복사 (CSV)"] {
+            assert!(
+                !in_panel(&mut app, &mut frame, &ctx, name).is_empty(),
+                "{name} is not on the share page"
+            );
+        }
+        click_right_rail(&mut app, &mut frame, &ctx, RightPage::Ai);
+        assert!(!in_panel(&mut app, &mut frame, &ctx, "AI 사실 확인").is_empty());
+    }
+
+    /// Picking a node opens its page from the results, but not over the AI page being read.
+    #[test]
+    fn picking_a_node_leaves_the_ai_page_alone() {
+        use crate::rightpage::RightPage;
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.add_node("a".to_string(), "p".to_string(), true);
+        app.add_node("b".to_string(), "p".to_string(), true);
+        app.results_tab = RightPage::Ai;
+        app.selected.insert(app.nodes[0].id);
+        settle(&mut app, &mut frame, &ctx);
+        assert_eq!(app.results_tab, RightPage::Ai, "the AI page was taken away");
+        app.results_tab = RightPage::Results;
+        app.selected.clear();
+        settle(&mut app, &mut frame, &ctx);
+        app.selected.insert(app.nodes[1].id);
+        settle(&mut app, &mut frame, &ctx);
+        assert_eq!(app.results_tab, RightPage::Node);
+        app.selected.clear();
+        settle(&mut app, &mut frame, &ctx);
+        assert_eq!(app.results_tab, RightPage::Results);
+    }
+
+    /// The failure count is a tile that filters the list down to the failures.
+    #[test]
+    fn the_failed_tile_filters_the_results() {
+        let _tall = TallWindow::new();
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.add_node("잘 됨".to_string(), "p".to_string(), true);
+        app.add_node("깨짐".to_string(), "p".to_string(), true);
+        app.nodes[0].output = "좋은 답".to_string();
+        app.nodes[1].output = "[오류] 연결 실패".to_string();
+        app.nodes[0].pos[1] = 6000.0;
+        app.nodes[1].pos[1] = 7000.0;
+        app.results_open = true;
+        settle(&mut app, &mut frame, &ctx);
+        assert!(!in_panel(&mut app, &mut frame, &ctx, "좋은 답").is_empty());
+        click_in_panel(&mut app, &mut frame, &ctx, "실패 1");
+        assert_eq!(app.results_filter, crate::cards::ResultsFilter::Failed);
+        assert!(in_panel(&mut app, &mut frame, &ctx, "좋은 답").is_empty());
+        assert!(!in_panel(&mut app, &mut frame, &ctx, "[오류] 연결 실패").is_empty());
+        click_in_panel(&mut app, &mut frame, &ctx, "전체 2");
+        assert_eq!(app.results_filter, crate::cards::ResultsFilter::All);
+    }
+
+    /// A section chip opens its folded section and brings it into view.
+    #[test]
+    fn a_section_chip_opens_its_section() {
+        let _tall = TallWindow::new();
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.results_open = true;
+        settle(&mut app, &mut frame, &ctx);
+        app.add_node("앞".to_string(), "p".to_string(), true);
+        app.add_node("뒤".to_string(), "p".to_string(), true);
+        let (a, b) = (app.nodes[0].id, app.nodes[1].id);
+        app.nodes[1].add_input(a);
+        app.nodes[0].pos[1] = 6000.0;
+        app.nodes[1].pos[1] = 7000.0;
+        app.selected.insert(b);
+        settle(&mut app, &mut frame, &ctx);
+        // The inputs section starts folded: its unlink button is not drawn.
+        assert!(in_panel(&mut app, &mut frame, &ctx, "×").is_empty());
+        click_in_panel(&mut app, &mut frame, &ctx, "입력 ↓");
+        settle(&mut app, &mut frame, &ctx);
+        assert!(app.insp_jump.is_none(), "the jump was not taken");
+        assert_eq!(in_panel(&mut app, &mut frame, &ctx, "×").len(), 1);
+    }
+
+    /// Ctrl+F opens the node page with the cursor in its search box, from any page.
+    #[test]
+    fn ctrl_f_opens_the_node_page_search() {
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.menu_page = None;
+        settle(&mut app, &mut frame, &ctx);
+        run_ctrl_frame(
+            &mut app,
+            &mut frame,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+        );
+        run_frame_with(
+            &mut app,
+            &mut frame,
+            &ctx,
+            frame_input(
+                screen_rect(),
+                vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+            ),
+        );
+        settle(&mut app, &mut frame, &ctx);
+        assert_eq!(app.menu_page, Some(crate::menupage::MenuPage::Node));
+        assert!(
+            ctx.memory(|m| m.focused().is_some()),
+            "the search box has no cursor"
+        );
+    }
+
+    /// Each settings row on the settings page opens the settings window at its tab.
+    #[test]
+    fn the_settings_page_opens_each_tab() {
+        use crate::state::SettingsTab;
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        settle(&mut app, &mut frame, &ctx);
+        open_page(
+            &mut app,
+            &mut frame,
+            &ctx,
+            crate::menupage::MenuPage::Settings,
+        );
+        for tab in [SettingsTab::Mcp, SettingsTab::Approvals, SettingsTab::Model] {
+            app.show_settings = false;
+            settle(&mut app, &mut frame, &ctx);
+            let name = tab.label(app.config.lang);
+            let edge = app.central_rect.unwrap()[0];
+            let at = all_widgets(&mut app, &mut frame, &ctx, |n| n.label() == Some(name))
+                .into_iter()
+                .find(|p| p.x < edge)
+                .unwrap_or_else(|| panic!("no {name} row"));
+            click_at(&mut app, &mut frame, &ctx, at);
+            assert!(app.show_settings, "{name} did not open the settings");
+            assert_eq!(app.settings_tab, tab);
+        }
+    }
+
+    /// Every registered window, opened on the smallest main window (800x500): it lies
+    /// inside the screen, above the cards, and Esc closes it (except the two that wait for
+    /// an answer). The blueprint (600 px), notices (520) and memory (480 + header) windows
+    /// ran past the bottom, and two windows were not above the cards.
+    #[test]
+    fn every_window_fits_the_smallest_screen_above_the_cards() {
+        use crate::winreg::Win;
+        let small = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(800.0, 500.0));
+        for win in Win::ALL {
+            let ctx = egui::Context::default();
+            let (mut app, mut frame) = headless_app(&ctx);
+            app.add_node("n".to_string(), "p".to_string(), true);
+            if !win.open_for_test(&mut app) {
+                continue;
+            }
+            let pass = |app: &mut App, frame: &mut eframe::Frame, events: Vec<egui::Event>| {
+                let _ = crate::theme::test_pass(&ctx, frame_input(small, events), |c| {
+                    app.update(c, frame);
+                });
+            };
+            for _ in 0..4 {
+                pass(&mut app, &mut frame, vec![]);
+            }
+            let id = egui::Id::unique(win.id());
+            let rect = ctx
+                .memory(|m| m.area_rect(id))
+                .unwrap_or_else(|| panic!("{win:?} was not drawn"));
+            assert!(
+                rect.min.x >= -0.5
+                    && rect.min.y >= -0.5
+                    && rect.max.x <= 800.5
+                    && rect.max.y <= 500.5,
+                "{win:?} runs off the screen: {rect:?}"
+            );
+            let order = ctx.memory(|m| m.layer_ids().find(|l| l.id == id).map(|l| l.order));
+            assert_eq!(
+                order,
+                Some(egui::Order::Foreground),
+                "{win:?} is not above the cards"
+            );
+            if win.esc_closes() {
+                let esc = egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                // A field that took the cursor gives it up on the first Esc.
+                for _ in 0..2 {
+                    if win.is_open(&app) {
+                        pass(&mut app, &mut frame, vec![esc.clone()]);
+                        pass(&mut app, &mut frame, vec![]);
+                    }
+                }
+                assert!(!win.is_open(&app), "Esc left {win:?} open");
+            }
+        }
+    }
+
+    /// The run page's tiles open the runs-and-evaluation windows, and again close them.
+    #[test]
+    fn run_page_tiles_open_the_record_windows() {
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        settle(&mut app, &mut frame, &ctx);
+        type IsOpen = fn(&App) -> bool;
+        let tiles: [(&str, IsOpen); 3] = [
+            ("실행 기록", |a| a.runctl.history_open),
+            ("판 이력", |a| a.versions_open),
+            ("평가 스위트", |a| a.suites_open),
+        ];
+        for (name, open) in tiles {
+            let edge = app.central_rect.unwrap()[0];
+            scroll_menu_to(&mut app, &mut frame, &ctx, name);
+            let at = all_widgets(&mut app, &mut frame, &ctx, |n| n.label() == Some(name))
+                .into_iter()
+                .find(|p| p.x < edge)
+                .unwrap_or_else(|| panic!("no {name} tile"));
+            click_at(&mut app, &mut frame, &ctx, at);
+            assert!(open(&app), "{name} did not open");
+            click_at(&mut app, &mut frame, &ctx, at);
+            assert!(!open(&app), "{name} did not close again");
+        }
+    }
+
+    /// The shell's close button closes its window.
+    #[test]
+    fn the_window_close_button_closes_it() {
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.show_about = true;
+        settle(&mut app, &mut frame, &ctx);
+        click_named(&mut app, &mut frame, &ctx, "창 닫기");
+        assert!(!app.show_about, "the close button did nothing");
+    }
+
+    #[test]
+    fn the_ai_window_opens_inside_the_monitor() {
+        assert_eq!(
+            super::ai_size_for(egui::vec2(1920.0, 1080.0)),
+            [900.0, 720.0]
+        );
+        assert_eq!(super::ai_size_for(egui::vec2(800.0, 600.0)), [720.0, 540.0]);
+        // Never under its own minimum.
+        assert_eq!(super::ai_size_for(egui::vec2(400.0, 300.0)), [520.0, 380.0]);
+    }
+
+    /// The settings window's icon chips switch its tab and say which one is open.
+    #[test]
+    fn settings_window_chips_switch_the_tab() {
+        use crate::state::SettingsTab;
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.show_settings = true;
+        settle(&mut app, &mut frame, &ctx);
+        for tab in [SettingsTab::Mcp, SettingsTab::View, SettingsTab::Model] {
+            let name = tab.label(app.config.lang);
+            let chip = |n: &egui::accesskit::Node| {
+                n.role() == egui::accesskit::Role::Tab && n.label() == Some(name)
+            };
+            let at = any_widget(&mut app, &mut frame, &ctx, chip)
+                .unwrap_or_else(|| panic!("no {name} chip"));
+            click_at(&mut app, &mut frame, &ctx, at);
+            assert_eq!(app.settings_tab, tab, "{name}");
+            assert!(app.show_settings, "the window closed");
+            // egui reports a selected widget as toggled on.
+            let selected = |n: &egui::accesskit::Node| {
+                chip(n) && n.toggled() == Some(egui::accesskit::Toggled::True)
+            };
+            assert!(
+                any_widget(&mut app, &mut frame, &ctx, selected).is_some(),
+                "{name} is not marked open"
+            );
+        }
     }
 
     #[test]
@@ -1867,6 +2287,7 @@ pub(crate) mod tests {
         run_frame(&mut app, &mut frame, &ctx, vec![]);
         app.add_node("A".to_string(), "p".to_string(), true);
         settle(&mut app, &mut frame, &ctx);
+        open_page(&mut app, &mut frame, &ctx, crate::menupage::MenuPage::Node);
         scroll_menu_to(&mut app, &mut frame, &ctx, "모두 접기");
         click_named(&mut app, &mut frame, &ctx, "모두 접기");
         assert!(app.nodes[0].title_only);
@@ -1928,6 +2349,7 @@ pub(crate) mod tests {
         let ctx = egui::Context::default();
         let (mut app, mut frame) = headless_app(&ctx);
         run_frame(&mut app, &mut frame, &ctx, vec![]);
+        open_page(&mut app, &mut frame, &ctx, crate::menupage::MenuPage::View);
         app.canvas = [777.0, 333.0];
         settle(&mut app, &mut frame, &ctx);
         click_named(&mut app, &mut frame, &ctx, "100%·원점");
@@ -2459,12 +2881,13 @@ pub(crate) mod tests {
         let (mut app, mut frame) = headless_app(&ctx);
         run_frame(&mut app, &mut frame, &ctx, vec![]);
         app.zoom = 0.1;
-        app.canvas = [200.0, 100.0];
+        // On the canvas, right of the menu's rail and page.
+        app.canvas = [400.0, 100.0];
         let id = group_at(&mut app, [0.0, 0.0, 400.0, 200.0]);
         run_frame(&mut app, &mut frame, &ctx, vec![]);
         // The title's right end. Zoomed out the title is a tab above the frame (22 px high),
         // so it is not covered by the frame's first cards.
-        let from = egui::pos2(236.0, 89.0);
+        let from = egui::pos2(436.0, 89.0);
         drag_pointer(
             &mut app,
             &mut frame,
@@ -2557,6 +2980,7 @@ pub(crate) mod tests {
         let id = app.add_note(Some([100.0, 100.0]));
         app.notes.iter_mut().find(|n| n.id == id).unwrap().text = "찾는 메모\n둘째 줄".to_string();
         app.search = "찾는".to_string();
+        app.menu_page = Some(crate::menupage::MenuPage::Node);
         assert!(
             any_widget(&mut app, &mut frame, &ctx, |n| n.label()
                 == Some("메모: 찾는 메모"))
@@ -2706,20 +3130,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn opening_a_document_keeps_folded_menu_sections() {
+    fn opening_a_document_keeps_folded_sections_and_the_menu_page() {
         use egui::collapsing_header::CollapsingState;
         let ctx = egui::Context::default();
         let (mut app, mut frame) = headless_app(&ctx);
         app.add_node("n".to_string(), "p".to_string(), true);
         app.selected.insert(app.nodes[0].id);
         app.results_open = true;
+        app.menu_page = Some(crate::menupage::MenuPage::View);
         run_frame(&mut app, &mut frame, &ctx, vec![]);
         run_frame(&mut app, &mut frame, &ctx, vec![]);
         let ids: std::collections::HashSet<egui::Id> = ctx.data(|d| {
             d.get_temp(egui::Id::unique("layout-folds"))
                 .unwrap_or_default()
         });
-        assert!(ids.len() >= 14, "{}", ids.len());
+        assert!(ids.len() >= 6, "{}", ids.len());
         let mut folded = 0;
         for id in &ids {
             if let Some(mut state) = CollapsingState::load(&ctx, *id) {
@@ -2728,10 +3153,15 @@ pub(crate) mod tests {
                 folded += 1;
             }
         }
-        assert!(folded >= 14, "menu and side panel: {folded}");
+        assert!(folded >= 6, "side panel: {folded}");
         app.forget_document_state();
         run_frame(&mut app, &mut frame, &ctx, vec![]);
         run_frame(&mut app, &mut frame, &ctx, vec![]);
+        assert_eq!(
+            app.menu_page,
+            Some(crate::menupage::MenuPage::View),
+            "the menu page is the person's layout"
+        );
         for id in &ids {
             if let Some(state) = CollapsingState::load(&ctx, *id) {
                 assert!(!state.is_open(), "{id:?} opened again");
@@ -3150,6 +3580,7 @@ pub(crate) mod tests {
         app.add_node("a".to_string(), "p".to_string(), true);
         app.nodes[0].output = "첫 결과".to_string();
         app.results_open = true;
+        app.results_tab = crate::rightpage::RightPage::Ai;
         settle(&mut app, &mut frame, &ctx);
         click_in_panel(&mut app, &mut frame, &ctx, "AI 보고서");
         let job = app.live_ai.job.as_ref().expect("started");
@@ -4135,6 +4566,7 @@ pub(crate) mod tests {
         app.add_node("a".to_string(), "p".to_string(), true);
         app.nodes[0].output = "보고할 결과".to_string();
         app.results_open = true;
+        app.results_tab = crate::rightpage::RightPage::Ai;
         let at = labels_at(&ctx, "AI 보고서", |ctx| app.update(ctx, &mut frame));
         assert_eq!(at.len(), 1, "one report button");
         left_click_in(&ctx, at[0], |ctx| app.update(ctx, &mut frame));
@@ -4710,7 +5142,7 @@ pub(crate) mod tests {
         let ctx = egui::Context::default();
         let (mut app, mut frame) = headless_app(&ctx);
         let id = inspector_on(&mut app, &mut frame, &ctx);
-        assert_eq!(app.results_tab, crate::state::ResultsTab::Selected);
+        assert_eq!(app.results_tab, crate::rightpage::RightPage::Node);
         if let Some(n) = app.nodes.iter_mut().find(|n| n.id == id) {
             n.output = "[오류] 연결 실패".to_string();
         }
@@ -4718,7 +5150,7 @@ pub(crate) mod tests {
         assert!(!in_panel(&mut app, &mut frame, &ctx, "[오류] 연결 실패").is_empty());
         app.selected.clear();
         settle(&mut app, &mut frame, &ctx);
-        assert_eq!(app.results_tab, crate::state::ResultsTab::All);
+        assert_eq!(app.results_tab, crate::rightpage::RightPage::Results);
     }
 
     /// The tenth AI answer clears the oldest and says so; deleting one takes two presses.
@@ -5269,7 +5701,10 @@ pub(crate) mod tests {
         app.add_node("대상".to_string(), "프롬프트".to_string(), true);
         let last = app.nodes.len() - 1;
         let id = app.nodes[last].id;
-        app.nodes[last].pos = [320.0, 60.0];
+        // At the visible canvas's left: a card under the right page would put its own
+        // widgets among the page's.
+        let c = app.central_rect.unwrap();
+        app.nodes[last].pos = [(c[0] - app.canvas[0]) / app.zoom + 10.0, 60.0];
         app.selected.clear();
         app.selected.insert(id);
         settle(app, frame, ctx);
@@ -5287,7 +5722,9 @@ pub(crate) mod tests {
         let mut found = all_widgets(app, frame, ctx, |n| {
             n.label() == Some(name) || n.value() == Some(name)
         });
-        found.retain(|p| p.x > edge);
+        // The page only, not the rail beyond it.
+        let rail = app.right_rail_left;
+        found.retain(|p| p.x > edge && p.x < rail);
         found.sort_by(|a, b| a.y.total_cmp(&b.y));
         found
     }
@@ -5424,10 +5861,11 @@ pub(crate) mod tests {
         app.selected.insert(b);
         settle(&mut app, &mut frame, &ctx);
         click_in_panel(&mut app, &mut frame, &ctx, "입력");
-        // The header's ✕ deselects; the link's is the next one down.
+        // The header's close icon deselects (its own name); the link's × is the only ×.
+        assert_eq!(in_panel(&mut app, &mut frame, &ctx, "선택 해제").len(), 1);
         let xs = in_panel(&mut app, &mut frame, &ctx, "×");
-        assert_eq!(xs.len(), 2, "{xs:?}");
-        click_at(&mut app, &mut frame, &ctx, xs[1]);
+        assert_eq!(xs.len(), 1, "{xs:?}");
+        click_at(&mut app, &mut frame, &ctx, xs[0]);
         assert!(app.nodes[1].inputs.is_empty(), "the link is still there");
         assert_eq!(app.selected.len(), 1, "that was the deselect button");
         app.undo();
@@ -5509,6 +5947,9 @@ pub(crate) mod tests {
         inspector_on(&mut app, &mut frame, &ctx);
         app.add_node("둘째".to_string(), "p".to_string(), true);
         app.add_node("셋째".to_string(), "p".to_string(), true);
+        // Out of view: only the batch card's combo box is in the panel.
+        app.nodes[1].pos[1] = 6000.0;
+        app.nodes[2].pos[1] = 7000.0;
         let left_out = app.nodes[2].id;
         app.selected = [app.nodes[0].id, app.nodes[1].id].into_iter().collect();
         settle(&mut app, &mut frame, &ctx);
@@ -5593,7 +6034,7 @@ pub(crate) mod tests {
         }
         assert!(reached, "the output was never reached");
         // And the "all results" tab lists every node's output.
-        app.results_tab = crate::state::ResultsTab::All;
+        app.results_tab = crate::rightpage::RightPage::Results;
         settle(&mut app, &mut frame, &ctx);
         assert!(
             !app.result_row_rects.is_empty(),
@@ -6385,8 +6826,9 @@ pub(crate) mod tests {
                     .collect()
             });
             for (id, r) in widgets {
-                // The status bar spans the window; the panel's own widgets start at 0.
-                let in_menu = r.min.x >= 1.0
+                // The status bar spans the window; the panel's own widgets start at its left
+                // edge, beside the rail.
+                let in_menu = r.min.x >= crate::menupage::RAIL_W + 1.0
                     && r.min.x < edge - 1.0
                     && !(r.min.y >= status_top && r.max.y <= 700.0);
                 if in_menu && r.width() > 4.0 && r.max.x > edge - 10.5 {
@@ -6415,11 +6857,21 @@ pub(crate) mod tests {
             ("default".to_string(), Box::new(|_| {})),
             (
                 "search".to_string(),
-                Box::new(|a: &mut App| a.search = "매우".to_string()),
+                Box::new(|a: &mut App| {
+                    a.search = "매우".to_string();
+                    a.menu_page = Some(crate::menupage::MenuPage::Node);
+                }),
             ),
             (
                 "selected".to_string(),
                 Box::new(|a: &mut App| a.selected = [1, 2].into_iter().collect()),
+            ),
+            (
+                "selected on the node page".to_string(),
+                Box::new(|a: &mut App| {
+                    a.selected = [1, 2].into_iter().collect();
+                    a.menu_page = Some(crate::menupage::MenuPage::Node);
+                }),
             ),
             (
                 "running".to_string(),
@@ -6430,6 +6882,12 @@ pub(crate) mod tests {
                 }),
             ),
         ];
+        for page in crate::menupage::MenuPage::ALL {
+            states.push((
+                format!("page {page:?}"),
+                Box::new(move |a: &mut App| a.menu_page = Some(page)),
+            ));
+        }
         for repeat in SchedRepeat::ALL {
             states.push((
                 format!("schedule {repeat:?}"),
@@ -6457,8 +6915,14 @@ pub(crate) mod tests {
                 run_frame(&mut app, &mut frame, &ctx, vec![]);
                 run_frame(&mut app, &mut frame, &ctx, vec![]);
                 let start = app.central_rect.unwrap()[0];
-                assert_eq!(start, 224.0, "{lang:?} {name}: opening it moved the edge");
-                for (target, want) in [(340.0_f32, 340.0_f32), (260.0, 260.0), (150.0, 190.0)] {
+                let rail = crate::menupage::RAIL_W;
+                assert_eq!(
+                    start,
+                    rail + 224.0,
+                    "{lang:?} {name}: opening it moved the edge"
+                );
+                for (target, want) in [(340.0_f32, 340.0_f32), (260.0, 260.0), (150.0, 180.0)] {
+                    let (target, want) = (rail + target, rail + want);
                     let edge = app.central_rect.unwrap()[0];
                     drag_pointer(
                         &mut app,
@@ -6500,8 +6964,9 @@ pub(crate) mod tests {
         );
         run_frame(&mut app, &mut frame, &ctx, vec![left_button(from, true)]);
         // Past the drag threshold first: egui starts a drag only then.
-        for x in (195..=338).rev().step_by(3).chain((195..=338).step_by(3)) {
-            let p = egui::pos2(x as f32, 300.0);
+        let rail = crate::menupage::RAIL_W;
+        for x in (185..=338).rev().step_by(3).chain((185..=338).step_by(3)) {
+            let p = egui::pos2(rail + x as f32, 300.0);
             run_frame(
                 &mut app,
                 &mut frame,
@@ -6519,7 +6984,7 @@ pub(crate) mod tests {
             &mut app,
             &mut frame,
             &ctx,
-            vec![left_button(egui::pos2(338.0, 300.0), false)],
+            vec![left_button(egui::pos2(rail + 338.0, 300.0), false)],
         );
     }
 
@@ -6690,8 +7155,9 @@ pub(crate) mod tests {
         run_frame(&mut app, &mut frame, &ctx, vec![]);
         // Past the narrowest width it stops there: the same spot every time.
         let mut floor = None;
+        let rail = crate::menupage::RAIL_W;
         for round in 0..3 {
-            for from in [340.0_f32, 300.0] {
+            for from in [rail + 340.0_f32, rail + 300.0] {
                 let edge = app.central_rect.unwrap()[0];
                 drag_pointer(
                     &mut app,
@@ -6710,12 +7176,12 @@ pub(crate) mod tests {
                 let now = app.central_rect.unwrap()[0];
                 let first = *floor.get_or_insert(now);
                 assert!(
-                    (now - first).abs() <= 1.0 && now < 230.0,
+                    (now - first).abs() <= 1.0 && now < rail + 230.0,
                     "round {round}: shrinking from {from} stopped at {now}, first at {first}"
                 );
             }
             for grab in [-3.0_f32, 0.0, 3.0] {
-                for target in [330.0_f32, 230.0] {
+                for target in [rail + 330.0_f32, rail + 230.0] {
                     let edge = app.central_rect.unwrap()[0];
                     drag_pointer(
                         &mut app,
@@ -7044,26 +7510,30 @@ pub(crate) mod tests {
         out
     }
 
-    /// First run, in either language, at a 1360x840 window with the results panel open:
-    /// the sample cards do not overlap one another (the 330 px grid held 369/395 px cards)
-    /// or the canvas tips, and none is out of view (the 3rd lay under the results panel).
+    /// First run, in either language, at 1280-1440 px windows with the results panel open:
+    /// the sample cards do not overlap one another (the 330 px grid held 369/395 px cards,
+    /// and with no gap 332 px cards at about 70%) or the canvas tips, and none is out of
+    /// view (the 3rd lay under the results panel).
     #[test]
     fn first_run_samples_are_apart_below_the_tips_and_in_view() {
-        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+        for (lang, width) in [crate::i18n::Lang::Ko, crate::i18n::Lang::En]
+            .into_iter()
+            .flat_map(|l| [1280.0_f32, 1360.0, 1440.0].map(|w| (l, w)))
+        {
             let ctx = egui::Context::default();
             crate::fonts::install(&ctx);
             let (mut app, mut frame) = headless_app(&ctx);
             app.config.lang = lang;
             app.results_open = true;
             app.seed_sample_nodes();
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1360.0, 840.0));
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 840.0));
             for _ in 0..4 {
                 let _ = crate::theme::test_pass(&ctx, frame_input(screen, vec![]), |ctx| {
                     app.update(ctx, &mut frame);
                 });
             }
             assert_eq!(app.nodes.len(), 3);
-            assert_eq!(overlapping_cards(&app), vec![], "{lang:?}");
+            assert_eq!(overlapping_cards(&app), vec![], "{lang:?} {width}");
             let c = app.central_rect.unwrap();
             let tips = ctx
                 .data(|d| d.get_temp::<f32>(crate::cards::canvas_tips_bottom_id()))
@@ -10456,10 +10926,11 @@ pub(crate) mod tests {
         vec![egui::Event::PointerMoved(at), button(true), button(false)]
     }
 
+    /// Points down the left menu's page, right of the icon rail.
     fn left_menu_points() -> Vec<egui::Pos2> {
         (60..700)
             .step_by(4)
-            .map(|y| egui::pos2(40.0, y as f32))
+            .map(|y| egui::pos2(crate::menupage::RAIL_W + 40.0, y as f32))
             .collect()
     }
 
@@ -21601,7 +22072,7 @@ for line in sys.stdin:
             app.nodes.last_mut().unwrap().output = out.to_string();
         }
         app.results_open = true;
-        app.results_tab = crate::state::ResultsTab::All;
+        app.results_tab = crate::rightpage::RightPage::Results;
         assert!(!labels_at(&ctx, "실패 2", |ctx| app.update(ctx, &mut frame)).is_empty());
         // In the panel only (the cards on the canvas carry the same titles).
         let panel_x = app.central_rect.unwrap()[2];

@@ -1,25 +1,310 @@
-//! Korean/English UI strings. Keys are the Korean source; returns the source when no English entry exists.
+//! UI strings in 34 languages. Keys are the Korean source. English is the table below; the
+//! other languages are `src/locales/<code>.json` (Korean key → text), and fall back to
+//! English, then to the Korean source, for a key they do not have.
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Lang {
     #[default]
+    #[serde(rename = "ko")]
     Ko,
+    #[serde(rename = "en")]
     En,
+    #[serde(rename = "zh-CN")]
+    ZhCn,
+    #[serde(rename = "zh-TW")]
+    ZhTw,
+    #[serde(rename = "ja")]
+    Ja,
+    #[serde(rename = "es")]
+    Es,
+    #[serde(rename = "fr")]
+    Fr,
+    #[serde(rename = "de")]
+    De,
+    #[serde(rename = "pt")]
+    Pt,
+    #[serde(rename = "ru")]
+    Ru,
+    #[serde(rename = "it")]
+    It,
+    #[serde(rename = "tr")]
+    Tr,
+    #[serde(rename = "vi")]
+    Vi,
+    #[serde(rename = "id")]
+    Id,
+    #[serde(rename = "ms")]
+    Ms,
+    #[serde(rename = "pl")]
+    Pl,
+    #[serde(rename = "uk")]
+    Uk,
+    #[serde(rename = "nl")]
+    Nl,
+    #[serde(rename = "fil")]
+    Fil,
+    #[serde(rename = "sw")]
+    Sw,
+    #[serde(rename = "ro")]
+    Ro,
+    #[serde(rename = "cs")]
+    Cs,
+    #[serde(rename = "el")]
+    El,
+    #[serde(rename = "hu")]
+    Hu,
+    #[serde(rename = "sv")]
+    Sv,
+    #[serde(rename = "uz")]
+    Uz,
+    #[serde(rename = "az")]
+    Az,
+    #[serde(rename = "da")]
+    Da,
+    #[serde(rename = "fi")]
+    Fi,
+    #[serde(rename = "nb")]
+    Nb,
+    #[serde(rename = "sk")]
+    Sk,
+    #[serde(rename = "bg")]
+    Bg,
+    #[serde(rename = "hr")]
+    Hr,
+    #[serde(rename = "sr")]
+    Sr,
 }
 
 impl Lang {
+    /// Every language the app speaks, in the order the picker lists them.
+    pub const ALL: [Lang; 34] = [
+        Lang::Ko,
+        Lang::En,
+        Lang::ZhCn,
+        Lang::ZhTw,
+        Lang::Ja,
+        Lang::Es,
+        Lang::Fr,
+        Lang::De,
+        Lang::Pt,
+        Lang::Ru,
+        Lang::It,
+        Lang::Tr,
+        Lang::Vi,
+        Lang::Id,
+        Lang::Ms,
+        Lang::Pl,
+        Lang::Uk,
+        Lang::Nl,
+        Lang::Fil,
+        Lang::Sw,
+        Lang::Ro,
+        Lang::Cs,
+        Lang::El,
+        Lang::Hu,
+        Lang::Sv,
+        Lang::Uz,
+        Lang::Az,
+        Lang::Da,
+        Lang::Fi,
+        Lang::Nb,
+        Lang::Sk,
+        Lang::Bg,
+        Lang::Hr,
+        Lang::Sr,
+    ];
+
+    /// The BCP 47 tag, as saved in the settings and used for the locale file's name.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Ko => "ko",
+            Self::En => "en",
+            Self::ZhCn => "zh-CN",
+            Self::ZhTw => "zh-TW",
+            Self::Ja => "ja",
+            Self::Es => "es",
+            Self::Fr => "fr",
+            Self::De => "de",
+            Self::Pt => "pt",
+            Self::Ru => "ru",
+            Self::It => "it",
+            Self::Tr => "tr",
+            Self::Vi => "vi",
+            Self::Id => "id",
+            Self::Ms => "ms",
+            Self::Pl => "pl",
+            Self::Uk => "uk",
+            Self::Nl => "nl",
+            Self::Fil => "fil",
+            Self::Sw => "sw",
+            Self::Ro => "ro",
+            Self::Cs => "cs",
+            Self::El => "el",
+            Self::Hu => "hu",
+            Self::Sv => "sv",
+            Self::Uz => "uz",
+            Self::Az => "az",
+            Self::Da => "da",
+            Self::Fi => "fi",
+            Self::Nb => "nb",
+            Self::Sk => "sk",
+            Self::Bg => "bg",
+            Self::Hr => "hr",
+            Self::Sr => "sr",
+        }
+    }
+
+    /// Its own name, as its speakers write it (the picker shows each in its own script).
     pub fn label(&self) -> &'static str {
         match self {
             Self::Ko => "한국어",
             Self::En => "English",
+            Self::ZhCn => "简体中文",
+            Self::ZhTw => "繁體中文",
+            Self::Ja => "日本語",
+            Self::Es => "Español",
+            Self::Fr => "Français",
+            Self::De => "Deutsch",
+            Self::Pt => "Português",
+            Self::Ru => "Русский",
+            Self::It => "Italiano",
+            Self::Tr => "Türkçe",
+            Self::Vi => "Tiếng Việt",
+            Self::Id => "Bahasa Indonesia",
+            Self::Ms => "Bahasa Melayu",
+            Self::Pl => "Polski",
+            Self::Uk => "Українська",
+            Self::Nl => "Nederlands",
+            Self::Fil => "Filipino",
+            Self::Sw => "Kiswahili",
+            Self::Ro => "Română",
+            Self::Cs => "Čeština",
+            Self::El => "Ελληνικά",
+            Self::Hu => "Magyar",
+            Self::Sv => "Svenska",
+            Self::Uz => "Oʻzbekcha",
+            Self::Az => "Azərbaycanca",
+            Self::Da => "Dansk",
+            Self::Fi => "Suomi",
+            Self::Nb => "Norsk bokmål",
+            Self::Sk => "Slovenčina",
+            Self::Bg => "Български",
+            Self::Hr => "Hrvatski",
+            Self::Sr => "Српски",
         }
     }
 
-    /// The language a first run starts in: Korean on a Korean system, English anywhere
-    /// else. Defaulting to Korean gave an English user a Korean first screen and samples.
+    /// Its name in English: what a model is told to reply in.
+    pub fn english_name(self) -> &'static str {
+        match self {
+            Self::Ko => "Korean",
+            Self::En => "English",
+            Self::ZhCn => "Simplified Chinese",
+            Self::ZhTw => "Traditional Chinese",
+            Self::Ja => "Japanese",
+            Self::Es => "Spanish",
+            Self::Fr => "French",
+            Self::De => "German",
+            Self::Pt => "Portuguese",
+            Self::Ru => "Russian",
+            Self::It => "Italian",
+            Self::Tr => "Turkish",
+            Self::Vi => "Vietnamese",
+            Self::Id => "Indonesian",
+            Self::Ms => "Malay",
+            Self::Pl => "Polish",
+            Self::Uk => "Ukrainian",
+            Self::Nl => "Dutch",
+            Self::Fil => "Filipino",
+            Self::Sw => "Swahili",
+            Self::Ro => "Romanian",
+            Self::Cs => "Czech",
+            Self::El => "Greek",
+            Self::Hu => "Hungarian",
+            Self::Sv => "Swedish",
+            Self::Uz => "Uzbek",
+            Self::Az => "Azerbaijani",
+            Self::Da => "Danish",
+            Self::Fi => "Finnish",
+            Self::Nb => "Norwegian",
+            Self::Sk => "Slovak",
+            Self::Bg => "Bulgarian",
+            Self::Hr => "Croatian",
+            Self::Sr => "Serbian",
+        }
+    }
+
+    /// The text of a locale file, compiled in.
+    fn locale_file(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Ko | Self::En => return None,
+            Self::ZhCn => include_str!("locales/zh-CN.json"),
+            Self::ZhTw => include_str!("locales/zh-TW.json"),
+            Self::Ja => include_str!("locales/ja.json"),
+            Self::Es => include_str!("locales/es.json"),
+            Self::Fr => include_str!("locales/fr.json"),
+            Self::De => include_str!("locales/de.json"),
+            Self::Pt => include_str!("locales/pt.json"),
+            Self::Ru => include_str!("locales/ru.json"),
+            Self::It => include_str!("locales/it.json"),
+            Self::Tr => include_str!("locales/tr.json"),
+            Self::Vi => include_str!("locales/vi.json"),
+            Self::Id => include_str!("locales/id.json"),
+            Self::Ms => include_str!("locales/ms.json"),
+            Self::Pl => include_str!("locales/pl.json"),
+            Self::Uk => include_str!("locales/uk.json"),
+            Self::Nl => include_str!("locales/nl.json"),
+            Self::Fil => include_str!("locales/fil.json"),
+            Self::Sw => include_str!("locales/sw.json"),
+            Self::Ro => include_str!("locales/ro.json"),
+            Self::Cs => include_str!("locales/cs.json"),
+            Self::El => include_str!("locales/el.json"),
+            Self::Hu => include_str!("locales/hu.json"),
+            Self::Sv => include_str!("locales/sv.json"),
+            Self::Uz => include_str!("locales/uz.json"),
+            Self::Az => include_str!("locales/az.json"),
+            Self::Da => include_str!("locales/da.json"),
+            Self::Fi => include_str!("locales/fi.json"),
+            Self::Nb => include_str!("locales/nb.json"),
+            Self::Sk => include_str!("locales/sk.json"),
+            Self::Bg => include_str!("locales/bg.json"),
+            Self::Hr => include_str!("locales/hr.json"),
+            Self::Sr => include_str!("locales/sr.json"),
+        })
+    }
+}
+
+/// A language's table (Korean key → text), read from its file once, when first asked for.
+/// Its strings live for the program (`t` hands out `&'static str`).
+fn locale(lang: Lang) -> Option<&'static HashMap<&'static str, &'static str>> {
+    static TABLES: LazyLock<
+        std::sync::Mutex<HashMap<Lang, &'static HashMap<&'static str, &'static str>>>,
+    > = LazyLock::new(Default::default);
+    let file = lang.locale_file()?;
+    let mut tables = TABLES.lock().unwrap_or_else(|e| e.into_inner());
+    let table = tables.entry(lang).or_insert_with(|| {
+        let parsed: HashMap<String, String> = serde_json::from_str(file).unwrap_or_default();
+        let leaked: HashMap<&'static str, &'static str> = parsed
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    &*Box::leak(k.into_boxed_str()),
+                    &*Box::leak(v.into_boxed_str()),
+                )
+            })
+            .collect();
+        Box::leak(Box::new(leaked))
+    });
+    Some(*table)
+}
+
+impl Lang {
+    /// The language a first run starts in: the system's, when the app speaks it, else
+    /// English. Defaulting to Korean gave an English user a Korean first screen and samples.
     pub fn of_system() -> Self {
         #[cfg(test)]
         if let Some(fake) = FAKE_LOCALE.with(|f| f.borrow().clone()) {
@@ -28,15 +313,31 @@ impl Lang {
         Self::from_locale(&system_locale())
     }
 
-    /// `locale` as a BCP 47 / POSIX tag ("ko-KR", "ko_KR.UTF-8", "en-US").
+    /// `locale` as a BCP 47 / POSIX tag ("ko-KR", "ko_KR.UTF-8", "zh-Hant-TW"). A language
+    /// the app does not speak is English.
     pub fn from_locale(locale: &str) -> Self {
-        let primary = locale
-            .split(['-', '_', '.', '@'])
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        if primary == "ko" { Self::Ko } else { Self::En }
+        let lower = locale.trim().to_ascii_lowercase().replace('_', "-");
+        let mut parts = lower.split(['-', '.', '@']);
+        let primary = parts.next().unwrap_or("");
+        let rest: Vec<&str> = parts.collect();
+        match primary {
+            "ko" => Self::Ko,
+            // Traditional where the script or the region says so.
+            "zh" if rest
+                .iter()
+                .any(|p| matches!(*p, "hant" | "tw" | "hk" | "mo")) =>
+            {
+                Self::ZhTw
+            }
+            "zh" => Self::ZhCn,
+            // Norwegian of either written form reads Bokmål; Tagalog is Filipino.
+            "no" | "nn" => Self::Nb,
+            "tl" => Self::Fil,
+            other => Self::ALL
+                .into_iter()
+                .find(|l| l.code() == other)
+                .unwrap_or(Self::En),
+        }
     }
 }
 
@@ -59,11 +360,51 @@ fn system_locale() -> String {
     }
     // SAFETY: takes no arguments and only returns a LANGID.
     let langid = unsafe { GetUserDefaultUILanguage() };
-    // The primary language is the low 10 bits; LANG_KOREAN is 0x12.
-    if langid & 0x3ff == 0x12 {
-        "ko".to_string()
-    } else {
-        "en".to_string()
+    langid_tag(langid).to_string()
+}
+
+/// A Windows LANGID as the tag `Lang::from_locale` reads: the primary language is the low
+/// 10 bits, the sublanguage the high 6.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn langid_tag(langid: u16) -> &'static str {
+    let sub = langid >> 10;
+    match langid & 0x3ff {
+        0x12 => "ko",
+        0x04 if matches!(sub, 0x01 | 0x03 | 0x05) => "zh-TW",
+        0x04 => "zh-CN",
+        0x11 => "ja",
+        0x0a => "es",
+        0x0c => "fr",
+        0x07 => "de",
+        0x16 => "pt",
+        0x19 => "ru",
+        0x10 => "it",
+        0x1f => "tr",
+        0x2a => "vi",
+        0x21 => "id",
+        0x3e => "ms",
+        0x15 => "pl",
+        0x22 => "uk",
+        0x13 => "nl",
+        0x64 => "fil",
+        0x41 => "sw",
+        0x18 => "ro",
+        0x05 => "cs",
+        0x08 => "el",
+        0x0e => "hu",
+        0x1d => "sv",
+        0x43 => "uz",
+        0x2c => "az",
+        0x06 => "da",
+        0x0b => "fi",
+        0x14 => "nb",
+        0x1b => "sk",
+        0x02 => "bg",
+        // Croatian and Serbian share a primary id: Croatian is sublanguage 1 (and 4),
+        // Serbian the rest.
+        0x1a if matches!(sub, 0x01 | 0x04) => "hr",
+        0x1a => "sr",
+        _ => "en",
     }
 }
 
@@ -104,6 +445,10 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
     match lang {
         Lang::Ko => key,
         Lang::En => en(key).unwrap_or(key),
+        other => locale(other)
+            .and_then(|table| table.get(key).copied())
+            .or_else(|| en(key))
+            .unwrap_or(key),
     }
 }
 
@@ -112,11 +457,21 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
 pub fn translated(lang: Lang, text: &str) -> String {
     match lang {
         Lang::Ko => text.to_string(),
-        Lang::En => en(text)
+        other => lookup(other, text)
             .map(str::to_string)
-            .or_else(|| en_from_template(text))
+            .or_else(|| from_template(other, text))
             .unwrap_or_else(|| text.to_string()),
     }
+}
+
+/// The exact entry for `text` in `lang`, English where that language has none.
+fn lookup(lang: Lang, text: &str) -> Option<&'static str> {
+    if lang != Lang::En
+        && let Some(found) = locale(lang).and_then(|table| table.get(text).copied())
+    {
+        return Some(found);
+    }
+    en(text)
 }
 
 /// A table string cut at its `{name}` / `{}` holes: one more literal than holes.
@@ -164,13 +519,21 @@ fn holes_filled<'a>(cut: &Cut, text: &'a str) -> Option<Vec<&'a str>> {
     rest.is_empty().then_some(values)
 }
 
-fn en_from_template(text: &str) -> Option<String> {
-    // Most specific first, so "{}: 전송 실패: {}" wins over a looser shape.
-    static TEMPLATES: LazyLock<Vec<(Cut, Cut)>> = LazyLock::new(|| {
+/// The message templates of `lang`: each Korean entry with holes, cut, beside its text in
+/// `lang` (English where that language has none), most specific first.
+fn templates(lang: Lang) -> &'static [(Cut, Cut)] {
+    type Templates = HashMap<Lang, &'static [(Cut, Cut)]>;
+    static BY_LANG: LazyLock<std::sync::Mutex<Templates>> = LazyLock::new(Default::default);
+    let mut cache = BY_LANG.lock().unwrap_or_else(|e| e.into_inner());
+    cache.entry(lang).or_insert_with(|| {
+        let table = (lang != Lang::En).then(|| locale(lang)).flatten();
         let mut list: Vec<(Cut, Cut)> = EN_TABLE
             .iter()
             .chain(EN_RUNTIME)
-            .map(|&(ko, en)| (cut_at_holes(ko), cut_at_holes(en)))
+            .map(|&(ko, en)| {
+                let target = table.and_then(|t| t.get(ko).copied()).unwrap_or(en);
+                (cut_at_holes(ko), cut_at_holes(target))
+            })
             .filter(|(ko, _)| {
                 !ko.holes.is_empty()
                     && ko
@@ -179,12 +542,16 @@ fn en_from_template(text: &str) -> Option<String> {
                         .any(|l| l.chars().any(|c| ('가'..='힣').contains(&c)))
             })
             .collect();
+        // Most specific first, so "{}: 전송 실패: {}" wins over a looser shape.
         list.sort_by_key(|(ko, _)| {
             std::cmp::Reverse(ko.literals.iter().map(|l| l.len()).sum::<usize>())
         });
-        list
-    });
-    TEMPLATES.iter().find_map(|(ko, english)| {
+        Box::leak(list.into_boxed_slice())
+    })
+}
+
+fn from_template(lang: Lang, text: &str) -> Option<String> {
+    templates(lang).iter().find_map(|(ko, english)| {
         let values = holes_filled(ko, text)?;
         // Unnamed holes go by position. A value can be translatable text of its own (a channel
         // name, a nested message); it is shorter than `text`, so this ends. A quoted value is
@@ -209,7 +576,7 @@ fn en_from_template(text: &str) -> Option<String> {
             if literal.ends_with('\'') {
                 out.push_str(value);
             } else {
-                out.push_str(&translated(Lang::En, value));
+                out.push_str(&translated(lang, value));
             }
         }
         Some(out)
@@ -4854,6 +5221,138 @@ const EN_TABLE: &[(&str, &str)] = &[
         "다른 곳에서 온 캔버스의 확인은 자동 승인하지 않습니다 (실행 메뉴의 '이 캔버스 믿기'로 직접). 시스템 출력 폴더의 자동 승인은 웹·파일 탭에 있습니다. 이 설정은 이 PC에만 저장되고 캔버스 파일로 옮겨 가지 않습니다.",
         "Checks for a canvas from elsewhere are never auto-approved (use 'Trust this canvas' in the run menu). Auto-approving system output folders is in the Web and files tab. These settings stay on this PC and do not travel with a canvas file.",
     ),
+    // The menu's icon rail and its pages.
+    ("문서 저장·열기·공유", "Save, open and share documents"),
+    ("켜진 노드 실행·예약·비용", "Run ON nodes, schedule, cost"),
+    ("노드와 노드 묶음 만들기", "Make nodes and sets of nodes"),
+    ("줌·패널·배경·격자", "Zoom, panels, background, grid"),
+    ("노드 찾기와 정렬", "Find and arrange nodes"),
+    ("되돌리기와 출력 정리", "Undo and clear outputs"),
+    (
+        "AI·키·연결과 앱 설정",
+        "AI, keys, connections and app settings",
+    ),
+    (
+        "제공자·모델·API 키·음성·프리셋",
+        "Provider, model, API key, speech, presets",
+    ),
+    (
+        "동시 실행 한도·예산·재시도",
+        "Concurrency limits, budget, retries",
+    ),
+    (
+        "사람의 확인을 기다리는 노드와 자동 승인",
+        "Nodes that wait for a person, and auto-approval",
+    ),
+    (
+        "웹 검색·크롤링·파일 폴더·시스템 출력",
+        "Web search, crawling, file folders, system output",
+    ),
+    ("지식 베이스와 스킬", "Knowledge bases and skills"),
+    (
+        "결과 알림과 OpenTelemetry",
+        "Result alerts and OpenTelemetry",
+    ),
+    (
+        "MCP 서버와 캔버스 서버",
+        "MCP servers and the canvas server",
+    ),
+    ("언어·테마·이미지 크기", "Language, theme, image size"),
+    (
+        "다시 누르면 페이지를 접습니다",
+        "Click again to fold the page",
+    ),
+    ("문서", "Document"),
+    ("공유", "Share"),
+    ("예약", "Schedule"),
+    ("비용·기록", "Cost and records"),
+    ("새로 만들기", "Create"),
+    ("노드 추가", "Add node"),
+    ("도움말", "Tips"),
+    ("패널", "Panels"),
+    ("배경·격자", "Background and grid"),
+    ("맵", "Map"),
+    ("검색", "Search"),
+    ("정렬·접기", "Arrange and fold"),
+    ("되돌릴 수 있는 단계 {n}개", "{n} steps to undo"),
+    (
+        "모든 노드의 출력을 지웁니다 (두 번 눌러 확인)",
+        "Clears every node's output (press twice to confirm)",
+    ),
+    ("앱", "App"),
+    (
+        "버전·라이선스·오픈 소스 고지",
+        "Version, license, open-source notices",
+    ),
+    // The right rail and its pages.
+    ("결과", "Results"),
+    (
+        "노드별 결과와 실행 상태",
+        "Each node's result and run state",
+    ),
+    (
+        "선택한 노드의 설정과 출력",
+        "The selected node's settings and output",
+    ),
+    (
+        "모든 결과를 AI로 정리·확인",
+        "Sum up and check all results with AI",
+    ),
+    ("결과 복사·보내기·저장", "Copy, send and save the results"),
+    (
+        "다시 누르면 페이지를 접습니다 (Ctrl+R)",
+        "Click again to fold the page (Ctrl+R)",
+    ),
+    ("캔버스에서 노드를 고르세요", "Pick a node on the canvas"),
+    ("승인 대기", "Awaiting approval"),
+    (
+        "캔버스에서 노드를 고르면 여기서 편집합니다",
+        "Pick a node on the canvas to edit it here",
+    ),
+    ("모든 결과로", "On all results"),
+    ("보기·복사", "View and copy"),
+    (
+        "메일 앱에 결과를 담아 엽니다",
+        "Opens the mail app with the results",
+    ),
+    (
+        "Threads 작성 창에 결과를 담아 엽니다",
+        "Opens a Threads post with the results",
+    ),
+    (
+        "캡션을 복사하고 페이스북을 엽니다",
+        "Copies the caption and opens Facebook",
+    ),
+    (
+        "캡션을 복사하고 인스타그램을 엽니다",
+        "Copies the caption and opens Instagram",
+    ),
+    (
+        "실패·건너뜀 결과를 표로 복사합니다",
+        "Copies failed and skipped results as a table",
+    ),
+    // The feature windows' shell and headers.
+    ("창 닫기", "Close window"),
+    ("보기 옵션", "View options"),
+    ("키보드로 하는 모든 동작", "Everything the keyboard does"),
+    (
+        "함께 쓰는 크레이트·글꼴의 라이선스 전문",
+        "Full licenses of the crates and fonts used",
+    ),
+    ("{n}자", "{n} characters"),
+    (
+        "모든 노드의 출력을 한 글로",
+        "Every node's output as one text",
+    ),
+    ("기록·평가", "Runs and evaluation"),
+    (
+        "웹·HTTP·에이전트 글에서 온 기억",
+        "Came from web, HTTP or agent text",
+    ),
+    (
+        "'기억 쓰기' 노드와 에이전트가 남긴 것입니다. 다음 실행에서 '기억 읽기' 노드가 꺼내 씁니다. 경고 표시는 웹·HTTP·에이전트 글에서 온 것이라, 그것을 읽은 노드 뒤의 전송·실행 노드는 승인을 기다립니다.",
+        "Left by 'write memory' nodes and agents; 'read memory' nodes use them in the next run. The warning sign marks ones from web, HTTP or agent text: send and run nodes after a node that read one wait for approval.",
+    ),
 ];
 
 fn en(key: &str) -> Option<&'static str> {
@@ -5069,13 +5568,24 @@ mod tests {
     }
 
     #[test]
-    fn a_first_run_reads_korean_only_on_a_korean_system() {
+    fn a_first_run_reads_the_system_language_when_the_app_speaks_it() {
         for (tag, want) in [
             ("ko-KR", Lang::Ko),
             ("ko_KR.UTF-8", Lang::Ko),
             ("KO", Lang::Ko),
             ("en-US", Lang::En),
-            ("ja_JP.UTF-8", Lang::En),
+            ("ja_JP.UTF-8", Lang::Ja),
+            ("zh-CN", Lang::ZhCn),
+            ("zh_SG", Lang::ZhCn),
+            ("zh-TW", Lang::ZhTw),
+            ("zh-Hant-HK", Lang::ZhTw),
+            ("pt_BR.UTF-8", Lang::Pt),
+            ("nn-NO", Lang::Nb),
+            ("tl-PH", Lang::Fil),
+            ("sr-Cyrl-RS", Lang::Sr),
+            // Languages the app does not speak, and no language, are English.
+            ("hi-IN", Lang::En),
+            ("ar_EG", Lang::En),
             ("C", Lang::En),
             ("", Lang::En),
         ] {
@@ -5086,6 +5596,122 @@ mod tests {
         assert_eq!(super::first_apple_language(mac), "ko-KR");
         assert_eq!(super::first_apple_language("(\n    en,\n    ko\n)"), "en");
         assert_eq!(super::first_apple_language("()"), "");
+        // Every language reads back from its own tag.
+        for lang in Lang::ALL {
+            assert_eq!(Lang::from_locale(lang.code()), lang, "{lang:?}");
+        }
+    }
+
+    /// Windows' language ids reach the same languages (Chinese, Croatian and Serbian by
+    /// their sublanguage).
+    #[test]
+    fn windows_language_ids_read_as_their_languages() {
+        let lang = |id: u16| Lang::from_locale(langid_tag(id));
+        assert_eq!(lang(0x0412), Lang::Ko);
+        assert_eq!(lang(0x0409), Lang::En);
+        assert_eq!(lang(0x0804), Lang::ZhCn);
+        assert_eq!(lang(0x0404), Lang::ZhTw);
+        assert_eq!(lang(0x0C04), Lang::ZhTw);
+        assert_eq!(lang(0x0411), Lang::Ja);
+        assert_eq!(lang(0x0416), Lang::Pt);
+        assert_eq!(lang(0x041A), Lang::Hr);
+        assert_eq!(lang(0x0C1A), Lang::Sr);
+        assert_eq!(lang(0x0439), Lang::En, "Hindi is not offered");
+    }
+
+    /// Settings saved before (as "ko"/"en") still read, and every language round-trips.
+    #[test]
+    fn languages_save_as_their_tags() {
+        assert_eq!(serde_json::from_str::<Lang>("\"ko\"").unwrap(), Lang::Ko);
+        assert_eq!(serde_json::from_str::<Lang>("\"en\"").unwrap(), Lang::En);
+        for lang in Lang::ALL {
+            let saved = serde_json::to_string(&lang).unwrap();
+            assert_eq!(saved, format!("\"{}\"", lang.code()));
+            assert_eq!(serde_json::from_str::<Lang>(&saved).unwrap(), lang);
+        }
+    }
+
+    /// The keys in the order of the tables, the first entry of a key winning (as the app).
+    fn all_keys() -> Vec<(&'static str, &'static str)> {
+        let mut seen = std::collections::HashSet::new();
+        EN_TABLE
+            .iter()
+            .chain(EN_RUNTIME)
+            .filter(|(k, _)| seen.insert(*k))
+            .copied()
+            .collect()
+    }
+
+    fn holes_of(s: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = s;
+        while let Some(open) = rest.find('{') {
+            let double = rest[open..].starts_with("{{");
+            let end = if double {
+                rest[open..].find("}}").map(|e| e + 2)
+            } else {
+                rest[open..].find('}').map(|e| e + 1)
+            };
+            let Some(end) = end else { break };
+            let piece = &rest[open..open + end];
+            let inner = piece.trim_matches(['{', '}']);
+            if double || inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                out.push(piece.to_string());
+            }
+            rest = &rest[open + end..];
+        }
+        out.sort();
+        out
+    }
+
+    /// Every language has every key, with the English's placeholders and line breaks: a
+    /// lost `{n}` would print the brace, a lost line break run two lines together.
+    #[test]
+    fn every_language_has_every_key_with_its_placeholders() {
+        let keys = all_keys();
+        for lang in Lang::ALL {
+            let Some(table) = locale(lang) else {
+                continue;
+            };
+            let mut problems = Vec::new();
+            for (ko, en) in &keys {
+                match table.get(ko) {
+                    None => problems.push(format!("missing: {ko}")),
+                    Some(text) => {
+                        if holes_of(text) != holes_of(en)
+                            || text.matches('\n').count() != en.matches('\n').count()
+                        {
+                            problems.push(format!("holes: {ko} -> {text}"));
+                        }
+                    }
+                }
+            }
+            assert!(
+                problems.is_empty(),
+                "{lang:?}: {} problems, first {:?}",
+                problems.len(),
+                &problems[..problems.len().min(5)]
+            );
+        }
+    }
+
+    /// A language looks its keys up in its own table, fills templates with its own words,
+    /// and falls back to English, then Korean, for a key it lacks.
+    #[test]
+    fn other_languages_translate_and_fall_back() {
+        for lang in Lang::ALL
+            .into_iter()
+            .filter(|l| !matches!(l, Lang::Ko | Lang::En))
+        {
+            let saved = t(lang, "저장");
+            assert!(!saved.is_empty() && saved != "저장", "{lang:?}: {saved}");
+            assert_eq!(t(lang, "없는 키"), "없는 키");
+        }
+        assert_eq!(t(Lang::Ja, "저장"), locale(Lang::Ja).unwrap()["저장"]);
+        // A run-time message with a value, in the language's own words around the value.
+        let ja = translated(Lang::Ja, "실행 모드: 순차");
+        assert_ne!(ja, "실행 모드: 순차");
+        assert!(!ja.contains("실행 모드"), "{ja}");
     }
 
     /// First run (no save file) on an English system: the app, and the sample cards it

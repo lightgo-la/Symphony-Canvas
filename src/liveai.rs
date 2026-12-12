@@ -152,7 +152,7 @@ impl Kind {
         let h = |ko: &str, en: &str| -> String {
             match lang {
                 Lang::Ko => ko.to_string(),
-                Lang::En => en.to_string(),
+                _ => en.to_string(),
             }
         };
         match self {
@@ -607,7 +607,7 @@ pub(crate) struct LiveAi {
     draining: Vec<(mpsc::Receiver<Done>, String, SecondAi, Instant)>,
     /// The table view's parsed answers, by answer: parsed again on every frame, a few
     /// long answers made the window slow.
-    parsed: std::collections::HashMap<(u64, u64, bool), Arc<crate::reportview::Parsed>>,
+    parsed: std::collections::HashMap<(u64, u64, Lang), Arc<crate::reportview::Parsed>>,
     /// Each answer's height when last drawn (by answer, view and width), so one out of
     /// sight is not drawn.
     heights: std::collections::HashMap<(u64, bool, i32), f32>,
@@ -933,14 +933,10 @@ impl LiveAi {
                 .hash(&mut h);
             h.finish()
         };
-        let keys: Vec<Option<(u64, u64, bool)>> = self
+        let keys: Vec<Option<(u64, u64, Lang)>> = self
             .answers
             .iter()
-            .map(|a| {
-                a.error
-                    .is_none()
-                    .then(|| (a.id, stamp(&a.text), lang == Lang::En))
-            })
+            .map(|a| a.error.is_none().then(|| (a.id, stamp(&a.text), lang)))
             .collect();
         self.parsed
             .retain(|k, _| keys.iter().flatten().any(|key| key == k));
@@ -1102,10 +1098,7 @@ numbers, quotes or URLs. Prefer the newer source when sources disagree, and say 
 treat a source older than two years with care. Write plain Markdown, short and specific.";
 
 fn reply_language(lang: Lang) -> &'static str {
-    match lang {
-        Lang::Ko => "Korean",
-        Lang::En => "English",
-    }
+    lang.english_name()
 }
 
 /// The first `max` characters, with a note when something was cut.
@@ -2071,7 +2064,11 @@ fn kind_button(ui: &mut egui::Ui, lang: Lang, kind: Kind, busy: bool) -> bool {
 }
 
 /// The settings every AI menu shows.
-fn ai_settings(ui: &mut egui::Ui, lang: Lang, cfg: &mut crate::store::AppConfig) -> bool {
+pub(crate) fn ai_settings(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    cfg: &mut crate::store::AppConfig,
+) -> bool {
     let before = (cfg.live_ai_web, cfg.live_ai_native, cfg.live_ai_auto);
     ui.checkbox(&mut cfg.live_ai_web, t(lang, "웹 근거 사용 (인터넷 검색 RAG)"))
         .on_hover_text(t(
@@ -2240,7 +2237,7 @@ fn fingerprint(
         cfg.live_ai_web,
         cfg.live_ai_native,
         &cfg.live_ai_block,
-        cfg.lang == Lang::En,
+        cfg.lang,
         // Where the sources come from, and how many.
         format!("{:?}", cfg.search_provider),
         cfg.search_max,
@@ -3665,42 +3662,42 @@ impl App {
             ui.add(egui::Label::new(subtle(line)).truncate())
                 .on_hover_text(self.status.clone());
         });
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(t(lang, "AI 분석 결과"))
-                    .strong()
-                    .size(crate::theme::TEXT_BODY),
-            );
-            ui.label(subtle(
-                t(lang, "답 {n}개").replace("{n}", &self.live_ai.answers.len().to_string()),
-            ));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let editing = &mut self.live_ai.design_open;
-                if ui
-                    .selectable_label(*editing, t(lang, "디자인 편집"))
-                    .on_hover_text(t(
-                        lang,
-                        "디자인 26종 중 고르고, 색·제목 띠·서체·크기·여백을 고칩니다. Word·PDF·웹 페이지에도 그대로 씁니다.",
-                    ))
-                    .clicked()
+        let pal = crate::theme::palette(self.config.theme);
+        let count = t(lang, "답 {n}개").replace("{n}", &self.live_ai.answers.len().to_string());
+        let (mut editing, mut plain) = (self.live_ai.design_open, self.live_ai.plain_view);
+        crate::gui::window_header(
+            ui,
+            &pal,
+            crate::gui::Icon::Chart,
+            t(lang, "AI 분석 결과"),
+            &count,
+            |ui| {
+                // Right to left: the design toggle at the end, the view choice before it.
+                if crate::gui::toggle_chip(
+                    ui,
+                    &pal,
+                    editing,
+                    crate::gui::Icon::Contrast,
+                    t(lang, "디자인 편집"),
+                )
+                .on_hover_text(t(
+                    lang,
+                    "디자인 26종 중 고르고, 색·제목 띠·서체·크기·여백을 고칩니다. Word·PDF·웹 페이지에도 그대로 씁니다.",
+                ))
+                .clicked()
                 {
-                    *editing = !*editing;
+                    editing = !editing;
                 }
-                ui.separator();
-                let plain = &mut self.live_ai.plain_view;
-                if ui.selectable_label(*plain, t(lang, "글 보기")).clicked() {
-                    *plain = true;
-                }
-                if ui
-                    .selectable_label(!*plain, t(lang, "표 보기"))
-                    .on_hover_text(t(lang, "보고서 전체를 표로 정리해 보여 줍니다."))
-                    .clicked()
-                {
-                    *plain = false;
-                }
-            });
-        });
-        ui.separator();
+                crate::gui::segmented(
+                    ui,
+                    &pal,
+                    &mut plain,
+                    &[(true, t(lang, "글 보기")), (false, t(lang, "표 보기"))],
+                );
+            },
+        );
+        self.live_ai.design_open = editing;
+        self.live_ai.plain_view = plain;
         // The editor beside the answers: each change shows at once.
         if self.live_ai.design_open {
             let pal = crate::theme::palette(self.config.theme);

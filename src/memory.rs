@@ -330,15 +330,21 @@ impl App {
         let mut changed = false;
         // Above the cards, and the canvas under it is not the canvas: as the history window.
         self.stage_modal_rect(ctx, "memory-window");
-        egui::Window::new(t(lang, "캔버스 기억"))
-            .id(egui::Id::unique("memory-window"))
-            .order(egui::Order::Foreground)
-            .open(&mut open)
-            .default_width(460.0)
-            .show(ctx, |ui| {
+        let pal = crate::theme::palette(self.config.theme);
+        crate::gui::Shell::new(
+            "memory-window",
+            crate::gui::Icon::Bookmark,
+            t(lang, "캔버스 기억"),
+            lang,
+            self.config.theme,
+        )
+        .subtitle(t(lang, "캔버스가 실행 사이에 남긴 것을 보고 고칩니다"))
+        .size(500.0, 520.0)
+        .min_size(340.0, 240.0)
+        .show(ctx, &mut open, |ui| {
                 ui.label(crate::theme::subtle(t(
                     lang,
-                    "'기억 쓰기' 노드와 에이전트가 남긴 것입니다. 다음 실행에서 '기억 읽기' 노드가 꺼내 씁니다. ⚠ 표시는 웹·HTTP·에이전트 글에서 온 것이라, 그것을 읽은 노드 뒤의 전송·실행 노드는 승인을 기다립니다.",
+                    "'기억 쓰기' 노드와 에이전트가 남긴 것입니다. 다음 실행에서 '기억 읽기' 노드가 꺼내 씁니다. 경고 표시는 웹·HTTP·에이전트 글에서 온 것이라, 그것을 읽은 노드 뒤의 전송·실행 노드는 승인을 기다립니다.",
                 )));
                 if self.extras.memory.is_empty() {
                     ui.label(t(lang, "아직 기억이 없습니다."));
@@ -346,11 +352,26 @@ impl App {
                 // A memory is gone for good once dropped (no undo step): the × asks once more.
                 let armed_id = egui::Id::unique("memory-drop-armed");
                 let armed: Option<String> = ui.data(|d| d.get_temp(armed_id));
-                egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
+                // What the window has left below the list's "clear all" (it was a fixed
+                // 480 px, past the bottom of a 500 px window).
+                let room = (ui.available_height() - 44.0).max(80.0);
+                egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
                     for (i, item) in self.extras.memory.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
-                            let mark = if item.outside { "⚠ " } else { "" };
-                            ui.label(egui::RichText::new(format!("{mark}{}", item.key)).strong());
+                            if item.outside {
+                                let (r, resp) = ui.allocate_exact_size(
+                                    egui::vec2(18.0, 18.0),
+                                    egui::Sense::hover(),
+                                );
+                                crate::gui::paint_icon(
+                                    ui.painter(),
+                                    r.shrink(1.0),
+                                    crate::gui::Icon::Warn,
+                                    crate::theme::warn_ink(ui),
+                                );
+                                resp.on_hover_text(t(lang, "웹·HTTP·에이전트 글에서 온 기억"));
+                            }
+                            ui.label(egui::RichText::new(&item.key).strong());
                             ui.label(crate::theme::subtle(&item.by));
                             if armed.as_deref() == Some(item.key.as_str()) {
                                 let sure = egui::RichText::new(crate::i18n::t(lang, "지울까요?"))
@@ -359,10 +380,13 @@ impl App {
                                     drop = Some(i);
                                     ui.data_mut(|d| d.remove::<String>(armed_id));
                                 }
-                            } else if ui
-                                .small_button("×")
-                                .on_hover_text(crate::i18n::t(lang, "이 기억 지우기"))
-                                .clicked()
+                            } else if crate::gui::icon_button(
+                                ui,
+                                &pal,
+                                crate::gui::Icon::Close,
+                                crate::i18n::t(lang, "이 기억 지우기"),
+                            )
+                            .clicked()
                             {
                                 let key = item.key.clone();
                                 ui.data_mut(|d| d.insert_temp(armed_id, key));
@@ -385,7 +409,16 @@ impl App {
                         ui.separator();
                     }
                 });
-                if !self.extras.memory.is_empty() && ui.button(t(lang, "모두 지우기")).clicked() {
+                if !self.extras.memory.is_empty()
+                    && crate::gui::weighted_button(
+                        ui,
+                        &pal,
+                        t(lang, "모두 지우기"),
+                        crate::gui::Weight::Danger,
+                        true,
+                    )
+                    .clicked()
+                {
                     clear = true;
                 }
             });

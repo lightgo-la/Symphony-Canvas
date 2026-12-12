@@ -369,12 +369,18 @@ impl App {
         // Above the cards, and the canvas under it is not the canvas: as the history window.
         self.stage_modal_rect(ctx, "suites-window");
         let screen_h = ctx.content_rect().height();
-        egui::Window::new(t(lang, "평가 스위트"))
-            .id(egui::Id::unique("suites-window"))
-            .order(egui::Order::Foreground)
-            .open(&mut open)
-            .default_width(520.0)
-            .show(ctx, |ui| {
+        let pal = crate::theme::palette(self.config.theme);
+        crate::gui::Shell::new(
+            "suites-window",
+            crate::gui::Icon::ListCheck,
+            t(lang, "평가 스위트"),
+            lang,
+            self.config.theme,
+        )
+        .subtitle(t(lang, "데이터셋의 행마다 돌려 답을 검사하고 지난번과 비교합니다"))
+        .size(560.0, 560.0)
+        .min_size(380.0, 260.0)
+        .show(ctx, &mut open, |ui| {
                 ui.label(subtle(t(
                     lang,
                     "데이터셋(CSV·JSONL)의 행마다 캔버스를 한 번 돌리고, 고른 노드의 답을 검사합니다. 열은 실행 변수 {{var.열}}로 들어가고, 검사에서는 {{열}}로 씁니다.",
@@ -429,7 +435,15 @@ impl App {
                                     let armed = confirm == Some(("suite", i));
                                     let label =
                                         if armed { "정말 지우기" } else { "스위트 지우기" };
-                                    if ui.button(t(lang, label)).clicked() {
+                                    if crate::gui::weighted_button(
+                                        ui,
+                                        &pal,
+                                        t(lang, label),
+                                        crate::gui::Weight::Danger,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
                                         if armed {
                                             remove = Some(i);
                                         } else {
@@ -516,12 +530,18 @@ impl App {
         // Above the cards, and the canvas under it is not the canvas: as the history window.
         self.stage_modal_rect(ctx, "versions-window");
         let screen_h = ctx.content_rect().height();
-        egui::Window::new(t(lang, "판 이력"))
-            .id(egui::Id::unique("versions-window"))
-            .order(egui::Order::Foreground)
-            .open(&mut open)
-            .default_width(520.0)
-            .show(ctx, |ui| {
+        let pal = crate::theme::palette(self.config.theme);
+        crate::gui::Shell::new(
+            "versions-window",
+            crate::gui::Icon::Layers,
+            t(lang, "판 이력"),
+            lang,
+            self.config.theme,
+        )
+        .subtitle(t(lang, "실행할 때의 캔버스를 비교하고 되돌립니다"))
+        .size(560.0, 520.0)
+        .min_size(380.0, 260.0)
+        .show(ctx, &mut open, |ui| {
                 ui.label(subtle(t(
                     lang,
                     "실행을 시작할 때마다 캔버스(노드·연결·프롬프트·모델, 결과 제외)를 판으로 남깁니다. 판을 고르면 지금과 무엇이 다른지 보여 줍니다.",
@@ -541,17 +561,22 @@ impl App {
                                 .unwrap_or_default();
                             let mark = if v.hash == now { t(lang, " (지금)") } else { "" };
                             // What the version holds, not its hash (the hash on hover).
-                            let label = format!(
-                                "{when} · {}{mark}",
-                                t(lang, "노드 {n}개").replace("{n}", &v.nodes.len().to_string())
-                            );
-                            if ui
-                                .selectable_label(pick.as_deref() == Some(&v.hash), label)
-                                .on_hover_text(&v.hash)
-                                .clicked()
+                            let title = format!("{when}{mark}");
+                            let detail =
+                                t(lang, "노드 {n}개").replace("{n}", &v.nodes.len().to_string());
+                            if crate::gui::list_row(
+                                ui,
+                                &pal,
+                                pick.as_deref() == Some(&v.hash),
+                                &title,
+                                &detail,
+                            )
+                            .on_hover_text(&v.hash)
+                            .clicked()
                             {
                                 pick = Some(v.hash.clone());
                             }
+                            ui.add_space(2.0);
                         }
                     });
                 if let Some(h) = &pick

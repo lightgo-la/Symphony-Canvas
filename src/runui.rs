@@ -428,58 +428,78 @@ impl App {
         if let Some(est) = &self.runctl.estimate {
             ui.add(egui::Label::new(subtle(est.line(lang))).wrap());
         }
-        // Five windows of the same weight: one menu, not five buttons in a row.
-        ui.menu_button(t(lang, "기록·평가 ▼"), |ui| {
-            if ui
-                .button(t(lang, "실행 기록"))
-                .on_hover_text(t(lang, "지난 실행의 결과·비용을 보고 되돌립니다"))
+        // The five windows of runs and evaluation, as tiles: behind a drop-down menu they
+        // were out of sight.
+        ui.add_space(4.0);
+        ui.label(subtle(t(lang, "기록·평가")));
+        let pal = palette(self.config.theme);
+        let mem = t(lang, "기억 ({n})").replace("{n}", &self.extras.memory.len().to_string());
+        let vars = t(lang, "실행 변수 ({n})").replace("{n}", &self.vars.len().to_string());
+        let items: [(crate::gui::Icon, &str, &str, bool); 5] = [
+            (
+                crate::gui::Icon::Clock,
+                t(lang, "실행 기록"),
+                t(lang, "지난 실행의 결과·비용을 보고 되돌립니다"),
+                self.runctl.history_open,
+            ),
+            (
+                crate::gui::Icon::Layers,
+                t(lang, "판 이력"),
+                t(lang, "실행할 때의 캔버스를 비교하고 되돌립니다"),
+                self.versions_open,
+            ),
+            (
+                crate::gui::Icon::Bookmark,
+                &mem,
+                t(lang, "캔버스가 실행 사이에 남긴 것을 보고 고칩니다"),
+                self.memory_open,
+            ),
+            (
+                crate::gui::Icon::ListCheck,
+                t(lang, "평가 스위트"),
+                t(
+                    lang,
+                    "데이터셋의 행마다 돌려 답을 검사하고 지난번과 비교합니다",
+                ),
+                self.suites_open,
+            ),
+            (
+                crate::gui::Icon::Braces,
+                &vars,
+                t(lang, "프롬프트의 {{var.이름}}을 실행할 때 채웁니다"),
+                self.runctl.vars_open,
+            ),
+        ];
+        let labels: Vec<&str> = items.iter().map(|i| i.1).collect();
+        let mut hit = None;
+        crate::gui::tile_rows(ui, &labels, |ui, i, size| {
+            let (icon, label, hint, open) = items[i];
+            let tone = if open {
+                crate::gui::Tone::Open
+            } else {
+                crate::gui::Tone::Plain
+            };
+            if crate::gui::tile(ui, &pal, size, icon, label, tone, true)
+                .on_hover_text(hint)
                 .clicked()
             {
-                ui.close();
+                hit = Some(i);
+            }
+        });
+        match hit {
+            Some(0) => {
                 self.runctl.history_open = !self.runctl.history_open;
                 self.runctl.history = None;
                 if !self.runctl.history_open {
                     crate::runctl::forget_kept_records();
                 }
             }
-            if ui
-                .button(t(lang, "판 이력"))
-                .on_hover_text(t(lang, "실행할 때의 캔버스를 비교하고 되돌립니다"))
-                .clicked()
-            {
-                ui.close();
-                self.versions_open = !self.versions_open;
-            }
-            let mem = t(lang, "기억 ({n})").replace("{n}", &self.extras.memory.len().to_string());
-            if ui
-                .button(mem)
-                .on_hover_text(t(lang, "캔버스가 실행 사이에 남긴 것을 보고 고칩니다"))
-                .clicked()
-            {
-                ui.close();
-                self.memory_open = !self.memory_open;
-            }
-            if ui
-                .button(t(lang, "평가 스위트"))
-                .on_hover_text(t(
-                    lang,
-                    "데이터셋의 행마다 돌려 답을 검사하고 지난번과 비교합니다",
-                ))
-                .clicked()
-            {
-                ui.close();
-                self.suites_open = !self.suites_open;
-            }
-            let vars = t(lang, "실행 변수 ({n})").replace("{n}", &self.vars.len().to_string());
-            if ui
-                .button(vars)
-                .on_hover_text(t(lang, "프롬프트의 {{var.이름}}을 실행할 때 채웁니다"))
-                .clicked()
-            {
-                ui.close();
-                self.runctl.vars_open = !self.runctl.vars_open;
-            }
-        });
+            Some(1) => self.versions_open = !self.versions_open,
+            Some(2) => self.memory_open = !self.memory_open,
+            Some(3) => self.suites_open = !self.suites_open,
+            Some(4) => self.runctl.vars_open = !self.runctl.vars_open,
+            _ => {}
+        }
     }
 
     /// The windows of this module, when open.
@@ -508,28 +528,36 @@ impl App {
         .replace("{n}", &rec.queue.len().to_string());
         self.stage_modal_rect(ctx, "modal-resume");
         let mut pick = None;
-        egui::Window::new(t(lang, "중단된 실행"))
-            .id(egui::Id::unique("modal-resume"))
-            .order(egui::Order::Foreground)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
-            .show(ctx, |ui| {
-                ui.label(info);
-                ui.label(subtle(t(
-                    lang,
-                    "이어서 하면 끝난 노드의 답은 두고 나머지만 실행합니다. 꺼질 때 파일을 쓰거나 보내던 노드는 다시 하지 않고 '결과 모름'으로 남깁니다.",
-                )));
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button(t(lang, "이어서 실행")).clicked() {
-                        pick = Some(true);
-                    }
-                    if ui.button(t(lang, "버리기")).clicked() {
-                        pick = Some(false);
-                    }
-                });
-            });
+        let pal = crate::theme::palette(self.config.theme);
+        // Waits for an answer: no close button, and Esc leaves it (see `esc_closes`).
+        let mut open = true;
+        crate::gui::Shell::new(
+            "modal-resume",
+            crate::gui::Icon::Clock,
+            t(lang, "중단된 실행"),
+            lang,
+            self.config.theme,
+        )
+        .size(460.0, 200.0)
+        .confirm()
+        .no_close()
+        .show(ctx, &mut open, |ui| {
+            ui.label(info);
+            ui.label(subtle(t(
+                lang,
+                "이어서 하면 끝난 노드의 답은 두고 나머지만 실행합니다. 꺼질 때 파일을 쓰거나 보내던 노드는 다시 하지 않고 '결과 모름'으로 남깁니다.",
+            )));
+            use crate::gui::Weight::{Danger, Primary};
+            match crate::gui::footer(
+                ui,
+                &pal,
+                &[(t(lang, "이어서 실행"), Primary), (t(lang, "버리기"), Danger)],
+            ) {
+                Some(0) => pick = Some(true),
+                Some(_) => pick = Some(false),
+                None => {}
+            }
+        });
         match pick {
             Some(true) => self.resume_run(),
             Some(false) => self.drop_resume(),
@@ -547,12 +575,18 @@ impl App {
         let mut open = true;
         let mut changed = false;
         let mut remove = None;
-        egui::Window::new(t(lang, "실행 변수"))
-            .id(egui::Id::unique("modal-vars"))
-            .order(egui::Order::Foreground)
-            .open(&mut open)
-            .default_size([420.0, 260.0])
-            .show(ctx, |ui| {
+        let pal = crate::theme::palette(self.config.theme);
+        crate::gui::Shell::new(
+            "modal-vars",
+            crate::gui::Icon::Braces,
+            t(lang, "실행 변수"),
+            lang,
+            self.config.theme,
+        )
+        .subtitle(t(lang, "프롬프트의 {{var.이름}}을 실행할 때 채웁니다"))
+        .size(460.0, 320.0)
+        .min_size(340.0, 220.0)
+        .show(ctx, &mut open, |ui| {
                 ui.label(subtle(t(
                     lang,
                     "프롬프트·역할 지시에 {{var.이름}}으로 쓰면 실행할 때 값이 들어갑니다. 앞 노드의 출력 안에 있는 {{var.…}}은 채우지 않습니다.",
@@ -561,29 +595,35 @@ impl App {
                     lang,
                     "변수는 캔버스와 함께 저장됩니다. 이름에 key·token·secret이 들어가면 내보낼 때 값을 지웁니다.",
                 )));
-                egui::Grid::new("vars-grid").num_columns(3).show(ui, |ui| {
-                    for (i, var) in self.vars.iter_mut().enumerate() {
-                        let ok = crate::runctl::valid_var_name(&var.name);
-                        let height = ui.spacing().interact_size.y;
+                ui.add_space(4.0);
+                // The fields share the window's width: fixed 130 + 220 px ran past a narrow one.
+                let height = ui.spacing().interact_size.y;
+                let row_w = ui.available_width() - 28.0 - 2.0 * ui.spacing().item_spacing.x;
+                let name_w = (row_w * 0.38).max(80.0);
+                let value_w = (row_w - name_w).max(80.0);
+                for (i, var) in self.vars.iter_mut().enumerate() {
+                    let ok = crate::runctl::valid_var_name(&var.name);
+                    ui.horizontal(|ui| {
                         let name = ui.add_sized(
-                            [130.0, height],
+                            [name_w, height],
                             egui::TextEdit::singleline(&mut var.name)
                                 .hint_text(t(lang, "이름"))
                                 .text_color_opt((!ok).then_some(crate::theme::err_ink())),
                         );
                         let value = ui.add_sized(
-                            [220.0, height],
+                            [value_w, height],
                             egui::TextEdit::singleline(&mut var.value)
                                 .password(crate::store::looks_secret(&var.name))
                                 .hint_text(t(lang, "값")),
                         );
                         changed |= name.changed() || value.changed();
-                        if ui.small_button("×").on_hover_text(t(lang, "삭제")).clicked() {
+                        if crate::gui::icon_button(ui, &pal, crate::gui::Icon::Close, t(lang, "삭제"))
+                            .clicked()
+                        {
                             remove = Some(i);
                         }
-                        ui.end_row();
-                    }
-                });
+                    });
+                }
                 if ui.button(t(lang, "＋ 변수 추가")).clicked() {
                     let n = self.vars.len() + 1;
                     self.vars.push(crate::store::RunVar {
@@ -639,12 +679,18 @@ impl App {
         let mut restore: Option<RunRecord> = None;
         let mut replay: Option<RunRecord> = None;
         let mut refresh = false;
-        egui::Window::new(t(lang, "실행 기록"))
-            .id(egui::Id::unique("modal-history"))
-            .order(egui::Order::Foreground)
-            .open(&mut open)
-            .default_size([620.0, 420.0])
-            .show(ctx, |ui| {
+        let pal = crate::theme::palette(self.config.theme);
+        crate::gui::Shell::new(
+            "modal-history",
+            crate::gui::Icon::Clock,
+            t(lang, "실행 기록"),
+            lang,
+            self.config.theme,
+        )
+        .subtitle(t(lang, "지난 실행의 결과·비용을 보고 되돌립니다"))
+        .size(680.0, 460.0)
+        .min_size(420.0, 260.0)
+        .show(ctx, &mut open, |ui| {
                 if self.config.keep_runs == 0 {
                     ui.label(subtle(t(lang, "설정에서 실행 기록 보관이 꺼져 있습니다.")));
                 }
@@ -655,7 +701,12 @@ impl App {
                     }
                 });
                 if records.is_empty() {
-                    ui.label(subtle(t(lang, "아직 기록된 실행이 없습니다.")));
+                    ui.add_space(20.0);
+                    ui.vertical_centered(|ui| {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+                        crate::gui::paint_icon(ui.painter(), r, crate::gui::Icon::Clock, subtle_ink());
+                        ui.label(subtle(t(lang, "아직 기록된 실행이 없습니다.")));
+                    });
                     return;
                 }
                 ui.columns(2, |cols| {
@@ -664,13 +715,12 @@ impl App {
                         .show(&mut cols[0], |ui| {
                             for rec in &records {
                                 let failed = rec.nodes.iter().filter(|n| !n.ok).count();
-                                let mut line = format!(
-                                    "{} · {} · {}/{}",
+                                let title = format!(
+                                    "{} · {}",
                                     when(rec.started),
-                                    state_label(lang, rec.state),
-                                    rec.nodes.len(),
-                                    rec.queue.len()
+                                    state_label(lang, rec.state)
                                 );
+                                let mut line = format!("{}/{}", rec.nodes.len(), rec.queue.len());
                                 if failed > 0 {
                                     line.push_str(
                                         &t(lang, " · 실패 {n}").replace("{n}", &failed.to_string()),
@@ -681,9 +731,10 @@ impl App {
                                     line.push_str(&format!(" · {spent}"));
                                 }
                                 let on = pick.as_deref() == Some(rec.id.as_str());
-                                if ui.selectable_label(on, line).clicked() {
+                                if crate::gui::list_row(ui, &pal, on, &title, &line).clicked() {
                                     pick = Some(rec.id.clone());
                                 }
+                                ui.add_space(2.0);
                             }
                         });
                     let ui = &mut cols[1];

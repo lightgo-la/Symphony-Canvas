@@ -25,7 +25,7 @@ fn label_w_id() -> Id {
 fn label_w(lang: Lang) -> f32 {
     match lang {
         Lang::Ko => LABEL_W,
-        Lang::En => LABEL_W_EN,
+        _ => LABEL_W_EN,
     }
 }
 
@@ -229,19 +229,67 @@ pub(crate) fn prop_row<R>(
     .inner
 }
 
+/// The sections, in order, for the chips that lead to them.
+const SECTION_KEYS: [&str; 8] = [
+    "프롬프트",
+    "모델",
+    "입력",
+    "실행 정책",
+    "역할·스킬",
+    "메모·모양",
+    "예약 실행",
+    "실행 정보",
+];
+
+/// A small chip that leads to a section. Its accessible name says where it goes, so a
+/// test looking for the section by its name finds the section, not the chip.
+fn jump_chip(ui: &mut egui::Ui, pal: &crate::theme::Palette, name: &str) -> egui::Response {
+    let g = egui::WidgetText::from(egui::RichText::new(name).size(crate::theme::TEXT_SMALL))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        );
+    let size = egui::vec2(g.size().x + 14.0, g.size().y + 6.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let label = format!("{name} ↓");
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, &label));
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.hovered() {
+            crate::theme::mix(pal.soft, pal.accent, 0.18)
+        } else {
+            pal.soft
+        };
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(9), fill);
+        let ink = crate::theme::legible_on(ui.visuals().text_color(), fill);
+        let gs = g.size();
+        ui.painter().galley(rect.center() - gs / 2.0, g, ink);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// A folding group. Its open state is per section, not per node, so it stays put while the
-/// selection moves from card to card.
+/// selection moves from card to card. `jump` names the section a chip leads to: it opens
+/// and comes into view.
 fn section(
     ui: &mut egui::Ui,
     lang: Lang,
     key: &'static str,
     open: bool,
+    jump: Option<&str>,
     add: impl FnOnce(&mut egui::Ui),
 ) {
-    egui::CollapsingHeader::new(egui::RichText::new(t(lang, key)).strong())
+    let jumping = jump == Some(key);
+    let shown = egui::CollapsingHeader::new(egui::RichText::new(t(lang, key)).strong())
         .id_salt(("insp-section", key))
         .default_open(open)
+        .open(jumping.then_some(true))
         .show(ui, add);
+    if jumping {
+        shown.header_response.scroll_to_me(Some(egui::Align::TOP));
+    }
     crate::cards::note_layout_fold(ui, ("insp-section", key));
 }
 
@@ -661,6 +709,8 @@ impl App {
         let mut bits: Vec<Bit> = Vec::new();
         let mut acts: Vec<Act> = Vec::new();
         let (mut armed, mut typed, mut gesture) = (false, false, false);
+        // A section a chip led to last frame: it opens and comes into view now.
+        let jump = self.insp_jump.take();
         ui.scope(|ui| {
             if self.selected.len() > 1 {
                 self.multi_select_card(ui);
@@ -706,17 +756,38 @@ impl App {
             hud_card_frame(pal.window, pal.faint).show(ui, |ui| {
                 // ── Which node, and what state it is in ──
                 ui.horizontal(|ui| {
-                    let (dot, _) =
-                        ui.allocate_exact_size(egui::vec2(10.0, 16.0), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 4.5, accent);
-                    ui.label(section_title(t(lang, "선택 노드")));
+                    // The node's own colour and its state, as a chip.
                     let (state, color) = run_state(lang, node, busy, retrying);
-                    ui.label(egui::RichText::new(state).color(color).strong());
+                    let text = egui::WidgetText::from(
+                        egui::RichText::new(state).color(color).strong(),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        (ui.available_width() - 60.0).max(40.0),
+                        egui::TextStyle::Body,
+                    );
+                    let size = egui::vec2(text.size().x + 30.0, text.size().y + 8.0);
+                    let (chip, _) = ui.allocate_exact_size(size, Sense::hover());
+                    let fill = crate::theme::mix(pal.window, color, 0.12);
+                    ui.painter()
+                        .rect_filled(chip, egui::CornerRadius::same(10), fill);
+                    ui.painter()
+                        .circle_filled(egui::pos2(chip.left() + 12.0, chip.center().y), 4.5, accent);
+                    let ts = text.size();
+                    ui.painter().galley(
+                        egui::pos2(chip.left() + 22.0, chip.center().y - ts.y / 2.0),
+                        text,
+                        color,
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("×")
-                            .on_hover_text(t(lang, "선택 해제"))
-                            .clicked()
+                        if crate::gui::icon_button(
+                            ui,
+                            &pal,
+                            crate::gui::Icon::Close,
+                            t(lang, "선택 해제"),
+                        )
+                        .clicked()
                         {
                             acts.push(Act::Deselect);
                         }
@@ -762,57 +833,87 @@ impl App {
                         acts.push(Act::Run);
                     }
                 }
-                ui.horizontal_wrapped(|ui| {
-                    let free = node.enabled && !busy && !retrying;
-                    if ui
-                        .add_enabled(free, egui::Button::new(t(lang, "▶ 여기부터 아래로")).small())
-                        .on_hover_text(t(lang, "이 노드와 그 뒤 노드를 실행합니다"))
-                        .clicked()
-                    {
-                        acts.push(Act::RunFrom);
-                    }
-                    if ui
-                        .add_enabled(free, egui::Button::new(t(lang, "▶ 여기까지")).small())
-                        .on_hover_text(t(lang, "앞 노드들부터 이 노드까지 실행합니다"))
-                        .clicked()
-                    {
-                        acts.push(Act::RunUpTo);
+                // The two partial runs, side by side and of one width.
+                let free = node.enabled && !busy && !retrying;
+                ui.columns(2, |cols| {
+                    for (col, (label, hint, act)) in cols.iter_mut().zip([
+                        (
+                            t(lang, "▶ 여기부터 아래로"),
+                            t(lang, "이 노드와 그 뒤 노드를 실행합니다"),
+                            Act::RunFrom,
+                        ),
+                        (
+                            t(lang, "▶ 여기까지"),
+                            t(lang, "앞 노드들부터 이 노드까지 실행합니다"),
+                            Act::RunUpTo,
+                        ),
+                    ]) {
+                        let w = col.available_width();
+                        if col
+                            .add_enabled_ui(free, |ui| {
+                                ui.add_sized(
+                                    [w, 26.0],
+                                    egui::Button::new(label)
+                                        .wrap_mode(egui::TextWrapMode::Truncate),
+                                )
+                            })
+                            .inner
+                            .on_hover_text(hint)
+                            .clicked()
+                        {
+                            acts.push(act);
+                        }
                     }
                 });
-                ui.horizontal_wrapped(|ui| {
-                    if ui.small_button(t(lang, "복제")).clicked() {
-                        acts.push(Act::Clone);
-                    }
-                    if ui
-                        .small_button(t(lang, "화면에서 찾기"))
-                        .on_hover_text(t(lang, "캔버스를 이 노드로 옮깁니다"))
-                        .clicked()
-                    {
-                        acts.push(Act::Focus);
-                    }
-                    if ui
-                        .add_enabled(
-                            !node.output.is_empty(),
-                            egui::Button::new(t(lang, "크게 보기")).small(),
-                        )
-                        .clicked()
-                    {
-                        acts.push(Act::OutputWindow);
-                    }
-                    let label = if delete_armed {
-                        egui::RichText::new(t(lang, "한 번 더 눌러 삭제"))
-                            .color(Color32::from_rgb(220, 38, 38))
+                ui.add_space(4.0);
+                // What else can be done to it, as tiles: four small text buttons in a row.
+                let delete_label = if delete_armed {
+                    t(lang, "한 번 더 눌러 삭제")
+                } else {
+                    t(lang, "삭제")
+                };
+                let tiles = [
+                    (crate::gui::Icon::Copy, t(lang, "복제"), crate::gui::Tone::Plain, true),
+                    (crate::gui::Icon::Eye, t(lang, "화면에서 찾기"), crate::gui::Tone::Plain, true),
+                    (
+                        crate::gui::Icon::Doc,
+                        t(lang, "크게 보기"),
+                        crate::gui::Tone::Plain,
+                        !node.output.is_empty(),
+                    ),
+                    (crate::gui::Icon::Trash, delete_label, crate::gui::Tone::Warn, true),
+                ];
+                let labels: Vec<&str> = tiles.iter().map(|t| t.1).collect();
+                crate::gui::tile_rows(ui, &labels, |ui, i, size| {
+                    let (icon, label, tone, enabled) = tiles[i];
+                    let resp = crate::gui::tile(ui, &pal, size, icon, label, tone, enabled);
+                    let resp = if i == 1 {
+                        resp.on_hover_text(t(lang, "캔버스를 이 노드로 옮깁니다"))
                     } else {
-                        egui::RichText::new(t(lang, "삭제"))
+                        resp
                     };
-                    if ui.small_button(label).clicked() {
-                        acts.push(Act::Delete);
+                    if resp.clicked() {
+                        acts.push(match i {
+                            0 => Act::Clone,
+                            1 => Act::Focus,
+                            2 => Act::OutputWindow,
+                            _ => Act::Delete,
+                        });
                     }
                 });
-                ui.add_space(2.0);
+                // A way to each section: eight folded sections ran several screens long.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    for key in SECTION_KEYS {
+                        if jump_chip(ui, &pal, t(lang, key)).clicked() {
+                            self.insp_jump = Some(key);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
 
                 // ── Prompt ──
-                section(ui, lang, "프롬프트", true, |ui| {
+                section(ui, lang, "프롬프트", true, jump, |ui| {
                     if mode_fields(ui, lang, node, ("insp-mode", sel), |ui, combo| {
                         prop_row(ui, t(lang, "모드"), |ui| combo(ui));
                     }) {
@@ -871,7 +972,7 @@ impl App {
                 });
 
                 // ── Model ──
-                section(ui, lang, "모델", true, |ui| {
+                section(ui, lang, "모델", true, jump, |ui| {
                     prop_row(ui, t(lang, "AI"), |ui| {
                         if provider_combo(
                             ui,
@@ -1010,7 +1111,7 @@ impl App {
                 });
 
                 // ── What goes in ──
-                section(ui, lang, "입력", false, |ui| {
+                section(ui, lang, "입력", false, jump, |ui| {
                     if node.inputs.is_empty() {
                         ui.label(subtle(t(lang, "연결된 입력이 없습니다")));
                     }
@@ -1095,7 +1196,7 @@ impl App {
                 });
 
                 // ── How it runs ──
-                section(ui, lang, "실행 정책", false, |ui| {
+                section(ui, lang, "실행 정책", false, jump, |ui| {
                     if crate::runui::run_policy_fields(ui, lang, node, sel) {
                         self.touched.insert(sel);
                         self.dirty = true;
@@ -1103,7 +1204,7 @@ impl App {
                 });
 
                 // ── Instructions and skills ──
-                section(ui, lang, "역할·스킬", false, |ui| {
+                section(ui, lang, "역할·스킬", false, jump, |ui| {
                     let system = long_text(
                         ui,
                         Id::unique(("insp-system", sel)),
@@ -1193,7 +1294,7 @@ impl App {
                 });
 
                 // ── Notes and looks ──
-                section(ui, lang, "메모·모양", false, |ui| {
+                section(ui, lang, "메모·모양", false, jump, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(subtle(t(lang, "메모:")));
                         if ui
@@ -1224,14 +1325,14 @@ impl App {
                 });
 
                 // ── When it runs ──
-                section(ui, lang, "예약 실행", false, |ui| {
+                section(ui, lang, "예약 실행", false, jump, |ui| {
                     if schedule_fields(ui, lang, node, &mut armed, &mut typed) {
                         self.dirty = true;
                     }
                 });
 
                 // ── What the last run did ──
-                section(ui, lang, "실행 정보", false, |ui| {
+                section(ui, lang, "실행 정보", false, jump, |ui| {
                     let info = |ui: &mut egui::Ui, name: &str, value: String| {
                         prop_row(ui, name, |ui| {
                             ui.add(egui::Label::new(value).truncate());

@@ -18,8 +18,8 @@ use crate::nodeimage::NodeImage;
 use crate::run::JobError;
 use crate::schedule::{SchedRepeat, WEEKDAY_LABELS};
 use crate::share;
-use crate::state::{App, LinkMenuAction, LinkMenuRow, ResultsTab};
-use crate::store::{CanvasBg, GridStyle, RunMode};
+use crate::state::{App, LinkMenuAction, LinkMenuRow};
+use crate::store::GridStyle;
 use crate::theme::*;
 use crate::zoom::{
     anchored_canvas, band_rect, clamp_zoom, point_in_rect, point_in_zones, select_in_rect,
@@ -28,7 +28,7 @@ use crate::zoom::{
 
 /// A card title in a results row, cut to fit: `reserve` px stay free for what follows it.
 /// At full length a long title widened the whole scroll area, and with it the panel.
-fn result_title(ui: &mut egui::Ui, title: &str, reserve: f32) {
+pub(crate) fn result_title(ui: &mut egui::Ui, title: &str, reserve: f32) {
     let width = (ui.available_width() - reserve).max(48.0);
     ui.scope(|ui| {
         ui.set_max_width(width);
@@ -350,7 +350,7 @@ pub(crate) fn outcome(lang: Lang, output: &str) -> Outcome {
         if prefixes.iter().any(|p| output.starts_with(p)) {
             return Outcome::NotRun(match lang {
                 Lang::Ko => ko,
-                Lang::En => en,
+                _ => en,
             });
         }
     }
@@ -774,7 +774,7 @@ pub(crate) fn right_click_copied(label: &egui::Response, text: &str, lang: Lang)
 }
 
 /// How many search results the left menu lists.
-const SEARCH_ROWS: usize = 8;
+pub(crate) const SEARCH_ROWS: usize = 8;
 
 /// Marks a section's fold state as the person's layout: kept when a document resets widget
 /// memory. Call from the `ui` the section's header is added to.
@@ -1069,7 +1069,7 @@ fn memo_note(
 /// clear color. Fill that strip. Nothing is remembered: egui fits the panel to its content once
 /// the drag ends, and a remembered minimum only ever grew (a one-frame overflow while shrinking
 /// raised it, and the panel then could no longer be made narrower).
-fn patch_panel_overflow(
+pub(crate) fn patch_panel_overflow(
     ctx: &egui::Context,
     clip: Option<egui::Rect>,
     full: egui::Rect,
@@ -1093,7 +1093,7 @@ fn patch_panel_overflow(
 /// frame's border to the minimum (0.36 did, giving 190 from 188), so the range says 190 itself.
 pub(crate) const MENU_PANEL_ID: &str = "tool_menu";
 pub(crate) const RESULTS_PANEL_ID: &str = "results_panel";
-const RESULTS_WIDTH: std::ops::RangeInclusive<f32> = 240.0..=460.0;
+pub(crate) const RESULTS_WIDTH: std::ops::RangeInclusive<f32> = 240.0..=460.0;
 /// A node card at full size, plus the panel's own margins.
 /// The id egui gives a panel shown on the window's root `Ui` (its scope, salted with the
 /// panel's name): where the panel keeps its size between frames.
@@ -1106,8 +1106,8 @@ pub(crate) const RESULTS_START_WIDTH: f32 = 360.0;
 pub(crate) fn results_grip_id() -> Id {
     Id::unique("results-edge-grip")
 }
-const MENU_WIDTH: std::ops::RangeInclusive<f32> = MENU_NARROWEST..=340.0;
-const MENU_NARROWEST: f32 = 190.0;
+pub(crate) const MENU_WIDTH: std::ops::RangeInclusive<f32> = MENU_NARROWEST..=340.0;
+pub(crate) const MENU_NARROWEST: f32 = 180.0;
 
 /// Half the width of a panel's resize edge: egui's 3 px and the 2 px its hit test used to lend
 /// the top layer. egui 0.37 gives a press to the card under the pointer instead, so a card
@@ -1215,9 +1215,9 @@ pub(crate) fn cached_combined(
     nodes: &[crate::node::PromptNode],
     lang: Lang,
 ) -> std::sync::Arc<String> {
-    let key = (crate::node::outputs_signature(nodes), lang == Lang::En);
+    let key = (crate::node::outputs_signature(nodes), lang);
     let id = Id::unique("combined-results-cache");
-    if let Some((k, text)) = ctx.data(|d| d.get_temp::<((u64, bool), std::sync::Arc<String>)>(id))
+    if let Some((k, text)) = ctx.data(|d| d.get_temp::<((u64, Lang), std::sync::Arc<String>)>(id))
         && k == key
     {
         return text;
@@ -1253,737 +1253,8 @@ pub(crate) fn canvas_tips_bottom_id() -> Id {
 }
 
 impl App {
-    pub(crate) fn render_menu(&mut self, root: &mut egui::Ui) {
-        let ctx = &root.ctx().clone();
-        let lang = self.config.lang;
-        let pal = palette(self.config.theme);
-        // ── Left function menu ───────────────────────────────────
-        let on_count = self.nodes.iter().filter(|n| n.enabled).count();
-        let total = self.nodes.len();
-        let provider_label = self.config.provider.label(lang).to_string();
-        // Keys for what the ON nodes call, not only the default provider: a Claude node on a
-        // Gemini canvas with no Claude key used to show "key OK".
-        let on_ids: Vec<usize> = self
-            .nodes
-            .iter()
-            .filter(|n| n.enabled)
-            .map(|n| n.id)
-            .collect();
-        let mut missing = self.missing_keys(&on_ids);
-        // The default provider answers the blueprint and the AI analysis too, with or
-        // without ON nodes: no key for it is never "key OK".
-        let default = self.config.provider;
-        if default.bills() && !self.provider_ready(default) && !missing.contains(&default) {
-            missing.insert(0, default);
-        }
-        let needs_key = self.config.provider.bills()
-            || self
-                .nodes
-                .iter()
-                .any(|n| n.enabled && n.mode.calls_provider() && self.node_provider(n).bills());
-        // Bounded width: rows used to widen the panel to fit themselves (384-410 px), which left
-        // the canvas ~100 px at the 800x500 minimum window.
-        self.drag_menu_edge(ctx);
-        let menu = egui::Panel::left(MENU_PANEL_ID)
-            .resizable(false)
-            .default_size(224.0)
-            .size_range(MENU_WIDTH)
-            .frame(hud_panel_frame(pal.menu, pal.faint))
-            .show(root, |ui| {
-                // A child does not grow its parent, so a row that needs more room can never
-                // push the panel past the width that was dragged.
-                let room = ui.available_rect_before_wrap();
-                let mut body = ui.new_child(egui::UiBuilder::new().max_rect(room));
-                ui.advance_cursor_after_rect(room);
-                egui::ScrollArea::vertical()
-                    .id_salt("tool-menu-scroll")
-                    .auto_shrink([false, false])
-                    .show(&mut body, |ui| {
-                        // Console header: logo plate + wordmark + status pills.
-                        ui.horizontal(|ui| {
-                            // The letter of the window icon, so the two read as one app.
-                            logo_plate(ui, pal.accent, "L");
-                            ui.vertical(|ui| {
-                                ui.label(brand_title("Symphony Canvas", pal.brand));
-                                // The document being worked on, once it has a file.
-                                if self.config.doc_path.is_empty() {
-                                    ui.label(subtle(t(lang, "노드형 멀티 프롬프트")));
-                                } else {
-                                    let name = crate::state::doc_name(std::path::Path::new(
-                                        &self.config.doc_path,
-                                    ));
-                                    let mark = if self.doc_dirty { "• " } else { "" };
-                                    ui.add(
-                                        egui::Label::new(subtle(format!("{mark}{name}")))
-                                            .truncate(),
-                                    )
-                                    .on_hover_text(if self.doc_dirty {
-                                        format!(
-                                            "{}\n{}",
-                                            self.config.doc_path,
-                                            t(lang, "저장하지 않은 변경이 있습니다 (Ctrl+S)")
-                                        )
-                                    } else {
-                                        self.config.doc_path.clone()
-                                    });
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let fg = ui.visuals().widgets.noninteractive.fg_stroke.color;
-                            pill(
-                                ui,
-                                t(lang, "전체 {total} · ON {on_count}")
-                                    .replace("{total}", &total.to_string())
-                                    .replace("{on_count}", &on_count.to_string()),
-                                pal.faint,
-                                legible_on(fg, pal.faint),
-                            );
-                            pill(ui, provider_label, pal.faint, legible_on(INK_SUB, pal.faint));
-                            // Settings (provider, key) one click from the top: the menu's own
-                            // "설정" button sits below the fold and shares its name with the section.
-                            if ui
-                                .small_button(t(lang, "AI·키 설정"))
-                                .on_hover_text(t(lang, "제공자·모델·API 키·MCP 설정 열기"))
-                                .clicked()
-                            {
-                                self.show_settings = true;
-                            }
-                            // Looks like a button, so it is one: it opens the key box.
-                            let key_chip = if !needs_key {
-                                None
-                            } else if missing.is_empty() {
-                                Some((t(lang, "● 키 OK").to_string(), pal.accent))
-                            } else {
-                                let names: Vec<&str> =
-                                    missing.iter().map(|p| p.label(lang)).collect();
-                                Some((
-                                    t(lang, "○ 키 없음: {names}")
-                                        .replace("{names}", &names.join(", ")),
-                                    crate::theme::warn_ink(ui),
-                                ))
-                            };
-                            if let Some((text, fill)) = key_chip {
-                                let chip = egui::Button::new(
-                                    egui::RichText::new(text)
-                                        .size(crate::theme::TEXT_SMALL)
-                                        .color(on_fill(fill)),
-                                )
-                                .fill(fill)
-                                .stroke(egui::Stroke::new(1.0_f32, fill))
-                                .corner_radius(10.0);
-                                if ui
-                                    .add(chip)
-                                    .on_hover_text(t(lang, "API 키 설정 열기"))
-                                    .clicked()
-                                {
-                                    self.key_missing = missing.clone();
-                                    self.open_key_settings();
-                                }
-                            }
-                        });
-                        hud_rule(ui, pal.accent);
-                        ui.label(section_title(t(lang, "기능")));
-                        for salt in [
-                            "cat-file", "cat-run", "cat-make", "cat-view", "cat-node", "cat-edit",
-                            "cat-save", "cat-config",
-                        ] {
-                            note_layout_fold(ui, salt);
-                        }
-                        egui::CollapsingHeader::new(t(lang, "파일"))
-                            .default_open(true)
-                            .id_salt("cat-file")
-                            .show(ui, |ui| {
-                                // Chips, not primary buttons: the one primary action of the
-                                // menu is running. "New" loses work, so it says so in color.
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui
-                                        .button(t(lang, "저장"))
-                                        .on_hover_text(t(
-                                            lang,
-                                            "문서 파일에 저장합니다 (처음이면 위치를 묻습니다) · Ctrl+S",
-                                        ))
-                                        .clicked()
-                                    {
-                                        self.save_document();
-                                    }
-                                    if ui
-                                        .button(t(lang, "다른 이름으로"))
-                                        .on_hover_text(t(lang, "다른 파일로 저장 · Ctrl+Shift+S"))
-                                        .clicked()
-                                    {
-                                        self.ask_save_as();
-                                    }
-                                    if ui
-                                        .button(t(lang, "열기"))
-                                        .on_hover_text(t(lang, "저장된 파일 열기 · Ctrl+O"))
-                                        .clicked()
-                                    {
-                                        self.open_file_dialog();
-                                    }
-                                    if ui
-                                        .button(
-                                            egui::RichText::new(t(lang, "새로 시작"))
-                                                .color(crate::theme::warn_ink(ui)),
-                                        )
-                                        .on_hover_text(t(lang, "캔버스를 비우고 새로 시작합니다 (먼저 묻습니다)"))
-                                        .clicked()
-                                    {
-                                        self.new_confirm_open = true;
-                                    }
-                                });
-                            });
-                        egui::CollapsingHeader::new(t(lang, "실행"))
-                            .default_open(true)
-                            .id_salt("cat-run")
-                            .show(ui, |ui| {
-                                let prev_mode = self.config.mode;
-                                // The mode's explanation on hover: it took four lines here.
-                                let mode_hint = self.config.mode.hint(lang);
-                                // The label wraps below the list when the menu is narrow: as
-                                // the ComboBox's own label it got the leftover few pixels and
-                                // broke into one letter per line.
-                                ui.horizontal_wrapped(|ui| {
-                                    let list = egui::ComboBox::from_id_salt("run-mode")
-                                        .selected_text(self.config.mode.label(lang))
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut self.config.mode,
-                                                RunMode::Parallel,
-                                                RunMode::Parallel.label(lang),
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.config.mode,
-                                                RunMode::Sequential,
-                                                RunMode::Sequential.label(lang),
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.config.mode,
-                                                RunMode::Chain,
-                                                RunMode::Chain.label(lang),
-                                            );
-                                        })
-                                        .response
-                                        .on_hover_text(mode_hint);
-                                    let name = ui.label(t(lang, "실행 모드"));
-                                    list.labelled_by(name.id);
-                                });
-                                if self.config.mode == RunMode::Sequential
-                                    && ui
-                                        .checkbox(
-                                            &mut self.config.seq_groups,
-                                            t(lang, "따로 연결된 묶음은 동시에 실행"),
-                                        )
-                                        .on_hover_text(t(
-                                            lang,
-                                            "서로 연결되지 않은 노드 묶음마다 하나씩 동시에 실행합니다. 한 묶음 안에서는 순서대로 하나씩 실행합니다 (실행 슬롯 한도는 그대로).",
-                                        ))
-                                        .changed()
-                                {
-                                    self.status = if self.config.seq_groups {
-                                        t(lang, "순차: 따로 연결된 묶음을 동시에 실행합니다.")
-                                    } else {
-                                        t(lang, "순차: 전부 하나씩 실행합니다.")
-                                    }
-                                    .to_string();
-                                    self.mark_dirty();
-                                }
-                                if self.config.mode != prev_mode {
-                                    self.status = t(lang, "실행 모드: {}")
-                                        .replace("{}", self.config.mode.label(lang));
-                                    self.mark_dirty();
-                                }
-                                // The one primary button. While anything runs it is the stop
-                                // button, with the progress right under it: both used to sit
-                                // at the end of this section, below the fold of a 700 px window.
-                                // A card running alone is not a batch: "run all" stays (a batch
-                                // may start beside it), with a stop for what is running under it.
-                                if self.batch.is_active() {
-                                    let label = {
-                                        let total = self.batch.queue().len();
-                                        let done = self.batch.done_count().min(total);
-                                        t(lang, "■ 중지 ({done}/{total})")
-                                            .replace("{done}", &done.to_string())
-                                            .replace("{total}", &total.to_string())
-                                    };
-                                    if hud_button(ui, &label, STOP_RED)
-                                        .on_hover_text(t(
-                                            lang,
-                                            "실행 중인 노드를 모두 취소합니다 · Shift+Esc",
-                                        ))
-                                        .clicked()
-                                    {
-                                        self.cancel_all();
-                                    }
-                                    if self.batch.is_active() {
-                                        let total = self.batch.queue().len().max(1) as f32;
-                                        let done = (self
-                                            .batch
-                                            .done_count()
-                                            .min(self.batch.queue().len()))
-                                            as f32;
-                                        ui.add(
-                                            egui::ProgressBar::new(done / total)
-                                                .show_percentage()
-                                                .animate(true),
-                                        );
-                                    }
-                                } else {
-                                    if hud_button(ui, t(lang, "▶ ON 전체 실행"), pal.accent)
-                                        .on_hover_text(t(lang, "켜진 노드를 모두 실행 · Ctrl+Enter"))
-                                        .clicked()
-                                    {
-                                        self.run_batch();
-                                    }
-                                    // Waiting for a person is not running: its own count.
-                                    let running = self
-                                        .pending
-                                        .keys()
-                                        .filter(|id| !self.approvals.contains_key(id))
-                                        .count();
-                                    if !self.pending.is_empty() {
-                                        let label = if running > 0 {
-                                            t(lang, "■ 중지 ({n}개 실행 중)")
-                                                .replace("{n}", &running.to_string())
-                                        } else {
-                                            t(lang, "■ 중지 ({n}개 승인 대기)").replace(
-                                                "{n}",
-                                                &self.pending.len().to_string(),
-                                            )
-                                        };
-                                        if side_button(ui, true, label)
-                                            .on_hover_text(t(
-                                                lang,
-                                                "실행 중인 노드를 모두 취소합니다 · Shift+Esc",
-                                            ))
-                                            .clicked()
-                                        {
-                                            self.cancel_all();
-                                        }
-                                    }
-                                }
-                                // Scheduling lives with the button it triggers: a one-line status
-                                // (next run, countdown) and the editor right below it.
-                                self.batch_schedule_ui(ui);
-                                // Run selection: only once there is a selection to run.
-                                let sel_count = self.selected.len();
-                                if sel_count > 0 {
-                                    let sel_label = t(lang, "▶ 선택 {n}개 실행")
-                                        .replace("{n}", &sel_count.to_string());
-                                    if side_button(ui, !self.batch.is_active(), sel_label)
-                                        .on_hover_text(t(
-                                            lang,
-                                            "선택한 노드만 실행합니다 (Shift+클릭·Shift+드래그로 선택) · Shift+Enter",
-                                        ))
-                                        .on_disabled_hover_text(t(
-                                            lang,
-                                            "실행이 끝나거나 멈춘 뒤에 시작할 수 있습니다",
-                                        ))
-                                        .clicked()
-                                    {
-                                        self.run_selected();
-                                    }
-                                }
-                                self.run_menu_extras(ui);
-                            });
-                        egui::CollapsingHeader::new(t(lang, "만들기"))
-                            .default_open(true)
-                            .id_salt("cat-make")
-                            .show(ui, |ui| {
-                                if side_button(ui, true, t(lang, "＋ 노드 추가"))
-                                    .on_hover_text(t(lang, "보이는 곳에 새 노드 · Ctrl+N"))
-                                    .clicked()
-                                {
-                                    self.add_node_in_view(
-                                        t(lang, "프롬프트 {}")
-                                            .replace("{}", &self.next_id.to_string()),
-                                        String::new(),
-                                    );
-                                    self.status =
-                                        t(lang, "새 노드를 추가했습니다. 타이틀바로 이동하세요.")
-                                            .to_string();
-                                }
-                                if side_button(ui, true, t(lang, "✨ 블루프린트"))
-                                    .on_hover_text(t(lang, "프롬프트로 노드 여러 개 만들기"))
-                                    .clicked()
-                                {
-                                    self.blueprint_open = true;
-                                    self.blueprint_status.clear();
-                                }
-                                if side_button(ui, true, t(lang, "녹음으로 문서 만들기"))
-                                    .on_hover_text(t(
-                                        lang,
-                                        "음성 → 텍스트 → 회의록 정리 → 워드 저장(문서 폴더) 노드 셋을 연결해 만듭니다",
-                                    ))
-                                    .clicked()
-                                {
-                                    let [first, ..] = self.add_recording_doc_template(None);
-                                    if let Some(pos) =
-                                        self.nodes.iter().find(|n| n.id == first).map(|n| n.pos)
-                                    {
-                                        self.reveal(pos);
-                                    }
-                                }
-                            });
-                        egui::CollapsingHeader::new(t(lang, "화면"))
-                            .default_open(true)
-                            .id_salt("cat-view")
-                            .show(ui, |ui| {
-                                if ui
-                                    .button(if self.results_open {
-                                        t(lang, "결과 패널 닫기")
-                                    } else {
-                                        t(lang, "전체 결과 보기")
-                                    })
-                                    .clicked()
-                                {
-                                    self.results_open = !self.results_open;
-                                }
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(t(lang, "줌:"));
-                                    if ui
-                                        .button("－")
-                                        .on_hover_text(t(lang, "축소 · Ctrl+−"))
-                                        .clicked()
-                                    {
-                                        self.zoom_step(1.0 / 1.2);
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{}%",
-                                            (self.zoom * 100.0).round() as i32
-                                        ))
-                                        .monospace()
-                                        .strong(),
-                                    );
-                                    if ui
-                                        .button("＋")
-                                        .on_hover_text(t(lang, "확대 · Ctrl+＋"))
-                                        .clicked()
-                                    {
-                                        self.zoom_step(1.2);
-                                    }
-                                    if ui
-                                        .button(t(lang, "100%·원점"))
-                                        .on_hover_text(t(lang, "줌 100%·원점으로 되돌립니다"))
-                                        .clicked()
-                                    {
-                                        self.zoom = 1.0;
-                                        // The view's corner: window (0,0) is under the menu.
-                                        self.canvas =
-                                            self.central_rect.map_or([0.0, 0.0], |r| [r[0], r[1]]);
-                                        self.mark_dirty();
-                                    }
-                                    if ui
-                                        .button(t(lang, "전체 보기"))
-                                        .on_hover_text(t(lang, "모든 노드가 들어오게 맞춥니다 · F"))
-                                        .clicked()
-                                    {
-                                        self.fit_view();
-                                    }
-                                    if ui
-                                        .button(if self.show_minimap {
-                                            t(lang, "미니맵 끄기")
-                                        } else {
-                                            t(lang, "미니맵 켜기")
-                                        })
-                                        .on_hover_text(t(lang, "우하단 전체 지도 표시 전환"))
-                                        .clicked()
-                                    {
-                                        self.show_minimap = !self.show_minimap;
-                                    }
-                                });
-                                // Canvas background: follow theme or custom color + grid style
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(t(lang, "배경:"));
-                                    let mut bg_theme =
-                                        matches!(self.config.canvas_bg, CanvasBg::Theme);
-                                    if ui
-                                        .selectable_value(&mut bg_theme, true, t(lang, "테마"))
-                                        .clicked()
-                                    {
-                                        self.config.canvas_bg = CanvasBg::Theme;
-                                        self.mark_dirty();
-                                    }
-                                    let mut custom = match self.config.canvas_bg {
-                                        CanvasBg::Custom(c) => c,
-                                        CanvasBg::Theme => [255, 255, 255],
-                                    };
-                                    if ui
-                                        .selectable_value(&mut bg_theme, false, t(lang, "직접"))
-                                        .clicked()
-                                    {
-                                        self.config.canvas_bg = CanvasBg::Custom(custom);
-                                        self.mark_dirty();
-                                    }
-                                    if !bg_theme
-                                        && egui::color_picker::color_edit_button_srgb(
-                                            ui,
-                                            &mut custom,
-                                        )
-                                        .changed()
-                                    {
-                                        self.config.canvas_bg = CanvasBg::Custom(custom);
-                                        self.mark_dirty();
-                                    }
-                                });
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(t(lang, "격자:"));
-                                    for style in
-                                        [GridStyle::Dots, GridStyle::Lines, GridStyle::None]
-                                    {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.config.grid,
-                                                style,
-                                                style.label(lang),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.mark_dirty();
-                                        }
-                                    }
-                                });
-                                // Map boundary (board): off by default; when on, cards stay inside it.
-                                if ui
-                                    .checkbox(&mut self.config.snap_grid, t(lang, "격자에 맞추기"))
-                                    .on_hover_text(t(lang, "놓은 카드를 격자 칸에 맞춥니다"))
-                                    .changed()
-                                {
-                                    self.mark_dirty();
-                                }
-                                if ui
-                                    .checkbox(
-                                        &mut self.config.board_unlimited,
-                                        t(lang, "맵 크기 제한 없음"),
-                                    )
-                                    .on_hover_text(t(
-                                        lang,
-                                        "켜면 카드를 캔버스 어디에나 둘 수 있습니다. 끄면 아래 크기의 맵 안에 가둡니다.",
-                                    ))
-                                    .changed()
-                                {
-                                    self.mark_dirty();
-                                }
-                                ui.add_enabled_ui(!self.config.board_unlimited, |ui| ui.horizontal_wrapped(|ui| {
-                                    ui.label(t(lang, "맵 크기:"));
-                                    let mut w = self.config.board_w;
-                                    let mut h = self.config.board_h;
-                                    let rw = ui.add(
-                                        egui::DragValue::new(&mut w)
-                                            .range(400.0..=20000.0)
-                                            .speed(20.0),
-                                    );
-                                    ui.label("×");
-                                    let rh = ui.add(
-                                        egui::DragValue::new(&mut h)
-                                            .range(400.0..=20000.0)
-                                            .speed(20.0),
-                                    );
-                                    if rw.changed() || rh.changed() {
-                                        self.config.board_w = w.clamp(400.0, 20000.0);
-                                        self.config.board_h = h.clamp(400.0, 20000.0);
-                                        self.mark_dirty();
-                                    }
-                                }));
-                            });
-                        egui::CollapsingHeader::new(t(lang, "노드"))
-                            .default_open(true)
-                            // Ctrl+F opens it to reach the search box.
-                            .open(self.focus_search.then_some(true))
-                            .id_salt("cat-node")
-                            .show(ui, |ui| {
-                                if ui
-                                    .button(t(lang, "바둑판 정렬"))
-                                    .on_hover_text(t(lang, "노드를 격자로 가지런히 놓습니다"))
-                                    .clicked()
-                                {
-                                    self.tile_nodes();
-                                }
-                                if self.selected.len() >= 2 {
-                                    ui.label(subtle(t(lang, "선택 정렬:")));
-                                    self.align_buttons(ui);
-                                }
-                                // Wraps: "Collapse all · Expand all" ran past the narrowest menu.
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui.button(t(lang, "모두 접기")).clicked() {
-                                        self.push_undo();
-                                        for n in self.nodes.iter_mut() {
-                                            n.title_only = true;
-                                        }
-                                        self.mark_dirty();
-                                        self.status =
-                                            t(lang, "모든 노드를 접었습니다.").to_string();
-                                    }
-                                    if ui.button(t(lang, "모두 펼치기")).clicked() {
-                                        self.push_undo();
-                                        for n in self.nodes.iter_mut() {
-                                            n.title_only = false;
-                                        }
-                                        self.mark_dirty();
-                                        self.status =
-                                            t(lang, "모든 노드를 펼쳤습니다.").to_string();
-                                    }
-                                });
-                                // Node search + jump
-                                ui.horizontal(|ui| {
-                                    ui.label(t(lang, "검색:"));
-                                    let field = ui.add(
-                                        egui::TextEdit::singleline(&mut self.search)
-                                            .desired_width(120.0)
-                                            .hint_text(t(lang, "제목·메모 검색 (Ctrl+F)")),
-                                    );
-                                    if std::mem::take(&mut self.focus_search) {
-                                        field.request_focus();
-                                        field.scroll_to_me(Some(egui::Align::Center));
-                                    }
-                                });
-                                if !self.search.trim().is_empty() {
-                                    let q = self.search.trim().to_lowercase();
-                                    let hits: Vec<(usize, String)> = self
-                                        .nodes
-                                        .iter()
-                                        .filter(|n| {
-                                            n.title.to_lowercase().contains(&q)
-                                                || n.memo.to_lowercase().contains(&q)
-                                        })
-                                        .map(|n| (n.id, n.title.clone()))
-                                        .collect();
-                                    let note_hits: Vec<([f32; 2], String)> = self
-                                        .notes
-                                        .iter()
-                                        .filter(|n| n.text.to_lowercase().contains(&q))
-                                        .map(|n| {
-                                            let first = n.text.lines().next().unwrap_or_default();
-                                            (n.pos, first.to_string())
-                                        })
-                                        .collect();
-                                    for (id, title) in hits.iter().take(SEARCH_ROWS) {
-                                        if ui
-                                            .add(egui::Button::new(title).truncate())
-                                            .on_hover_text(title)
-                                            .clicked()
-                                        {
-                                            self.focus_node(*id);
-                                        }
-                                    }
-                                    let room = SEARCH_ROWS.saturating_sub(hits.len());
-                                    for (pos, line) in note_hits.iter().take(room) {
-                                        let label = format!("{} {line}", t(lang, "메모:"));
-                                        if ui
-                                            .add(egui::Button::new(label).truncate())
-                                            .on_hover_text(line)
-                                            .clicked()
-                                        {
-                                            self.reveal(*pos);
-                                        }
-                                    }
-                                    let found = hits.len() + note_hits.len();
-                                    if found == 0 {
-                                        ui.label(subtle(t(lang, "일치하는 노드 없음")));
-                                    } else if found > SEARCH_ROWS {
-                                        ui.label(subtle(
-                                            t(lang, "외 {n}개 — 검색어를 더 입력하세요")
-                                                .replace("{n}", &(found - SEARCH_ROWS).to_string()),
-                                        ));
-                                    }
-                                }
-                            });
-                        egui::CollapsingHeader::new(t(lang, "편집"))
-                            .default_open(true)
-                            .id_salt("cat-edit")
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.add_enabled_ui(!self.undo.is_empty(), |ui| {
-                                        if ui
-                                            .button(t(lang, "되돌리기"))
-                                            .on_hover_text(t(lang, "단축키: Ctrl+Z"))
-                                            .clicked()
-                                        {
-                                            self.undo();
-                                        }
-                                    });
-                                    ui.add_enabled_ui(!self.redo.is_empty(), |ui| {
-                                        if ui
-                                            .button(t(lang, "다시 하기"))
-                                            .on_hover_text(t(lang, "단축키: Ctrl+Y"))
-                                            .clicked()
-                                        {
-                                            self.redo();
-                                        }
-                                    });
-                                });
-                                // Two-step confirmation for clearing outputs
-                                let clear_armed = self
-                                    .confirm_clear
-                                    .is_some_and(|at| at.elapsed() <= Duration::from_secs(4));
-                                if ui
-                                    .button(if clear_armed {
-                                        t(lang, "지우기 확인")
-                                    } else {
-                                        t(lang, "출력 지우기")
-                                    })
-                                    .clicked()
-                                {
-                                    if clear_armed {
-                                        self.push_undo();
-                                        for node in self.nodes.iter_mut() {
-                                            node.output.clear();
-                                        }
-                                        self.confirm_clear = None;
-                                        self.status =
-                                            t(lang, "모든 출력을 지웠습니다.").to_string();
-                                        self.mark_dirty();
-                                    } else {
-                                        self.confirm_clear = Some(Instant::now());
-                                        self.status =
-                                            t(lang, "한 번 더 누르면 지워집니다.").to_string();
-                                    }
-                                }
-                            });
-                        egui::CollapsingHeader::new(t(lang, "저장"))
-                            .default_open(true)
-                            .id_salt("cat-save")
-                            .show(ui, |ui| {
-                                // "Import" was the same as "open" under another name.
-                                if ui
-                                    .button(t(lang, "공유용 내보내기 (키 제외)"))
-                                    .on_hover_text(t(
-                                        lang,
-                                        "다른 사람에게 줄 JSON 파일: 키·토큰·이 PC의 폴더·기억은 빼고 저장합니다. 지금 문서 파일은 바뀌지 않습니다",
-                                    ))
-                                    .clicked()
-                                {
-                                    self.file_dialogs.ask(FileFor::ExportCanvas, lang);
-                                }
-                            });
-                        egui::CollapsingHeader::new(t(lang, "설정"))
-                            .default_open(true)
-                            .id_salt("cat-config")
-                            .show(ui, |ui| {
-                                if ui.button(t(lang, "설정 열기")).clicked() {
-                                    self.show_settings = true;
-                                }
-                                if ui.button(t(lang, "정보")).clicked() {
-                                    self.show_about = true;
-                                }
-                            });
-                        hud_rule(ui, pal.accent);
-                        ui.label(subtle(t(lang, "빈 곳 드래그: 캔버스 이동")));
-                        ui.label(subtle(t(lang, "타이틀바 드래그: 노드 이동")));
-                        ui.label(subtle(t(
-                            lang,
-                            "노드 입력을 연결하면 출력이 다음 노드로 이어집니다",
-                        )));
-                    });
-            });
-        self.menu_edge_grip(ctx, menu.response.rect);
-    }
-
     /// Applies a drag of the results panel's edge before the panel is laid out.
-    fn drag_results_edge(&self, ctx: &egui::Context) {
+    pub(crate) fn drag_results_edge(&self, ctx: &egui::Context) {
         let Some(grip) = ctx.read_response(results_grip_id()) else {
             return;
         };
@@ -2002,7 +1273,7 @@ impl App {
     }
 
     /// The results panel's resize edge, above the cards like the menu's.
-    fn results_edge_grip(&self, ctx: &egui::Context, panel: egui::Rect) {
+    pub(crate) fn results_edge_grip(&self, ctx: &egui::Context, panel: egui::Rect) {
         if self.modal_open() {
             return;
         }
@@ -2034,7 +1305,7 @@ impl App {
     }
 
     /// Applies a drag of the menu's edge before the panel is laid out, so it does not lag.
-    fn drag_menu_edge(&self, ctx: &egui::Context) {
+    pub(crate) fn drag_menu_edge(&self, ctx: &egui::Context) {
         let Some(grip) = ctx.read_response(menu_grip_id()) else {
             return;
         };
@@ -2056,7 +1327,7 @@ impl App {
     /// The menu's resize edge. Cards are areas above the panels, and egui gives a press to the
     /// top layer's nearest widget, so the panel's own edge lost to any card lying across it.
     /// This one is kept above the cards. Dialogs cover it, so none is offered behind them.
-    fn menu_edge_grip(&self, ctx: &egui::Context, panel: egui::Rect) {
+    pub(crate) fn menu_edge_grip(&self, ctx: &egui::Context, panel: egui::Rect) {
         if self.modal_open() {
             return;
         }
@@ -2096,7 +1367,7 @@ impl App {
 
     /// "Run all" schedule: status line, quick presets, repeat with weekdays / every N days /
     /// interval, and stop conditions (run count, end date), with the next runs listed.
-    fn batch_schedule_ui(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn batch_schedule_ui(&mut self, ui: &mut egui::Ui) {
         let lang = self.config.lang;
         let now = chrono::Local::now();
         let mut changed = false;
@@ -3244,7 +2515,7 @@ impl App {
 
     /// The selected node's answer, open under its settings: the inspector said only
     /// "error" or "output N characters", and the answer itself was a long scroll away.
-    fn selected_output(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn selected_output(&mut self, ui: &mut egui::Ui) {
         let lang = self.config.lang;
         let ids: Vec<usize> = self.selected.iter().copied().collect();
         let [id] = ids.as_slice() else {
@@ -3308,530 +2579,6 @@ impl App {
         });
         if open_big {
             self.open_output_window(id);
-        }
-    }
-
-    pub(crate) fn render_results(&mut self, root: &mut egui::Ui) {
-        let ctx = &root.ctx().clone();
-        let lang = self.config.lang;
-        let pal = palette(self.config.theme);
-        // ── Right live results ─────────────────────────────────
-        if self.results_open {
-            let mut results_clip = None;
-            self.drag_results_edge(ctx);
-            let results = egui::Panel::right(RESULTS_PANEL_ID)
-                .resizable(false)
-                .default_size(RESULTS_START_WIDTH)
-                .size_range(RESULTS_WIDTH)
-                .frame(hud_panel_frame(pal.result, pal.faint))
-                .show(root, |ui| {
-                    // A child does not grow its parent: a wide row (an agent's tools, a
-                    // running node's buttons) used to push the panel wider on a click.
-                    let room = ui.available_rect_before_wrap();
-                    let mut body = ui.new_child(egui::UiBuilder::new().max_rect(room));
-                    ui.advance_cursor_after_rect(room);
-                    let ui = &mut body;
-                    results_clip = Some(ui.clip_rect());
-                    // A newly picked node opens on its own tab.
-                    let picked = (self.selected.len() == 1)
-                        .then(|| self.selected.iter().next().copied())
-                        .flatten();
-                    if picked.is_some() && picked != self.results_tab_for {
-                        self.results_tab = ResultsTab::Selected;
-                    }
-                    self.results_tab_for = picked;
-                    if self.selected.is_empty() {
-                        self.results_tab = ResultsTab::All;
-                    }
-                    // "Close" first, from the right: laid out after a label that took the
-                    // rest of the row, it covered the end of the token count.
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(t(lang, "닫기")).on_hover_text("Ctrl+R").clicked() {
-                                self.results_open = false;
-                            }
-                            let all: Vec<usize> = self.nodes.iter().map(|n| n.id).collect();
-                            // Done well, and what did not: errors and skips counted as done
-                            // made 7 failures read "500/500".
-                            let (done, failed) = self.nodes.iter().fold((0, 0), |(d, f), n| {
-                                match outcome(lang, &n.output) {
-                                    Outcome::Done => (d + 1, f),
-                                    Outcome::Error | Outcome::NotRun(_) => (d, f + 1),
-                                    Outcome::None => (d, f),
-                                }
-                            });
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                if self.selected.is_empty() {
-                                    ui.label(section_title(t(lang, "전체 결과")));
-                                } else {
-                                    ui.selectable_value(
-                                        &mut self.results_tab,
-                                        ResultsTab::Selected,
-                                        bold(egui::RichText::new(t(lang, "선택 노드"))),
-                                    );
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.results_tab,
-                                            ResultsTab::All,
-                                            bold(egui::RichText::new(t(lang, "전체 결과"))),
-                                        )
-                                        .clicked()
-                                    {
-                                        // The list opens at the picked node's row.
-                                        self.scroll_results_to = picked;
-                                    }
-                                }
-                                pill(
-                                    ui,
-                                    format!("{done}/{}", self.nodes.len()),
-                                    pal.faint,
-                                    legible_on(INK_SUB, pal.faint),
-                                );
-                                if failed > 0
-                                    && ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new(
-                                                    t(lang, "실패 {n}")
-                                                        .replace("{n}", &failed.to_string()),
-                                                )
-                                                .color(crate::theme::err_ink())
-                                                .strong(),
-                                            )
-                                            .small(),
-                                        )
-                                        .on_hover_text(t(
-                                            lang,
-                                            "실패·건너뜀만 봅니다 · F8: 다음 실패로",
-                                        ))
-                                        .clicked()
-                                {
-                                    self.results_tab = ResultsTab::All;
-                                    self.results_filter = ResultsFilter::Failed;
-                                }
-                                // Cost and tokens of the outputs on the canvas now, short; the
-                                // long form on hover.
-                                if let Some(short) = crate::run::usage_compact(&self.nodes, &all) {
-                                    let long = crate::run::usage_summary(lang, &self.nodes, &all)
-                                        .unwrap_or_default();
-                                    ui.add(egui::Label::new(subtle(short)).truncate())
-                                        .on_hover_text(long);
-                                }
-                            });
-                        });
-                    });
-                    hud_rule(ui, pal.accent);
-                    // On a short window everything above pushed the node list out of view.
-                    egui::ScrollArea::vertical()
-                        .id_salt("results-panel-scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            // ── The selected node: its settings, then what it answered ──
-                            if self.results_tab == ResultsTab::Selected {
-                                self.render_inspector(ui);
-                                self.selected_output(ui);
-                                return;
-                            }
-                            // The combined output, folded: the node list below shows each
-                            // answer under its title, and the new window shows all of it.
-                            egui::CollapsingHeader::new(t(lang, "합친 결과 미리보기"))
-                                .id_salt("combined-preview")
-                                .default_open(false)
-                                .show(ui, |ui| {
-                                    output_frame(ctx).show(ui, |ui| {
-                                        egui::ScrollArea::vertical()
-                                            .max_height(220.0)
-                                            .stick_to_bottom(true)
-                                            .show(ui, |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        crate::node::combined_preview(
-                                                            &self.nodes,
-                                                            lang,
-                                                        ),
-                                                    )
-                                                    .wrap()
-                                                    .selectable(true),
-                                                );
-                                            });
-                                    });
-                                });
-                            // One row of chips, not three full-width buttons.
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .button(t(lang, "전체 복사"))
-                                    .on_hover_text(t(lang, "모든 노드의 출력을 제목과 함께 복사"))
-                                    .clicked()
-                                {
-                                    ctx.copy_text(combined_results(&self.nodes));
-                                    self.status = t(lang, "전체 결과를 복사했습니다.").to_string();
-                                }
-                                if ui
-                                    .button(t(lang, "새 창"))
-                                    .on_hover_text(t(lang, "합친 결과를 큰 창으로"))
-                                    .clicked()
-                                {
-                                    self.show_combined_zoom = true;
-                                }
-                                if ui
-                                    .button(t(lang, "라이브 결과창"))
-                                    .on_hover_text(t(lang, "노드별 결과를 따로 띄운 창 (실행 중 실시간)"))
-                                    .clicked()
-                                {
-                                    self.raise_results_window = self.show_results_window;
-                                    self.show_results_window = true;
-                                }
-                            });
-                            // Share: one menu. It sat at the weight of the AI actions.
-                            // Only whether it passes the hint: joining every result to count
-                            // it cost the whole text each frame.
-                            let combined_chars = {
-                                let mut n = 0usize;
-                                for node in self.nodes.iter().filter(|n| !n.output.trim().is_empty()) {
-                                    n += node.title.chars().count() + node.output.chars().count() + 5;
-                                    if n > crate::share::SHARE_HINT_CHARS {
-                                        break;
-                                    }
-                                }
-                                n
-                            };
-                            ui.menu_button(t(lang, "공유 ▼"), |ui| {
-                                if combined_chars > crate::share::SHARE_HINT_CHARS {
-                                    ui.label(subtle(
-                                        t(lang, "메일·Threads에는 앞 {n}자쯤만 들어갑니다")
-                                            .replace(
-                                                "{n}",
-                                                &crate::share::SHARE_HINT_CHARS.to_string(),
-                                            ),
-                                    ));
-                                }
-                                if ui.button(t(lang, "메일")).clicked() {
-                                    ui.close();
-                                    let url = share::mailto_url(
-                                        t(lang, "Symphony Canvas 결과"),
-                                        &combined_results(&self.nodes),
-                                    );
-                                    if open::that(&url).is_ok() {
-                                        self.status = t(lang, "메일 앱을 열었습니다.").to_string();
-                                    } else {
-                                        self.status =
-                                            t(lang, "메일 앱을 열지 못했습니다.").to_string();
-                                    }
-                                }
-                                if ui.button("Facebook").clicked() {
-                                    ui.close();
-                                    // No prefilled-text support, so copy the caption and open the home page.
-                                    ctx.copy_text(combined_results(&self.nodes));
-                                    let _ = open::that(share::facebook_url());
-                                    self.status =
-                                        t(lang, "캡션을 복사했습니다. 페이스북에 붙여넣으세요.")
-                                            .to_string();
-                                }
-                                if ui.button("Threads").clicked() {
-                                    ui.close();
-                                    let url = share::threads_url(&combined_results(&self.nodes));
-                                    let _ = open::that(&url);
-                                    self.status =
-                                        t(lang, "Threads 작성 창을 열었습니다.").to_string();
-                                }
-                                if ui.button("Instagram").clicked() {
-                                    ui.close();
-                                    ctx.copy_text(combined_results(&self.nodes));
-                                    let _ = open::that(share::instagram_url());
-                                    self.status =
-                                        t(lang, "캡션을 복사했습니다. 인스타그램에 붙여넣으세요.")
-                                            .to_string();
-                                }
-                                if ui
-                                    .button(t(lang, "문서 저장"))
-                                    .on_hover_text(t(
-                                        lang,
-                                        "Markdown·텍스트, 또는 표(CSV·JSON: id·상태·모델·토큰·비용·답)",
-                                    ))
-                                    .clicked()
-                                {
-                                    ui.close();
-                                    self.file_dialogs.ask(FileFor::SaveResults, lang);
-                                }
-                                // The few that failed among many, as a table to paste.
-                                if ui.button(t(lang, "실패만 복사 (CSV)")).clicked() {
-                                    ui.close();
-                                    ctx.copy_text(crate::share::results_table(
-                                        &self.nodes,
-                                        false,
-                                        true,
-                                    ));
-                                    self.status = t(lang, "실패·건너뜀 결과를 표로 복사했습니다.")
-                                        .to_string();
-                                }
-                            });
-                            // AI on all the results: written here, then shared from its row.
-                            let busy = self.live_ai.job.is_some();
-                            let mut start: Option<crate::liveai::Kind> = None;
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(subtle(t(lang, "AI:")));
-                                for kind in [
-                                    crate::liveai::Kind::Report,
-                                    crate::liveai::Kind::Summary,
-                                    crate::liveai::Kind::Insight,
-                                ] {
-                                    if ui
-                                        .add_enabled(
-                                            !busy,
-                                            egui::Button::new(t(lang, kind.label())),
-                                        )
-                                        .on_hover_text(t(lang, kind.hint()))
-                                        .on_disabled_hover_text(t(
-                                            lang,
-                                            "다른 AI 분석이 진행 중입니다.",
-                                        ))
-                                        .clicked()
-                                    {
-                                        start = Some(kind);
-                                    }
-                                }
-                                // The other choices (fact check, two AIs, what changed) and
-                                // the settings (web sources, provider search, after each run).
-                                let offer = crate::liveai::Offer {
-                                    changes: self
-                                        .nodes
-                                        .iter()
-                                        .any(crate::liveground::may_have_changes),
-                                    shown: &[
-                                        crate::liveai::Kind::Report,
-                                        crate::liveai::Kind::Summary,
-                                        crate::liveai::Kind::Insight,
-                                    ],
-                                    ..Default::default()
-                                };
-                                let (act, changed) = crate::liveai::ai_button(
-                                    ui,
-                                    lang,
-                                    &mut self.config,
-                                    busy,
-                                    offer,
-                                );
-                                if changed {
-                                    self.mark_dirty();
-                                }
-                                if let Some(crate::liveai::MenuAct::Ai(kind)) = act {
-                                    start = Some(kind);
-                                }
-                            });
-                            // What starts here opens in the AI window (an OS window of
-                            // its own), where the answer has room and its saves.
-                            if let Some(kind) = start {
-                                self.live_ai.to_window = true;
-                                self.start_live_ai_all(kind);
-                                self.live_ai.to_window = false;
-                            }
-                            let busy = self.live_ai.job.is_some();
-                            if busy || !self.live_ai.answers.is_empty() {
-                                ui.horizontal_wrapped(|ui| {
-                                    if busy {
-                                        ui.spinner();
-                                        ui.label(subtle(t(lang, "AI 분석 중…")));
-                                    } else {
-                                        ui.label(subtle(
-                                            t(lang, "AI 답 {n}개")
-                                                .replace(
-                                                    "{n}",
-                                                    &self.live_ai.answers.len().to_string(),
-                                                ),
-                                        ));
-                                    }
-                                    let label = if self.live_ai.window {
-                                        t(lang, "AI 결과 창 앞으로")
-                                    } else {
-                                        t(lang, "AI 결과 창 열기")
-                                    };
-                                    if ui
-                                        .button(label)
-                                        .on_hover_text(t(
-                                            lang,
-                                            "보고서·요약 결과를 새 창에서 보고 Word·텍스트로 저장합니다.",
-                                        ))
-                                        .clicked()
-                                    {
-                                        self.live_ai.open_window();
-                                    }
-                                });
-                            }
-                            ui.separator();
-                            ui.label(section_title(t(lang, "노드별 출력")));
-                            ui.label(subtle(t(lang, "실행되면 여기에 실시간으로 모입니다")));
-                            let failed_n = self
-                                .nodes
-                                .iter()
-                                .filter(|n| {
-                                    matches!(
-                                        outcome(lang, &n.output),
-                                        Outcome::Error | Outcome::NotRun(_)
-                                    )
-                                })
-                                .count();
-                            let running_n = self.pending.len();
-                            ui.horizontal_wrapped(|ui| {
-                                for (f, label) in [
-                                    (
-                                        ResultsFilter::All,
-                                        t(lang, "전체 {n}")
-                                            .replace("{n}", &self.nodes.len().to_string()),
-                                    ),
-                                    (
-                                        ResultsFilter::Failed,
-                                        t(lang, "실패 {n}").replace("{n}", &failed_n.to_string()),
-                                    ),
-                                    (
-                                        ResultsFilter::Running,
-                                        t(lang, "실행 중 {n}")
-                                            .replace("{n}", &running_n.to_string()),
-                                    ),
-                                ] {
-                                    ui.selectable_value(&mut self.results_filter, f, label);
-                                }
-                            });
-                            let filter = self.results_filter;
-                            let mut row_rects: Vec<(usize, [f32; 4])> = Vec::new();
-                            let mut heights: Vec<(usize, f32)> = Vec::new();
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                // By node order, not the drawing order a click changes.
-                                let mut listed: Vec<&crate::node::PromptNode> = self
-                                    .nodes
-                                    .iter()
-                                    .filter(|n| match filter {
-                                        ResultsFilter::All => true,
-                                        ResultsFilter::Failed => matches!(
-                                            outcome(lang, &n.output),
-                                            Outcome::Error | Outcome::NotRun(_)
-                                        ),
-                                        ResultsFilter::Running => self.pending.contains_key(&n.id),
-                                    })
-                                    .collect();
-                                listed.sort_by_key(|n| n.id);
-                                if listed.is_empty() && filter != ResultsFilter::All {
-                                    ui.label(subtle(t(lang, "해당하는 노드가 없습니다.")));
-                                }
-                                let view = ui.clip_rect().expand(200.0);
-                                for node in listed {
-                                    // Out of sight with a known height: its space only. The
-                                    // row to scroll to is always laid out.
-                                    let top = ui.cursor().min.y;
-                                    if self.scroll_results_to != Some(node.id)
-                                        && let Some(h) = self.result_heights.get(&node.id).copied()
-                                        && (top + h < view.min.y || top > view.max.y)
-                                    {
-                                        ui.allocate_space(egui::vec2(ui.available_width(), h));
-                                        heights.push((node.id, h));
-                                        continue;
-                                    }
-                                    let waiting = self.approvals.contains_key(&node.id);
-                                    let busy = self.pending.contains_key(&node.id) && !waiting;
-                                    let row =
-                                        ui.horizontal(|ui| {
-                                            let dot = if node.enabled { "●" } else { "○" };
-                                            ui.label(egui::RichText::new(dot).color(
-                                                match outcome(lang, &node.output) {
-                                                    _ if !node.enabled => legible(INK_SUB),
-                                                    Outcome::Error => crate::theme::err_ink(),
-                                                    Outcome::NotRun(_) => WAIT_AMBER,
-                                                    _ => done_color(pal.accent),
-                                                },
-                                            ));
-                                            result_title(ui, &node.title, 170.0);
-                                            if waiting {
-                                                ui.label(
-                                                    egui::RichText::new(t(lang, "⏸ 승인 대기"))
-                                                        .color(WAIT_AMBER),
-                                                );
-                                            } else if busy {
-                                                ui.spinner();
-                                                ui.label(subtle(t(lang, "생성 중…")));
-                                            } else {
-                                                ui.label(
-                                                    egui::RichText::new(t(lang, "{}회").replace(
-                                                        "{}",
-                                                        &node.run_count.to_string(),
-                                                    ))
-                                                    .monospace()
-                                                    .color(legible(INK_SUB)),
-                                                );
-                                            }
-                                        });
-                                    // The picked node's row comes into view.
-                                    if self.scroll_results_to == Some(node.id) {
-                                        row.response.scroll_to_me(Some(egui::Align::TOP));
-                                        self.scroll_results_to = None;
-                                    }
-                                    // Only the part visible in the scroll view: a row scrolled out of
-                                    // sight must not catch clicks meant for the panel's buttons.
-                                    let rr = row.response.rect.intersect(ui.clip_rect());
-                                    if rr.is_positive() {
-                                        row_rects.push((
-                                            node.id,
-                                            [rr.min.x, rr.min.y, rr.max.x, rr.max.y],
-                                        ));
-                                    }
-                                    // Generated/attached images also show as thumbnails in results.
-                                    if let Some(path) = node.image_path.clone() {
-                                        match self.node_textures.load(ctx, node.id, &path) {
-                                            NodeImage::Ready(tex) => {
-                                                output_frame(ctx).show(ui, |ui| {
-                                                    ui.add(
-                                                        egui::Image::new(&tex)
-                                                            .max_width(ui.available_width())
-                                                            .max_height(self.config.image_h),
-                                                    );
-                                                });
-                                            }
-                                            NodeImage::Loading => {
-                                                ui.label(subtle(t(lang, "(이미지 불러오는 중…)")));
-                                            }
-                                            NodeImage::Missing => {
-                                                ui.label(subtle(t(
-                                                    lang,
-                                                    "(이미지를 찾을 수 없음)",
-                                                )));
-                                            }
-                                        }
-                                    }
-                                    if node.output.is_empty() {
-                                        ui.label(subtle(t(lang, "(출력 없음)")));
-                                    } else {
-                                        output_frame(ctx).show(ui, |ui| {
-                                            let (shown, cut) = crate::node::head(
-                                                &node.output,
-                                                crate::node::PREVIEW_CHARS,
-                                            );
-                                            ui.add(egui::Label::new(shown).wrap().selectable(true));
-                                            if cut {
-                                                ui.label(subtle(t(
-                                                    lang,
-                                                    "… (여기는 앞부분만 — 전체는 라이브 결과·출력 창에서 보거나 복사하세요)",
-                                                )));
-                                            }
-                                        });
-                                    }
-                                    ui.separator();
-                                    heights.push((node.id, (ui.cursor().min.y - top).max(1.0)));
-                                }
-                            });
-                            self.result_heights.clear();
-                            self.result_heights.extend(heights);
-                            self.result_row_rects.clear();
-                            self.result_row_rects.extend(row_rects);
-                        });
-                });
-            patch_panel_overflow(
-                ctx,
-                results_clip,
-                results.response.rect,
-                hud_panel_frame(pal.result, pal.faint),
-            );
-            self.results_edge_grip(ctx, results.response.rect);
-        } else {
-            // A closed panel leaves no click targets on top of the cards.
-            self.result_row_rects.clear();
         }
     }
 
@@ -5115,25 +3862,6 @@ impl App {
         }
     }
 
-    pub(crate) fn render_result_tab(&mut self, ctx: &egui::Context) {
-        let lang = self.config.lang;
-        let pal = palette(self.config.theme);
-        // ── Results open tab (right edge when closed) ──
-        if !self.results_open && !self.modal_open() {
-            egui::Area::new(Id::unique("results-tab"))
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::RIGHT_CENTER, egui::vec2(-4.0, 0.0))
-                .show(ctx, |ui| {
-                    if theme_button(ui, t(lang, "◀ 결과"), pal.accent)
-                        .on_hover_text(t(lang, "결과 패널 열기 (Ctrl+R)"))
-                        .clicked()
-                    {
-                        self.results_open = true;
-                    }
-                });
-        }
-    }
-
     /// Results-row click layer: receives row clicks above the cards (Foreground).
     /// Card widgets swallow panel-area clicks, so rows themselves never get them.
     /// Skip rows buried under a modal (previous-frame overlay).
@@ -5142,11 +3870,19 @@ impl App {
     pub(crate) fn render_results_window(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let lang = self.config.lang;
         let pal = palette(self.config.theme);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("●").color(pal.accent).size(14.0));
-            ui.label(section_title(t(lang, "라이브 결과")));
-        });
-        hud_rule(ui, pal.accent);
+        let line = if self.pending.is_empty() {
+            t(lang, "실행되면 여기에 실시간으로 모입니다").to_string()
+        } else {
+            format!("{} ({})", t(lang, "실행 중"), self.pending.len())
+        };
+        crate::gui::window_header(
+            ui,
+            &pal,
+            crate::gui::Icon::Pulse,
+            t(lang, "라이브 결과"),
+            &line,
+            |_| {},
+        );
         // Running status (live).
         if !self.pending.is_empty() {
             let mut running: Vec<(String, u64)> = self
@@ -5176,42 +3912,37 @@ impl App {
         }
         // View options.
         let text_cfg_before = (self.config.text_size, self.config.text_mono);
+        // Three groups, not one wrapped row: what is shown, which ones, and how it reads.
         ui.horizontal_wrapped(|ui| {
-            ui.label(subtle(t(lang, "보기:")));
-            ui.selectable_value(
+            ui.spacing_mut().item_spacing.x = 10.0;
+            use crate::state::{ResultsWinFilter as F, ResultsWinMode as M};
+            crate::gui::segmented(
+                ui,
+                &pal,
                 &mut self.results_win_mode,
-                crate::state::ResultsWinMode::PerNode,
-                t(lang, "노드별"),
+                &[
+                    (M::PerNode, t(lang, "노드별")),
+                    (M::Combined, t(lang, "합침")),
+                ],
             );
-            ui.selectable_value(
-                &mut self.results_win_mode,
-                crate::state::ResultsWinMode::Combined,
-                t(lang, "합침"),
-            );
-            ui.separator();
-            ui.label(subtle(t(lang, "필터:")));
-            ui.selectable_value(
+            crate::gui::segmented(
+                ui,
+                &pal,
                 &mut self.results_win_filter,
-                crate::state::ResultsWinFilter::All,
-                t(lang, "전체"),
+                &[
+                    (F::All, t(lang, "전체")),
+                    (F::Running, t(lang, "실행 중")),
+                    (F::Errors, t(lang, "오류만")),
+                ],
             );
-            ui.selectable_value(
-                &mut self.results_win_filter,
-                crate::state::ResultsWinFilter::Running,
-                t(lang, "실행 중"),
-            );
-            ui.selectable_value(
-                &mut self.results_win_filter,
-                crate::state::ResultsWinFilter::Errors,
-                t(lang, "오류만"),
-            );
-            ui.separator();
-            ui.checkbox(&mut self.results_win_follow, t(lang, "자동 스크롤"));
-            ui.checkbox(&mut self.results_win_wrap, t(lang, "자동 줄바꿈"));
-            ui.separator();
-            ui.label(subtle(t(lang, "글자 크기")));
-            ui.add(egui::Slider::new(&mut self.config.text_size, 10.0..=28.0).suffix("px"));
-            ui.checkbox(&mut self.config.text_mono, t(lang, "고정폭"));
+            ui.menu_button(t(lang, "보기 옵션"), |ui| {
+                ui.checkbox(&mut self.results_win_follow, t(lang, "자동 스크롤"));
+                ui.checkbox(&mut self.results_win_wrap, t(lang, "자동 줄바꿈"));
+                ui.separator();
+                ui.label(subtle(t(lang, "글자 크기")));
+                ui.add(egui::Slider::new(&mut self.config.text_size, 10.0..=28.0).suffix("px"));
+                ui.checkbox(&mut self.config.text_mono, t(lang, "고정폭"));
+            });
         });
         if (self.config.text_size, self.config.text_mono) != text_cfg_before {
             self.mark_dirty();

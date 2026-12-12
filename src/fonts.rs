@@ -7,31 +7,71 @@
 
 use eframe::egui::{Context, FontData, FontDefinitions, FontFamily, FontId, TextStyle};
 
-/// Returns the installed font name, or `"기본"` on failure.
+/// Returns the installed font name, or `"기본"` on failure. The Korean UI's fonts (tests
+/// that draw text).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn install(ctx: &Context) -> String {
-    let found = find_system_font();
+    install_for(ctx, crate::i18n::Lang::Ko)
+}
+
+/// The fonts drawn before egui's own for the UI in `lang`, first to last, as
+/// (key, name, font):
+/// - a Chinese or Japanese UI: its own system font (Han characters take that language's
+///   shapes), then the Korean font for Hangul;
+/// - Korean and English: the Korean font (its Latin is the app's usual look);
+/// - every other language: a Latin/Greek/Cyrillic font with Vietnamese marks, ə and ʻ
+///   (Segoe UI), so a word is not drawn from two fonts, then the Korean font;
+/// - last, a Chinese font unless one is already in: the language list shows "简体中文"
+///   whatever the UI's language. And the Latin font, for the list's "Tiếng Việt".
+pub(crate) fn font_chain(lang: crate::i18n::Lang) -> Vec<(String, String, FontData)> {
+    use crate::i18n::Lang;
+    let mut chain: Vec<(String, String, FontData)> = Vec::new();
+    let cjk = find_cjk_font(lang, false);
+    let latin_first = cjk.is_none() && !matches!(lang, Lang::Ko | Lang::En);
+    if let Some((label, bytes)) = cjk {
+        chain.push(("app-cjk".to_string(), label, bytes));
+    }
+    if latin_first && let Some((label, bytes)) = find_latin_font(false) {
+        chain.push(("app-latin".to_string(), label, bytes));
+    }
+    if let Some((label, bytes)) = find_system_font() {
+        chain.push(("app-korean".to_string(), label, bytes));
+    }
+    if lang != Lang::ZhCn
+        && let Some((label, bytes)) = find_cjk_font(Lang::ZhCn, false)
+    {
+        chain.push(("app-han".to_string(), label, bytes));
+    }
+    if !latin_first && let Some((label, bytes)) = find_latin_font(false) {
+        chain.push(("app-latin".to_string(), label, bytes));
+    }
+    chain
+}
+
+/// Installs `font_chain(lang)` with a bold face of the same kind. Returns the first font's
+/// name, or `"기본"` when none was found.
+pub fn install_for(ctx: &Context, lang: crate::i18n::Lang) -> String {
     let mut fonts = FontDefinitions::default();
-    let name = match found {
-        Some((label, font)) => {
-            fonts
-                .font_data
-                .insert("app-korean".to_string(), font.into());
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, "app-korean".to_string());
-            // Monospace keeps its fixed-width font first and only falls back for Hangul;
-            // put first, the proportional Korean font would also draw all Latin text.
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .push("app-korean".to_string());
-            label
-        }
-        None => "기본".to_string(),
-    };
+    let chain = font_chain(lang);
+    let latin_first = chain.first().is_some_and(|(key, ..)| key == "app-latin");
+    let name = chain
+        .first()
+        .map_or_else(|| "기본".to_string(), |(_, label, _)| label.clone());
+    for (i, (key, _, font)) in chain.into_iter().enumerate() {
+        fonts.font_data.insert(key.clone(), font.into());
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(i, key.clone());
+        // Monospace keeps its fixed-width font first and only falls back for these; put
+        // first, a proportional font would also draw all Latin text.
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push(key);
+    }
     // A bold face for titles and primary buttons: egui's `strong` only changes the color.
     // Falls back to the regular list, so a glyph missing in it still comes from there.
     let mut bold = fonts
@@ -44,6 +84,18 @@ pub fn install(ctx: &Context) -> String {
             .font_data
             .insert("app-korean-bold".to_string(), font.into());
         bold.insert(0, "app-korean-bold".to_string());
+    }
+    if let Some((_, font)) = find_cjk_font(lang, true) {
+        fonts
+            .font_data
+            .insert("app-cjk-bold".to_string(), font.into());
+        bold.insert(0, "app-cjk-bold".to_string());
+    }
+    if latin_first && let Some((_, font)) = find_latin_font(true) {
+        fonts
+            .font_data
+            .insert("app-latin-bold".to_string(), font.into());
+        bold.insert(0, "app-latin-bold".to_string());
     }
     fonts
         .families
@@ -203,6 +255,162 @@ fn linux_korean(bold: bool) -> Option<(String, FontData)> {
     })
 }
 
+/// The face of a font file to use: in a collection, the first face whose family name starts
+/// with `family` and has `probe`, else the first face with `probe`, else the first face.
+fn pick_face(bytes: Vec<u8>, family: &str, probe: char) -> FontData {
+    use skrifa::MetadataProvider as _;
+    let count = match skrifa::raw::FileRef::new(&bytes) {
+        Ok(skrifa::raw::FileRef::Collection(faces)) => faces.len(),
+        _ => 1,
+    };
+    let has = |i: &u32| {
+        skrifa::FontRef::from_index(&bytes, *i)
+            .is_ok_and(|face| face.charmap().map(probe).is_some())
+    };
+    let named = |i: &u32| {
+        skrifa::FontRef::from_index(&bytes, *i).is_ok_and(|face| {
+            face.localized_strings(skrifa::string::StringId::FAMILY_NAME)
+                .any(|name| name.to_string().starts_with(family))
+        })
+    };
+    let index = (0..count)
+        .filter(has)
+        .find(named)
+        .or_else(|| (0..count).find(has))
+        .unwrap_or(0);
+    let mut font = FontData::from_owned(bytes);
+    font.index = index;
+    font
+}
+
+/// The first of `files` (below a font folder of the system) that reads, as (label, font).
+fn first_font(files: &[(&str, &str)], family: &str, probe: char) -> Option<(String, FontData)> {
+    let dirs = crate::memofont::font_dirs();
+    files.iter().find_map(|(label, file)| {
+        dirs.iter().find_map(|dir| {
+            let bytes = std::fs::read(dir.join(file))
+                .ok()
+                .filter(|b| !b.is_empty())?;
+            Some((label.to_string(), pick_face(bytes, family, probe)))
+        })
+    })
+}
+
+/// The system font of a Chinese or Japanese UI (`None` for other languages): Microsoft
+/// YaHei, JhengHei and Yu Gothic on Windows, Hiragino and Heiti on macOS, Noto Sans CJK on
+/// Linux (the collection's face of that language).
+fn find_cjk_font(lang: crate::i18n::Lang, bold: bool) -> Option<(String, FontData)> {
+    use crate::i18n::Lang;
+    // The Noto collection's file below each distribution's font folder.
+    const NOTO_DIRS: [&str; 6] = [
+        "opentype/noto/",
+        "noto-cjk/",
+        "google-noto-sans-cjk-fonts/",
+        "google-noto-cjk/",
+        "noto/",
+        "",
+    ];
+    let (family, probe, files): (&str, char, &[(&str, &str)]) = match (lang, bold) {
+        (Lang::ZhCn, false) => (
+            "Noto Sans CJK SC",
+            '简',
+            &[
+                ("Microsoft YaHei", "msyh.ttc"),
+                ("SimSun", "simsun.ttc"),
+                ("Hiragino Sans GB", "Hiragino Sans GB.ttc"),
+                ("Heiti SC", "STHeiti Light.ttc"),
+            ],
+        ),
+        (Lang::ZhCn, true) => (
+            "Noto Sans CJK SC",
+            '简',
+            &[
+                ("Microsoft YaHei Bold", "msyhbd.ttc"),
+                ("Heiti SC", "STHeiti Medium.ttc"),
+            ],
+        ),
+        (Lang::ZhTw, false) => (
+            "Noto Sans CJK TC",
+            '體',
+            &[
+                ("Microsoft JhengHei", "msjh.ttc"),
+                ("Heiti TC", "STHeiti Light.ttc"),
+            ],
+        ),
+        (Lang::ZhTw, true) => (
+            "Noto Sans CJK TC",
+            '體',
+            &[
+                ("Microsoft JhengHei Bold", "msjhbd.ttc"),
+                ("Heiti TC", "STHeiti Medium.ttc"),
+            ],
+        ),
+        (Lang::Ja, false) => (
+            "Noto Sans CJK JP",
+            'あ',
+            &[
+                ("Yu Gothic", "YuGothM.ttc"),
+                ("Meiryo", "meiryo.ttc"),
+                ("MS Gothic", "msgothic.ttc"),
+                ("Hiragino Sans", "ヒラギノ角ゴシック W3.ttc"),
+            ],
+        ),
+        (Lang::Ja, true) => (
+            "Noto Sans CJK JP",
+            'あ',
+            &[
+                ("Yu Gothic Bold", "YuGothB.ttc"),
+                ("Hiragino Sans", "ヒラギノ角ゴシック W6.ttc"),
+            ],
+        ),
+        _ => return None,
+    };
+    if let Some(found) = first_font(files, family, probe) {
+        return Some(found);
+    }
+    let file = if bold {
+        "NotoSansCJK-Bold.ttc"
+    } else {
+        "NotoSansCJK-Regular.ttc"
+    };
+    let noto: Vec<(&str, String)> = NOTO_DIRS
+        .iter()
+        .map(|dir| (family, format!("{dir}{file}")))
+        .collect();
+    let noto: Vec<(&str, &str)> = noto.iter().map(|(l, f)| (*l, f.as_str())).collect();
+    first_font(&noto, family, probe)
+}
+
+/// A font with Latin (Vietnamese marks, ə, ʻ, ș), Greek and Cyrillic: Segoe UI on Windows,
+/// Arial Unicode on macOS, Noto Sans or DejaVu Sans on Linux.
+fn find_latin_font(bold: bool) -> Option<(String, FontData)> {
+    let files: &[(&str, &str)] = if bold {
+        &[
+            ("Segoe UI", "segoeuib.ttf"),
+            ("Noto Sans", "truetype/noto/NotoSans-Bold.ttf"),
+            ("Noto Sans", "google-noto/NotoSans-Bold.ttf"),
+            ("Noto Sans", "noto/NotoSans-Bold.ttf"),
+            ("DejaVu Sans", "truetype/dejavu/DejaVuSans-Bold.ttf"),
+            ("DejaVu Sans", "dejavu-sans-fonts/DejaVuSans-Bold.ttf"),
+            ("DejaVu Sans", "dejavu/DejaVuSans-Bold.ttf"),
+            ("DejaVu Sans", "TTF/DejaVuSans-Bold.ttf"),
+        ]
+    } else {
+        &[
+            ("Segoe UI", "segoeui.ttf"),
+            ("Arial Unicode", "Arial Unicode.ttf"),
+            ("Noto Sans", "truetype/noto/NotoSans-Regular.ttf"),
+            ("Noto Sans", "google-noto/NotoSans-Regular.ttf"),
+            ("Noto Sans", "noto/NotoSans-Regular.ttf"),
+            ("DejaVu Sans", "truetype/dejavu/DejaVuSans.ttf"),
+            ("DejaVu Sans", "dejavu-sans-fonts/DejaVuSans.ttf"),
+            ("DejaVu Sans", "dejavu/DejaVuSans.ttf"),
+            ("DejaVu Sans", "TTF/DejaVuSans.ttf"),
+        ]
+    };
+    first_font(files, "", 'ế')
+}
+
 /// The bold face of the Korean font (Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK), when
 /// the system has it.
 fn find_bold_font() -> Option<FontData> {
@@ -295,22 +503,6 @@ fn find_system_font() -> Option<(String, FontData)> {
 mod tests {
     use super::*;
 
-    /// The fonts of the app's proportional text (buttons, labels, menus), in order: the
-    /// Korean font first, then egui's own for that family. A glyph only the monospace font
-    /// has (Hack) is a box there.
-    fn chain() -> Vec<(String, Vec<u8>, u32)> {
-        let defs = FontDefinitions::default();
-        let mut out = Vec::new();
-        if let Some((label, font)) = find_system_font() {
-            out.push((label, (*font.font).as_ref().to_vec(), font.index));
-        }
-        for name in &defs.families[&FontFamily::Proportional] {
-            let data = &defs.font_data[name];
-            out.push((name.clone(), (*data.font).as_ref().to_vec(), data.index));
-        }
-        out
-    }
-
     fn covered(fonts: &[(String, Vec<u8>, u32)], c: char) -> bool {
         use skrifa::MetadataProvider as _;
         fonts.iter().any(|(_, bytes, index)| {
@@ -338,7 +530,8 @@ mod tests {
     #[test]
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn every_character_of_the_app_has_a_glyph() {
-        let fonts = chain();
+        // The Korean UI's fonts: the app's own strings show in it (the language list too).
+        let fonts = chain_for(crate::i18n::Lang::Ko);
         let korean = if cfg!(windows) {
             "맑은고딕"
         } else if cfg!(target_os = "linux") {
@@ -349,8 +542,9 @@ mod tests {
         };
         assert_eq!(fonts[0].0, korean, "the Korean font comes first");
         assert!(find_bold_font().is_some(), "and has a bold face");
-        // The check itself: a monospace-only glyph is not covered, a Korean one is.
-        assert!(!covered(&fonts, '\u{25BE}') && covered(&fonts, '\u{25BC}'));
+        // The check itself: an unassigned code point is covered by no font, a Korean one is.
+        // (A monospace-only glyph such as ▾ is no control: Linux's Latin font has it.)
+        assert!(!covered(&fonts, '\u{0378}') && covered(&fonts, '\u{25BC}'));
         assert!(covered(&fonts, '가') && covered(&fonts, '×'));
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut missing = std::collections::BTreeMap::<char, String>::new();
@@ -382,6 +576,48 @@ mod tests {
             .map(|(c, at)| format!("U+{:04X} {c} at {at}", *c as u32))
             .collect();
         assert!(list.is_empty(), "drawn as boxes: {list:#?}");
+    }
+
+    /// The fonts `install_for(lang)` puts before egui's own, in its order.
+    fn chain_for(lang: crate::i18n::Lang) -> Vec<(String, Vec<u8>, u32)> {
+        let mut out: Vec<(String, Vec<u8>, u32)> = font_chain(lang)
+            .into_iter()
+            .map(|(_, label, font)| (label, (*font.font).as_ref().to_vec(), font.index))
+            .collect();
+        let defs = FontDefinitions::default();
+        for name in &defs.families[&FontFamily::Proportional] {
+            let data = &defs.font_data[name];
+            out.push((name.clone(), (*data.font).as_ref().to_vec(), data.index));
+        }
+        out
+    }
+
+    /// Every character of every translation, and every language's own name in the picker,
+    /// is in a font of that language's chain: Vietnamese tone marks, Greek, Cyrillic, ə,
+    /// oʻ, and the Han characters of Chinese and Japanese.
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn every_language_has_its_glyphs() {
+        use crate::i18n::Lang;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/locales");
+        let names: String = Lang::ALL.iter().map(|l| l.label()).collect();
+        let mut missing = Vec::new();
+        for lang in Lang::ALL {
+            let fonts = chain_for(lang);
+            let mut text = names.clone();
+            if !matches!(lang, Lang::Ko | Lang::En) {
+                text.push_str(
+                    &std::fs::read_to_string(dir.join(format!("{}.json", lang.code()))).unwrap(),
+                );
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for c in text.chars().filter(|c| !c.is_ascii() && !c.is_whitespace()) {
+                if seen.insert(c) && !covered(&fonts, c) {
+                    missing.push(format!("{lang:?} U+{:04X} {c}", c as u32));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "drawn as boxes: {missing:#?}");
     }
 
     #[test]

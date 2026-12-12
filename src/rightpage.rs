@@ -1,0 +1,867 @@
+//! The right side of the window, built like the left: an icon rail at the edge and the page
+//! picked on it beside the canvas: results, the selected node, AI analysis, sharing.
+//! Pressing the open page's icon again folds the page away (as Ctrl+R).
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, pos2, vec2};
+
+use crate::cards::{
+    Outcome, RESULTS_PANEL_ID, RESULTS_START_WIDTH, RESULTS_WIDTH, ResultsFilter, WAIT_AMBER,
+    done_color, outcome, panel_id, result_title,
+};
+use crate::filedialog::FileFor;
+use crate::gui::*;
+use crate::i18n::{Lang, t};
+use crate::node::combined_results;
+use crate::nodeimage::NodeImage;
+use crate::share;
+use crate::state::App;
+use crate::theme::*;
+
+pub(crate) const RIGHT_RAIL_ID: &str = "results_rail";
+/// The right rail's width: as the left one.
+pub(crate) const RIGHT_RAIL_W: f32 = 56.0;
+/// The least canvas width the two pages leave between them.
+pub(crate) const CANVAS_ROOM: f32 = 200.0;
+
+/// One page of the right side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RightPage {
+    Results,
+    Node,
+    Ai,
+    Share,
+}
+
+impl RightPage {
+    pub(crate) const ALL: [RightPage; 4] = [
+        RightPage::Results,
+        RightPage::Node,
+        RightPage::Ai,
+        RightPage::Share,
+    ];
+
+    /// Names unlike the buttons on the pages ("공유 ▼", "AI 보고서"): a test that clicks a
+    /// button by its name must not land on the rail.
+    pub(crate) fn label(self, lang: Lang) -> &'static str {
+        match self {
+            RightPage::Results => t(lang, "결과"),
+            RightPage::Node => t(lang, "선택 노드"),
+            RightPage::Ai => t(lang, "AI 분석"),
+            RightPage::Share => t(lang, "공유"),
+        }
+    }
+
+    /// What the rail paints under the icon: short enough for its width ("선택 노드" ran
+    /// past it). The full name stays the button's accessible name.
+    fn rail_text(self, lang: Lang) -> &'static str {
+        match self {
+            RightPage::Results => t(lang, "결과"),
+            RightPage::Node => t(lang, "노드"),
+            RightPage::Ai => "AI",
+            RightPage::Share => t(lang, "공유"),
+        }
+    }
+
+    fn hint(self, lang: Lang) -> &'static str {
+        match self {
+            RightPage::Results => t(lang, "노드별 결과와 실행 상태"),
+            RightPage::Node => t(lang, "선택한 노드의 설정과 출력"),
+            RightPage::Ai => t(lang, "모든 결과를 AI로 정리·확인"),
+            RightPage::Share => t(lang, "결과 복사·보내기·저장"),
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            RightPage::Results => Icon::ListCheck,
+            RightPage::Node => Icon::Pencil,
+            RightPage::Ai => Icon::Chart,
+            RightPage::Share => Icon::Share,
+        }
+    }
+}
+
+/// The widest each page may be this frame so the canvas keeps `CANVAS_ROOM`: the left page
+/// gives way first (down to its least), then the right one (down to its least).
+pub(crate) fn page_widths(screen_w: f32, left_now: f32, right_now: f32) -> (f32, f32) {
+    let room = screen_w - crate::menupage::RAIL_W - RIGHT_RAIL_W - CANVAS_ROOM;
+    let (l_min, l_max) = (
+        *crate::cards::MENU_WIDTH.start(),
+        *crate::cards::MENU_WIDTH.end(),
+    );
+    let (r_min, r_max) = (*RESULTS_WIDTH.start(), *RESULTS_WIDTH.end());
+    let left = (room - right_now).clamp(l_min, l_max);
+    let right = (room - left_now.min(left)).clamp(r_min, r_max);
+    (left, right)
+}
+
+/// The width a panel was last drawn at, if open.
+pub(crate) fn panel_width(ctx: &egui::Context, salt: &str) -> Option<f32> {
+    egui::containers::panel::PanelState::load(ctx, panel_id(ctx, salt))
+        .map(|s| s.outer_rect.width())
+}
+
+impl App {
+    /// The right rail and the open page.
+    pub(crate) fn render_results(&mut self, root: &mut egui::Ui) {
+        let ctx = &root.ctx().clone();
+        let pal = palette(self.config.theme);
+        self.follow_selection();
+        self.render_right_rail(root);
+        if !self.results_open {
+            // A folded page leaves no click targets on top of the cards.
+            self.result_row_rects.clear();
+            return;
+        }
+        let left_now = if self.menu_page.is_some() {
+            panel_width(ctx, crate::cards::MENU_PANEL_ID).unwrap_or(224.0)
+        } else {
+            0.0
+        };
+        let (_, widest) = page_widths(ctx.content_rect().width(), left_now, 0.0);
+        let mut results_clip = None;
+        self.drag_results_edge(ctx);
+        let results = egui::Panel::right(RESULTS_PANEL_ID)
+            .resizable(false)
+            .default_size(RESULTS_START_WIDTH.min(widest))
+            .size_range(*RESULTS_WIDTH.start()..=widest)
+            .frame(hud_panel_frame(pal.result, pal.faint))
+            .show(root, |ui| {
+                // A child does not grow its parent: a wide row (an agent's tools, a running
+                // node's buttons) used to push the panel wider on a click.
+                let room = ui.available_rect_before_wrap();
+                let mut body = ui.new_child(egui::UiBuilder::new().max_rect(room));
+                ui.advance_cursor_after_rect(room);
+                let ui = &mut body;
+                results_clip = Some(ui.clip_rect());
+                let page = self.results_tab;
+                self.right_header(ui, &pal, page);
+                match page {
+                    RightPage::Results => self.results_page(ui, &pal),
+                    RightPage::Node => self.node_page(ui, &pal),
+                    RightPage::Ai => self.ai_page(ui, &pal),
+                    RightPage::Share => self.share_page(ui, &pal),
+                }
+            });
+        if self.results_tab != RightPage::Results {
+            self.result_row_rects.clear();
+        }
+        crate::cards::patch_panel_overflow(
+            ctx,
+            results_clip,
+            results.response.rect,
+            hud_panel_frame(pal.result, pal.faint),
+        );
+        self.results_edge_grip(ctx, results.response.rect);
+    }
+
+    /// A newly picked node opens its page once; no selection leaves the node page. Only
+    /// between results and the node: an AI or share page being read is not taken away.
+    fn follow_selection(&mut self) {
+        let picked = (self.selected.len() == 1)
+            .then(|| self.selected.iter().next().copied())
+            .flatten();
+        let between = matches!(self.results_tab, RightPage::Results | RightPage::Node);
+        if picked.is_some() && picked != self.results_tab_for && between {
+            self.results_tab = RightPage::Node;
+        }
+        self.results_tab_for = picked;
+        if self.selected.is_empty() && self.results_tab == RightPage::Node {
+            self.results_tab = RightPage::Results;
+        }
+    }
+
+    fn render_right_rail(&mut self, root: &mut egui::Ui) {
+        let lang = self.config.lang;
+        let pal = palette(self.config.theme);
+        let fill = mix(pal.menu, pal.accent, if pal.dark { 0.12 } else { 0.18 });
+        let failed = self.nodes.iter().any(|n| {
+            matches!(
+                outcome(lang, &n.output),
+                Outcome::Error | Outcome::NotRun(_)
+            )
+        });
+        let running = !self.pending.is_empty();
+        let ai_busy = self.live_ai.job.is_some();
+        let rail = egui::Panel::right(RIGHT_RAIL_ID)
+            .resizable(false)
+            .exact_size(RIGHT_RAIL_W)
+            .frame(
+                egui::Frame::new()
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0, pal.faint))
+                    .inner_margin(Margin::symmetric(5, 8)),
+            )
+            .show(root, |ui| {
+                ui.add_space(46.0);
+                for page in RightPage::ALL {
+                    let badge = match page {
+                        RightPage::Results if failed => Some(err_ink()),
+                        RightPage::Results if running => Some(pal.accent),
+                        RightPage::Ai if ai_busy => Some(pal.accent),
+                        _ => None,
+                    };
+                    let dim = page == RightPage::Node && self.selected.is_empty();
+                    let open = self.results_open && self.results_tab == page;
+                    if self
+                        .right_rail_item(ui, &pal, fill, page, open, badge, dim)
+                        .clicked()
+                    {
+                        if open {
+                            self.results_open = false;
+                        } else {
+                            self.results_open = true;
+                            self.results_tab = page;
+                            if page == RightPage::Node {
+                                // Picked on the rail: the selection does not move it again.
+                                self.results_tab_for = (self.selected.len() == 1)
+                                    .then(|| self.selected.iter().next().copied())
+                                    .flatten();
+                            }
+                        }
+                    }
+                }
+            });
+        self.right_rail_left = rail.response.rect.left();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn right_rail_item(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        rail: Color32,
+        page: RightPage,
+        open: bool,
+        badge: Option<Color32>,
+        dim: bool,
+    ) -> egui::Response {
+        let lang = self.config.lang;
+        let label = page.label(lang);
+        let w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 50.0), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, open, label));
+        if ui.is_rect_visible(rect) {
+            let fill = if open {
+                pal.accent
+            } else if resp.is_pointer_button_down_on() {
+                mix(rail, pal.accent, 0.35)
+            } else if resp.hovered() {
+                mix(rail, pal.accent, 0.18)
+            } else {
+                rail
+            };
+            let ink = if open {
+                on_fill(pal.accent)
+            } else {
+                let ink = legible_on(ui.visuals().text_color(), fill);
+                if dim { ink.gamma_multiply(0.5) } else { ink }
+            };
+            let painter = ui.painter();
+            painter.rect_filled(rect, CornerRadius::same(10), fill);
+            let icon = egui::Rect::from_center_size(
+                pos2(rect.center().x, rect.top() + 17.0),
+                vec2(20.0, 20.0),
+            );
+            paint_icon(painter, icon, page.icon(), ink);
+            let (text, size) = fit_text(
+                painter,
+                page.rail_text(lang),
+                rect.width() - 4.0,
+                TEXT_SMALL - 1.0,
+            );
+            painter.text(
+                pos2(rect.center().x, rect.bottom() - 9.0),
+                egui::Align2::CENTER_CENTER,
+                text,
+                egui::FontId::proportional(size),
+                ink,
+            );
+            if let Some(dot) = badge {
+                let at = pos2(icon.right() + 3.0, icon.top() + 1.0);
+                painter.circle_filled(at, 5.0, if open { on_fill(pal.accent) } else { dot });
+            }
+        }
+        let tip = if open {
+            format!(
+                "{}\n{}",
+                page.hint(lang),
+                t(lang, "다시 누르면 페이지를 접습니다 (Ctrl+R)")
+            )
+        } else if dim {
+            format!(
+                "{}\n{}",
+                page.hint(lang),
+                t(lang, "캔버스에서 노드를 고르세요")
+            )
+        } else {
+            page.hint(lang).to_string()
+        };
+        resp.on_hover_text(tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    /// The page's icon and name, the run's progress and what it cost.
+    fn right_header(&mut self, ui: &mut egui::Ui, pal: &Palette, page: RightPage) {
+        let lang = self.config.lang;
+        let all: Vec<usize> = self.nodes.iter().map(|n| n.id).collect();
+        let done = self
+            .nodes
+            .iter()
+            .filter(|n| outcome(lang, &n.output) == Outcome::Done)
+            .count();
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+            paint_icon(ui.painter(), rect, page.icon(), legible(pal.accent));
+            ui.label(bold(
+                RichText::new(page.label(lang)).size(TEXT_SECTION + 2.0),
+            ));
+            // Done well, and what did not: errors and skips counted as done made 7
+            // failures read "500/500".
+            pill(
+                ui,
+                format!("{done}/{}", self.nodes.len()),
+                pal.faint,
+                legible_on(INK_SUB, pal.faint),
+            );
+        });
+        // Cost and tokens of the outputs on the canvas now, short; the long form on hover.
+        if let Some(short) = crate::run::usage_compact(&self.nodes, &all) {
+            let long = crate::run::usage_summary(lang, &self.nodes, &all).unwrap_or_default();
+            ui.add(egui::Label::new(subtle(short)).truncate())
+                .on_hover_text(long);
+        }
+        hud_rule(ui, pal.accent);
+    }
+
+    /// Every node's output: counts that are also the filter, then a card per node.
+    fn results_page(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.config.lang;
+        let ctx = ui.ctx().clone();
+        let failed_n = self
+            .nodes
+            .iter()
+            .filter(|n| {
+                matches!(
+                    outcome(lang, &n.output),
+                    Outcome::Error | Outcome::NotRun(_)
+                )
+            })
+            .count();
+        let running_n = self.pending.len();
+        // Three counts, each a filter: the pill, the "failed" button and the filter row they
+        // replace said the same three times.
+        let gap = 6.0;
+        let w = ((ui.available_width() - 2.0 * gap) / 3.0).floor().max(40.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (f, count, name, label, ink) in [
+                (
+                    ResultsFilter::All,
+                    self.nodes.len(),
+                    t(lang, "전체"),
+                    t(lang, "전체 {n}").replace("{n}", &self.nodes.len().to_string()),
+                    None,
+                ),
+                (
+                    ResultsFilter::Failed,
+                    failed_n,
+                    t(lang, "실패"),
+                    t(lang, "실패 {n}").replace("{n}", &failed_n.to_string()),
+                    (failed_n > 0).then(err_ink),
+                ),
+                (
+                    ResultsFilter::Running,
+                    running_n,
+                    t(lang, "실행 중"),
+                    t(lang, "실행 중 {n}").replace("{n}", &running_n.to_string()),
+                    (running_n > 0).then_some(pal.accent),
+                ),
+            ] {
+                let on = self.results_filter == f;
+                let tile = stat_tile(ui, pal, w, &count.to_string(), name, &label, ink, on);
+                let tile = if f == ResultsFilter::Failed {
+                    tile.on_hover_text(t(lang, "실패·건너뜀만 봅니다 · F8: 다음 실패로"))
+                } else {
+                    tile
+                };
+                if tile.clicked() {
+                    self.results_filter = f;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let filter = self.results_filter;
+        let mut row_rects: Vec<(usize, [f32; 4])> = Vec::new();
+        let mut heights: Vec<(usize, f32)> = Vec::new();
+        egui::ScrollArea::vertical()
+            .id_salt("results-panel-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // By node order, not the drawing order a click changes.
+                let mut listed: Vec<&crate::node::PromptNode> = self
+                    .nodes
+                    .iter()
+                    .filter(|n| match filter {
+                        ResultsFilter::All => true,
+                        ResultsFilter::Failed => matches!(
+                            outcome(lang, &n.output),
+                            Outcome::Error | Outcome::NotRun(_)
+                        ),
+                        ResultsFilter::Running => self.pending.contains_key(&n.id),
+                    })
+                    .collect();
+                listed.sort_by_key(|n| n.id);
+                if listed.is_empty() {
+                    ui.add_space(16.0);
+                    ui.vertical_centered(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                        paint_icon(ui.painter(), r, Icon::ListCheck, subtle_ink());
+                        ui.label(subtle(if filter == ResultsFilter::All {
+                            t(lang, "실행되면 여기에 실시간으로 모입니다")
+                        } else {
+                            t(lang, "해당하는 노드가 없습니다.")
+                        }));
+                    });
+                }
+                let view = ui.clip_rect().expand(200.0);
+                for node in listed {
+                    // Out of sight with a known height: its space only. The row to scroll to
+                    // is always laid out.
+                    let top = ui.cursor().min.y;
+                    if self.scroll_results_to != Some(node.id)
+                        && let Some(h) = self.result_heights.get(&node.id).copied()
+                        && (top + h < view.min.y || top > view.max.y)
+                    {
+                        ui.allocate_space(vec2(ui.available_width(), h));
+                        heights.push((node.id, h));
+                        continue;
+                    }
+                    let waiting = self.approvals.contains_key(&node.id);
+                    let busy = self.pending.contains_key(&node.id) && !waiting;
+                    let state = outcome(lang, &node.output);
+                    egui::Frame::new()
+                        .fill(pal.window)
+                        .stroke(Stroke::new(1.0, mix(pal.faint, pal.accent, 0.15)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let row = ui.horizontal(|ui| {
+                                // The state as a painted mark: ●/○ and ⏸ were glyphs.
+                                let (mark, ink) = match state {
+                                    _ if waiting => (Icon::Clock, WAIT_AMBER),
+                                    _ if !node.enabled => (Icon::Close, legible(INK_SUB)),
+                                    Outcome::Error => (Icon::Warn, err_ink()),
+                                    Outcome::NotRun(_) => (Icon::Warn, WAIT_AMBER),
+                                    Outcome::Done => (Icon::Check, done_color(pal.accent)),
+                                    Outcome::None => (Icon::Clock, legible(INK_SUB)),
+                                };
+                                if busy {
+                                    ui.spinner();
+                                } else {
+                                    let (r, _) =
+                                        ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                                    paint_icon(ui.painter(), r, mark, ink);
+                                }
+                                result_title(ui, &node.title, 170.0);
+                                if waiting {
+                                    ui.label(RichText::new(t(lang, "승인 대기")).color(WAIT_AMBER));
+                                } else if busy {
+                                    ui.label(subtle(t(lang, "생성 중…")));
+                                } else {
+                                    ui.label(
+                                        RichText::new(
+                                            t(lang, "{}회")
+                                                .replace("{}", &node.run_count.to_string()),
+                                        )
+                                        .monospace()
+                                        .color(legible(INK_SUB)),
+                                    );
+                                }
+                            });
+                            // The picked node's row comes into view.
+                            if self.scroll_results_to == Some(node.id) {
+                                row.response.scroll_to_me(Some(egui::Align::TOP));
+                                self.scroll_results_to = None;
+                            }
+                            // Only the part visible in the scroll view: a row scrolled out of
+                            // sight must not catch clicks meant for the panel's buttons.
+                            let rr = row.response.rect.intersect(ui.clip_rect());
+                            if rr.is_positive() {
+                                row_rects.push((node.id, [rr.min.x, rr.min.y, rr.max.x, rr.max.y]));
+                            }
+                            // Generated/attached images also show as thumbnails in results.
+                            if let Some(path) = node.image_path.clone() {
+                                match self.node_textures.load(&ctx, node.id, &path) {
+                                    NodeImage::Ready(tex) => {
+                                        output_frame(&ctx).show(ui, |ui| {
+                                            ui.add(
+                                                egui::Image::new(&tex)
+                                                    .max_width(ui.available_width())
+                                                    .max_height(self.config.image_h),
+                                            );
+                                        });
+                                    }
+                                    NodeImage::Loading => {
+                                        ui.label(subtle(t(lang, "(이미지 불러오는 중…)")));
+                                    }
+                                    NodeImage::Missing => {
+                                        ui.label(subtle(t(lang, "(이미지를 찾을 수 없음)")));
+                                    }
+                                }
+                            }
+                            if node.output.is_empty() {
+                                ui.label(subtle(t(lang, "(출력 없음)")));
+                            } else {
+                                output_frame(&ctx).show(ui, |ui| {
+                                    let (shown, cut) =
+                                        crate::node::head(&node.output, crate::node::PREVIEW_CHARS);
+                                    ui.add(egui::Label::new(shown).wrap().selectable(true));
+                                    if cut {
+                                        ui.label(subtle(t(
+                                            lang,
+                                            "… (여기는 앞부분만 — 전체는 라이브 결과·출력 창에서 보거나 복사하세요)",
+                                        )));
+                                    }
+                                });
+                            }
+                        });
+                    ui.add_space(6.0);
+                    heights.push((node.id, (ui.cursor().min.y - top).max(1.0)));
+                }
+            });
+        self.result_heights.clear();
+        self.result_heights.extend(heights);
+        self.result_row_rects.clear();
+        self.result_row_rects.extend(row_rects);
+    }
+
+    /// The selected node's settings and its output; a hint while nothing is selected.
+    fn node_page(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.config.lang;
+        egui::ScrollArea::vertical()
+            .id_salt("results-panel-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.selected.is_empty() {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                        paint_icon(ui.painter(), r, Icon::Pencil, subtle_ink());
+                        ui.label(subtle(t(
+                            lang,
+                            "캔버스에서 노드를 고르면 여기서 편집합니다",
+                        )));
+                    });
+                    return;
+                }
+                self.render_inspector(ui);
+                egui::Frame::new()
+                    .fill(pal.window)
+                    .stroke(Stroke::new(1.0, mix(pal.faint, pal.accent, 0.15)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.selected_output(ui);
+                    });
+            });
+    }
+
+    /// The AI analyses of all results, each a row, with what is running and the settings.
+    fn ai_page(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.config.lang;
+        let busy = self.live_ai.job.is_some();
+        let mut start: Option<crate::liveai::Kind> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("right-ai-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // What is going on first: the answers open in the AI window.
+                if busy || !self.live_ai.answers.is_empty() {
+                    group(ui, pal, "", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if busy {
+                                ui.spinner();
+                                ui.label(subtle(t(lang, "AI 분석 중…")));
+                            } else {
+                                ui.label(subtle(
+                                    t(lang, "AI 답 {n}개")
+                                        .replace("{n}", &self.live_ai.answers.len().to_string()),
+                                ));
+                            }
+                        });
+                        let label = if self.live_ai.window {
+                            t(lang, "AI 결과 창 앞으로")
+                        } else {
+                            t(lang, "AI 결과 창 열기")
+                        };
+                        if hud_button(ui, label, pal.accent)
+                            .on_hover_text(t(
+                                lang,
+                                "보고서·요약 결과를 새 창에서 보고 Word·텍스트로 저장합니다.",
+                            ))
+                            .clicked()
+                        {
+                            self.live_ai.open_window();
+                        }
+                    });
+                }
+                let changes = self.nodes.iter().any(crate::liveground::may_have_changes);
+                let mut kinds = vec![
+                    crate::liveai::Kind::Report,
+                    crate::liveai::Kind::Summary,
+                    crate::liveai::Kind::Insight,
+                    crate::liveai::Kind::Remark,
+                    crate::liveai::Kind::FactCheck,
+                    crate::liveai::Kind::CrossCheck,
+                ];
+                if changes {
+                    kinds.push(crate::liveai::Kind::Changes);
+                }
+                group(ui, pal, t(lang, "모든 결과로"), |ui| {
+                    for kind in kinds {
+                        let row = ui
+                            .add_enabled_ui(!busy, |ui| {
+                                action_row(
+                                    ui,
+                                    pal,
+                                    Icon::Chart,
+                                    t(lang, kind.label()),
+                                    t(lang, kind.hint()),
+                                    false,
+                                )
+                            })
+                            .inner
+                            .on_disabled_hover_text(t(lang, "다른 AI 분석이 진행 중입니다."));
+                        if row.clicked() {
+                            start = Some(kind);
+                        }
+                        ui.add_space(3.0);
+                    }
+                });
+                group(ui, pal, t(lang, "AI 분석 설정"), |ui| {
+                    if crate::liveai::ai_settings(ui, lang, &mut self.config) {
+                        self.mark_dirty();
+                    }
+                });
+            });
+        // What starts here opens in the AI window (an OS window of its own), where the
+        // answer has room and its saves.
+        if let Some(kind) = start {
+            self.live_ai.to_window = true;
+            self.start_live_ai_all(kind);
+            self.live_ai.to_window = false;
+        }
+    }
+
+    /// Copying, sending and saving the results, and the combined text.
+    fn share_page(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.config.lang;
+        let ctx = ui.ctx().clone();
+        // Only whether it passes the hint: joining every result to count it cost the whole
+        // text each frame.
+        let combined_chars = {
+            let mut n = 0usize;
+            for node in self.nodes.iter().filter(|n| !n.output.trim().is_empty()) {
+                n += node.title.chars().count() + node.output.chars().count() + 5;
+                if n > share::SHARE_HINT_CHARS {
+                    break;
+                }
+            }
+            n
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("right-share-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                group(ui, pal, t(lang, "보기·복사"), |ui| {
+                    let items = [
+                        (
+                            Icon::Copy,
+                            t(lang, "전체 복사"),
+                            t(lang, "모든 노드의 출력을 제목과 함께 복사"),
+                        ),
+                        (
+                            Icon::Doc,
+                            t(lang, "새 창"),
+                            t(lang, "합친 결과를 큰 창으로"),
+                        ),
+                        (
+                            Icon::Pulse,
+                            t(lang, "라이브 결과창"),
+                            t(lang, "노드별 결과를 따로 띄운 창 (실행 중 실시간)"),
+                        ),
+                    ];
+                    let labels: Vec<&str> = items.iter().map(|i| i.1).collect();
+                    let mut hit = None;
+                    tile_rows(ui, &labels, |ui, i, size| {
+                        let (icon, label, hint) = items[i];
+                        if tile(ui, pal, size, icon, label, Tone::Plain, true)
+                            .on_hover_text(hint)
+                            .clicked()
+                        {
+                            hit = Some(i);
+                        }
+                    });
+                    match hit {
+                        Some(0) => {
+                            ctx.copy_text(combined_results(&self.nodes));
+                            self.status = t(lang, "전체 결과를 복사했습니다.").to_string();
+                        }
+                        Some(1) => self.show_combined_zoom = true,
+                        Some(_) => {
+                            self.raise_results_window = self.show_results_window;
+                            self.show_results_window = true;
+                        }
+                        None => {}
+                    }
+                });
+                group(ui, pal, t(lang, "보내기"), |ui| {
+                    if combined_chars > share::SHARE_HINT_CHARS {
+                        ui.label(subtle(
+                            t(lang, "메일·Threads에는 앞 {n}자쯤만 들어갑니다")
+                                .replace("{n}", &share::SHARE_HINT_CHARS.to_string()),
+                        ));
+                    }
+                    if action_row(
+                        ui,
+                        pal,
+                        Icon::Mail,
+                        t(lang, "메일"),
+                        t(lang, "메일 앱에 결과를 담아 엽니다"),
+                        false,
+                    )
+                    .clicked()
+                    {
+                        let url = share::mailto_url(
+                            t(lang, "Symphony Canvas 결과"),
+                            &combined_results(&self.nodes),
+                        );
+                        self.status = if open::that(&url).is_ok() {
+                            t(lang, "메일 앱을 열었습니다.")
+                        } else {
+                            t(lang, "메일 앱을 열지 못했습니다.")
+                        }
+                        .to_string();
+                    }
+                    ui.add_space(3.0);
+                    if action_row(
+                        ui,
+                        pal,
+                        Icon::Share,
+                        "Threads",
+                        t(lang, "Threads 작성 창에 결과를 담아 엽니다"),
+                        false,
+                    )
+                    .clicked()
+                    {
+                        let url = share::threads_url(&combined_results(&self.nodes));
+                        let _ = open::that(&url);
+                        self.status = t(lang, "Threads 작성 창을 열었습니다.").to_string();
+                    }
+                    ui.add_space(3.0);
+                    if action_row(
+                        ui,
+                        pal,
+                        Icon::Share,
+                        "Facebook",
+                        t(lang, "캡션을 복사하고 페이스북을 엽니다"),
+                        false,
+                    )
+                    .clicked()
+                    {
+                        // No prefilled-text support, so copy the caption and open the home page.
+                        ctx.copy_text(combined_results(&self.nodes));
+                        let _ = open::that(share::facebook_url());
+                        self.status =
+                            t(lang, "캡션을 복사했습니다. 페이스북에 붙여넣으세요.").to_string();
+                    }
+                    ui.add_space(3.0);
+                    if action_row(
+                        ui,
+                        pal,
+                        Icon::Share,
+                        "Instagram",
+                        t(lang, "캡션을 복사하고 인스타그램을 엽니다"),
+                        false,
+                    )
+                    .clicked()
+                    {
+                        ctx.copy_text(combined_results(&self.nodes));
+                        let _ = open::that(share::instagram_url());
+                        self.status =
+                            t(lang, "캡션을 복사했습니다. 인스타그램에 붙여넣으세요.").to_string();
+                    }
+                });
+                group(ui, pal, t(lang, "파일"), |ui| {
+                    if action_row(
+                        ui,
+                        pal,
+                        Icon::Save,
+                        t(lang, "문서 저장"),
+                        t(
+                            lang,
+                            "Markdown·텍스트, 또는 표(CSV·JSON: id·상태·모델·토큰·비용·답)",
+                        ),
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.file_dialogs.ask(FileFor::SaveResults, lang);
+                    }
+                    ui.add_space(3.0);
+                    // The few that failed among many, as a table to paste.
+                    if action_row(
+                        ui,
+                        pal,
+                        Icon::Warn,
+                        t(lang, "실패만 복사 (CSV)"),
+                        t(lang, "실패·건너뜀 결과를 표로 복사합니다"),
+                        false,
+                    )
+                    .clicked()
+                    {
+                        ctx.copy_text(share::results_table(&self.nodes, false, true));
+                        self.status = t(lang, "실패·건너뜀 결과를 표로 복사했습니다.").to_string();
+                    }
+                });
+                group(ui, pal, t(lang, "합친 결과 미리보기"), |ui| {
+                    output_frame(&ctx).show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("combined-preview")
+                            .max_height(220.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(crate::node::combined_preview(
+                                        &self.nodes,
+                                        lang,
+                                    ))
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            });
+                    });
+                });
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The left page gives way first, then the right one; the canvas keeps its room.
+    #[test]
+    fn the_pages_give_way_left_first() {
+        let rails = crate::menupage::RAIL_W + RIGHT_RAIL_W;
+        // A wide window: both as wide as they were.
+        assert_eq!(page_widths(1360.0, 224.0, 360.0), (340.0, 460.0));
+        // The smallest window: the left at its least, the right fills what is left.
+        let (l, r) = page_widths(800.0, 224.0, 360.0);
+        assert_eq!(l, 180.0);
+        assert!(800.0 - rails - l - r >= CANVAS_ROOM - 0.5, "{l} {r}");
+        assert!(r >= 240.0);
+    }
+}

@@ -20,28 +20,7 @@ use crate::zoom::{clamp_zoom, point_in_rect};
 /// How far each paste onto the same spot moves from the one before.
 const PASTE_STEP: f32 = 30.0;
 
-const SIDE_WINDOWS: [&str; 9] = [
-    "shortcuts-window",
-    "notices-window",
-    "modal-history",
-    "modal-vars",
-    "suites-window",
-    "versions-window",
-    "memory-window",
-    "mcp-ask",
-    "modal-resume",
-];
-
-const MODAL_IDS: [&str; 8] = [
-    "modal-settings",
-    "modal-about",
-    "modal-new-confirm",
-    "modal-open-confirm",
-    "modal-overwrite-confirm",
-    "modal-blueprint",
-    "modal-tool",
-    "modal-combined-zoom",
-];
+use crate::winreg::{Kind as WinKind, Win};
 
 /// Clipboard payload for copied nodes. The tag keeps random JSON from being taken for nodes.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -282,15 +261,6 @@ pub(crate) enum BatchScope {
     /// One prompt on several providers plus the judge that scores them: every node whose
     /// inputs are done starts at once.
     Compare,
-}
-
-/// The two views of the results panel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ResultsTab {
-    /// The selected node's settings and output.
-    Selected,
-    /// Every node's output.
-    All,
 }
 
 /// The tabs of the settings window.
@@ -570,8 +540,10 @@ pub struct App {
     /// The status message as last drawn, and since when: it fades once old.
     pub(crate) status_seen: String,
     pub(crate) status_at: Instant,
-    /// What the results panel shows: the selected node, or all results.
-    pub(crate) results_tab: ResultsTab,
+    /// The page of the right side: results, the selected node, AI analysis or sharing.
+    pub(crate) results_tab: crate::rightpage::RightPage,
+    /// Where the right rail starts (its left edge), as last drawn.
+    pub(crate) right_rail_left: f32,
     /// The node the tab was last switched for, so a new pick opens its own tab once.
     pub(crate) results_tab_for: Option<usize>,
     /// The node row the results list scrolls to on its next frame.
@@ -586,6 +558,12 @@ pub struct App {
     pub(crate) blueprint_row_heights: HashMap<usize, f32>,
     /// The next menu frame opens the node section and puts the cursor in its search box.
     pub(crate) focus_search: bool,
+    /// The page open beside the menu's icon rail; `None` folds it away.
+    pub(crate) menu_page: Option<crate::menupage::MenuPage>,
+    /// The inspector section a chip led to, opened and scrolled to on the next frame.
+    pub(crate) insp_jump: Option<&'static str>,
+    /// The language the installed fonts were chosen for: a change reinstalls them.
+    pub(crate) fonts_lang: Option<crate::i18n::Lang>,
     /// The link under the pointer (source, target, input index): where the unlink mark goes.
     pub(crate) hot_link: Option<(usize, usize, usize)>,
     /// The canvas background's layer and clip, for drawing links and ports after the cards.
@@ -889,13 +867,17 @@ impl App {
             notices_filter: String::new(),
             status_seen: String::new(),
             status_at: Instant::now(),
-            results_tab: ResultsTab::All,
+            results_tab: crate::rightpage::RightPage::Results,
+            right_rail_left: f32::INFINITY,
             results_tab_for: None,
             scroll_results_to: None,
             results_filter: crate::cards::ResultsFilter::All,
             result_heights: HashMap::new(),
             blueprint_row_heights: HashMap::new(),
             focus_search: false,
+            menu_page: Some(crate::menupage::MenuPage::Run),
+            insp_jump: None,
+            fonts_lang: None,
             canvas_layer: None,
             group_bars: Vec::new(),
             tiles_painted: None,
@@ -1349,48 +1331,24 @@ impl App {
 
     /// Whether a dialog window is open (settings, about, blueprint, tool call, ...).
     pub(crate) fn modal_open(&self) -> bool {
-        self.show_settings
-            || self.show_about
-            || self.new_confirm_open
-            || self.pending_open.is_some()
-            || self.overwrite_confirm.is_some()
-            || self.blueprint_open
-            || self.tool_menu_for.is_some()
-            || self.show_combined_zoom
+        Win::ALL
+            .iter()
+            .any(|w| w.kind() == WinKind::Dialog && w.is_open(self))
     }
 
     pub(crate) fn close_modals(&mut self) {
-        self.pending_open = None;
-        self.overwrite_confirm = None;
-        self.show_settings = false;
-        self.show_about = false;
-        self.new_confirm_open = false;
-        self.blueprint_open = false;
-        self.tool_menu_for = None;
-        self.show_combined_zoom = false;
+        for w in Win::ALL {
+            if w.kind() == WinKind::Dialog {
+                w.close(self);
+            }
+        }
     }
 
     /// Esc: closes the dialog drawn in front, not every open one.
     pub(crate) fn close_front_modal(&mut self, ctx: &egui::Context) {
-        let front = ctx.memory(|m| {
-            let layers: Vec<egui::LayerId> = m.layer_ids().collect();
-            layers.iter().rev().find_map(|l| {
-                MODAL_IDS
-                    .iter()
-                    .copied()
-                    .find(|name| l.id == egui::Id::unique(*name) && self.modal_is_open(name))
-            })
-        });
-        match front {
-            Some("modal-settings") => self.show_settings = false,
-            Some("modal-about") => self.show_about = false,
-            Some("modal-new-confirm") => self.new_confirm_open = false,
-            Some("modal-open-confirm") => self.pending_open = None,
-            Some("modal-overwrite-confirm") => self.overwrite_confirm = None,
-            Some("modal-blueprint") => self.blueprint_open = false,
-            Some("modal-tool") => self.tool_menu_for = None,
-            Some("modal-combined-zoom") => self.show_combined_zoom = false,
-            _ => self.close_modals(),
+        match Win::front(self, ctx, WinKind::Dialog, false) {
+            Some(w) => w.close(self),
+            None => self.close_modals(),
         }
     }
 
@@ -1400,58 +1358,21 @@ impl App {
     /// resume a run are answered with their own buttons: with one of them open, Esc did
     /// nothing at all, and could not cancel the run the question was holding up.
     pub(crate) fn closable_side_window_open(&self) -> bool {
-        SIDE_WINDOWS
+        Win::ALL
             .iter()
-            .any(|name| Self::esc_closes(name) && self.side_window_is_open(name))
-    }
-
-    fn esc_closes(name: &str) -> bool {
-        !matches!(name, "mcp-ask" | "modal-resume")
-    }
-
-    fn side_window_is_open(&self, name: &str) -> bool {
-        match name {
-            "shortcuts-window" => self.shortcuts_open,
-            "notices-window" => self.notices_open,
-            "modal-history" => self.runctl.history_open,
-            "modal-vars" => self.runctl.vars_open,
-            "suites-window" => self.suites_open,
-            "versions-window" => self.versions_open,
-            "memory-window" => self.memory_open,
-            "mcp-ask" => !self.asks.queue.is_empty(),
-            "modal-resume" => self.runctl.resume.is_some(),
-            _ => false,
-        }
+            .any(|w| w.kind() == WinKind::Side && w.esc_closes() && w.is_open(self))
     }
 
     /// Esc on the side windows: closes the one in front of those it closes (see
     /// `closable_side_window_open`).
     pub(crate) fn close_front_side_window(&mut self, ctx: &egui::Context) {
-        let front = ctx.memory(|m| {
-            let layers: Vec<egui::LayerId> = m.layer_ids().collect();
-            layers.iter().rev().find_map(|l| {
-                SIDE_WINDOWS.iter().copied().find(|name| {
-                    l.id == egui::Id::unique(*name)
-                        && Self::esc_closes(name)
-                        && self.side_window_is_open(name)
-                })
-            })
+        let front = Win::front(self, ctx, WinKind::Side, true).or_else(|| {
+            Win::ALL
+                .into_iter()
+                .find(|w| w.kind() == WinKind::Side && w.esc_closes() && w.is_open(self))
         });
-        let front = front.or_else(|| {
-            SIDE_WINDOWS
-                .iter()
-                .copied()
-                .find(|name| Self::esc_closes(name) && self.side_window_is_open(name))
-        });
-        match front {
-            Some("shortcuts-window") => self.shortcuts_open = false,
-            Some("notices-window") => self.notices_open = false,
-            Some("modal-history") => self.runctl.history_open = false,
-            Some("modal-vars") => self.runctl.vars_open = false,
-            Some("suites-window") => self.suites_open = false,
-            Some("versions-window") => self.versions_open = false,
-            Some("memory-window") => self.memory_open = false,
-            _ => {}
+        if let Some(w) = front {
+            w.close(self);
         }
     }
 
@@ -1463,20 +1384,6 @@ impl App {
                 .filter(|&&r| Some(r) != self.minimap_rect && Some(r) != self.zoom_bar_rect)
                 .any(|&r| point_in_rect([p.x, p.y], r))
         })
-    }
-
-    fn modal_is_open(&self, name: &str) -> bool {
-        match name {
-            "modal-settings" => self.show_settings,
-            "modal-about" => self.show_about,
-            "modal-new-confirm" => self.new_confirm_open,
-            "modal-open-confirm" => self.pending_open.is_some(),
-            "modal-overwrite-confirm" => self.overwrite_confirm.is_some(),
-            "modal-blueprint" => self.blueprint_open,
-            "modal-tool" => self.tool_menu_for.is_some(),
-            "modal-combined-zoom" => self.show_combined_zoom,
-            _ => false,
-        }
     }
 
     /// Saves right now (Ctrl+S).
@@ -1822,13 +1729,17 @@ impl App {
             return;
         }
         let margin = 24.0_f32;
+        // The grid's gaps, as `tile_positions_sized` leaves them: cards drawn a few px wider
+        // than TILE_W (332-334 at about 70%) overlapped their neighbours with none, and
+        // Linux's Noto CJK draws a card some 18 px taller than TILE_H.
+        let (gap_x, gap_y) = (16.0_f32, 40.0_f32);
         let top = tips_bottom.map_or(margin, |b| (b - c[1]).max(0.0) + 12.0);
         let (avail_w, avail_h) = ((c[2] - c[0]).max(1.0), (c[3] - c[1]).max(1.0));
         // The column count that keeps the cards largest; full size whenever it fits.
         let fit = |cols: usize| {
             let rows = count.div_ceil(cols) as f32;
-            let need_w = 2.0 * margin + cols as f32 * TILE_W;
-            let need_h = rows * TILE_H;
+            let need_w = 2.0 * margin + cols as f32 * (TILE_W + gap_x) - gap_x;
+            let need_h = rows * (TILE_H + gap_y) - gap_y;
             (avail_w / need_w)
                 .min((avail_h - top - margin).max(1.0) / need_h)
                 .min(1.0)
@@ -1842,8 +1753,8 @@ impl App {
         self.canvas = [c[0], c[1]];
         for (k, node) in self.nodes.iter_mut().enumerate() {
             node.pos = [
-                margin / zoom + (k % cols) as f32 * TILE_W,
-                top / zoom + (k / cols) as f32 * TILE_H,
+                margin / zoom + (k % cols) as f32 * (TILE_W + gap_x),
+                top / zoom + (k / cols) as f32 * (TILE_H + gap_y),
             ];
         }
     }
