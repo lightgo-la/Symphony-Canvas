@@ -17224,9 +17224,21 @@ for line in sys.stdin:
         app.pending.get_mut(&2).unwrap().started -= Duration::from_secs(61);
         app.poll_jobs();
         assert!(app.runctl.held.is_empty() && !app.approvals.contains_key(&2));
-        assert!(app.pending.contains_key(&2), "the real job did not start");
+        // The real job started: still sending, or already turned away by the closed port.
+        // On Linux the refusal can come back within this same poll, which takes answers
+        // right after an approval, so the job may be gone from `pending` by now.
+        assert!(
+            app.pending.contains_key(&2) || app.nodes[1].output.starts_with("[오류]"),
+            "the real job did not start: {}",
+            app.nodes[1].output
+        );
         assert!(app.runctl.auto_approved.contains(&2));
         drain_pending(&mut app);
+        assert!(
+            app.nodes[1].output.starts_with("[오류]"),
+            "sent to the closed port: {}",
+            app.nodes[1].output
+        );
         // "At once" from a hand-edited file still waits its time.
         app.config.auto_approve_outside = AutoApprove::Now;
         app.spawn_generate(2);
