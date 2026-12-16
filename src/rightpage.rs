@@ -281,21 +281,17 @@ impl App {
                 painter.circle_filled(at, 5.0, if open { on_fill(pal.accent) } else { dot });
             }
         }
-        let tip = if open {
-            format!(
-                "{}\n{}",
-                page.hint(lang),
-                t(lang, "다시 누르면 페이지를 접습니다 (Ctrl+R)")
-            )
+        let mut tip = page.hint(lang).to_string();
+        let keys = self.keys.map.keys_of(crate::commands::Cmd::Right(page));
+        if let Some(key) = keys.first() {
+            tip = format!("{tip} · {}", key.shown());
+        }
+        if open {
+            let fold = t(lang, "다시 누르면 페이지를 접습니다 (Ctrl+R)");
+            tip = format!("{tip}\n{fold}");
         } else if dim {
-            format!(
-                "{}\n{}",
-                page.hint(lang),
-                t(lang, "캔버스에서 노드를 고르세요")
-            )
-        } else {
-            page.hint(lang).to_string()
-        };
+            tip = format!("{tip}\n{}", t(lang, "캔버스에서 노드를 고르세요"));
+        }
         resp.on_hover_text(tip)
             .on_hover_cursor(egui::CursorIcon::PointingHand)
     }
@@ -745,53 +741,63 @@ impl App {
                         }
                         .to_string();
                     }
-                    ui.add_space(3.0);
-                    if action_row(
-                        ui,
-                        pal,
-                        Icon::Share,
-                        "Threads",
-                        t(lang, "Threads 작성 창에 결과를 담아 엽니다"),
-                        false,
-                    )
-                    .clicked()
-                    {
-                        let url = share::threads_url(&combined_results(&self.nodes));
-                        let _ = open::that(&url);
-                        self.status = t(lang, "Threads 작성 창을 열었습니다.").to_string();
-                    }
-                    ui.add_space(3.0);
-                    if action_row(
-                        ui,
-                        pal,
-                        Icon::Share,
-                        "Facebook",
-                        t(lang, "캡션을 복사하고 페이스북을 엽니다"),
-                        false,
-                    )
-                    .clicked()
-                    {
-                        // No prefilled-text support, so copy the caption and open the home page.
-                        ctx.copy_text(combined_results(&self.nodes));
-                        let _ = open::that(share::facebook_url());
-                        self.status =
-                            t(lang, "캡션을 복사했습니다. 페이스북에 붙여넣으세요.").to_string();
-                    }
-                    ui.add_space(3.0);
-                    if action_row(
-                        ui,
-                        pal,
-                        Icon::Share,
-                        "Instagram",
-                        t(lang, "캡션을 복사하고 인스타그램을 엽니다"),
-                        false,
-                    )
-                    .clicked()
-                    {
-                        ctx.copy_text(combined_results(&self.nodes));
-                        let _ = open::that(share::instagram_url());
-                        self.status =
-                            t(lang, "캡션을 복사했습니다. 인스타그램에 붙여넣으세요.").to_string();
+                    // (name, what it does, copies the text too, its page, the status line)
+                    type Site = (&'static str, &'static str, bool, fn(&str) -> String, &'static str);
+                    let sites: [Site; 5] = [
+                        (
+                            "X",
+                            t(lang, "X 작성 창에 앞부분을 담아 엽니다 (한글 약 140자)"),
+                            false,
+                            share::x_url,
+                            t(lang, "X 작성 창을 열었습니다."),
+                        ),
+                        (
+                            "LinkedIn",
+                            t(lang, "글을 복사하고 LinkedIn 작성 창을 엽니다"),
+                            true,
+                            share::linkedin_url,
+                            t(
+                                lang,
+                                "LinkedIn 작성 창을 열었습니다. 비어 있으면 붙여넣으세요 (글은 복사됨).",
+                            ),
+                        ),
+                        (
+                            "Threads",
+                            t(lang, "Threads 작성 창에 결과를 담아 엽니다"),
+                            false,
+                            share::threads_url,
+                            t(lang, "Threads 작성 창을 열었습니다."),
+                        ),
+                        // No prefilled-text support: the caption is copied, the home page opens.
+                        (
+                            "Facebook",
+                            t(lang, "캡션을 복사하고 페이스북을 엽니다"),
+                            true,
+                            |_| share::facebook_url().to_string(),
+                            t(lang, "캡션을 복사했습니다. 페이스북에 붙여넣으세요."),
+                        ),
+                        (
+                            "Instagram",
+                            t(lang, "캡션을 복사하고 인스타그램을 엽니다"),
+                            true,
+                            |_| share::instagram_url().to_string(),
+                            t(lang, "캡션을 복사했습니다. 인스타그램에 붙여넣으세요."),
+                        ),
+                    ];
+                    for (name, hint, copies, url, done) in sites {
+                        ui.add_space(3.0);
+                        if action_row(ui, pal, Icon::Share, name, hint, false).clicked() {
+                            let text = combined_results(&self.nodes);
+                            self.status = if open::that(url(&text)).is_ok() {
+                                done
+                            } else {
+                                t(lang, "브라우저를 열지 못했습니다.")
+                            }
+                            .to_string();
+                            if copies {
+                                ctx.copy_text(text);
+                            }
+                        }
                     }
                 });
                 group(ui, pal, t(lang, "파일"), |ui| {
@@ -809,6 +815,19 @@ impl App {
                     .clicked()
                     {
                         self.file_dialogs.ask(FileFor::SaveResults, lang);
+                    }
+                    ui.add_space(3.0);
+                    if action_row(
+                        ui,
+                        pal,
+                        Icon::Eye,
+                        t(lang, "이미지 저장"),
+                        t(lang, "제목과 답을 그림 한 장(PNG)으로 저장합니다"),
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.file_dialogs.ask(FileFor::SaveResultImage, lang);
                     }
                     ui.add_space(3.0);
                     // The few that failed among many, as a table to paste.

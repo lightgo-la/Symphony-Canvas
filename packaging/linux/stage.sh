@@ -13,7 +13,7 @@ install -Dm644 "$root/packaging/linux/symphony-canvas.desktop" \
   "$stage/usr/share/applications/symphony-canvas.desktop"
 install -Dm644 "$root/packaging/linux/symphony-canvas.png" \
   "$stage/usr/share/icons/hicolor/256x256/apps/symphony-canvas.png"
-install -Dm644 "$root/assets/icon.png" \
+install -Dm644 "$root/packaging/linux/symphony-canvas-64.png" \
   "$stage/usr/share/icons/hicolor/64x64/apps/symphony-canvas.png"
 doc="$stage/usr/share/doc/symphony-canvas"
 install -d "$doc"

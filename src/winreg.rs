@@ -15,6 +15,7 @@ pub(crate) enum Win {
     Blueprint,
     Tool,
     CombinedZoom,
+    Palette,
     Shortcuts,
     Notices,
     History,
@@ -34,7 +35,7 @@ pub(crate) enum Kind {
 }
 
 impl Win {
-    pub(crate) const ALL: [Win; 17] = [
+    pub(crate) const ALL: [Win; 18] = [
         Win::Settings,
         Win::About,
         Win::NewConfirm,
@@ -43,6 +44,7 @@ impl Win {
         Win::Blueprint,
         Win::Tool,
         Win::CombinedZoom,
+        Win::Palette,
         Win::Shortcuts,
         Win::Notices,
         Win::History,
@@ -64,6 +66,7 @@ impl Win {
             Win::Blueprint => "modal-blueprint",
             Win::Tool => "modal-tool",
             Win::CombinedZoom => "modal-combined-zoom",
+            Win::Palette => "modal-palette",
             Win::Shortcuts => "shortcuts-window",
             Win::Notices => "notices-window",
             Win::History => "modal-history",
@@ -85,7 +88,8 @@ impl Win {
             | Win::OverwriteConfirm
             | Win::Blueprint
             | Win::Tool
-            | Win::CombinedZoom => Kind::Dialog,
+            | Win::CombinedZoom
+            | Win::Palette => Kind::Dialog,
             _ => Kind::Side,
         }
     }
@@ -106,6 +110,7 @@ impl Win {
             Win::Blueprint => app.blueprint_open,
             Win::Tool => app.tool_menu_for.is_some(),
             Win::CombinedZoom => app.show_combined_zoom,
+            Win::Palette => app.keys.palette.is_some(),
             Win::Shortcuts => app.shortcuts_open,
             Win::Notices => app.notices_open,
             Win::History => app.runctl.history_open,
@@ -129,6 +134,7 @@ impl Win {
             Win::Blueprint => app.blueprint_open = false,
             Win::Tool => app.tool_menu_for = None,
             Win::CombinedZoom => app.show_combined_zoom = false,
+            Win::Palette => app.keys.palette = None,
             Win::Shortcuts => app.shortcuts_open = false,
             Win::Notices => app.notices_open = false,
             Win::History => app.runctl.history_open = false,
@@ -177,6 +183,7 @@ impl Win {
                 app.tool_menu_for = Some(app.nodes[0].id);
             }
             Win::CombinedZoom => app.show_combined_zoom = true,
+            Win::Palette => app.keys.open_palette(),
             Win::Shortcuts => app.shortcuts_open = true,
             Win::Notices => app.notices_open = true,
             Win::History => app.runctl.history_open = true,

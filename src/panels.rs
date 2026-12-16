@@ -38,6 +38,11 @@ enum SkillUi {
     RemoveDir(usize),
 }
 
+/// Where the source is (`Cargo.toml`).
+const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+/// Who licenses it, and where to write.
+const LICENSOR: &str = "yhlee / lightgo1230@gmail.com";
+
 impl App {
     /// Settings → skills: folders, the skills found, approval and the skill tools.
     pub(crate) fn settings_skills(&mut self, ui: &mut egui::Ui) {
@@ -444,101 +449,7 @@ impl App {
         )));
     }
 
-    /// Every shortcut in one place (F1): they were spread over hover texts, one line of
-    /// the about window, and tips shown only on a canvas of fewer than four nodes.
-    pub(crate) fn render_shortcuts(&mut self, ctx: &egui::Context) {
-        if !self.shortcuts_open {
-            return;
-        }
-        let lang = self.config.lang;
-        let mut open = true;
-        // Above the cards (it lay under them), and scrolled on a short window.
-        self.stage_modal_rect(ctx, "shortcuts-window");
-        crate::gui::Shell::new(
-            "shortcuts-window",
-            crate::gui::Icon::Keyboard,
-            t(lang, "단축키"),
-            lang,
-            self.config.theme,
-        )
-        .subtitle(t(lang, "키보드로 하는 모든 동작"))
-        .size(460.0, 560.0)
-        .scroll()
-        .show(ctx, &mut open, |ui| {
-            let groups: [(&str, &[(&str, &str)]); 4] = [
-                (
-                    "파일·실행",
-                    &[
-                        ("Ctrl+S", "문서 파일에 저장"),
-                        ("Ctrl+Shift+S", "다른 이름으로 저장"),
-                        ("Ctrl+O", "열기"),
-                        ("Ctrl+Enter", "켜진 노드 모두 실행"),
-                        ("Shift+Enter", "선택한 노드 실행"),
-                        ("Esc ×2 · Shift+Esc", "실행 모두 취소"),
-                        ("Ctrl+,", "설정"),
-                    ],
-                ),
-                (
-                    "노드",
-                    &[
-                        ("Ctrl+N", "새 노드"),
-                        ("Ctrl+D", "선택 복제"),
-                        ("F2", "선택한 노드 제목 편집"),
-                        ("F8", "다음 실패한 노드로"),
-                        ("Delete ×2", "선택 삭제"),
-                        ("L", "선택한 노드를 차례로 연결"),
-                        ("Ctrl+G", "선택을 그룹으로"),
-                        (
-                            "Ctrl+A · Ctrl+C · Ctrl+X · Ctrl+V",
-                            "모두 선택·복사·잘라내기·붙여넣기",
-                        ),
-                        ("Ctrl+Z · Ctrl+Y", "되돌리기·다시 하기"),
-                    ],
-                ),
-                (
-                    "보기",
-                    &[
-                        ("F", "선택으로 이동 (없으면 전체 보기)"),
-                        ("Ctrl+＋ · Ctrl+− · Ctrl+0", "확대·축소·100%"),
-                        ("Ctrl+휠", "포인터 자리에서 확대·축소"),
-                        ("방향키 (Shift: 크게)", "캔버스 이동"),
-                        ("빈 곳·가운데 버튼 드래그", "캔버스 이동"),
-                        ("Shift+드래그", "박스 선택"),
-                        ("Ctrl+R", "결과 패널 열기·닫기"),
-                        ("Ctrl+F", "노드 검색"),
-                    ],
-                ),
-                (
-                    "연결",
-                    &[
-                        ("출력 동그라미 드래그", "연결 만들기"),
-                        ("선 가운데 클릭", "연결 끊기"),
-                        ("선 우클릭", "연결 메뉴"),
-                        ("우클릭 · Esc", "연결 모드 취소"),
-                    ],
-                ),
-            ];
-            for (title, rows) in groups {
-                ui.label(section_title(t(lang, title)));
-                egui::Grid::new(("shortcut-grid", title))
-                    .num_columns(2)
-                    .spacing([16.0, 4.0])
-                    .show(ui, |ui| {
-                        for (keys, what) in rows {
-                            ui.label(egui::RichText::new(t(lang, keys)).monospace());
-                            ui.label(t(lang, what));
-                            ui.end_row();
-                        }
-                    });
-                ui.add_space(6.0);
-            }
-        });
-        if !open {
-            self.shortcuts_open = false;
-        }
-    }
-
-    /// About window: shows version, license, and key policy.
+    /// About window: shows version, license, key policy and where the source is.
     pub(crate) fn render_about(&mut self, ctx: &egui::Context) {
         let lang = self.config.lang;
 
@@ -558,7 +469,7 @@ impl App {
             self.config.theme,
         )
         .subtitle(&version)
-        .size(420.0, 360.0)
+        .size(420.0, 430.0)
         .fixed()
         .scroll()
         .show(ctx, &mut open, |ui| {
@@ -566,7 +477,9 @@ impl App {
                 lang,
                 "노드형 멀티 프롬프트 캔버스 (Claude·OpenAI·Gemini·DeepSeek·Meta·Ollama + MCP)",
             ));
-            ui.label(subtle(t(lang, "라이선스: Apache-2.0")));
+            let license = format!("{} · {LICENSOR}", t(lang, "라이선스: Apache-2.0"));
+            // Selectable: the address is there to be copied.
+            ui.add(egui::Label::new(subtle(&license)).selectable(true));
             ui.label(subtle(t(
                 lang,
                 "API 키는 '이 PC에 키 저장'을 켤 때만 디스크에 저장됩니다.",
@@ -576,6 +489,21 @@ impl App {
                 "언급된 타사 상표는 호환성 표시용이며 제휴 관계가 아닙니다.",
             )));
             ui.add_space(8.0);
+            // The address itself is on the row: it can be read where no browser opens.
+            if crate::gui::action_row(
+                ui,
+                &pal,
+                crate::gui::Icon::Globe,
+                "GitHub",
+                REPOSITORY,
+                false,
+            )
+            .clicked()
+                && open::that(REPOSITORY).is_err()
+            {
+                self.status = t(lang, "브라우저를 열지 못했습니다.").to_string();
+            }
+            ui.add_space(4.0);
             if crate::gui::action_row(
                 ui,
                 &pal,
@@ -2506,8 +2434,16 @@ mod tests {
         assert!(license.contains("Apache License"));
         assert!(license.contains("Version 2.0"));
         assert_eq!(env!("CARGO_PKG_LICENSE"), "Apache-2.0");
+        // One address everywhere: the About window, the notices and the README.
+        assert_eq!(
+            super::REPOSITORY,
+            "https://github.com/lightgo-la/Symphony-Canvas"
+        );
 
         let notices = include_str!("../THIRD_PARTY_NOTICES.txt");
+        let line = format!("Repository: {}", super::REPOSITORY);
+        assert!(notices.lines().any(|l| l == line));
+        assert!(include_str!("../README.md").contains(&format!("{}.git", super::REPOSITORY)));
         for required in [
             "UBUNTU FONT LICENCE Version 1.0",
             "SIL OPEN FONT LICENSE Version 1.1",

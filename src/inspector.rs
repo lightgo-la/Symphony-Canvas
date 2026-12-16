@@ -1476,6 +1476,19 @@ impl App {
                 if ui.small_button(t(lang, "모두 펼치기")).clicked() {
                     self.edit_selected(|n| n.title_only = false);
                 }
+                if ui
+                    .small_button(t(lang, "심플"))
+                    .on_hover_text(t(lang, "프롬프트만 보기 (심플)"))
+                    .clicked()
+                {
+                    self.run_command(crate::commands::Cmd::Simple, true);
+                }
+                if ui.small_button(t(lang, "이미지 카드로 보기")).clicked() {
+                    self.run_command(crate::commands::Cmd::Picture, true);
+                }
+                if ui.small_button(t(lang, "이미지만 보기")).clicked() {
+                    self.run_command(crate::commands::Cmd::ImageOnly, true);
+                }
             });
             let global = self.config.provider;
             prop_row(ui, t(lang, "AI 일괄"), |ui| {

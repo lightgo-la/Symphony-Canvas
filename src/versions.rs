@@ -47,6 +47,11 @@ const LOOK: &[&str] = &[
     "radius",
     "card_bg",
     "title_only",
+    "prompt_only",
+    "picture_only",
+    "frameless",
+    "symbol",
+    "symbol_text",
     "width_scale",
     "height_scale",
     "sched",
@@ -70,6 +75,9 @@ pub struct DocExtras {
     /// them in the AI window's list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) ai_answers: Vec<crate::liveai::Answer>,
+    /// Selections kept under a number (Ctrl+1 to 9): the number and its node ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<(u8, Vec<usize>)>,
 }
 
 pub fn new_doc_id() -> String {

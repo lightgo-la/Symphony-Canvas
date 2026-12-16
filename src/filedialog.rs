@@ -28,6 +28,8 @@ pub(crate) enum FileFor {
     /// The open confirm's "save and open": the file to open once saved.
     SaveThenOpen(PathBuf),
     SaveResults,
+    /// The results as one picture.
+    SaveResultImage,
     /// An AI answer of the live results (its id), as any kind of file or only one.
     SaveAiAnswer(u64, crate::liveai::SaveAs),
     CardImage(usize),
@@ -106,7 +108,12 @@ impl FileFor {
                 .add_filter("Text", &["txt"])
                 .add_filter("CSV", &["csv"])
                 .add_filter("JSON", &["json"])
+                .add_filter("PNG", &["png"])
                 .set_file_name("symphony-result.md")
+                .save_file(),
+            Self::SaveResultImage => new()
+                .add_filter("PNG", &["png"])
+                .set_file_name("symphony-result.png")
                 .save_file(),
             Self::SaveAiAnswer(_, crate::liveai::SaveAs::Word) => new()
                 .add_filter("Word", &["docx"])
@@ -223,6 +230,26 @@ impl App {
     /// Called once a frame.
     pub(crate) fn poll_file_dialog(&mut self, ctx: &egui::Context) {
         let lang = self.config.lang;
+        if let Some(rx) = &self.image_save {
+            let done = match rx.try_recv() {
+                Err(TryRecvError::Empty) => None,
+                Ok(done) => Some(done),
+                // Its thread died.
+                Err(TryRecvError::Disconnected) => Some(Err("?".to_string())),
+            };
+            if let Some(done) = done {
+                self.image_save = None;
+                self.status = match done {
+                    Ok(false) => t(lang, "이미지를 저장했습니다.").to_string(),
+                    Ok(true) => {
+                        t(lang, "이미지를 저장했습니다. 길어서 앞부분만 담았습니다.").to_string()
+                    }
+                    Err(e) => t(lang, "이미지 저장 실패: {e}").replace("{e}", &e),
+                };
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
         if std::mem::take(&mut self.file_dialogs.refused) {
             // It can sit behind this window (it does not block it): say where to find it.
             self.status = t(
@@ -241,6 +268,29 @@ impl App {
             let path = path.clone();
             self.use_picked(purpose, &path, paths);
         }
+    }
+
+    /// Draws the results to a PNG file, on a thread: a long one takes a second or more.
+    pub(crate) fn save_result_image(&mut self, path: &Path) {
+        let lang = self.config.lang;
+        let sections = crate::resultimage::sections(&self.nodes, lang);
+        if sections.is_empty() {
+            self.status = t(lang, "아직 출력이 없습니다. 노드를 실행하세요.").to_string();
+            return;
+        }
+        let path = path.to_path_buf();
+        let title = t(lang, "Symphony Canvas 결과");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            // Whole in memory first: a failure leaves the file that was there.
+            let saved = crate::resultimage::png(title, &sections, lang).and_then(|(png, cut)| {
+                std::fs::write(&path, png).map_err(|e| e.to_string())?;
+                Ok(cut)
+            });
+            let _ = tx.send(saved);
+        });
+        self.image_save = Some(rx);
+        self.status = t(lang, "이미지를 저장하는 중…").to_string();
     }
 
     fn use_picked(&mut self, purpose: FileFor, path: &Path, paths: Vec<PathBuf>) {
@@ -277,6 +327,9 @@ impl App {
                     .extension()
                     .map(|e| e.to_string_lossy().to_ascii_lowercase())
                     .unwrap_or_default();
+                if ext == "png" {
+                    return self.save_result_image(path);
+                }
                 let text = match ext.as_str() {
                     "csv" => crate::share::results_table(&self.nodes, false, false),
                     "json" => crate::share::results_table(&self.nodes, true, false),
@@ -290,6 +343,7 @@ impl App {
                     Err(e) => t(lang, "문서 저장 실패: {e}").replace("{e}", &e.to_string()),
                 };
             }
+            FileFor::SaveResultImage => self.save_result_image(path),
             FileFor::SaveAiAnswer(id, as_) => self.save_live_ai(id, as_, path),
             FileFor::CardImage(id) => self.set_card_image(id, path),
             FileFor::AttachFiles(id) => {
@@ -330,7 +384,7 @@ impl App {
         }
     }
 
-    fn set_card_image(&mut self, id: usize, path: &Path) {
+    pub(crate) fn set_card_image(&mut self, id: usize, path: &Path) {
         // Deleted while the dialog was open.
         if !self.nodes.iter().any(|n| n.id == id) {
             return;
@@ -338,6 +392,7 @@ impl App {
         self.push_undo();
         if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
             n.image_path = Some(path.display().to_string());
+            n.symbol.clear();
         }
         self.node_textures.remove(&id);
         self.touched.insert(id);

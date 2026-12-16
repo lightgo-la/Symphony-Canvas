@@ -397,7 +397,7 @@ fn app_fails(tag: &str, app: &App) -> Vec<String> {
         if !(n.pos[0].is_finite() && n.pos[1].is_finite()) {
             out.push(format!("{tag}: node {} position {:?}", n.id, n.pos));
         }
-        if !(n.width_scale >= 0.05 && n.height_scale >= 0.3) {
+        if !(n.width_scale >= crate::node::MIN_SCALE && n.height_scale >= crate::node::MIN_SCALE) {
             out.push(format!(
                 "{tag}: node {} scale {} x {}",
                 n.id, n.width_scale, n.height_scale
@@ -688,6 +688,25 @@ fn ui_session(seed: u64, frames: usize) -> Vec<String> {
                         egui::Key::G,
                         egui::Key::Num0,
                         egui::Key::Tab,
+                        egui::Key::Space,
+                        egui::Key::S,
+                        egui::Key::E,
+                        egui::Key::K,
+                        egui::Key::P,
+                        egui::Key::W,
+                        egui::Key::V,
+                        egui::Key::N,
+                        egui::Key::M,
+                        egui::Key::F1,
+                        egui::Key::F2,
+                        egui::Key::F8,
+                        egui::Key::Num1,
+                        egui::Key::Num3,
+                        egui::Key::OpenBracket,
+                        egui::Key::CloseBracket,
+                        egui::Key::Backspace,
+                        egui::Key::ArrowRight,
+                        egui::Key::ArrowUp,
                     ]);
                     events.push(egui::Event::Key {
                         key,

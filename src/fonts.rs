@@ -51,6 +51,40 @@ pub(crate) fn font_chain(lang: crate::i18n::Lang) -> Vec<(String, String, FontDa
 /// Installs `font_chain(lang)` with a bold face of the same kind. Returns the first font's
 /// name, or `"기본"` when none was found.
 pub fn install_for(ctx: &Context, lang: crate::i18n::Lang) -> String {
+    let (fonts, name) = definitions(lang);
+    ctx.set_fonts(fonts);
+    #[cfg(not(test))]
+    crate::theme::BOLD_FACE.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    // Default sizes for readability: 15px body, stronger heading hierarchy.
+    ctx.all_styles_mut(|style| {
+        style.text_styles.insert(
+            TextStyle::Body,
+            FontId::new(crate::theme::TEXT_BODY, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Button,
+            FontId::new(crate::theme::TEXT_BODY, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Heading,
+            FontId::new(crate::theme::TEXT_HEADING, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::new(crate::theme::TEXT_MONO, FontFamily::Monospace),
+        );
+        // egui's 9 px made error lines, badges and "retry in N s" hard to read.
+        style.text_styles.insert(
+            TextStyle::Small,
+            FontId::new(crate::theme::TEXT_SMALL, FontFamily::Proportional),
+        );
+    });
+    name
+}
+
+/// The fonts of `install_for` and the first one's name.
+pub(crate) fn definitions(lang: crate::i18n::Lang) -> (FontDefinitions, String) {
     let mut fonts = FontDefinitions::default();
     let chain = font_chain(lang);
     let latin_first = chain.first().is_some_and(|(key, ..)| key == "app-latin");
@@ -100,35 +134,7 @@ pub fn install_for(ctx: &Context, lang: crate::i18n::Lang) -> String {
     fonts
         .families
         .insert(FontFamily::Name(crate::theme::BOLD_FAMILY.into()), bold);
-    ctx.set_fonts(fonts);
-    #[cfg(not(test))]
-    crate::theme::BOLD_FACE.store(true, std::sync::atomic::Ordering::Relaxed);
-
-    // Default sizes for readability: 15px body, stronger heading hierarchy.
-    ctx.all_styles_mut(|style| {
-        style.text_styles.insert(
-            TextStyle::Body,
-            FontId::new(crate::theme::TEXT_BODY, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Button,
-            FontId::new(crate::theme::TEXT_BODY, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Heading,
-            FontId::new(crate::theme::TEXT_HEADING, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Monospace,
-            FontId::new(crate::theme::TEXT_MONO, FontFamily::Monospace),
-        );
-        // egui's 9 px made error lines, badges and "retry in N s" hard to read.
-        style.text_styles.insert(
-            TextStyle::Small,
-            FontId::new(crate::theme::TEXT_SMALL, FontFamily::Proportional),
-        );
-    });
-    name
+    (fonts, name)
 }
 
 /// Apple SD Gothic Neo in `weight` (400 regular, 700 bold). One file holds every weight, some

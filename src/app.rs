@@ -5,16 +5,14 @@ use eframe::egui;
 use std::time::Duration;
 
 use crate::i18n::t;
-use crate::node::{
-    PORT_HIT, blocked_cycle, chain_pairs, in_port, input_port_target, is_mutual_only,
-};
+use crate::node::{PORT_HIT, blocked_cycle, in_port, input_port_target, is_mutual_only};
 pub use crate::state::App;
 use crate::zoom::{anchored_canvas, clamp_zoom, point_in_rect};
 
 /// Whether a text field (or a DragValue being typed into) has keyboard focus. A focused
 /// button or slider doesn't count: after Tab, `wants_keyboard_input` stayed true and every
 /// shortcut went dead.
-fn text_focused(ctx: &egui::Context) -> bool {
+pub(crate) fn text_focused(ctx: &egui::Context) -> bool {
     let focused = ctx.memory(|m| m.focused());
     focused.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
 }
@@ -465,89 +463,14 @@ impl App {
         if self.pending.is_empty() && !self.batch.is_active() {
             self.esc_armed = None;
         }
-        // Saving works while typing too: it is the only way the document file gets the text.
-        if ctrl_or_cmd(ctx) && key_once(ctx, egui::Key::S) {
-            if ctx.input(|i| i.modifiers.shift) {
-                self.ask_save_as();
-            } else {
-                self.save_document();
-            }
-        }
-        // ── Global shortcuts (untouched while typing) ──
+        self.run_shortcuts(ctx);
+        // ── Esc, right-click and the arrows (untouched while typing) ──
         if !text_focused(ctx) {
-            // A dialog in front owns the keys: Delete, Ctrl+Z or arrows must not change the
-            // canvas behind it (Esc still closes the dialog, Ctrl+S still saves).
+            // A dialog in front owns the keys: arrows must not change the canvas behind it.
             let canvas_keys = !self.modal_open() && !self.pointer_over_window(ctx);
-            // Single keys (F, L, Delete, arrows) only when no widget has the keyboard: with a
-            // button focused by Tab, an arrow moved the focus and the canvas at once.
+            // Only when no widget has the keyboard: with a button focused by Tab, an arrow
+            // moved the focus and the canvas at once.
             let plain_keys = canvas_keys && ctx.memory(|m| m.focused()).is_none();
-            if key_once(ctx, egui::Key::F1) {
-                self.shortcuts_open = !self.shortcuts_open;
-            }
-            if canvas_keys && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
-                self.select_all();
-            }
-            if canvas_keys && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::G)) {
-                self.group_selected();
-            }
-            let ctrl = ctrl_or_cmd(ctx);
-            if canvas_keys && ctrl && key_once(ctx, egui::Key::Enter) {
-                self.run_batch();
-            }
-            let shift_now = ctx.input(|i| {
-                i.modifiers.shift
-                    || i.events.iter().any(|e| {
-                        matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.shift)
-                    })
-            });
-            if plain_keys && !ctrl && shift_now && key_once(ctx, egui::Key::Enter) {
-                self.run_selected();
-            }
-            if ctrl && key_once(ctx, egui::Key::Comma) {
-                self.show_settings = !self.show_settings;
-            }
-            if canvas_keys && ctrl && key_once(ctx, egui::Key::F) {
-                self.focus_search = true;
-            }
-            // The next node that did not end well, after the selected one: among 500 the
-            // failed few had no way to be found but scrolling.
-            if plain_keys && !ctrl && key_once(ctx, egui::Key::F8) {
-                self.focus_next_failed();
-            }
-            if plain_keys && !ctrl && key_once(ctx, egui::Key::F2) {
-                let ids: Vec<usize> = self.selected.iter().copied().collect();
-                if let [one] = ids.as_slice() {
-                    self.editing_title = Some(*one);
-                    // Without it the box opened unfocused: typing went to canvas shortcuts
-                    // and Esc could neither close it nor anything else.
-                    self.title_focus_pending = true;
-                }
-            }
-            if canvas_keys && ctrl && key_once(ctx, egui::Key::N) {
-                self.add_node_in_view(
-                    t(lang, "프롬프트 {}").replace("{}", &self.next_id.to_string()),
-                    String::new(),
-                );
-            }
-            if canvas_keys && ctrl && key_once(ctx, egui::Key::O) {
-                self.open_file_dialog();
-            }
-            // Ctrl+Shift+Z is redo (below); without the shift check both fired.
-            if canvas_keys
-                && ctrl
-                && !ctx.input(|i| i.modifiers.shift)
-                && ctx.input(|i| i.key_pressed(egui::Key::Z))
-            {
-                self.undo();
-            }
-            if canvas_keys
-                && ctrl
-                && (ctx.input(|i| i.key_pressed(egui::Key::Y))
-                    || (ctx.input(|i| i.modifiers.shift)
-                        && ctx.input(|i| i.key_pressed(egui::Key::Z))))
-            {
-                self.redo();
-            }
             // egui already dropped text focus on this Esc, so ask whether a field had it last frame:
             // Esc that leaves a prompt box must not cancel the running batch.
             // Esc that closes a dropdown or menu (still open as of last frame) is not a cancel.
@@ -608,81 +531,9 @@ impl App {
                 self.linking = None;
                 self.status = t(lang, "연결 모드를 취소했습니다.").to_string();
             }
-            if canvas_keys && ctrl && ctx.input(|i| i.key_pressed(egui::Key::R)) {
-                self.results_open = !self.results_open;
-            }
-            // CAD-style zoom shortcuts: Ctrl+Plus/Minus, Ctrl+0 reset
-            // Ctrl+= is the unshifted "+" key on US/KR layouts.
-            if canvas_keys
-                && ctrl
-                && ctx.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals))
-            {
-                self.zoom_step(1.2);
-            }
-            if canvas_keys && ctrl && ctx.input(|i| i.key_pressed(egui::Key::Minus)) {
-                self.zoom_step(1.0 / 1.2);
-            }
-            if canvas_keys && ctrl && ctx.input(|i| i.key_pressed(egui::Key::Num0)) {
-                // Anchored on the view center like the other zoom keys, so the view doesn't jump.
-                self.zoom_reset();
-            }
-            // F: one selected node centers on it; several are fitted into view together.
-            if plain_keys && !ctrl && ctx.input(|i| i.key_pressed(egui::Key::F)) {
-                let ids: Vec<usize> = self.selected.iter().copied().collect();
-                match ids.as_slice() {
-                    // Nothing selected: the whole canvas, not nothing at all.
-                    [] => self.fit_view(),
-                    [one] => self.focus_node(*one),
-                    many => {
-                        self.fit_nodes(many);
-                    }
-                }
-            }
-            // Delete: delete selection (two-step confirm). Ctrl+D: clone selection.
-            // Held keys auto-repeat: the two-step confirm needs two real presses.
-            if plain_keys && !ctrl && key_once(ctx, egui::Key::Delete) {
-                self.delete_selected(lang);
-            }
-            if canvas_keys && ctrl && key_once(ctx, egui::Key::D) {
-                let mut ids: Vec<usize> = self.selected.iter().copied().collect();
-                ids.sort_unstable();
-                if !ids.is_empty() {
-                    self.clone_nodes(&ids);
-                }
-            }
-            // L: link 2+ selected nodes in id order (link without buttons).
-            if plain_keys && !ctrl && ctx.input(|i| i.key_pressed(egui::Key::L)) {
-                let ids: Vec<usize> = self.selected.iter().copied().collect();
-                if ids.len() < 2 {
-                    self.status = t(lang, "연결할 노드를 2개 이상 선택하세요.").to_string();
-                } else {
-                    let mut planned: Vec<(usize, usize)> = Vec::new();
-                    for (src, dst) in chain_pairs(ids) {
-                        let exists = self
-                            .nodes
-                            .iter()
-                            .any(|n| n.id == dst && n.inputs.contains(&src));
-                        if !exists && !blocked_cycle(&self.nodes, dst, src) {
-                            planned.push((src, dst));
-                        }
-                    }
-                    if planned.is_empty() {
-                        self.status = t(lang, "더 연결할 게 없습니다.").to_string();
-                    } else {
-                        self.push_undo();
-                        for (src, dst) in &planned {
-                            if let Some(n) = self.nodes.iter_mut().find(|n| n.id == *dst) {
-                                n.add_input(*src);
-                            }
-                        }
-                        self.status = t(lang, "{n}개 연결했습니다.")
-                            .replace("{n}", &planned.len().to_string());
-                        self.mark_dirty();
-                    }
-                }
-            }
             // Arrow keys pan the canvas (larger step with Shift)
-            if plain_keys {
+            // Alt+arrow goes to the next card instead.
+            if plain_keys && !ctx.input(|i| i.modifiers.alt) {
                 let pan = if ctx.input(|i| i.modifiers.shift) {
                     200.0
                 } else {
@@ -816,6 +667,7 @@ impl App {
                     self.push_undo();
                     if let Some(node) = self.nodes.iter_mut().find(|n| n.id == target) {
                         node.image_path = Some(path.to_string());
+                        node.symbol.clear();
                     }
                     self.status = t(lang, "대표 이미지를 설정했습니다.").to_string();
                     self.mark_dirty();
@@ -969,6 +821,8 @@ impl App {
         self.render_settings(ctx);
         self.render_about(ctx);
         self.render_shortcuts(ctx);
+        self.render_palette(ctx);
+        self.render_key_modes(ctx);
         self.render_notices(ctx);
         self.render_new_confirm(ctx);
         self.render_open_confirm(ctx);
@@ -1349,6 +1203,8 @@ impl App {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod keys;
+
     use super::*;
     use crate::node::{NodeMode, PromptNode, out_port, rects_overlap};
     use crate::run::{JobKind, JobResult, PendingJob};
@@ -4240,6 +4096,161 @@ pub(crate) mod tests {
         );
     }
 
+    /// What `draw` shows after some frames, painted in software. Fonts must be installed
+    /// right before: the glyph sheet is read from the frames drawn here.
+    pub(crate) fn snap_shot(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        ppp: f32,
+        frames: usize,
+        mut draw: impl FnMut(&egui::Context),
+    ) -> image::RgbImage {
+        let mut textures: std::collections::HashMap<egui::TextureId, egui::ColorImage> =
+            Default::default();
+        let mut last = None;
+        for _ in 0..frames {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_pass(raw, &mut draw);
+            for (id, deltas) in out.textures_delta.set.drain() {
+                for d in deltas {
+                    let egui::ImageData::Color(img) = &d.image;
+                    match d.pos {
+                        None => {
+                            textures.insert(id, (**img).clone());
+                        }
+                        Some([x0, y0]) => {
+                            let t = textures.get_mut(&id).unwrap();
+                            for y in 0..img.size[1] {
+                                for x in 0..img.size[0] {
+                                    t.pixels[(y0 + y) * t.size[0] + x0 + x] =
+                                        img.pixels[y * img.size[0] + x];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out.textures_delta.clear();
+            last = Some(out);
+        }
+        let out = last.unwrap();
+        let prims = ctx.tessellate(out.shapes, ppp);
+        let (w, h) = (
+            (screen.width() * ppp) as usize,
+            (screen.height() * ppp) as usize,
+        );
+        let bg = ctx.global_style().visuals.panel_fill;
+        let mut px: Vec<[f32; 4]> = vec![
+            [
+                bg.r() as f32 / 255.0,
+                bg.g() as f32 / 255.0,
+                bg.b() as f32 / 255.0,
+                1.0
+            ];
+            w * h
+        ];
+        for cp in &prims {
+            let egui::epaint::Primitive::Mesh(m) = &cp.primitive else {
+                continue;
+            };
+            let tex = textures.get(&m.texture_id);
+            let clip = cp.clip_rect;
+            let (cx0, cy0) = ((clip.min.x * ppp).max(0.0), (clip.min.y * ppp).max(0.0));
+            let (cx1, cy1) = (
+                (clip.max.x * ppp).min(w as f32),
+                (clip.max.y * ppp).min(h as f32),
+            );
+            for tri in m.indices.chunks(3) {
+                let v: Vec<&egui::epaint::Vertex> =
+                    tri.iter().map(|i| &m.vertices[*i as usize]).collect();
+                let p: Vec<egui::Pos2> = v.iter().map(|v| v.pos * ppp).collect();
+                let area =
+                    (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[2].x - p[0].x) * (p[1].y - p[0].y);
+                if area.abs() < 1e-6 {
+                    continue;
+                }
+                let minx = p
+                    .iter()
+                    .map(|q| q.x)
+                    .fold(f32::MAX, f32::min)
+                    .max(cx0)
+                    .floor() as i64;
+                let maxx = p
+                    .iter()
+                    .map(|q| q.x)
+                    .fold(f32::MIN, f32::max)
+                    .min(cx1)
+                    .ceil() as i64;
+                let miny = p
+                    .iter()
+                    .map(|q| q.y)
+                    .fold(f32::MAX, f32::min)
+                    .max(cy0)
+                    .floor() as i64;
+                let maxy = p
+                    .iter()
+                    .map(|q| q.y)
+                    .fold(f32::MIN, f32::max)
+                    .min(cy1)
+                    .ceil() as i64;
+                for y in miny.max(0)..maxy.min(h as i64) {
+                    for x in minx.max(0)..maxx.min(w as i64) {
+                        let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                        if fx < cx0 || fx >= cx1 || fy < cy0 || fy >= cy1 {
+                            continue;
+                        }
+                        let w0 =
+                            ((p[1].x - fx) * (p[2].y - fy) - (p[2].x - fx) * (p[1].y - fy)) / area;
+                        let w1 =
+                            ((p[2].x - fx) * (p[0].y - fy) - (p[0].x - fx) * (p[2].y - fy)) / area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                            continue;
+                        }
+                        let ch = |f: fn(&egui::Color32) -> u8| {
+                            (f(&v[0].color) as f32 * w0
+                                + f(&v[1].color) as f32 * w1
+                                + f(&v[2].color) as f32 * w2)
+                                / 255.0
+                        };
+                        let mut s = [ch(|c| c.r()), ch(|c| c.g()), ch(|c| c.b()), ch(|c| c.a())];
+                        if let Some(t) = tex {
+                            let u = v[0].uv.x * w0 + v[1].uv.x * w1 + v[2].uv.x * w2;
+                            let vv = v[0].uv.y * w0 + v[1].uv.y * w1 + v[2].uv.y * w2;
+                            let tx = ((u * t.size[0] as f32) as usize).min(t.size[0] - 1);
+                            let ty = ((vv * t.size[1] as f32) as usize).min(t.size[1] - 1);
+                            let c = t.pixels[ty * t.size[0] + tx];
+                            let tc = [c.r(), c.g(), c.b(), c.a()].map(|b| b as f32 / 255.0);
+                            for k in 0..4 {
+                                s[k] *= tc[k];
+                            }
+                        }
+                        let d = &mut px[y as usize * w + x as usize];
+                        for k in 0..3 {
+                            d[k] = s[k] + d[k] * (1.0 - s[3]);
+                        }
+                    }
+                }
+            }
+        }
+        let mut img = image::RgbImage::new(w as u32, h as u32);
+        for (i, p) in px.iter().enumerate() {
+            img.put_pixel(
+                (i % w) as u32,
+                (i / w) as u32,
+                image::Rgb(
+                    p.map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8)[..3]
+                        .try_into()
+                        .unwrap(),
+                ),
+            );
+        }
+        img
+    }
+
     /// A sample report as the AI window's table view draws it, in a light and a dark
     /// theme, painted in software to PNG files (to look at; run on demand).
     #[test]
@@ -4334,159 +4345,14 @@ pub(crate) mod tests {
             ctx.set_pixels_per_point(ppp);
             let width = if editor { 980.0 } else { 720.0 };
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1180.0));
-            let mut textures: std::collections::HashMap<egui::TextureId, egui::ColorImage> =
-                Default::default();
-            let mut last = None;
-            for _ in 0..4 {
-                let raw = egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                };
-                let mut out = ctx.run_pass(raw, |ctx| {
-                    crate::theme::central(ctx, |ui| {
-                        if std::env::var("SNAP_PLAIN").is_ok() {
-                            app.live_ai.plain_view = true;
-                        }
-                        app.render_live_ai_window(ctx, ui);
-                    });
+            let img = snap_shot(&ctx, screen, ppp, 4, |ctx| {
+                crate::theme::central(ctx, |ui| {
+                    if std::env::var("SNAP_PLAIN").is_ok() {
+                        app.live_ai.plain_view = true;
+                    }
+                    app.render_live_ai_window(ctx, ui);
                 });
-                for (id, deltas) in out.textures_delta.set.drain() {
-                    for d in deltas {
-                        let egui::ImageData::Color(img) = &d.image;
-                        match d.pos {
-                            None => {
-                                textures.insert(id, (**img).clone());
-                            }
-                            Some([x0, y0]) => {
-                                let t = textures.get_mut(&id).unwrap();
-                                for y in 0..img.size[1] {
-                                    for x in 0..img.size[0] {
-                                        t.pixels[(y0 + y) * t.size[0] + x0 + x] =
-                                            img.pixels[y * img.size[0] + x];
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                out.textures_delta.clear();
-                last = Some(out);
-            }
-            let out = last.unwrap();
-            let prims = ctx.tessellate(out.shapes, ppp);
-            let (w, h) = (
-                (screen.width() * ppp) as usize,
-                (screen.height() * ppp) as usize,
-            );
-            let bg = ctx.global_style().visuals.panel_fill;
-            let mut px: Vec<[f32; 4]> = vec![
-                [
-                    bg.r() as f32 / 255.0,
-                    bg.g() as f32 / 255.0,
-                    bg.b() as f32 / 255.0,
-                    1.0
-                ];
-                w * h
-            ];
-            for cp in &prims {
-                let egui::epaint::Primitive::Mesh(m) = &cp.primitive else {
-                    continue;
-                };
-                let tex = textures.get(&m.texture_id);
-                let clip = cp.clip_rect;
-                let (cx0, cy0) = ((clip.min.x * ppp).max(0.0), (clip.min.y * ppp).max(0.0));
-                let (cx1, cy1) = (
-                    (clip.max.x * ppp).min(w as f32),
-                    (clip.max.y * ppp).min(h as f32),
-                );
-                for tri in m.indices.chunks(3) {
-                    let v: Vec<&egui::epaint::Vertex> =
-                        tri.iter().map(|i| &m.vertices[*i as usize]).collect();
-                    let p: Vec<egui::Pos2> = v.iter().map(|v| v.pos * ppp).collect();
-                    let area = (p[1].x - p[0].x) * (p[2].y - p[0].y)
-                        - (p[2].x - p[0].x) * (p[1].y - p[0].y);
-                    if area.abs() < 1e-6 {
-                        continue;
-                    }
-                    let minx = p
-                        .iter()
-                        .map(|q| q.x)
-                        .fold(f32::MAX, f32::min)
-                        .max(cx0)
-                        .floor() as i64;
-                    let maxx = p
-                        .iter()
-                        .map(|q| q.x)
-                        .fold(f32::MIN, f32::max)
-                        .min(cx1)
-                        .ceil() as i64;
-                    let miny = p
-                        .iter()
-                        .map(|q| q.y)
-                        .fold(f32::MAX, f32::min)
-                        .max(cy0)
-                        .floor() as i64;
-                    let maxy = p
-                        .iter()
-                        .map(|q| q.y)
-                        .fold(f32::MIN, f32::max)
-                        .min(cy1)
-                        .ceil() as i64;
-                    for y in miny.max(0)..maxy.min(h as i64) {
-                        for x in minx.max(0)..maxx.min(w as i64) {
-                            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                            if fx < cx0 || fx >= cx1 || fy < cy0 || fy >= cy1 {
-                                continue;
-                            }
-                            let w0 = ((p[1].x - fx) * (p[2].y - fy)
-                                - (p[2].x - fx) * (p[1].y - fy))
-                                / area;
-                            let w1 = ((p[2].x - fx) * (p[0].y - fy)
-                                - (p[0].x - fx) * (p[2].y - fy))
-                                / area;
-                            let w2 = 1.0 - w0 - w1;
-                            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                                continue;
-                            }
-                            let ch = |f: fn(&egui::Color32) -> u8| {
-                                (f(&v[0].color) as f32 * w0
-                                    + f(&v[1].color) as f32 * w1
-                                    + f(&v[2].color) as f32 * w2)
-                                    / 255.0
-                            };
-                            let mut s =
-                                [ch(|c| c.r()), ch(|c| c.g()), ch(|c| c.b()), ch(|c| c.a())];
-                            if let Some(t) = tex {
-                                let u = v[0].uv.x * w0 + v[1].uv.x * w1 + v[2].uv.x * w2;
-                                let vv = v[0].uv.y * w0 + v[1].uv.y * w1 + v[2].uv.y * w2;
-                                let tx = ((u * t.size[0] as f32) as usize).min(t.size[0] - 1);
-                                let ty = ((vv * t.size[1] as f32) as usize).min(t.size[1] - 1);
-                                let c = t.pixels[ty * t.size[0] + tx];
-                                let tc = [c.r(), c.g(), c.b(), c.a()].map(|b| b as f32 / 255.0);
-                                for k in 0..4 {
-                                    s[k] *= tc[k];
-                                }
-                            }
-                            let d = &mut px[y as usize * w + x as usize];
-                            for k in 0..3 {
-                                d[k] = s[k] + d[k] * (1.0 - s[3]);
-                            }
-                        }
-                    }
-                }
-            }
-            let mut img = image::RgbImage::new(w as u32, h as u32);
-            for (i, p) in px.iter().enumerate() {
-                img.put_pixel(
-                    (i % w) as u32,
-                    (i / w) as u32,
-                    image::Rgb(
-                        p.map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8)[..3]
-                            .try_into()
-                            .unwrap(),
-                    ),
-                );
-            }
+            });
             img.save(out_dir.join(name)).unwrap();
             // The same answer as a Word file, laid out the same way.
             let id = app.live_ai.answers[0].id;
@@ -9656,9 +9522,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// Corner resize must stop at the right panel edge.
+    /// A corner dragged past the right panel keeps growing the card, under the panel.
     #[test]
-    fn corner_resize_stops_at_right_panel() {
+    fn corner_resize_goes_on_past_the_right_panel() {
         let ctx = egui::Context::default();
         let (mut app, mut frame) = headless_app(&ctx);
         run_frame(&mut app, &mut frame, &ctx, vec![]);
@@ -9730,8 +9596,8 @@ pub(crate) mod tests {
             .last_rect
             .unwrap();
         assert!(
-            r[2] <= c[2] + 1.0,
-            "resized card must stop at panel edge, {r:?} vs {c:?}"
+            (r[2] - r[0] - w0 - 200.0).abs() < 3.0 && r[2] > c[2] + 100.0,
+            "the card must take the whole drag, {r:?} vs {c:?}"
         );
         assert!(
             r[2] - r[0] > w0,

@@ -543,6 +543,14 @@ pub struct AppConfig {
     /// Designs the person named (settings, not the canvas).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub report_designs: Vec<crate::reportdesign::SavedDesign>,
+    /// Keys the person gave to commands: command id -> "Ctrl+Shift+K" (several apart by a
+    /// space, empty: none). Commands not in it have the table's keys (`commands.rs`).
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        deserialize_with = "lenient"
+    )]
+    pub keymap: std::collections::BTreeMap<String, String>,
     /// Speech to text engines and Gnani speech (credentials encrypted, never shared).
     #[serde(default)]
     pub speech: crate::speech::SpeechConfig,
@@ -726,6 +734,7 @@ impl Default for AppConfig {
             saved_key: String::new(),
             remember_key: false,
             alarm: crate::alarm::AlarmConfig::default(),
+            keymap: Default::default(),
             image_h: default_image_h(),
             text_size: default_text_size(),
             text_mono: false,
@@ -1197,6 +1206,7 @@ impl StoredDoc {
         doc.config.blueprint_history.clear();
         doc.config.presets.clear();
         doc.config.report_designs.clear();
+        doc.config.keymap.clear();
         // Switches that loosen this PC's safety: the next one decides for itself.
         doc.config.mcp_approvals = false;
         doc.config.agent_destructive = false;
@@ -2373,6 +2383,7 @@ mod tests {
             "serper_key",
             "crawl_allow_private",
             "report_designs",
+            "keymap",
         ];
         let mut cfg = AppConfig {
             saved_key: "k".into(),
@@ -2411,6 +2422,7 @@ mod tests {
             }],
             ..AppConfig::default()
         };
+        cfg.keymap.insert("save".into(), "F5".into());
         cfg.doc_held.memory.push(("k".into(), "v".into()));
         cfg.alarm.telegram_token = "tg".into();
         cfg.skill_approvals.push(crate::skills::Approval {

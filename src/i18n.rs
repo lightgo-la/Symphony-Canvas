@@ -442,14 +442,15 @@ fn first_apple_language(list: &str) -> String {
 
 /// Look up a UI string. `key` is the Korean source text.
 pub fn t(lang: Lang, key: &'static str) -> &'static str {
-    match lang {
+    // Hints name keys ("... · Ctrl+S"): shown as the person set them.
+    crate::commands::current_keys_in(match lang {
         Lang::Ko => key,
         Lang::En => en(key).unwrap_or(key),
         other => locale(other)
             .and_then(|table| table.get(key).copied())
             .or_else(|| en(key))
             .unwrap_or(key),
-    }
+    })
 }
 
 /// `t` for text that is only known at run time, including messages built with `format!`:
@@ -5334,6 +5335,115 @@ const EN_TABLE: &[(&str, &str)] = &[
     // The feature windows' shell and headers.
     ("창 닫기", "Close window"),
     ("보기 옵션", "View options"),
+    ("이동", "Go to"),
+    ("카드 전체 보기", "Show the whole card"),
+    ("프롬프트만 보기 (심플)", "Prompt only (simple)"),
+    ("심플", "Simple"),
+    ("모두 심플", "All simple"),
+    ("실패한 노드만 다시 실행", "Rerun failed nodes only"),
+    ("새 메모지", "New note"),
+    (
+        "선택한 노드 프롬프트 편집",
+        "Edit the selected node's prompt",
+    ),
+    ("명령 팔레트", "Command palette"),
+    ("키 이어 누르기", "Key sequences"),
+    ("글자로 노드 고르기", "Pick a node by letters"),
+    ("승인 대기 노드로", "Go to a node awaiting approval"),
+    ("연결된 앞 노드로", "Go to the previous linked node"),
+    ("연결된 뒤 노드로", "Go to the next linked node"),
+    ("가까운 노드로", "Go to the nearest node"),
+    ("선택을 묶음 {n}에 저장", "Save selection to set {n}"),
+    ("선택 묶음 {n} 불러오기", "Load selection set {n}"),
+    ("확대", "Zoom in"),
+    ("축소", "Zoom out"),
+    ("노드를 하나만 선택하세요.", "Select just one node."),
+    (
+        "정렬할 노드를 2개 이상 선택하세요.",
+        "Select two or more nodes to align.",
+    ),
+    (
+        "승인을 기다리는 노드가 없습니다.",
+        "No node is waiting for approval.",
+    ),
+    ("그쪽에 노드가 없습니다.", "There is no node that way."),
+    (
+        "묶음 {n}에 노드 {m}개를 저장했습니다.",
+        "Saved {m} nodes to set {n}.",
+    ),
+    ("묶음 {n}은 비어 있습니다.", "Set {n} is empty."),
+    ("이미지를 저장했습니다.", "Image saved."),
+    (
+        "이미지를 저장했습니다. 길어서 앞부분만 담았습니다.",
+        "Image saved. It was long, so only the beginning is in it.",
+    ),
+    ("이미지 저장 실패: {e}", "Could not save the image: {e}"),
+    ("이미지를 저장하는 중…", "Saving the image…"),
+    (
+        "Backspace: 뒤로 · Esc: 취소",
+        "Backspace: back · Esc: cancel",
+    ),
+    ("화면에 보이는 노드가 없습니다.", "No node is in view."),
+    (
+        "카드에 적힌 글자를 누르세요 (Shift: 선택에 더하기 · Esc: 취소)",
+        "Press the letters on a card (Shift: add to selection · Esc: cancel)",
+    ),
+    (
+        "명령이나 노드 이름을 입력하세요",
+        "Type a command or node name",
+    ),
+    (
+        "맞는 명령이나 노드가 없습니다.",
+        "No matching command or node.",
+    ),
+    (
+        "↑↓ 고르기 · Enter 실행 · Esc 닫기 · @ 노드만 · > 명령만",
+        "↑↓ choose · Enter run · Esc close · @ nodes only · > commands only",
+    ),
+    (
+        "{keys}: 이 키는 지정할 수 없습니다.",
+        "{keys}: this key cannot be assigned.",
+    ),
+    (
+        "{keys}: 이미 '{name}'에 쓰는 키입니다.",
+        "{keys}: already used for '{name}'.",
+    ),
+    (
+        "키 단추를 누르고 새 키를 누르면 바뀝니다 (Esc: 취소)",
+        "Press a key button, then the new key (Esc: cancel)",
+    ),
+    ("키를 누르세요…", "Press a key…"),
+    ("마우스와 고정 키", "Mouse and fixed keys"),
+    (
+        "X 작성 창에 앞부분을 담아 엽니다 (한글 약 140자)",
+        "Opens an X post with the start of the results (280 characters)",
+    ),
+    ("X 작성 창을 열었습니다.", "Opened an X post."),
+    (
+        "글을 복사하고 LinkedIn 작성 창을 엽니다",
+        "Copies the text and opens a LinkedIn post",
+    ),
+    (
+        "LinkedIn 작성 창을 열었습니다. 비어 있으면 붙여넣으세요 (글은 복사됨).",
+        "Opened a LinkedIn post. If it is empty, paste (the text is copied).",
+    ),
+    ("브라우저를 열지 못했습니다.", "Could not open the browser."),
+    ("이미지 저장", "Save as image"),
+    (
+        "제목과 답을 그림 한 장(PNG)으로 저장합니다",
+        "Saves titles and answers as one picture (PNG)",
+    ),
+    ("단축키 없애기", "Remove shortcut"),
+    ("이미지 카드로 보기", "Show as a picture card"),
+    ("모두 이미지로", "All as pictures"),
+    (
+        "더블클릭: 실행 · 드래그: 이동 · 우클릭: 메뉴",
+        "Double-click: run · Drag: move · Right-click: menu",
+    ),
+    ("이미지만 보기", "Show the image only"),
+    ("모두 이미지만", "All image only"),
+    ("심볼 선택", "Choose a symbol"),
+    ("심볼 아래 텍스트", "Text under the symbol"),
     ("키보드로 하는 모든 동작", "Everything the keyboard does"),
     (
         "함께 쓰는 크레이트·글꼴의 라이선스 전문",

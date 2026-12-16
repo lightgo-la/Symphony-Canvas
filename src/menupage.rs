@@ -8,6 +8,7 @@ use eframe::egui::{
 };
 
 use crate::cards::{MENU_PANEL_ID, MENU_WIDTH, SEARCH_ROWS};
+use crate::commands::Cmd;
 use crate::filedialog::FileFor;
 use crate::gui::*;
 use crate::i18n::{Lang, t};
@@ -258,7 +259,7 @@ impl App {
             )
             .show(root, |ui| {
                 ui.vertical_centered(|ui| {
-                    logo_plate(ui, pal.accent, "L");
+                    logo_plate(ui, pal.accent, "S");
                 });
                 ui.add_space(10.0);
                 egui::ScrollArea::vertical()
@@ -332,15 +333,13 @@ impl App {
                 painter.circle_filled(at, 5.0, if open { on_fill(pal.accent) } else { dot });
             }
         }
-        let tip = if open {
-            format!(
-                "{}\n{}",
-                page.hint(lang),
-                t(lang, "다시 누르면 페이지를 접습니다")
-            )
-        } else {
-            page.hint(lang).to_string()
-        };
+        let mut tip = page.hint(lang).to_string();
+        if let Some(key) = self.keys.map.keys_of(Cmd::Page(page)).first() {
+            tip = format!("{tip} · {}", key.shown());
+        }
+        if open {
+            tip = format!("{tip}\n{}", t(lang, "다시 누르면 페이지를 접습니다"));
+        }
         resp.on_hover_text(tip)
             .on_hover_cursor(egui::CursorIcon::PointingHand)
     }
@@ -912,6 +911,9 @@ impl App {
                 (Icon::Grid, t(lang, "바둑판 정렬")),
                 (Icon::Collapse, t(lang, "모두 접기")),
                 (Icon::Expand, t(lang, "모두 펼치기")),
+                (Icon::TextFormat, t(lang, "모두 심플")),
+                (Icon::Picture, t(lang, "모두 이미지로")),
+                (Icon::Sparkle, t(lang, "모두 이미지만")),
             ];
             let labels: Vec<&str> = items.iter().map(|i| i.1).collect();
             tile_rows(ui, &labels, |ui, i, size| {
@@ -926,20 +928,25 @@ impl App {
                             self.tile_nodes();
                         }
                     }
+                    3 => {
+                        let hint = t(lang, "프롬프트만 보기 (심플)");
+                        if resp.on_hover_text(hint).clicked() {
+                            self.run_command(Cmd::SimpleAll, true);
+                        }
+                    }
+                    4 => {
+                        if resp.on_hover_text(t(lang, "이미지 카드로 보기")).clicked() {
+                            self.run_command(Cmd::PictureAll, true);
+                        }
+                    }
+                    5 => {
+                        if resp.on_hover_text(t(lang, "이미지만 보기")).clicked() {
+                            self.run_command(Cmd::ImageOnlyAll, true);
+                        }
+                    }
                     _ => {
                         if resp.clicked() {
-                            let fold = i == 1;
-                            self.push_undo();
-                            for n in self.nodes.iter_mut() {
-                                n.title_only = fold;
-                            }
-                            self.mark_dirty();
-                            self.status = if fold {
-                                t(lang, "모든 노드를 접었습니다.")
-                            } else {
-                                t(lang, "모든 노드를 펼쳤습니다.")
-                            }
-                            .to_string();
+                            self.fold_all(i == 1);
                         }
                     }
                 }
@@ -1040,6 +1047,29 @@ impl App {
             .clicked()
             {
                 self.show_about = true;
+            }
+            for (icon, cmd, hint) in [
+                (
+                    Icon::Sparkle,
+                    Cmd::Palette,
+                    t(lang, "명령이나 노드 이름을 입력하세요"),
+                ),
+                (
+                    Icon::Keyboard,
+                    Cmd::Shortcuts,
+                    t(lang, "키보드로 하는 모든 동작"),
+                ),
+            ] {
+                ui.add_space(3.0);
+                let keys = crate::commands::chords_shown(self.keys.map.keys_of(cmd));
+                let hint = if keys.is_empty() {
+                    hint.to_string()
+                } else {
+                    format!("{hint} · {keys}")
+                };
+                if action_row(ui, pal, icon, &cmd.title(lang), &hint, false).clicked() {
+                    self.run_command(cmd, false);
+                }
             }
         });
     }

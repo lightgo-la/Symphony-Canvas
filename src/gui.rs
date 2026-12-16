@@ -55,6 +55,7 @@ pub(crate) enum Icon {
     Chart,
     Copy,
     Mail,
+    Picture,
 }
 
 /// Points of an arc around `c` (radius `r`, angles in radians, y down).
@@ -546,6 +547,22 @@ fn icon_shapes(rect: Rect, icon: Icon, color: Color32) -> Vec<egui::Shape> {
                 egui::StrokeKind::Middle,
             ),
             line(vec![at(-0.9, -0.62), at(0.0, 0.1), at(0.9, -0.62)]),
+        ],
+        Icon::Picture => vec![
+            egui::Shape::rect_stroke(
+                Rect::from_min_max(at(-0.9, -0.72), at(0.9, 0.72)),
+                CornerRadius::same(2),
+                st,
+                egui::StrokeKind::Middle,
+            ),
+            egui::Shape::circle_filled(at(-0.42, -0.28), s * 0.16, color),
+            line(vec![
+                at(-0.9, 0.5),
+                at(-0.3, 0.1),
+                at(0.0, 0.35),
+                at(0.4, -0.15),
+                at(0.9, 0.4),
+            ]),
         ],
         Icon::Chart => vec![
             line(vec![at(-0.85, -0.85), at(-0.85, 0.85), at(0.88, 0.85)]),
@@ -1480,9 +1497,10 @@ impl<'a> Shell<'a> {
 mod tests {
     use super::*;
 
-    const ICONS: [Icon; 45] = [
+    const ICONS: [Icon; 46] = [
         Icon::Copy,
         Icon::Mail,
+        Icon::Picture,
         Icon::Close,
         Icon::Warn,
         Icon::Clock,

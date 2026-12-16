@@ -534,6 +534,10 @@ pub struct App {
     pub(crate) esc_armed: Option<Instant>,
     /// The shortcut list (F1).
     pub(crate) shortcuts_open: bool,
+    /// The results being saved as a picture: whether its end was cut, or the error.
+    pub(crate) image_save: Option<std::sync::mpsc::Receiver<Result<bool, String>>>,
+    /// The keys in force and the keyboard's own screens (palette, leader key, card letters).
+    pub(crate) keys: crate::keyui::KeyUi,
     /// Third-party open-source and embedded font notices window.
     pub(crate) notices_open: bool,
     pub(crate) notices_filter: String,
@@ -863,6 +867,8 @@ impl App {
             esc_armed: None,
             hot_link: None,
             shortcuts_open: false,
+            image_save: None,
+            keys: crate::keyui::KeyUi::default(),
             notices_open: false,
             notices_filter: String::new(),
             status_seen: String::new(),

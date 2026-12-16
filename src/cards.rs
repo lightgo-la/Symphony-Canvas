@@ -317,6 +317,158 @@ pub(crate) enum TileInput {
     Drag(egui::Vec2),
 }
 
+/// What a tile's resize edges did this frame.
+#[derive(Default)]
+struct TileResize {
+    started: bool,
+    changed: bool,
+    stopped: bool,
+}
+
+/// A tile's right edge, bottom edge and corner resize its card, as on a full card. Inside
+/// the tile: outside it the output port is grabbed.
+fn tile_resize(
+    ui: &mut egui::Ui,
+    node: &mut crate::node::PromptNode,
+    r: egui::Rect,
+    zoom: f32,
+    view: Option<[f32; 4]>,
+    lang: Lang,
+) -> TileResize {
+    let mut out = TileResize::default();
+    // Thinner on a small tile, so most of it still moves the card.
+    let band = (r.width().min(r.height()) * 0.18).clamp(3.0, 8.0);
+    let corner = (band * 2.0).min(14.0);
+    let (x, y) = (r.right(), r.bottom());
+    let area = |x0, y0, x1, y1| egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+    // A card folded to its title has no height of its own.
+    let handles = if node.title_only {
+        vec![(area(x - band, r.top(), x, y), true, false)]
+    } else {
+        vec![
+            (area(x - band, r.top(), x, y - corner), true, false),
+            (area(r.left(), y - band, x - corner, y), false, true),
+            (area(x - corner, y - corner, x, y), true, true),
+        ]
+    };
+    let hit = view.map_or(egui::Rect::EVERYTHING, |c| area(c[0], c[1], c[2], c[3]));
+    let start_key = Id::unique(("tile-resize-start", node.id));
+    type Start = ([f32; 4], egui::Pos2);
+    for (k, (rect, grow_w, grow_h)) in handles.into_iter().enumerate() {
+        let rect = rect.intersect(hit);
+        let id = Id::unique(("tile-resize", node.id, k));
+        // Pushed out of view while it is being dragged, it must still see the release.
+        if !rect.is_positive() && ui.ctx().dragged_id() != Some(id) {
+            continue;
+        }
+        let resp = ui.interact(rect, id, Sense::click_and_drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(match (grow_w, grow_h) {
+                (true, true) => egui::CursorIcon::ResizeNwSe,
+                (true, false) => egui::CursorIcon::ResizeHorizontal,
+                _ => egui::CursorIcon::ResizeVertical,
+            });
+            // Light up the grabbed edge so it's clear what will resize.
+            let (ar, ag, ab) = node.accent.rgb();
+            let stroke = egui::Stroke::new(2.5_f32, Color32::from_rgb(ar, ag, ab));
+            let painter = ui.painter().with_clip_rect(hit.intersect(ui.clip_rect()));
+            if grow_w {
+                let ends = [
+                    egui::pos2(x - 1.0, rect.top()),
+                    egui::pos2(x - 1.0, rect.bottom()),
+                ];
+                painter.line_segment(ends, stroke);
+            }
+            if grow_h {
+                let ends = [
+                    egui::pos2(rect.left(), y - 1.0),
+                    egui::pos2(rect.right(), y - 1.0),
+                ];
+                painter.line_segment(ends, stroke);
+            }
+        }
+        if resp.drag_started() {
+            out.started = true;
+            let o = ui
+                .input(|i| i.pointer.press_origin())
+                .unwrap_or(rect.center());
+            let start: Start = (node.tile_start(), o);
+            ui.data_mut(|d| d.insert_temp(start_key, start));
+        }
+        if resp.dragged()
+            && let Some((from, o)) = ui.data(|d| d.get_temp::<Start>(start_key))
+            && let Some(p) = ui.ctx().pointer_interact_pos()
+        {
+            let z = zoom.max(crate::zoom::MIN_ZOOM);
+            let by = [
+                if grow_w { (p.x - o.x) / z } else { 0.0 },
+                if grow_h { (p.y - o.y) / z } else { 0.0 },
+            ];
+            node.resize_tile(from, by);
+            out.changed = true;
+        }
+        if resp.drag_stopped() {
+            out.stopped = true;
+            ui.data_mut(|d| d.remove::<Start>(start_key));
+        }
+        if resp.double_clicked() {
+            node.reset_tile(grow_w, grow_h);
+            out.changed = true;
+        }
+        resp.on_hover_text(t(
+            lang,
+            match (grow_w, grow_h) {
+                (true, true) => "모서리 드래그: 크기 조절 · 더블클릭: 원래대로",
+                (true, false) => "가장자리 드래그: 너비 조절 · 더블클릭: 원래대로",
+                _ => "가장자리 드래그: 높이 조절 · 더블클릭: 원래대로",
+            },
+        ));
+    }
+    out
+}
+
+/// The card's prompt box, `height` px tall; longer text scrolls inside it. The second value
+/// is where the wheel belongs to it, when there is something to scroll.
+fn prompt_editor(
+    ui: &mut egui::Ui,
+    node: &mut crate::node::PromptNode,
+    width: f32,
+    height: f32,
+    lang: Lang,
+) -> (egui::Response, Option<[f32; 4]>) {
+    let row_h = ui.text_style_height(&egui::TextStyle::Body);
+    let rows = (((height - 8.0) / row_h + 0.01) as usize).max(1);
+    // A resized box takes any height, not whole rows: the card's edge stays under the pointer.
+    let simple = node.prompt_only && !node.picture_only;
+    let least = if simple || node.height_scale != 1.0 {
+        (height - 4.0).max(0.0)
+    } else {
+        0.0
+    };
+    // A bare multiline TextEdit grows with its text, so a long prompt had nothing to scroll:
+    // the wheel neither scrolled it nor zoomed (blocked by the scroll zone).
+    let out = egui::ScrollArea::vertical()
+        .id_salt(("card-prompt-scroll", node.id))
+        .max_height(height)
+        // Not held to the card's size of last frame: the box could then never grow.
+        .min_scrolled_height(height)
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut node.prompt)
+                    .id(Id::unique(("card-prompt", node.id)))
+                    .hint_text(t(lang, node.mode.prompt_hint_key()))
+                    .desired_rows(rows)
+                    .min_size(egui::vec2(0.0, least))
+                    .desired_width(width),
+            )
+        });
+    // Only register a scroll zone when content overflows: wheel over short text goes to zoom.
+    let r = out.inner_rect;
+    let zone = text_overflows(ui, &node.prompt, (width - 8.0).max(1.0), rows)
+        .then_some([r.min.x, r.min.y, r.max.x, r.max.y]);
+    (out.inner, zone)
+}
+
 /// Outline of a running card.
 /// Running: violet, so it is not the blue of the default accent, the links and the
 /// selection ring (in the Light theme the two read 1.00:1 apart).
@@ -534,6 +686,8 @@ pub(crate) const LINK_ADD_SHOWN: usize = 100;
 fn overview_tile(
     ui: &mut egui::Ui,
     node: &crate::node::PromptNode,
+    // A picture card's picture; `Some(None)` is one without (its icon is drawn).
+    cover: Option<Option<egui::TextureHandle>>,
     rect: egui::Rect,
     selected: bool,
     busy: bool,
@@ -541,6 +695,7 @@ fn overview_tile(
     clip: Option<[f32; 4]>,
     interactable: bool,
     pal: crate::theme::Palette,
+    canvas: Color32,
     lang: Lang,
 ) -> (Option<TileInput>, egui::Response) {
     let ctx = ui.ctx().clone();
@@ -569,8 +724,23 @@ fn overview_tile(
                 Some([r, g, b]) => Color32::from_rgb(r, g, b),
                 None => pal.window,
             };
-            p.rect_filled(r, egui::CornerRadius::same(4), fill);
-            let title_color = if contrast(ui.visuals().text_color(), fill) < 4.5 {
+            let bare = node.is_bare();
+            if !bare {
+                p.rect_filled(r, egui::CornerRadius::same(4), fill);
+            }
+            if let Some(tex) = &cover {
+                paint_cover(p, r, tex.as_ref(), node, fill, bare);
+                // Under about 30 px wide the words would be far larger than the picture.
+                if bare && !node.symbol_text.is_empty() && r.width() >= 30.0 {
+                    let z = r.width() / node.bare_size()[0].max(1.0);
+                    let size = (SYMBOL_TEXT * z).max(9.0);
+                    let width = r.width().max(150.0 * z);
+                    paint_symbol_text(p, r.center_bottom(), width, node, size, canvas);
+                }
+            }
+            let title_color = if cover.is_some() {
+                Color32::WHITE
+            } else if contrast(ui.visuals().text_color(), fill) < 4.5 {
                 on_fill(fill)
             } else {
                 ui.visuals().text_color()
@@ -585,6 +755,8 @@ fn overview_tile(
             } else if resp.hovered() {
                 // Hover answers before the click does.
                 egui::Stroke::new(1.5_f32, pal.accent.gamma_multiply(0.7))
+            } else if bare {
+                egui::Stroke::NONE
             } else {
                 egui::Stroke::new(1.0_f32, accent)
             };
@@ -602,16 +774,28 @@ fn overview_tile(
                 r.min,
                 egui::vec2(r.width(), (r.height() * 0.12).clamp(2.0, 8.0)),
             );
-            p.rect_filled(strip, egui::CornerRadius::same(4), accent);
+            if !bare {
+                p.rect_filled(strip, egui::CornerRadius::same(4), accent);
+            }
             // As many lines of the title as fit, ended with "…": one 8 px line cut it after
             // about five characters while the rest of the tile stayed empty.
-            if r.height() >= 22.0 && r.width() > 24.0 {
+            if !bare && r.height() >= 22.0 && r.width() > 24.0 {
                 let size = (r.height() * 0.16).clamp(10.0, 13.0);
                 // Room under the strip, above the state dot.
                 let room = r.max.y - strip.max.y - 12.0;
-                let rows = ((room / (size * 1.3)).floor() as usize).max(1);
+                // On a picture, one line at its foot.
+                let rows = if cover.is_some() {
+                    1
+                } else {
+                    ((room / (size * 1.3)).floor() as usize).max(1)
+                };
+                let words = if cover.is_some() && !node.symbol_text.is_empty() {
+                    &node.symbol_text
+                } else {
+                    &node.title
+                };
                 let mut job = egui::text::LayoutJob::simple(
-                    node.title.clone(),
+                    words.clone(),
                     egui::FontId::proportional(size),
                     title_color,
                     (r.width() - 8.0).max(8.0),
@@ -620,8 +804,19 @@ fn overview_tile(
                 job.wrap.break_anywhere = true;
                 job.wrap.overflow_character = Some('…');
                 let galley = p.layout_job(job);
+                let top = if cover.is_some() {
+                    let top = r.max.y - galley.size().y - 5.0;
+                    p.rect_filled(
+                        egui::Rect::from_min_max(egui::pos2(r.min.x, top - 2.0), r.max),
+                        egui::CornerRadius::same(4),
+                        CAPTION_BACK,
+                    );
+                    top
+                } else {
+                    strip.max.y + 2.0
+                };
                 p.with_clip_rect(r.shrink(2.0)).galley(
-                    egui::pos2(r.min.x + 4.0, strip.max.y + 2.0),
+                    egui::pos2(r.min.x + 4.0, top),
                     galley,
                     title_color,
                 );
@@ -629,6 +824,7 @@ fn overview_tile(
             // Output state dot: none / done / error / not run (a skip is not a success).
             let dot = match outcome(lang, &node.output) {
                 Outcome::None => None,
+                Outcome::Done if bare => None,
                 Outcome::Done => Some(crate::theme::ok_ink()),
                 Outcome::Error => Some(crate::theme::err_ink()),
                 Outcome::NotRun(_) => Some(WAIT_AMBER),
@@ -662,6 +858,264 @@ fn overview_tile(
     (input, resp)
 }
 
+/// Behind white words on a picture.
+const CAPTION_BACK: Color32 = Color32::from_black_alpha(175);
+
+/// Behind the picture on a card with a frame.
+fn cover_back(node: &crate::node::PromptNode, behind: Color32) -> Color32 {
+    let (ar, ag, ab) = node.accent.rgb();
+    behind.lerp_to_gamma(Color32::from_rgb(ar, ag, ab), 0.16)
+}
+
+/// Font size of the words under a symbol, at 100%.
+const SYMBOL_TEXT: f32 = 15.0;
+
+/// The words a person put under a node's picture, centered below `top` on a patch of the
+/// canvas's color (links and the grid run there). Returns where they end.
+fn paint_symbol_text(
+    p: &egui::Painter,
+    top: egui::Pos2,
+    width: f32,
+    node: &crate::node::PromptNode,
+    size: f32,
+    canvas: Color32,
+) -> f32 {
+    let ink = on_fill(canvas).gamma_multiply(if node.enabled { 1.0 } else { 0.5 });
+    let mut job = egui::text::LayoutJob::simple(
+        node.symbol_text.clone(),
+        egui::FontId::proportional(size),
+        ink,
+        width,
+    );
+    job.halign = egui::Align::Center;
+    job.wrap.max_rows = 2;
+    job.wrap.overflow_character = Some('…');
+    let galley = p.layout_job(job);
+    let at = top + egui::vec2(0.0, size * 0.3);
+    let around = galley
+        .rect
+        .translate(at.to_vec2())
+        .expand2(egui::vec2(size * 0.3, size * 0.1));
+    p.rect_filled(around, size * 0.3, canvas.gamma_multiply(0.85));
+    p.galley(at, galley, ink);
+    around.bottom()
+}
+
+/// The picture of a node: its own image, whole and in its shape, or its symbol. `bare`: with
+/// no card, so nothing is painted around it.
+fn paint_cover(
+    p: &egui::Painter,
+    r: egui::Rect,
+    tex: Option<&egui::TextureHandle>,
+    node: &crate::node::PromptNode,
+    behind: Color32,
+    bare: bool,
+) {
+    if !bare {
+        p.rect_filled(r, egui::CornerRadius::same(6), cover_back(node, behind));
+    }
+    // Off: faded, as the card's other parts are.
+    let dim = if node.enabled { 1.0 } else { 0.4 };
+    match tex {
+        Some(tex) => {
+            let [w, h] = tex.size().map(|s| (s as f32).max(1.0));
+            let fit = (r.width() / w).min(r.height() / h);
+            let at = egui::Rect::from_center_size(r.center(), egui::vec2(w * fit, h * fit));
+            let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            let round = if bare {
+                (at.width().min(at.height()) * 0.06).clamp(2.0, 16.0)
+            } else {
+                4.0
+            };
+            p.add(
+                egui::epaint::RectShape::filled(at, round, Color32::WHITE.gamma_multiply(dim))
+                    .with_texture(tex.id(), whole),
+            );
+        }
+        None => {
+            let share = if bare { 1.0 } else { 0.62 };
+            let at = egui::Rect::from_center_size(r.center(), r.size() * share);
+            crate::symbols::paint(p, at, crate::symbols::of_node(node), dim);
+        }
+    }
+}
+
+/// On a picture without a card: how the last run ended when it did not end well, and under
+/// it (from `under` down) the node's name while it is pointed at or picked.
+fn bare_marks(
+    p: &egui::Painter,
+    r: egui::Rect,
+    under: f32,
+    node: &crate::node::PromptNode,
+    named: bool,
+    z: f32,
+    lang: Lang,
+) {
+    let ended = match outcome(lang, &node.output) {
+        Outcome::Error => Some(crate::theme::err_ink()),
+        Outcome::NotRun(_) => Some(WAIT_AMBER),
+        _ => None,
+    };
+    if let Some(color) = ended {
+        let at = r.right_top() + egui::vec2(-9.0, 9.0) * z;
+        p.circle(
+            at,
+            7.0 * z,
+            color,
+            egui::Stroke::new(1.5 * z, Color32::WHITE),
+        );
+        p.text(
+            at,
+            egui::Align2::CENTER_CENTER,
+            "!",
+            egui::FontId::proportional(11.0 * z),
+            on_fill(color),
+        );
+    }
+    if named {
+        let mut job = egui::text::LayoutJob::simple(
+            node.title.clone(),
+            egui::FontId::proportional(13.0 * z),
+            Color32::WHITE,
+            r.width().max(140.0 * z),
+        );
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        let galley = p.layout_job(job);
+        let at = egui::Rect::from_center_size(
+            egui::pos2(r.center().x, under + 8.0 * z + galley.size().y / 2.0 + 2.0),
+            galley.size() + egui::vec2(12.0, 4.0) * z,
+        );
+        p.rect_filled(at, 6.0 * z, CAPTION_BACK);
+        p.galley(at.center() - galley.size() / 2.0, galley, Color32::WHITE);
+    }
+}
+
+/// The first words of an answer, for the foot of a picture.
+fn caption_of(output: &str) -> Option<String> {
+    let line = output
+        .lines()
+        .map(|l| l.trim_matches(|c: char| c.is_whitespace() || "#*>-|`_".contains(c)))
+        .find(|l| !l.is_empty())?;
+    Some(line.chars().take(120).collect())
+}
+
+/// What was pressed on a picture card's picture.
+#[derive(Clone, Copy, PartialEq)]
+enum CoverPress {
+    Run,
+    Cancel,
+    PickImage,
+}
+
+/// The words over a picture and its round run button.
+fn cover_overlay(
+    ui: &mut egui::Ui,
+    r: egui::Rect,
+    node: &crate::node::PromptNode,
+    (busy, waiting, bare): (bool, bool, bool),
+    z: f32,
+    accent: Color32,
+    lang: Lang,
+) -> Option<CoverPress> {
+    let mut pressed = None;
+    let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+    let side = (34.0 * z).min(r.height() * 0.6).min(r.width() * 0.4);
+    let foot = side + 8.0 * z;
+    let button = egui::Rect::from_min_size(
+        egui::pos2(r.right() - side - 6.0 * z, r.bottom() - side - 4.0 * z),
+        egui::vec2(side, side),
+    );
+    if bare {
+        // The picture alone: no words on it.
+    } else if let Some(text) = caption_of(&node.output) {
+        let strip = egui::Rect::from_min_max(egui::pos2(r.left(), r.bottom() - foot), r.max);
+        p.rect_filled(strip, egui::CornerRadius::same(6), CAPTION_BACK);
+        let mut job = egui::text::LayoutJob::simple(
+            text,
+            egui::FontId::proportional(13.0 * z),
+            Color32::WHITE,
+            (button.left() - r.left() - 16.0 * z).max(8.0),
+        );
+        job.wrap.max_rows = 2;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        let galley = p.layout_job(job);
+        let at = egui::pos2(r.left() + 8.0 * z, strip.center().y - galley.size().y / 2.0);
+        p.galley(at, galley, Color32::WHITE);
+    } else if node.image_path.is_none() && node.symbol.is_empty() {
+        let at = egui::Rect::from_min_max(
+            egui::pos2(r.left() + 8.0 * z, r.bottom() - foot),
+            egui::pos2(button.left() - 4.0 * z, r.bottom()),
+        );
+        let mut row = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(at)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        if row.small_button(t(lang, "이미지 선택")).clicked() {
+            pressed = Some(CoverPress::PickImage);
+        }
+    }
+    let can = if busy { !waiting } else { node.enabled };
+    let sense = if can { Sense::click() } else { Sense::hover() };
+    let resp = ui.interact(button, Id::unique(("cover-run", node.id)), sense);
+    let name = if busy {
+        t(lang, "■ 실행 취소")
+    } else {
+        t(lang, "▶ 실행")
+    };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can, name));
+    let fill = if !can {
+        Color32::from_gray(110)
+    } else if resp.hovered() || resp.has_focus() {
+        accent.lerp_to_gamma(Color32::BLACK, 0.2)
+    } else {
+        accent
+    };
+    let mark = on_fill(fill);
+    let c = button.center();
+    p.circle(
+        c,
+        side / 2.0,
+        fill,
+        egui::Stroke::new(1.5 * z, Color32::WHITE),
+    );
+    let s = side * 0.2;
+    if busy {
+        p.rect_filled(
+            egui::Rect::from_center_size(c, egui::vec2(s * 1.8, s * 1.8)),
+            2.0,
+            mark,
+        );
+    } else {
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(c.x - s * 0.8, c.y - s * 1.2),
+                egui::pos2(c.x + s * 1.3, c.y),
+                egui::pos2(c.x - s * 0.8, c.y + s * 1.2),
+            ],
+            mark,
+            egui::Stroke::NONE,
+        ));
+    }
+    // The second click of a double click must not stop, or repeat, what the first started.
+    if resp.clicked() && !resp.double_clicked() {
+        pressed = Some(if busy {
+            CoverPress::Cancel
+        } else {
+            CoverPress::Run
+        });
+    }
+    if busy {
+        resp.on_hover_text(name);
+    } else {
+        resp.on_hover_text(run_hint(lang, node.enabled, waiting, busy));
+    }
+    pressed
+}
+
 /// One-click card background colors (soft tints that keep dark text readable, plus one dark).
 pub(crate) const CARD_BG_PRESETS: [(&str, [u8; 3]); 6] = [
     ("노랑", [255, 244, 196]),
@@ -688,6 +1142,8 @@ pub(crate) struct NodeMenuInfo {
     pub(crate) enabled: bool,
     pub(crate) busy: bool,
     pub(crate) title_only: bool,
+    pub(crate) view: crate::node::CardView,
+    pub(crate) has_symbol: bool,
     pub(crate) has_inputs: bool,
     pub(crate) has_output: bool,
     pub(crate) has_bg: bool,
@@ -705,6 +1161,8 @@ impl NodeMenuInfo {
             enabled: node.enabled,
             busy,
             title_only: node.title_only,
+            view: node.view(),
+            has_symbol: !node.symbol.is_empty(),
             has_inputs: !node.inputs.is_empty(),
             has_output: !node.output.trim().is_empty(),
             has_bg: node.card_bg.is_some(),
@@ -724,6 +1182,12 @@ pub(crate) enum NodeMenuPick {
     Cancel,
     Toggle,
     Fold,
+    Simple,
+    Picture,
+    ImageOnly,
+    PickImage,
+    /// One of `symbols::PICKS`, or back to the image or the kind's own.
+    Symbol(Option<usize>),
     EditTitle,
     Clone,
     Link,
@@ -753,7 +1217,8 @@ fn menu_item(
 ) -> bool {
     let mut button = egui::Button::new(label);
     if !keys.is_empty() {
-        button = button.shortcut_text(keys);
+        let now = crate::commands::with_current_keys(keys);
+        button = button.shortcut_text(now.as_deref().unwrap_or(keys));
     }
     let clicked = ui.add_enabled(enabled, button).clicked();
     if clicked {
@@ -771,6 +1236,19 @@ pub(crate) fn right_click_copied(label: &egui::Response, text: &str, lang: Lang)
         let more = if text.chars().count() > 40 { "…" } else { "" };
         t(lang, "복사했습니다: {text}").replace("{text}", &format!("{preview}{more}"))
     })
+}
+
+/// Why a card's run button is off, or what it does.
+fn run_hint(lang: Lang, enabled: bool, waiting: bool, busy: bool) -> &'static str {
+    if !enabled {
+        t(lang, "OFF 상태입니다. 켜야 실행됩니다")
+    } else if waiting {
+        t(lang, "승인 대기 중")
+    } else if busy {
+        t(lang, "실행 중입니다")
+    } else {
+        t(lang, "이 노드만 실행합니다")
+    }
 }
 
 /// How many search results the left menu lists.
@@ -814,9 +1292,22 @@ fn grown_edge(edge: f32, step: f32, least: f32, limit: Option<f32>) -> f32 {
     }
 }
 
+/// The words under a node's symbol, edited in its menu.
+struct SymbolTextEdit<'a> {
+    text: &'a mut String,
+    /// The box took the keyboard: the state before the typing is kept for undo.
+    armed: bool,
+    typed: bool,
+}
+
 /// A node's right-click menu (title bar, card body, or zoomed-out tile). Inside a selection
 /// of several cards, the selection's actions come first.
-fn node_menu_ui(ui: &mut egui::Ui, info: NodeMenuInfo, lang: Lang) -> Option<NodeMenuPick> {
+fn node_menu_ui(
+    ui: &mut egui::Ui,
+    info: NodeMenuInfo,
+    words: &mut SymbolTextEdit<'_>,
+    lang: Lang,
+) -> Option<NodeMenuPick> {
     use NodeMenuPick as P;
     let mut pick = None;
     if info.selection > 1 {
@@ -845,7 +1336,7 @@ fn node_menu_ui(ui: &mut egui::Ui, info: NodeMenuInfo, lang: Lang) -> Option<Nod
         if menu_item(ui, true, t(lang, "선택 복사"), "Ctrl+C") {
             pick = Some(P::SelCopy);
         }
-        if menu_item(ui, true, t(lang, "선택 삭제"), "Del") {
+        if menu_item(ui, true, t(lang, "선택 삭제"), "Delete") {
             pick = Some(P::SelDelete);
         }
         ui.separator();
@@ -874,6 +1365,81 @@ fn node_menu_ui(ui: &mut egui::Ui, info: NodeMenuInfo, lang: Lang) -> Option<Nod
     if menu_item(ui, true, fold, "") {
         pick = Some(P::Fold);
     }
+    let simple = if info.view == crate::node::CardView::Prompt {
+        t(lang, "카드 전체 보기")
+    } else {
+        t(lang, "프롬프트만 보기 (심플)")
+    };
+    if menu_item(ui, true, simple, "S") {
+        pick = Some(P::Simple);
+    }
+    let picture = if info.view == crate::node::CardView::Picture {
+        t(lang, "카드 전체 보기")
+    } else {
+        t(lang, "이미지 카드로 보기")
+    };
+    if menu_item(ui, true, picture, "I") {
+        pick = Some(P::Picture);
+    }
+    let image = if info.view == crate::node::CardView::Image {
+        t(lang, "카드 전체 보기")
+    } else {
+        t(lang, "이미지만 보기")
+    };
+    if menu_item(ui, true, image, "O") {
+        pick = Some(P::ImageOnly);
+    }
+    if menu_item(ui, true, t(lang, "이미지 선택"), "") {
+        pick = Some(P::PickImage);
+    }
+    // It has a text box: a click in it must not close the menu.
+    let stays = egui::containers::menu::MenuConfig::new()
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let symbols = egui::containers::menu::SubMenuButton::new(t(lang, "심볼 선택")).config(stays);
+    symbols.ui(ui, |ui| {
+        let label = ui.label(t(lang, "심볼 아래 텍스트"));
+        let field = ui
+            .add(
+                egui::TextEdit::singleline(words.text)
+                    .id(Id::unique("symbol-text"))
+                    .char_limit(80)
+                    .desired_width(230.0),
+            )
+            .labelled_by(label.id);
+        words.armed |= field.gained_focus();
+        words.typed |= field.changed();
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            ui.close();
+        }
+        ui.add_space(4.0);
+        egui::Grid::new("symbol-picks")
+            .spacing(egui::vec2(6.0, 6.0))
+            .show(ui, |ui| {
+                for (i, (_, symbol)) in crate::symbols::PICKS.iter().enumerate() {
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), Sense::click());
+                    resp.widget_info(|| {
+                        let name = format!("{} {}", t(lang, "심볼 선택"), i + 1);
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+                    });
+                    let at = if resp.hovered() || resp.has_focus() {
+                        r
+                    } else {
+                        r.shrink(2.5)
+                    };
+                    crate::symbols::paint(ui.painter(), at, *symbol, 1.0);
+                    if resp.clicked() {
+                        pick = Some(P::Symbol(Some(i)));
+                        ui.close();
+                    }
+                    if i % 6 == 5 {
+                        ui.end_row();
+                    }
+                }
+            });
+        if menu_item(ui, info.has_symbol, t(lang, "기본값"), "") {
+            pick = Some(P::Symbol(None));
+        }
+    });
     if menu_item(ui, true, t(lang, "제목 편집"), "F2") {
         pick = Some(P::EditTitle);
     }
@@ -930,7 +1496,7 @@ fn node_menu_ui(ui: &mut egui::Ui, info: NodeMenuInfo, lang: Lang) -> Option<Nod
         pick = Some(P::ZoomTo);
     }
     let delete = egui::RichText::new(t(lang, "삭제")).color(crate::theme::err_ink());
-    if menu_item(ui, true, delete, "Del") {
+    if menu_item(ui, true, delete, "Delete") {
         pick = Some(P::Delete);
     }
     pick
@@ -2312,12 +2878,38 @@ impl App {
             P::UnlinkAll => return Some(NodeAction::UnlinkAll),
             P::OutputWindow => return Some(NodeAction::OutputWindow),
             P::ZoomTo => return Some(NodeAction::ZoomTo),
-            P::Toggle | P::Fold | P::Bg(_) => {
+            P::PickImage => self.file_dialogs.ask(FileFor::CardImage(id), lang),
+            P::Toggle
+            | P::Fold
+            | P::Simple
+            | P::Picture
+            | P::ImageOnly
+            | P::Symbol(_)
+            | P::Bg(_) => {
+                use crate::node::CardView;
+                let other = |now: CardView, want: CardView| {
+                    if now == want { CardView::Whole } else { want }
+                };
                 self.push_undo();
                 if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
                     match pick {
                         P::Toggle => n.enabled = !n.enabled,
                         P::Fold => n.title_only = !n.title_only,
+                        // Asked of a folded card, it opens to show the prompt.
+                        P::Simple => {
+                            n.set_view(other(n.view(), CardView::Prompt));
+                        }
+                        P::Picture => n.set_view(other(n.view(), CardView::Picture)),
+                        P::ImageOnly => n.set_view(other(n.view(), CardView::Image)),
+                        P::Symbol(which) => {
+                            n.symbol = which
+                                .and_then(|i| crate::symbols::PICKS.get(i))
+                                .map_or(String::new(), |(name, _)| name.to_string());
+                            // Picked on a card that shows no picture: it would change nothing.
+                            if which.is_some() && (n.title_only || !n.picture_only) {
+                                n.set_view(CardView::Image);
+                            }
+                        }
                         P::Bg(c) => n.card_bg = c,
                         _ => {}
                     }
@@ -2334,10 +2926,15 @@ impl App {
                 }
             }
             P::Memo => {
-                if self.nodes.iter().any(|n| n.id == id && n.title_only) {
+                // The memo is on the full card only.
+                if self
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == id && (n.title_only || n.prompt_only || n.picture_only))
+                {
                     self.push_undo();
                     if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
-                        n.title_only = false;
+                        n.set_view(crate::node::CardView::Whole);
                     }
                     self.mark_dirty();
                 }
@@ -4209,6 +4806,7 @@ impl App {
         let pal = palette(self.config.theme);
         let zoom = self.zoom;
         let canvas = self.canvas;
+        let canvas_fill = canvas_color(self.config.theme, self.config.canvas_bg);
         // ── Node cards ────────────────────────────────────────
         let mut actions: Vec<(usize, NodeAction)> = Vec::new();
         // Right-click menu choices. Applied after the loop.
@@ -4330,7 +4928,7 @@ impl App {
                     node.last_rect = Some([est.min.x, est.min.y, est.max.x, est.max.y]);
                     // Its size is the estimate it was drawn from. Derived back from a tile
                     // it came out at 0.4x, and fit view, groups and free spots used that.
-                    if node.size.is_none() {
+                    if node.size.is_none() || node.is_bare() {
                         node.size = Some(size);
                     }
                     if overview && on_screen {
@@ -4352,9 +4950,17 @@ impl App {
                         };
                         let selected = self.selected.contains(&node_id);
                         let info = NodeMenuInfo::of(node, busy, &self.selected);
+                        let cover = (node.picture_only && !node.title_only).then(|| {
+                            let path = node.cover_path()?;
+                            self.node_textures.load_for_tile(ctx, node_id, path)
+                        });
+                        if let Some(Some(tex)) = &cover {
+                            node.cover_aspect = Some(tex.aspect_ratio().recip());
+                        }
                         let (input, tile) = overview_tile(
                             tiles,
                             node,
+                            cover,
                             est,
                             selected,
                             busy,
@@ -4362,6 +4968,7 @@ impl App {
                             self.central_rect,
                             cards_interactable,
                             pal,
+                            canvas_fill,
                             lang,
                         );
                         // The same menu as the full card.
@@ -4370,11 +4977,50 @@ impl App {
                                 self.selected.clear();
                                 self.selected.insert(node_id);
                             }
+                            let mut words = SymbolTextEdit {
+                                text: &mut node.symbol_text,
+                                armed: false,
+                                typed: false,
+                            };
                             tile.context_menu(|ui| {
-                                if let Some(p) = node_menu_ui(ui, info, lang) {
+                                if let Some(p) = node_menu_ui(ui, info, &mut words, lang) {
                                     menu_picks.push((node_id, p));
                                 }
                             });
+                            let (armed, typed) = (words.armed, words.typed);
+                            text_armed |= armed;
+                            if typed {
+                                text_typed = true;
+                                node.show_symbol_text();
+                                self.dirty = true;
+                            }
+                        }
+                        // Its edges, for the tile at hand only: three more spots on each of
+                        // 5,000 tiles would cost more than the tiles do.
+                        let at_hand = tile.contains_pointer()
+                            || (selected && self.selected.len() == 1)
+                            || ctx.dragged_id().is_some_and(|d| {
+                                (0..3).any(|k| d == Id::unique(("tile-resize", node_id, k)))
+                            });
+                        if at_hand && cards_interactable && self.linking.is_none() {
+                            let node = &mut self.nodes[index];
+                            let did = tile_resize(tiles, node, est, zoom, self.central_rect, lang);
+                            if did.started {
+                                need_undo = true;
+                                // On drop, only push neighbors newly overlapped by the growth.
+                                let overlapped = overlapping_neighbours(&canvas_rects, &[node_id]);
+                                self.drop_baseline = Some((vec![node_id], overlapped));
+                            }
+                            if did.changed {
+                                self.dirty = true;
+                                self.status = t(lang, "너비 {w}% · 높이 {h}%")
+                                    .replace("{w}", &format!("{:.0}", node.width_scale * 100.0))
+                                    .replace("{h}", &format!("{:.0}", node.height_scale * 100.0));
+                            }
+                            if did.stopped {
+                                released.push(node_id);
+                                resized.push(node_id);
+                            }
                         }
                         if let Some(r) = input {
                             match r {
@@ -4496,6 +5142,43 @@ impl App {
                     } else if outcome(lang, &node.output) == Outcome::Error {
                         frame = frame.stroke(egui::Stroke::new(2.0_f32, crate::theme::err_ink()));
                     }
+                    // Only its title, its prompt or its picture: no body.
+                    let simple = node.prompt_only || node.picture_only;
+                    let compact = node.title_only || simple;
+                    let as_picture = node.picture_only && !node.title_only;
+                    // Waiting for approval it needs its buttons, and the card under them.
+                    let bare = node.is_bare() && !waiting;
+                    if bare {
+                        frame = egui::Frame::NONE;
+                    }
+                    // Card width grows/shrinks with wheel zoom and the width scale.
+                    // No upper bound.
+                    // Only a minimum so it never drops to 0 or below.
+                    let width_scale = node.width_scale.max(crate::node::MIN_SCALE);
+                    let card_w = (300.0 * width_scale * zoom).max(4.0);
+                    // Narrower than its buttons need, all of the card's content shrinks with
+                    // it. How much a whole card needs depends on the language and the mode:
+                    // learned from a layout that came out wider than asked (below).
+                    let need_key = Id::unique(("card-need", node_id, lang, node.mode.label()));
+                    let need = ctx
+                        .data(|d| d.get_temp::<f32>(need_key))
+                        .filter(|_| !compact)
+                        .unwrap_or(crate::node::FIT_W);
+                    let fit = if bare {
+                        1.0
+                    } else {
+                        (card_w / (need * zoom)).clamp(crate::node::MIN_SCALE, 1.0)
+                    };
+                    let z_ui = zoom.clamp(crate::node::LAYOUT_ZOOM_FLOOR, 2.5) * fit;
+                    let margin = if bare { 0.0 } else { (10.0 * fit).round() };
+                    frame = frame.inner_margin(margin);
+                    let pad = margin * 2.0;
+                    // Height on screen that one unit of the height scale is worth.
+                    let mut height_per = if as_picture {
+                        crate::node::PICTURE_H
+                    } else {
+                        crate::node::SIMPLE_PROMPT_H
+                    } * z_ui;
                     let card = frame.show(ui, |ui| {
                         // The card's background, under everything drawn next: a right click
                         // on empty card space or plain text opens the node menu (widgets on
@@ -4510,16 +5193,13 @@ impl App {
                                 Sense::click(),
                             )
                         });
-                        // Card width grows/shrinks with wheel zoom and the width scale.
-                        // No upper bound.
-                        // Only a minimum so it never drops to 0 or below.
-                        let card_w = (300.0 * node.width_scale.max(0.05) * zoom).max(4.0);
-                        let h_scale = node.height_scale.max(0.3);
-                        ui.set_min_width(card_w - 20.0);
-                        ui.set_max_width(card_w);
+                        let h_scale = node.height_scale.max(crate::node::MIN_SCALE);
+                        if !bare {
+                            ui.set_min_width(card_w - pad);
+                            ui.set_max_width(card_w);
+                        }
                         // Scale text and spacing with zoom: the card truly looks bigger.
                         // Clamp the range so text doesn't explode at extreme zoom.
-                        let z_ui = zoom.clamp(crate::node::LAYOUT_ZOOM_FLOOR, 2.5);
                         {
                             let style = ui.style_mut();
                             for font in style.text_styles.values_mut() {
@@ -4529,19 +5209,42 @@ impl App {
                             style.spacing.button_padding *= z_ui;
                             style.spacing.indent *= z_ui;
                             style.spacing.interact_size *= z_ui;
+                            // Widths egui gives to a list, a slider and the like.
+                            style.spacing.combo_width *= fit;
+                            style.spacing.slider_width *= fit;
+                            style.spacing.text_edit_width *= fit;
+                            style.spacing.icon_width *= fit;
+                            style.spacing.icon_width_inner *= fit;
+                            style.spacing.icon_spacing *= fit;
                         }
 
                         // Title bar: the whole bar is a drag handle.
                         // Title input etc. are drawn later, so they take priority.
                         // Without click_and_drag, clicks and double-clicks never register
                         // (selection, title editing, and link completion would all die).
-                        let (bar_rect, bar) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), (32.0 * z_ui).max(20.0)),
-                            Sense::click_and_drag(),
-                        );
+                        // Without a card the picture is the bar; a bar shows under it only
+                        // while the title is edited.
+                        let editing = self.editing_title == Some(node_id);
+                        let (bar_rect, bar) = if bare {
+                            let [w, h] = node.bare_size();
+                            let (r, pic) = ui.allocate_exact_size(
+                                egui::vec2(w * zoom, h * zoom),
+                                Sense::click_and_drag(),
+                            );
+                            let under = egui::Rect::from_min_size(
+                                r.left_bottom() + egui::vec2(0.0, 6.0 * z_ui),
+                                egui::vec2(300.0 * z_ui, 32.0 * z_ui),
+                            );
+                            (under, pic)
+                        } else {
+                            ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), (32.0 * z_ui).max(20.0)),
+                                Sense::click_and_drag(),
+                            )
+                        };
                         // Light up blue on hover to show it can be grabbed.
                         // Must be drawn before the contents so it doesn't cover the text.
-                        let bar_hot = bar.hovered() || bar.dragged();
+                        let bar_hot = !bare && (bar.hovered() || bar.dragged());
                         let (bar_fill, title_ink) = title_bar_colors(
                             card_bg,
                             card_ink,
@@ -4556,16 +5259,19 @@ impl App {
                                 bar_fill,
                             );
                         }
+                        if bare && editing {
+                            ui.painter().rect_filled(bar_rect, 6.0, ui.visuals().window_fill);
+                        }
                         // Three dots mark the handle instead of a glyph missing from the font
                         let grip = bar_rect.left_center();
-                        for dy in [-5.0_f32, 0.0, 5.0] {
+                        for dy in [-5.0_f32, 0.0, 5.0].into_iter().filter(|_| !bare) {
                             ui.painter().circle_filled(
                                 egui::Pos2::new(grip.x + 8.0, grip.y + dy * z_ui),
                                 1.8 * z_ui,
                                 accent,
                             );
                         }
-                        {
+                        if !bare || editing {
                             let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
                             row.horizontal(|ui| {
                                 ui.add_space(20.0);
@@ -4588,7 +5294,7 @@ impl App {
                                     }
                                 };
                                 // Folded, the body's spinner is hidden: it moves up here.
-                                if running && node.title_only {
+                                if running && compact {
                                     ui.spinner();
                                 } else {
                                     ui.label(egui::RichText::new(dot).color(dot_color).strong());
@@ -4646,7 +5352,12 @@ impl App {
                                     // Room is kept for what follows on the bar.
                                     let roomy_bar = card_w >= 250.0 * z_ui;
                                     let reserve = (28.0
-                                        + if roomy_bar { 86.0 } else { 0.0 }
+                                        + match (roomy_bar, simple) {
+                                            (true, false) => 86.0,
+                                            (true, true) => 112.0,
+                                            (false, true) => 26.0,
+                                            (false, false) => 0.0,
+                                        }
                                         + if self.touched.contains(&node_id) { 16.0 } else { 0.0 }
                                         + if self.runctl.retry.contains_key(&node_id) {
                                             70.0
@@ -4681,8 +5392,8 @@ impl App {
                                 let folded_job = self
                                     .pending
                                     .get(&node_id)
-                                    .filter(|_| node.title_only && !waiting);
-                                if roomy || folded_job.is_some() {
+                                    .filter(|_| compact && !waiting);
+                                if (roomy && !simple) || folded_job.is_some() {
                                     ui.label(subtle(match folded_job {
                                         Some(job) => format!(
                                             "{}{}",
@@ -4731,8 +5442,34 @@ impl App {
                                         "바뀐 것이 없어 지난 답을 다시 썼습니다",
                                     ));
                                 }
+                                // The simple card has no other place for these two.
+                                if simple {
+                                    // A picture has its own, larger one.
+                                    let run = (!as_picture).then(|| ui.add_enabled(
+                                        node.enabled && !busy,
+                                        egui::Button::new("▶").small(),
+                                    ));
+                                    let hint = run_hint(lang, node.enabled, waiting, busy);
+                                    if run.is_some_and(|run| {
+                                        run.on_hover_text(hint)
+                                            .on_disabled_hover_text(hint)
+                                            .clicked()
+                                    }) {
+                                        actions.push((node_id, NodeAction::Run));
+                                    }
+                                    if roomy
+                                        && ui
+                                            .small_button(t(lang, "펼치기"))
+                                            .on_hover_text(t(lang, "카드 전체 보기"))
+                                            .clicked()
+                                    {
+                                        node.set_view(crate::node::CardView::Whole);
+                                        self.dirty = true;
+                                    }
+                                }
                                 // Title edit button (same action as bar double-click)
                                 if roomy
+                                    && !simple
                                     && ui
                                         .small_button(t(lang, "편집"))
                                         .on_hover_text(t(lang, "제목을 편집합니다"))
@@ -4754,6 +5491,126 @@ impl App {
                                 }
                             });
                         }
+                        // The picture. All of it is a handle like the title bar: a click
+                        // selects, a drag moves the card.
+                        let mut opened_by_picture = false;
+                        let bar = if as_picture {
+                            let (r, pic) = if bare {
+                                (bar.rect, bar.clone())
+                            } else {
+                                let height = crate::node::PICTURE_H * h_scale * z_ui;
+                                ui.allocate_exact_size(
+                                    egui::vec2(card_w, height),
+                                    Sense::click_and_drag(),
+                                )
+                            };
+                            let image = node
+                                .cover_path()
+                                .map(str::to_string)
+                                .map(|path| self.node_textures.load(ctx, node_id, &path));
+                            let tex = match &image {
+                                Some(NodeImage::Ready(tex)) => Some(tex),
+                                _ => None,
+                            };
+                            if let Some(tex) = tex {
+                                node.cover_aspect = Some(tex.aspect_ratio().recip());
+                            }
+                            let behind = card_bg.unwrap_or(ui.visuals().window_fill);
+                            // In a frame the words have a line of it, under the picture.
+                            let words = !node.symbol_text.is_empty();
+                            let whole = r;
+                            let mut r = r;
+                            if words && !bare {
+                                let back = cover_back(node, behind);
+                                ui.painter().rect_filled(whole, 6.0, back);
+                                r.max.y -= (SYMBOL_TEXT * 1.8 * z_ui).min(r.height() * 0.5);
+                                let ink = on_fill(back);
+                                let mut job = egui::text::LayoutJob::simple(
+                                    node.symbol_text.clone(),
+                                    egui::FontId::proportional(SYMBOL_TEXT * z_ui),
+                                    ink,
+                                    (r.width() - 12.0 * z_ui).max(8.0),
+                                );
+                                job.wrap.max_rows = 1;
+                                job.wrap.break_anywhere = true;
+                                job.wrap.overflow_character = Some('…');
+                                let galley = ui.painter().layout_job(job);
+                                let line = egui::Rect::from_min_max(
+                                    egui::pos2(whole.left(), r.bottom()),
+                                    whole.max,
+                                );
+                                let at = line.center() - galley.size() / 2.0;
+                                ui.painter().galley(at, galley, ink);
+                            }
+                            paint_cover(ui.painter(), r, tex, node, behind, bare);
+                            let at_hand =
+                                ui.rect_contains_pointer(r) || self.selected.contains(&node_id);
+                            if bare {
+                                // The title's box comes there while it is edited.
+                                let under = if words && !editing {
+                                    paint_symbol_text(
+                                        ui.painter(),
+                                        r.center_bottom(),
+                                        r.width().max(150.0 * z_ui),
+                                        node,
+                                        SYMBOL_TEXT * z_ui,
+                                        canvas_fill,
+                                    )
+                                } else {
+                                    r.bottom()
+                                };
+                                let named = at_hand && !editing;
+                                bare_marks(ui.painter(), r, under, node, named, z_ui, lang);
+                            }
+                            let note = match &image {
+                                Some(NodeImage::Loading) => t(lang, "(이미지 불러오는 중…)"),
+                                Some(NodeImage::Missing) => t(lang, "(이미지를 찾을 수 없음)"),
+                                _ => "",
+                            };
+                            if !note.is_empty() {
+                                let ink = ui.visuals().text_color();
+                                ui.painter().with_clip_rect(r.intersect(ui.clip_rect())).text(
+                                    r.center_top() + egui::vec2(0.0, 6.0 * z_ui),
+                                    egui::Align2::CENTER_TOP,
+                                    note,
+                                    egui::FontId::proportional(12.0 * z_ui),
+                                    ink,
+                                );
+                            }
+                            // With no card its button comes when it is wanted.
+                            let press = (!bare || at_hand || busy).then(|| {
+                                let state = (busy, waiting, bare);
+                                cover_overlay(ui, r, node, state, z_ui, pal.accent, lang)
+                            });
+                            match press.flatten() {
+                                Some(CoverPress::Run) => actions.push((node_id, NodeAction::Run)),
+                                Some(CoverPress::Cancel) => {
+                                    actions.push((node_id, NodeAction::Cancel));
+                                }
+                                Some(CoverPress::PickImage) => {
+                                    self.file_dialogs.ask(FileFor::CardImage(node_id), lang);
+                                }
+                                None => {}
+                            }
+                            opened_by_picture = pic.double_clicked();
+                            if opened_by_picture
+                                && self.linking.is_none()
+                                && node.enabled
+                                && !busy
+                            {
+                                actions.push((node_id, NodeAction::Run));
+                            }
+                            let tip = t(lang, "더블클릭: 실행 · 드래그: 이동 · 우클릭: 메뉴");
+                            let words: String = node.output.trim().chars().take(400).collect();
+                            let tip = if words.is_empty() {
+                                tip.to_string()
+                            } else {
+                                format!("{words}\n\n{tip}")
+                            };
+                            bar.union(pic.on_hover_text(tip))
+                        } else {
+                            bar
+                        };
                         // Right click on the title bar or the card's background: node menu.
                         // A card outside the selection becomes the selection first.
                         if menu_on {
@@ -4762,15 +5619,27 @@ impl App {
                                     self.selected.clear();
                                     self.selected.insert(node_id);
                                 }
+                                let mut words = SymbolTextEdit {
+                                    text: &mut node.symbol_text,
+                                    armed: false,
+                                    typed: false,
+                                };
                                 resp.context_menu(|ui| {
-                                    if let Some(p) = node_menu_ui(ui, menu_info, lang) {
+                                    if let Some(p) = node_menu_ui(ui, menu_info, &mut words, lang) {
                                         menu_picks.push((node_id, p));
                                     }
                                 });
+                                let (armed, typed) = (words.armed, words.typed);
+                                text_armed |= armed;
+                                if typed {
+                                    text_typed = true;
+                                    node.show_symbol_text();
+                                    self.dirty = true;
+                                }
                             }
                         }
                         // Bar double-click edits the title (doesn't conflict with drag)
-                        if bar.double_clicked() && self.linking.is_none() {
+                        if bar.double_clicked() && !opened_by_picture && self.linking.is_none() {
                             need_undo = true;
                             self.editing_title = Some(node_id);
                             self.title_focus_pending = true;
@@ -4904,7 +5773,8 @@ impl App {
                             }
                         // While a link is armed, show a prominent connect button.
                         // Same action as a title-bar click, so pressing anywhere connects.
-                        if self.linking.is_some_and(|s| s != node_id)
+                        if !bare
+                            && self.linking.is_some_and(|s| s != node_id)
                             && ui
                                 .add_sized(
                                     [ui.available_width(), 28.0 * z_ui],
@@ -4918,13 +5788,15 @@ impl App {
                                 actions.push((node_id, NodeAction::LinkFrom(src)));
                             }
                         // Representative-image thumbnail (also shown in title-only mode)
-                        if let Some(path) = node.image_path.clone() {
+                        if let Some(path) =
+                            node.image_path.clone().filter(|_| !simple || node.title_only)
+                        {
                             match self.node_textures.load(ctx, node_id, &path) {
                                 NodeImage::Ready(tex) => {
                                     // Cap the height so tall portrait images don't take over the card.
                                     ui.add(
                                         egui::Image::new(&tex)
-                                            .max_width(card_w - 20.0)
+                                            .max_width(card_w - pad)
                                             .max_height(180.0 * z_ui),
                                     );
                                 }
@@ -4936,7 +5808,7 @@ impl App {
                                 }
                             }
                         }
-                        if node.title_only && self.approvals.contains_key(&node_id) {
+                        if compact && self.approvals.contains_key(&node_id) {
                             if let Some((_, _, paths)) = self.approvals.get(&node_id) {
                                 for path in paths {
                                     ui.label(
@@ -4962,7 +5834,19 @@ impl App {
                                 actions.push((node_id, NodeAction::PauseAuto));
                             }
                         }
-                        if !node.title_only {
+                        if node.prompt_only && !node.title_only && !as_picture {
+                            let height = crate::node::SIMPLE_PROMPT_H * h_scale * z_ui;
+                            let (resp, zone) =
+                                prompt_editor(ui, node, card_w - pad, height, lang);
+                            scroll_rects.extend(zone.map(|r| (node_id, r)));
+                            text_armed |= resp.gained_focus();
+                            if resp.changed() {
+                                text_typed = true;
+                                self.touched.insert(node_id);
+                                self.dirty = true;
+                            }
+                        }
+                        if !compact {
                             ui.separator();
                             // Click the memo to edit it where it sits; leaving the box shows
                             // the note again.
@@ -5002,7 +5886,7 @@ impl App {
                                         &mut node.memo,
                                         &node.memo_style,
                                         font,
-                                        card_w - 20.0,
+                                        card_w - pad,
                                         memo_field,
                                         t(lang, "나만 보는 메모 (모델에 보내지 않음)"),
                                     );
@@ -5040,7 +5924,7 @@ impl App {
                                         &node.memo,
                                         &node.memo_style,
                                         font,
-                                        card_w - 20.0,
+                                        card_w - pad,
                                         t(lang, "클릭해서 편집"),
                                     );
                                     let clicked = body.as_ref().is_some_and(|b| {
@@ -5192,7 +6076,7 @@ impl App {
                                             egui::TextEdit::multiline(text)
                                                 .id(Id::unique(("approval-draft", node_id)))
                                                 .desired_rows(4)
-                                                .desired_width(card_w - 28.0),
+                                                .desired_width((card_w - pad * 1.4).max(1.0)),
                                         )
                                     },
                                 );
@@ -5260,51 +6144,26 @@ impl App {
                             ui.separator();
 
                             ui.label(t(lang, node.mode.prompt_label_key()));
-                            let prompt_rows = (4.0 * h_scale).max(1.0).round() as usize;
-                            // A bare multiline TextEdit grows with its text, so a long prompt had
-                            // nothing to scroll: the wheel neither scrolled it nor zoomed (blocked
-                            // by the scroll zone). Cap it at the visible rows inside a ScrollArea.
+                            // Continuous: rounded to rows, the edge jumped and lagged the pointer.
+                            let prompt_rows = 4.0 * h_scale;
                             let row_h = ui.text_style_height(&egui::TextStyle::Body);
-                            let prompt_scroll = egui::ScrollArea::vertical()
-                                .id_salt(("card-prompt-scroll", node_id))
-                                .max_height(prompt_rows as f32 * row_h + 8.0)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut node.prompt)
-                                            .id(Id::unique(("card-prompt", node_id)))
-                                            .hint_text(t(lang, node.mode.prompt_hint_key()))
-                                            .desired_rows(prompt_rows)
-                                            .desired_width(card_w - 20.0),
-                                    )
-                                });
-                            let prompt_resp = prompt_scroll.inner;
-                            {
-                                // Only register a scroll zone when content overflows.
-                                // Wheel over short text goes to zoom.
-                                let pr = prompt_scroll.inner_rect;
-                                if text_overflows(ui, &node.prompt, card_w - 28.0, prompt_rows) {
-                                    scroll_rects
-                                        .push((node_id, [pr.min.x, pr.min.y, pr.max.x, pr.max.y]));
-                                }
-                            }
-                            if prompt_resp.gained_focus() {
-                                text_armed = true;
-                            }
+                            height_per = 4.0 * row_h;
+                            let (prompt_resp, zone) = prompt_editor(
+                                ui,
+                                node,
+                                card_w - pad,
+                                prompt_rows * row_h + 8.0,
+                                lang,
+                            );
+                            scroll_rects.extend(zone.map(|r| (node_id, r)));
+                            text_armed |= prompt_resp.gained_focus();
                             if prompt_resp.changed() {
                                 text_typed = true;
                                 self.touched.insert(node_id);
                                 self.dirty = true;
                             }
                             // Hover explains why running is unavailable (shared by top/bottom run buttons).
-                            let run_hint = if !node.enabled {
-                                t(lang, "OFF 상태입니다. 켜야 실행됩니다")
-                            } else if waiting {
-                                t(lang, "승인 대기 중")
-                            } else if busy {
-                                t(lang, "실행 중입니다")
-                            } else {
-                                t(lang, "이 노드만 실행합니다")
-                            };
+                            let run_hint = run_hint(lang, node.enabled, waiting, busy);
                             // Run button right under the prompt: no need to scroll down.
                             ui.horizontal(|ui| {
                                 let quick = ui.add_enabled(
@@ -5326,6 +6185,13 @@ impl App {
                                 if running {
                                     ui.spinner();
                                     ui.label(subtle(t(lang, "작업 중…")));
+                                } else if ui
+                                    .button(t(lang, "심플"))
+                                    .on_hover_text(t(lang, "프롬프트만 보기 (심플)"))
+                                    .clicked()
+                                {
+                                    node.prompt_only = true;
+                                    self.dirty = true;
                                 }
                             });
 
@@ -5546,7 +6412,7 @@ impl App {
                                                 egui::TextEdit::multiline(&mut node.memo)
                                                     .id(Id::unique(("card-memo", node_id)))
                                                     .desired_rows(2)
-                                                    .desired_width(card_w - 28.0)
+                                                    .desired_width((card_w - pad * 1.4).max(1.0))
                                                     .hint_text(t(
                                                         lang,
                                                         "나만 보는 메모 (모델에 보내지 않음)",
@@ -5818,7 +6684,7 @@ impl App {
                                                 egui::TextEdit::multiline(&mut node.system)
                                                     .id(Id::unique(("card-system", node_id)))
                                                     .desired_rows(2)
-                                                    .desired_width(card_w - 28.0)
+                                                    .desired_width((card_w - pad * 1.4).max(1.0))
                                                     .hint_text(t(
                                                         lang,
                                                         "예: 너는 친절한 한국어 튜터야.",
@@ -6245,6 +7111,8 @@ impl App {
                                 let out = egui::ScrollArea::vertical()
                                     .id_salt(("card-out", node_id))
                                     .max_height(110.0 * h_scale * z_ui)
+                                    // Not held to the card's size of last frame.
+                                    .min_scrolled_height(110.0 * h_scale * z_ui)
                                     .show(ui, |ui| {
                                         let (shown, cut) = crate::node::head(
                                             &node.output,
@@ -6277,6 +7145,8 @@ impl App {
                                 out_overflows = out.content_size.y > out.inner_rect.height() + 1.0;
                             });
                             if out_overflows {
+                                // A full answer box grows with the card too.
+                                height_per += 110.0 * z_ui;
                                 let or_ = out_frame.response.rect;
                                 scroll_rects
                                     .push((node_id, [or_.min.x, or_.min.y, or_.max.x, or_.max.y]));
@@ -6398,17 +7268,11 @@ impl App {
                                     let d = corner.drag_delta();
                                     // Divide by the zoom factor so resizing feels the same at any zoom.
                                     let z = zoom.max(crate::zoom::MIN_ZOOM);
-                                    // Width stops at the right-panel boundary (based on the previous screen rect).
-                                    let dx = match (node.last_rect, self.central_rect) {
-                                        (Some(r), Some(c)) if d.x > 0.0 => {
-                                            d.x.min((c[2] - r[2]).max(0.0))
-                                        }
-                                        _ => d.x,
-                                    };
+                                    let least = crate::node::MIN_SCALE;
                                     node.width_scale =
-                                        (node.width_scale + dx / (300.0 * z)).max(0.05);
+                                        (node.width_scale + d.x / (300.0 * z)).max(least);
                                     node.height_scale =
-                                        (node.height_scale + d.y / (200.0 * z)).max(0.3);
+                                        (node.height_scale + d.y / height_per).max(least);
                                     self.dirty = true;
                                 }
                                 if corner.double_clicked() {
@@ -6421,21 +7285,34 @@ impl App {
                                     "모서리 드래그: 크기 조절 · 더블클릭: 원래대로",
                                 ));
                             });
-                        } // if !title_only
+                        } // if !compact
                     });
                     // Edge resize like a desktop window: right edge = width, bottom edge = height,
                     // bottom-right corner = both. The bands sit in the card's outer margin (plus a
                     // little outside), so they never cover its widgets; registered last, they win
                     // over the card body.
                     let cr = card.response.rect;
-                    if running && node.title_only {
+                    if !compact && cr.width() > card_w + pad + 4.0 && need < 300.0 {
+                        // Capped: an answer too wide to wrap does not shrink the whole card.
+                        let natural = (cr.width() - pad) / (zoom * fit);
+                        let natural = natural.clamp(need + 1.0, 300.0);
+                        ctx.data_mut(|d| d.insert_temp(need_key, natural));
+                        if fit < 1.0 || node.width_scale < 1.0 {
+                            ctx.request_repaint();
+                        }
+                    }
+                    if running && compact {
                         paint_running_sweep(ui.painter(), cr, radius as f32, ctx.input(|i| i.time));
                     }
-                    let band = 8.0_f32;
+                    // A tiny card keeps a middle to move it by.
+                    let side = cr.width().min(cr.height());
+                    let band = 8.0_f32.min(side * 0.2);
                     let outer = 4.0_f32;
-                    let corner_len = 18.0_f32;
+                    let corner_len = 18.0_f32.min(side * 0.35);
                     let folded = node.title_only;
-                    let mut handles: Vec<(egui::Rect, bool, bool)> = Vec::new();
+                    // Named, not numbered: spots come and go with the size while one is dragged.
+                    let spot = |name: &str| Id::unique(("edge-resize", node_id, name));
+                    let mut handles: Vec<(Id, egui::Rect, bool, bool)> = Vec::new();
                     // Right edge, split around the output port so linking keeps working.
                     let port_y = cr.center().y;
                     let right_end = cr.bottom() - corner_len;
@@ -6443,6 +7320,7 @@ impl App {
                     // runs past it, inside the card: the port is only grabbed from outside.
                     if folded {
                         handles.push((
+ spot("folded"),
                             egui::Rect::from_min_max(
                                 egui::pos2(cr.right() - band, cr.top() + 4.0),
                                 egui::pos2(cr.right(), cr.bottom() - 4.0),
@@ -6455,16 +7333,17 @@ impl App {
                         Vec::new()
                     } else {
                         vec![
-                            (cr.top() + 4.0, port_y - PORT_HIT),
-                            (port_y + PORT_HIT, right_end),
+                            (spot("upper"), cr.top() + 4.0, port_y - PORT_HIT),
+                            (spot("lower"), port_y + PORT_HIT, right_end),
                         ]
                     };
-                    for (y0, y1) in unfolded_edge {
-                        if y1 - y0 >= 4.0 {
+                    for (id, y0, y1) in unfolded_edge {
+                        if y1 - y0 >= 4.0 || ctx.dragged_id() == Some(id) {
                             handles.push((
+ id,
                                 egui::Rect::from_min_max(
                                     egui::pos2(cr.right() - band, y0),
-                                    egui::pos2(cr.right() + outer, y1),
+                                    egui::pos2(cr.right() + outer, y1.max(y0)),
                                 ),
                                 true,
                                 false,
@@ -6473,6 +7352,7 @@ impl App {
                     }
                     if !folded {
                         handles.push((
+ spot("bottom"),
                             egui::Rect::from_min_max(
                                 egui::pos2(cr.left() + 4.0, cr.bottom() - band),
                                 egui::pos2(cr.right() - corner_len, cr.bottom() + outer),
@@ -6481,6 +7361,7 @@ impl App {
                             true,
                         ));
                         handles.push((
+ spot("corner"),
                             egui::Rect::from_min_max(
                                 egui::pos2(cr.right() - corner_len, cr.bottom() - corner_len),
                                 cr.right_bottom() + egui::vec2(outer, outer),
@@ -6490,10 +7371,10 @@ impl App {
                         ));
                     }
                     let start_key = Id::unique(("edge-resize-start", node_id));
-                    for (k, (rect, grow_w, grow_h)) in handles.into_iter().enumerate() {
+                    for (id, rect, grow_w, grow_h) in handles {
                         let resp = ui.interact(
                             rect,
-                            Id::unique(("edge-resize", node_id, k)),
+                            id,
                             Sense::click_and_drag(),
                         );
                         if resp.hovered() || resp.dragged() {
@@ -6542,37 +7423,37 @@ impl App {
                                 .input(|i| i.pointer.press_origin())
                                 .unwrap_or(rect.center());
                             ctx.data_mut(|m| {
-                                m.insert_temp(
-                                    start_key,
-                                    [node.width_scale, node.height_scale, o.x, o.y, cr.right()],
-                                )
+                                m.insert_temp(start_key, [node.width_scale, o.x, o.y, cr.bottom()])
                             });
                         }
                         if resp.dragged() {
-                            let start = ctx.data(|m| m.get_temp::<[f32; 5]>(start_key));
+                            let start = ctx.data(|m| m.get_temp::<[f32; 4]>(start_key));
                             if let (Some(s), Some(p)) = (start, ctx.pointer_interact_pos()) {
                                 // Divide by the zoom factor so resizing feels the same at any zoom.
                                 let z = zoom.max(crate::zoom::MIN_ZOOM);
-                                if grow_w {
-                                    // Width stops at the right-panel boundary.
-                                    let mut dx = p.x - s[2];
-                                    if let Some(c) = self.central_rect {
-                                        dx = dx.min((c[2] - s[4]).max(0.0));
-                                    }
-                                    let wanted = (s[0] + dx / (300.0 * z)).max(0.05);
-                                    // Content already holds the card wider than asked: going
-                                    // lower only builds a stretch that does nothing on the way back.
-                                    let held = node.last_rect.is_some_and(|r| {
-                                        r[2] - r[0] > 300.0 * node.width_scale * z + 1.0
-                                    });
-                                    if !held || wanted > node.width_scale {
-                                        node.width_scale = wanted;
-                                    }
+                                if bare {
+                                    let x = if grow_w { p.x - s[1] } else { 0.0 };
+                                    let y = if grow_h { p.y - s[2] } else { 0.0 };
+                                    node.resize_bare(s[0], [x / z, y / z]);
                                 }
-                                if grow_h {
-                                    // The output box is what grows: 110 px per unit of scale.
-                                    node.height_scale =
-                                        (s[1] + (p.y - s[3]) / (110.0 * z)).max(0.3);
+                                if grow_w && !bare {
+                                    // Anywhere: over a panel it goes on under it.
+                                    node.width_scale = (s[0] + (p.x - s[1]) / (300.0 * z))
+                                        .max(crate::node::MIN_SCALE);
+                                }
+                                if grow_h && !bare {
+                                    // By how far the edge is from where it was asked to be:
+                                    // what else is on the card changes height on the way (an
+                                    // answer stops filling its box, text shrinks to fit).
+                                    let off = s[3] + (p.y - s[2]) - cr.bottom();
+                                    let before = node.height_scale;
+                                    if off.abs() > 0.5 {
+                                        node.height_scale = (before + off / height_per.max(0.1))
+                                            .max(crate::node::MIN_SCALE);
+                                    }
+                                    if node.height_scale != before {
+                                        ctx.request_repaint();
+                                    }
                                 }
                                 self.dirty = true;
                                 self.status = t(lang, "너비 {w}% · 높이 {h}%")
@@ -6583,13 +7464,13 @@ impl App {
                         if resp.drag_stopped() {
                             released.push(node_id);
                             resized.push(node_id);
-                            ctx.data_mut(|m| m.remove::<[f32; 5]>(start_key));
+                            ctx.data_mut(|m| m.remove::<[f32; 4]>(start_key));
                         }
                         if resp.double_clicked() {
-                            if grow_w {
+                            if grow_w || bare {
                                 node.width_scale = 1.0;
                             }
-                            if grow_h {
+                            if grow_h && !bare {
                                 node.height_scale = 1.0;
                             }
                             self.dirty = true;

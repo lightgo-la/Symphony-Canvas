@@ -14,6 +14,9 @@ const MAX_DECODING: usize = 4;
 /// A file that does not decode (missing, broken, still being written) waits this long.
 const RETRY_AFTER: Duration = Duration::from_secs(3);
 
+/// Most pictures held when zoomed-out tiles ask for more.
+const MAX_ON_TILES: usize = 200;
+
 pub(crate) enum NodeImage {
     Ready(egui::TextureHandle),
     Loading,
@@ -45,13 +48,18 @@ fn limits() -> image::Limits {
     limits
 }
 
-fn decode(path: &str) -> Option<egui::ColorImage> {
+/// A picture file, within the limits above.
+pub(crate) fn read(path: &str) -> Option<image::DynamicImage> {
     let mut reader = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
         .ok()?;
     reader.limits(limits());
-    let rgba = reader.decode().ok()?.thumbnail(640, 640).to_rgba8();
+    reader.decode().ok()
+}
+
+fn decode(path: &str) -> Option<egui::ColorImage> {
+    let rgba = read(path)?.thumbnail(640, 640).to_rgba8();
     if rgba.width() == 0 || rgba.height() == 0 {
         return None;
     }
@@ -114,6 +122,26 @@ impl NodeImages {
         });
         self.decoding.insert(node_id, (path.to_string(), rx));
         NodeImage::Loading
+    }
+
+    /// The same for a card drawn as a tile: zoomed out, thousands can be in view at once, and
+    /// each picture holds over a megabyte of graphics memory. Past the limit, none.
+    pub(crate) fn load_for_tile(
+        &mut self,
+        ctx: &egui::Context,
+        node_id: usize,
+        path: &str,
+    ) -> Option<egui::TextureHandle> {
+        if self.ready.len() + self.decoding.len() >= MAX_ON_TILES
+            && !self.ready.contains_key(&node_id)
+            && !self.decoding.contains_key(&node_id)
+        {
+            return None;
+        }
+        match self.load(ctx, node_id, path) {
+            NodeImage::Ready(tex) => Some(tex),
+            NodeImage::Loading | NodeImage::Missing => None,
+        }
     }
 
     /// Frees the slots of decodes that ended, keeping their pictures for when the card
@@ -238,6 +266,24 @@ mod tests {
         assert!(images.contains_key(&1));
         assert!(images.decoding.is_empty());
         assert!(matches!(images.load(&ctx, 1, &path), NodeImage::Ready(_)));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tiles_stop_loading_pictures_at_the_limit() {
+        let ctx = egui::Context::default();
+        let path = png("tiles", 2);
+        let mut images = NodeImages::default();
+        let shown = (0..MAX_ON_TILES + 20)
+            .filter(|id| images.load_for_tile(&ctx, *id, &path).is_some())
+            .count();
+        assert_eq!(shown, MAX_ON_TILES);
+        assert!(images.load_for_tile(&ctx, 3, &path).is_some(), "kept");
+        // A card laid out in full still gets its own.
+        assert!(matches!(
+            images.load(&ctx, 9999, &path),
+            NodeImage::Ready(_)
+        ));
         let _ = std::fs::remove_file(&path);
     }
 

@@ -72,6 +72,54 @@ pub fn threads_url(text: &str) -> String {
     )
 }
 
+/// The most an X post without a subscription holds, as X counts it.
+const X_POST: usize = 280;
+
+/// What X counts a character as: one for Latin, Cyrillic, Arabic and the like and for
+/// common punctuation, two for the rest (Hangul, Han, kana, emoji).
+fn x_weight(c: char) -> usize {
+    match c as u32 {
+        0..=4351 | 8192..=8205 | 8208..=8223 | 8242..=8247 => 1,
+        _ => 2,
+    }
+}
+
+/// `text` as one X post: whole when it fits, else its start and "…".
+fn x_post(text: &str) -> String {
+    if text.chars().map(x_weight).sum::<usize>() <= X_POST {
+        return text.to_string();
+    }
+    let mut left = X_POST - x_weight('…');
+    let mut out: String = text
+        .chars()
+        .take_while(|c| {
+            let fits = x_weight(*c) <= left;
+            left = left.saturating_sub(x_weight(*c));
+            fits
+        })
+        .collect();
+    out.truncate(out.trim_end().len());
+    out.push('…');
+    out
+}
+
+/// X's post composer with the text in it.
+pub fn x_url(text: &str) -> String {
+    format!(
+        "https://x.com/intent/tweet?text={}",
+        percent_encode(&x_post(text))
+    )
+}
+
+/// LinkedIn's post composer with the start of the text in it. Not a documented link, so the
+/// text is on the clipboard as well.
+pub fn linkedin_url(text: &str) -> String {
+    format!(
+        "https://www.linkedin.com/feed/?shareActive=true&text={}",
+        truncate_encoded(&truncate_chars(text, 3000), 4000)
+    )
+}
+
 /// Instagram has no text prefill, so this opens home.
 pub fn instagram_url() -> &'static str {
     "https://www.instagram.com/"
@@ -167,6 +215,45 @@ mod tests {
     fn truncates_by_chars_not_bytes() {
         assert_eq!(truncate_chars("가나다라", 2), "가나");
         assert_eq!(truncate_chars("abc", 10), "abc");
+    }
+
+    #[test]
+    fn an_x_post_fits_what_x_allows() {
+        let weigh = |s: &str| s.chars().map(x_weight).sum::<usize>();
+        assert_eq!(x_post("짧은 글"), "짧은 글");
+        assert_eq!(x_post(&"a".repeat(280)), "a".repeat(280));
+        // 140 Hangul syllables fill a post.
+        assert_eq!(x_post(&"가".repeat(140)), "가".repeat(140));
+        for text in ["가".repeat(141), "a".repeat(281), "가 나\n😀b ".repeat(90)] {
+            let post = x_post(&text);
+            assert!(
+                post.ends_with('…') && weigh(&post) <= 280,
+                "{}",
+                weigh(&post)
+            );
+            assert!(weigh(&post) >= 274, "cut too early: {}", weigh(&post));
+            assert!(text.starts_with(post.trim_end_matches('…')));
+        }
+        let url = x_url("a&b=c #가");
+        assert_eq!(
+            url,
+            "https://x.com/intent/tweet?text=a%26b%3Dc%20%23%EA%B0%80"
+        );
+    }
+
+    #[test]
+    fn a_linkedin_link_stays_short_and_whole() {
+        assert_eq!(
+            linkedin_url("가 b"),
+            "https://www.linkedin.com/feed/?shareActive=true&text=%EA%B0%80%20b"
+        );
+        let long = linkedin_url(&"가".repeat(5000));
+        assert!(long.len() < 4100);
+        assert_eq!(
+            (long.len() - linkedin_url("").len()) % 9,
+            0,
+            "half a character"
+        );
     }
 
     #[test]

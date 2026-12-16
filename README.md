@@ -45,6 +45,9 @@
 - **🧪 Local Evaluation Suites, Semantic Versioning & FinOps:** Run dataset-driven regression suites (`{{var.column}}` bindings, deterministic assertions + LLM judge grading), compare run-semantic canvas snapshots, estimate batch token costs upfront, enforce hard USD budget caps, submit 50%-off provider Batch API jobs, and configure escalating model fallback chains.
 - **🛡️ Taint-Tracked Security & Accessibility:** **Windows DPAPI**, the **macOS Keychain** or the **Linux keyring** encrypts saved secrets per OS user (or keep keys strictly in volatile RAM); untrusted canvases and external web/file inputs are **taint-tracked** and pause for explicit human approval before any side-effect node (`Http`, `Notify`, `FileWrite`, `SystemWrite`, `Python`); child processes end with their whole tree (**Windows Job Objects**, process groups on macOS and Linux); **34 themes**, a **UI in 34 languages**, and **AccessKit** screen-reader support come built in.
 - **🧭 Icon Rails & Feature Pages:** A left rail (Run, File, Make, Node, Edit, View, Settings) and a right rail (Results, Selected node, AI analysis, Share) open each function as a page of cards and tiles beside the canvas; pressing the open icon again folds the page away. Every feature window shares one frame (painted icon header, weighted footer buttons, one Esc/close registry), and narrow windows give room to the canvas first.
+- **🖼️ Node Views, Symbols & Free Sizing:** Show a node as the whole card, its prompt only, a picture card, or a bare image without a frame. Every node kind has its own symbol; pick another of 36, use your own image, and write a caption under it. Nodes resize by their edges and corner at any zoom, with no upper limit.
+- **⚡ Keyboard-Driven Canvas:** A searchable command palette, leader-key sequences, letter hints that jump to a card, and a shortcut editor to rebind commands.
+- **📤 Sharing & Image Export:** Share results to X and LinkedIn as well as by email or clipboard, and save the results as one PNG picture.
 - **🌐 34 UI Languages:** Korean, English, Simplified and Traditional Chinese, Japanese, Spanish, French, German, Portuguese, Russian, Italian, Turkish, Vietnamese, Indonesian, Malay, Polish, Ukrainian, Dutch, Filipino, Swahili, Romanian, Czech, Greek, Hungarian, Swedish, Uzbek, Azerbaijani, Danish, Finnish, Norwegian, Slovak, Bulgarian, Croatian and Serbian. The first run follows the system language; each language draws with a system font that has its script (Chinese and Japanese with their own Han shapes). Languages other than Korean and English are machine translations, checked for every key, placeholder and line break; corrections are welcome.
 
 ---
@@ -173,11 +176,13 @@ When passing the package on, keep `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.
 
 ## ⌨️ 6. Essential Keyboard Shortcuts
 
-Press **`F1`** anytime in the app to open the complete shortcut reference.
+Press **`F1`** anytime in the app to open the complete shortcut reference, where every command's keys can be changed.
 
 | Shortcut | Action |
 |---|---|
 | `Ctrl+Enter` / `Shift+Enter` | Run all enabled (`ON`) nodes / Run selected nodes |
+| `Ctrl+K` / `Space` / `G` | Command palette / Leader-key panel / Letters on the cards to jump to one |
+| `S` / `I` / `O` | Show the selection as prompt only / picture card / bare image (press again for the whole card) |
 | `Esc ×2` or `Shift+Esc` | Cancel all active worker runs |
 | `Ctrl+N` / `Ctrl+D` / `Delete ×2` | Add new node / Duplicate selection / Two-step safe delete |
 | `L` / `Ctrl+G` | Chain-link selected nodes in order / Group selected nodes |
@@ -189,7 +194,7 @@ Press **`F1`** anytime in the app to open the complete shortcut reference.
 
 ---
 
-## 📁 7. Project Structure (69 Modules)
+## 📁 7. Project Structure (73 Modules)
 
 ```text
 src/
@@ -248,6 +253,10 @@ src/
 ├── nodeimage.rs     Off-thread image decoding & GPU texture upload cache
 ├── alarm.rs         Non-blocking Telegram, Discord & WhatsApp completion notifications
 ├── share.rs         Email, social & clipboard sharing helpers
+├── commands.rs      Every keyboard command: keys, leader sequences, search & user key map
+├── keyui.rs         Command palette, leader panel, card letters & shortcut editor
+├── resultimage.rs   Results rendered to one PNG picture
+├── symbols.rs       Symbol badge of every node kind, and the ones to pick from
 ├── otel.rs          OpenTelemetry GenAI semantic-convention OTLP/HTTP span exporter
 ├── secret.rs        Per-user credential encryption (Windows DPAPI, macOS Keychain, Linux keyring)
 ├── store.rs         JSON autosave/restore & credential-stripped sharing export
@@ -268,11 +277,11 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **1,233 automated tests** (including **40,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **1,294 automated tests** (including **40,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (1,233 unit + usability + QC tests)
+cargo t                                  # Full test suite (1,294 unit + usability + QC tests)
 cargo t -- qc_                           # Run 30k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check

@@ -182,6 +182,23 @@ pub struct PromptNode {
     /// Show title only (collapsed).
     #[serde(default)]
     pub title_only: bool,
+    /// Simple view: the title bar and the prompt, nothing else.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_only: bool,
+    /// Picture view: the title bar and the node's picture (or its mode's icon) with a run
+    /// button on it, nothing else. Comes before `prompt_only`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub picture_only: bool,
+    /// With `picture_only`: the picture alone, with no card around it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub frameless: bool,
+    /// The symbol picked for the picture view (see `symbols::PICKS`), in place of the
+    /// node's own image. Empty: the image, or its kind's symbol.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub symbol: String,
+    /// The person's words under the picture or symbol. Empty: none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub symbol_text: String,
     /// Representative image file path. None when absent.
     #[serde(default)]
     pub image_path: Option<String>,
@@ -226,6 +243,10 @@ pub struct PromptNode {
     /// overview-tile cards keep exact rects without laying the card out. Memory-only.
     #[serde(skip)]
     pub size: Option<[f32; 2]>,
+    /// Height over width of the picture as last shown. Memory-only: a picture without a
+    /// card takes its shape from it.
+    #[serde(skip)]
+    pub cover_aspect: Option<f32>,
 }
 
 fn default_max_steps() -> u32 {
@@ -302,6 +323,11 @@ impl PromptNode {
             knowledge_k: default_knowledge_k(),
             answered_by: None,
             title_only: false,
+            prompt_only: false,
+            picture_only: false,
+            frameless: false,
+            symbol: String::new(),
+            symbol_text: String::new(),
             image_path: None,
             audio_path: None,
             tts_engine: Default::default(),
@@ -316,6 +342,7 @@ impl PromptNode {
             sched: NodeSched::default(),
             last_rect: None,
             size: None,
+            cover_aspect: None,
         }
     }
 
@@ -378,6 +405,11 @@ impl PromptNode {
             knowledge_k: self.knowledge_k,
             answered_by: None,
             title_only: self.title_only,
+            prompt_only: self.prompt_only,
+            picture_only: self.picture_only,
+            frameless: self.frameless,
+            symbol: self.symbol.clone(),
+            symbol_text: self.symbol_text.clone(),
             image_path: self.image_path.clone(),
             audio_path: self.audio_path.clone(),
             tts_engine: self.tts_engine,
@@ -387,13 +419,78 @@ impl PromptNode {
             last_cost: None,
             prev_output: None,
             last_done: None,
-            width_scale: self.width_scale.max(0.05),
-            height_scale: self.height_scale.max(0.3),
+            width_scale: self.width_scale.max(MIN_SCALE),
+            height_scale: self.height_scale.max(MIN_SCALE),
             // Start with the schedule off so the copy does not fire on the original's schedule.
             sched: NodeSched::default(),
             last_rect: None,
             size: self.size,
+            cover_aspect: self.cover_aspect,
         }
+    }
+
+    /// How the card shows when it is not folded to its title.
+    pub fn view(&self) -> CardView {
+        match (self.picture_only, self.frameless, self.prompt_only) {
+            (true, true, _) => CardView::Image,
+            (true, false, _) => CardView::Picture,
+            (false, _, true) => CardView::Prompt,
+            (false, _, false) => CardView::Whole,
+        }
+    }
+
+    /// Opens the card and shows it that way.
+    pub fn set_view(&mut self, view: CardView) {
+        if (self.view() == CardView::Image) != (view == CardView::Image) {
+            // Far apart in size: the old one must not stand in until the next layout.
+            self.size = None;
+        }
+        self.title_only = false;
+        self.prompt_only = view == CardView::Prompt;
+        self.picture_only = matches!(view, CardView::Picture | CardView::Image);
+        self.frameless = view == CardView::Image;
+    }
+
+    /// Words were typed for under the symbol: on a card that shows no picture they would not
+    /// be seen.
+    pub fn show_symbol_text(&mut self) {
+        if self.title_only || !self.picture_only {
+            self.set_view(CardView::Image);
+        }
+    }
+
+    /// Drawn as its picture with no card around it.
+    pub fn is_bare(&self) -> bool {
+        !self.title_only && self.view() == CardView::Image
+    }
+
+    /// The image of the picture view: none when a symbol was picked instead.
+    pub fn cover_path(&self) -> Option<&str> {
+        self.image_path
+            .as_deref()
+            .filter(|_| self.symbol.is_empty())
+    }
+
+    /// Canvas size without a card: the picture's shape.
+    pub fn bare_size(&self) -> [f32; 2] {
+        let w = (BARE_W * self.width_scale).max(MIN_BARE_W);
+        // A symbol is square. A strip of a picture still leaves something to hold.
+        let aspect = self.cover_path().and(self.cover_aspect).unwrap_or(1.0);
+        [w, w * aspect.clamp(0.25, 4.0)]
+    }
+
+    /// Resizes a picture without a card, keeping its shape: by what the pointer moved from
+    /// a width scale of `from`, the larger of its two ways.
+    pub fn resize_bare(&mut self, from: f32, by: [f32; 2]) {
+        let [w, h] = self.bare_size();
+        let along = by[1] * w / h.max(1.0);
+        let d = if along.abs() > by[0].abs() {
+            along
+        } else {
+            by[0]
+        };
+        self.width_scale = (from + d / BARE_W).max(MIN_BARE_W / BARE_W);
+        self.size = Some(self.bare_size());
     }
 
     /// Canvas-space size: the measured one, else derived from the last screen rect.
@@ -405,15 +502,100 @@ impl PromptNode {
     /// Canvas size when drawn without being laid out. A card folded from its tile, or never
     /// laid out since it was loaded, has no measurement of the folded height.
     pub fn estimated_size(&self) -> [f32; 2] {
+        if self.is_bare() {
+            return self.bare_size();
+        }
         let [w, h] = self.size.unwrap_or([320.0, 420.0]);
         [
             w,
             if self.title_only {
-                h.min(FOLDED_CARD_H)
+                h.min(FOLDED_CARD_H * fit_of(w))
+            } else if self.picture_only {
+                (SIMPLE_CARD_H + PICTURE_H * self.height_scale.max(MIN_SCALE)) * fit_of(w)
+            } else if self.prompt_only {
+                (SIMPLE_CARD_H + SIMPLE_PROMPT_H * self.height_scale.max(MIN_SCALE)) * fit_of(w)
             } else {
                 h
             },
         ]
+    }
+
+    /// Canvas height one unit of `height_scale` is worth on the card as it is now: the
+    /// prompt box's four rows, and the answer's box once the answer fills it.
+    fn height_per_scale(&self) -> f32 {
+        if self.picture_only {
+            return PICTURE_H;
+        }
+        if self.prompt_only {
+            return SIMPLE_PROMPT_H;
+        }
+        let per_row = (270.0 * self.width_scale / 10.0).max(4.0);
+        let rows: f32 = self
+            .output
+            .lines()
+            .take(200)
+            .map(|l| {
+                let chars = l.chars().take(crate::node::PREVIEW_CHARS).count();
+                (chars as f32 / per_row).ceil().max(1.0)
+            })
+            .sum();
+        if rows * 18.0 > OUTPUT_BOX_H * self.height_scale {
+            PROMPT_BOX_H + OUTPUT_BOX_H
+        } else {
+            PROMPT_BOX_H
+        }
+    }
+
+    /// Gives a card drawn as a tile new scales. A tile is not laid out, so its size moves
+    /// by what the scales come to; the next layout measures the real one. `from`:
+    /// `[width_scale, height_scale, width, height]` before.
+    fn scale_tile(&mut self, from: [f32; 4], width_scale: f32, height_scale: f32) {
+        let [ws, hs, w, h] = from;
+        self.width_scale = width_scale.max(MIN_SCALE);
+        let width = (w + (self.width_scale - ws) * CARD_W).max(1.0);
+        if self.title_only {
+            // No height of its own; that of the opened card is kept for when it opens.
+            self.size = Some([width, self.size.map_or(h, |s| s[1])]);
+            return;
+        }
+        let per = self.height_per_scale();
+        self.height_scale = height_scale.max(MIN_SCALE);
+        let tall = h / fit_of(w) + (self.height_scale - hs) * per;
+        self.size = Some([width, (tall * fit_of(width)).max(1.0)]);
+    }
+
+    /// What a resize of a tile starts from (see `resize_tile`).
+    pub fn tile_start(&self) -> [f32; 4] {
+        let [w, h] = self.estimated_size();
+        [self.width_scale, self.height_scale, w, h]
+    }
+
+    /// Resizes a card drawn as a tile by canvas units from how it was at the press.
+    pub fn resize_tile(&mut self, from: [f32; 4], by: [f32; 2]) {
+        let [ws, hs, w, h] = from;
+        if self.is_bare() {
+            return self.resize_bare(ws, by);
+        }
+        let width_scale = (ws + by[0] / CARD_W).max(MIN_SCALE);
+        // Pulled by the right edge alone, only the width was asked for.
+        let height_scale = if by[1] == 0.0 {
+            hs
+        } else {
+            let width = (w + (width_scale - ws) * CARD_W).max(1.0);
+            let more = (h + by[1]) / fit_of(width) - h / fit_of(w);
+            hs + more / self.height_per_scale()
+        };
+        self.scale_tile(from, width_scale, height_scale);
+    }
+
+    /// Back to the standard width, height or both.
+    pub fn reset_tile(&mut self, width: bool, height: bool) {
+        if self.is_bare() {
+            return self.resize_bare(1.0, [0.0, 0.0]);
+        }
+        let from = self.tile_start();
+        let pick = |reset: bool, now: f32| if reset { 1.0 } else { now };
+        self.scale_tile(from, pick(width, from[0]), pick(height, from[1]));
     }
 
     pub fn record_run(&mut self) {
@@ -629,6 +811,11 @@ pub struct NodeFields {
     radius: NodeRadius,
     card_bg: Option<[u8; 3]>,
     title_only: bool,
+    prompt_only: bool,
+    picture_only: bool,
+    frameless: bool,
+    symbol: String,
+    symbol_text: String,
     model: Option<String>,
     /// Enabled, hours, minutes, loops, stop on success, stop text. Not the running counters.
     sched: (bool, u32, u32, u32, bool, String),
@@ -673,6 +860,11 @@ impl NodeFields {
             radius: n.radius,
             card_bg: n.card_bg,
             title_only: n.title_only,
+            prompt_only: n.prompt_only,
+            picture_only: n.picture_only,
+            frameless: n.frameless,
+            symbol: n.symbol.clone(),
+            symbol_text: n.symbol_text.clone(),
             model: n.model.clone(),
             sched: (
                 n.sched.enabled,
@@ -715,6 +907,11 @@ impl NodeFields {
         n.radius = self.radius;
         n.card_bg = self.card_bg;
         n.title_only = self.title_only;
+        n.prompt_only = self.prompt_only;
+        n.picture_only = self.picture_only;
+        n.frameless = self.frameless;
+        n.symbol.clone_from(&self.symbol);
+        n.symbol_text.clone_from(&self.symbol_text);
         n.model = self.model.clone();
         (
             n.sched.enabled,
@@ -745,8 +942,46 @@ impl NodeFields {
     }
 }
 
+/// How an open card shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardView {
+    /// All of it.
+    Whole,
+    /// The title bar and the prompt.
+    Prompt,
+    /// The title bar and the picture, in the card's frame.
+    Picture,
+    /// The picture alone.
+    Image,
+}
+
 /// Canvas height of a folded card, title bar only.
 const FOLDED_CARD_H: f32 = 48.0;
+/// Canvas width one unit of `width_scale` is worth.
+const CARD_W: f32 = 300.0;
+/// The least scale of a card, either way: still large enough to see and to take hold of.
+/// There is no largest one.
+pub const MIN_SCALE: f32 = 0.05;
+/// Narrower than this (canvas units) a card's text and buttons shrink along with it: they
+/// used to hold it at the width they need. A whole card's may need more; see `render_cards`.
+pub const FIT_W: f32 = 150.0;
+
+/// How much of its size the content of a card that wide keeps.
+fn fit_of(width: f32) -> f32 {
+    (width / FIT_W).clamp(MIN_SCALE, 1.0)
+}
+/// The simple card's prompt box at a height scale of 1, and all the rest of that card.
+pub const SIMPLE_PROMPT_H: f32 = 110.0;
+const SIMPLE_CARD_H: f32 = 56.0;
+/// Canvas width of a picture without a card at 100%, and the least it is made.
+pub(crate) const BARE_W: f32 = 160.0;
+const MIN_BARE_W: f32 = BARE_W * MIN_SCALE;
+/// Height of the picture on a picture card at 100%.
+pub(crate) const PICTURE_H: f32 = 190.0;
+/// What one unit of `height_scale` adds to a full card: four rows of the prompt, and the
+/// answer's box when the answer is long enough to fill it.
+const PROMPT_BOX_H: f32 = 74.0;
+const OUTPUT_BOX_H: f32 = 110.0;
 
 /// Most upstream outputs a node receives.
 const MAX_ANCESTORS: usize = 16;
@@ -3554,7 +3789,12 @@ mod tests {
         assert_eq!(NodeFields::of(&n), NodeFields::of(&n));
         // The run settings are click edits too: each one is a change, and comes back.
         let start = NodeFields::of(&n);
-        let edits: [fn(&mut PromptNode); 16] = [
+        let edits: [fn(&mut PromptNode); 21] = [
+            |n| n.frameless = !n.frameless,
+            |n| n.symbol = "gear".into(),
+            |n| n.symbol_text = "words".into(),
+            |n| n.prompt_only = !n.prompt_only,
+            |n| n.picture_only = !n.picture_only,
             // U5 (2026-11-25): these made no undo step.
             |n| n.escalate = !n.escalate,
             |n| {
