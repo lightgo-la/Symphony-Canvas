@@ -11,6 +11,7 @@ use chrono::NaiveDate;
 use regex::Regex;
 
 use crate::exec::InputDoc;
+use crate::i18n::{Lang, t, translated};
 
 /// Biggest file read for analysis.
 const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
@@ -79,32 +80,56 @@ impl Spec {
     }
 }
 
-/// Reads every table it can find in the node's files and inputs and reports on each.
-/// Files it cannot read are named at the top; with no table at all it fails.
-pub fn analyze(prompt: &str, files: &[String], inputs: &[InputDoc]) -> Result<String, String> {
+/// Reads every table it can find in the node's files and inputs and reports on each, in
+/// the screen's language `lang`. Files it cannot read are named at the top; with no table
+/// at all it fails.
+pub fn analyze(
+    lang: Lang,
+    prompt: &str,
+    files: &[String],
+    inputs: &[InputDoc],
+) -> Result<String, String> {
     let spec = Spec::parse(prompt);
     let mut tables: Vec<Table> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
+    // A workbook read only in part: the last table of its text, and the line saying so.
+    let mut cut: Vec<(usize, String)> = Vec::new();
+    let mut add = |tables: &mut Vec<Table>, found: Vec<Table>, text: &str| {
+        let notice = text.lines().find(|l| crate::attach::is_cut_notice(l));
+        if let (Some(_), false) = (notice, found.is_empty()) {
+            cut.push((
+                tables.len() + found.len() - 1,
+                crate::attach::cut_notice_in(lang),
+            ));
+        }
+        tables.extend(found);
+    };
     for path in files {
         let name = crate::attach::file_name(path);
-        match read_file(path) {
+        match read_file(lang, path) {
             Ok(text) => {
-                let found = tables_from_text(&name, &text, false);
+                let found = tables_from_text(lang, &name, &text, false);
                 if found.is_empty() {
-                    notes.push(format!("{name}: 표를 찾지 못했습니다"));
+                    notes.push(t(lang, "{name}: 표를 찾지 못했습니다").replace("{name}", &name));
                 }
-                tables.extend(found);
+                add(&mut tables, found, &text);
             }
             Err(e) => notes.push(format!("{name}: {e}")),
         }
     }
     for input in inputs {
-        tables.extend(tables_from_text(&input.title, &input.text, true));
+        add(
+            &mut tables,
+            tables_from_text(lang, &input.title, &input.text, true),
+            &input.text,
+        );
     }
     if tables.is_empty() {
-        let mut why =
-            "분석할 표가 없습니다. CSV·TSV·xlsx·JSON 파일을 첨부하거나 표가 담긴 입력을 연결하세요"
-                .to_string();
+        let mut why = t(
+            lang,
+            "분석할 표가 없습니다. CSV·TSV·xlsx·JSON 파일을 첨부하거나 표가 담긴 입력을 연결하세요",
+        )
+        .to_string();
         if !notes.is_empty() {
             why.push_str(&format!(" ({})", notes.join(" · ")));
         }
@@ -112,7 +137,8 @@ pub fn analyze(prompt: &str, files: &[String], inputs: &[InputDoc]) -> Result<St
     }
     let mut out = String::new();
     if !notes.is_empty() {
-        out.push_str("[읽지 못한 파일]\n");
+        out.push_str(t(lang, "[읽지 못한 파일]"));
+        out.push('\n');
         for n in &notes {
             out.push_str(&format!("- {n}\n"));
         }
@@ -122,35 +148,49 @@ pub fn analyze(prompt: &str, files: &[String], inputs: &[InputDoc]) -> Result<St
     let reports: Vec<String> = tables
         .iter()
         .take(MAX_TABLES)
-        .map(|t| report(t, &spec))
+        .enumerate()
+        .map(|(i, table)| {
+            let r = report(lang, table, &spec);
+            match cut.iter().find(|(at, _)| *at == i) {
+                // Under the table's name and size: its figures are of the rows read only
+                // (they read as the whole workbook's).
+                Some((_, notice)) => {
+                    let at = r.match_indices('\n').nth(1).map_or(r.len(), |(i, _)| i + 1);
+                    format!("{}{notice}\n{}", &r[..at], &r[at..])
+                }
+                None => r,
+            }
+        })
         .collect();
     out.push_str(&reports.join("\n\n"));
     if total > MAX_TABLES {
-        out.push_str(&format!(
-            "\n\n[표 {total}개 중 앞 {MAX_TABLES}개만 분석했습니다]"
-        ));
+        out.push_str("\n\n");
+        out.push_str(
+            &t(lang, "[표 {total}개 중 앞 {max}개만 분석했습니다]")
+                .replace("{total}", &total.to_string())
+                .replace("{max}", &MAX_TABLES.to_string()),
+        );
     }
     Ok(out)
 }
 
-fn read_file(path: &str) -> Result<String, String> {
+fn read_file(lang: Lang, path: &str) -> Result<String, String> {
     let size = std::fs::metadata(path)
-        .map_err(|e| format!("파일을 찾지 못했습니다 ({e})"))?
+        .map_err(|e| t(lang, "파일을 찾지 못했습니다 ({e})").replace("{e}", &e.to_string()))?
         .len();
     if size > MAX_FILE_BYTES {
-        return Err(format!(
-            "파일이 {}MB보다 큽니다",
-            MAX_FILE_BYTES / 1024 / 1024
-        ));
+        return Err(t(lang, "파일이 {n}MB보다 큽니다")
+            .replace("{n}", &(MAX_FILE_BYTES / 1024 / 1024).to_string()));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("파일을 읽지 못했습니다 ({e})"))?;
-    crate::attach::text_of(path, &bytes)
+    let bytes = std::fs::read(path)
+        .map_err(|e| t(lang, "파일을 읽지 못했습니다 ({e})").replace("{e}", &e.to_string()))?;
+    crate::attach::text_of(path, &bytes).map_err(|e| translated(lang, &e))
 }
 
 /// Tables in a text: the sheets of a workbook (as `attach` reads it), a JSON array or
 /// JSON lines, a markdown table, or delimited rows. `strict` (text from another node, not
 /// a file) asks for at least two columns, so prose is not taken for a table.
-pub fn tables_from_text(name: &str, text: &str, strict: bool) -> Vec<Table> {
+pub fn tables_from_text(lang: Lang, name: &str, text: &str, strict: bool) -> Vec<Table> {
     let text = text.trim_start_matches('\u{feff}');
     if text.trim().is_empty() {
         return Vec::new();
@@ -158,18 +198,18 @@ pub fn tables_from_text(name: &str, text: &str, strict: bool) -> Vec<Table> {
     let mut found: Vec<Table> = Vec::new();
     if text.starts_with("[시트 ") {
         for (sheet, body) in sheets(text) {
-            if let Some(t) = sheet_table(&format!("{name} · {sheet}"), &body) {
+            if let Some(t) = sheet_table(lang, &format!("{name} · {sheet}"), &body) {
                 found.push(t);
             }
         }
-    } else if let Some(t) = json_table(name, text) {
+    } else if let Some(t) = json_table(lang, name, text) {
         found.push(t);
-    } else if let Some(t) = markdown_table(name, text) {
+    } else if let Some(t) = markdown_table(lang, name, text) {
         // Before the JSON look: an answer from "[1] …" to "… [2]" holds its table too.
         found.push(t);
     } else if looks_like_json(text) {
         // JSON that is no table is not comma-separated text either.
-    } else if let Some(t) = delimited(name, text, None) {
+    } else if let Some(t) = delimited(lang, name, text, None) {
         found.push(t);
     }
     found.retain(|t| !t.rows.is_empty() && (!strict || t.header.len() >= 2));
@@ -179,6 +219,10 @@ pub fn tables_from_text(name: &str, text: &str, strict: bool) -> Vec<Table> {
 fn sheets(text: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
+        // The line a workbook read only in part ends with is no row of its last sheet.
+        if crate::attach::is_cut_notice(line) {
+            continue;
+        }
         if let Some(sheet) = line
             .strip_prefix("[시트 ")
             .and_then(|l| l.strip_suffix(']'))
@@ -197,7 +241,7 @@ fn looks_like_json(text: &str) -> bool {
     (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']'))
 }
 
-fn json_table(name: &str, text: &str) -> Option<Table> {
+fn json_table(lang: Lang, name: &str, text: &str) -> Option<Table> {
     let trimmed = text.trim();
     let rows: Vec<serde_json::Value> = if trimmed.starts_with('[') {
         serde_json::from_str::<Vec<serde_json::Value>>(trimmed).ok()?
@@ -244,7 +288,7 @@ fn json_table(name: &str, text: &str) -> Option<Table> {
         let mut it = rows.iter().filter_map(|r| r.as_array());
         let header: Vec<String> = it.next()?.iter().map(cell).collect();
         let body = it.map(|r| r.iter().map(cell).collect()).collect();
-        return Some(shaped(name, header, body));
+        return Some(shaped(lang, name, header, body));
     }
     if !rows.iter().all(|r| r.is_object()) {
         return None;
@@ -267,11 +311,11 @@ fn json_table(name: &str, text: &str) -> Option<Table> {
                 .collect()
         })
         .collect();
-    Some(shaped(name, header, body))
+    Some(shaped(lang, name, header, body))
 }
 
 /// `| a | b |` rows with a `|---|---|` line under the header.
-fn markdown_table(name: &str, text: &str) -> Option<Table> {
+fn markdown_table(lang: Lang, name: &str, text: &str) -> Option<Table> {
     static RULE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$").unwrap());
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
@@ -286,12 +330,12 @@ fn markdown_table(name: &str, text: &str) -> Option<Table> {
         .take_while(|l| l.starts_with('|'))
         .map(|l| split(l))
         .collect();
-    Some(shaped(name, header, body))
+    Some(shaped(lang, name, header, body))
 }
 
 /// Rows split by `delim`, or by whichever of tab, comma, semicolon or bar the first line
 /// holds most of. Quotes follow RFC 4180 (`""` inside quotes is one quote).
-fn delimited(name: &str, text: &str, delim: Option<char>) -> Option<Table> {
+fn delimited(lang: Lang, name: &str, text: &str, delim: Option<char>) -> Option<Table> {
     let first = text.lines().find(|l| !l.trim().is_empty())?;
     let delim = match delim {
         Some(d) => d,
@@ -313,14 +357,14 @@ fn delimited(name: &str, text: &str, delim: Option<char>) -> Option<Table> {
     if width > 1 && off * 5 > records.len() {
         return None;
     }
-    Some(shaped(name, header, records))
+    Some(shaped(lang, name, header, records))
 }
 
 /// A workbook sheet as `attach` writes it: a row a line, cells by tabs, the empty cells at
 /// a row's end left off. Every row is a row whatever its width (short rows are padded),
 /// and a cell starting with `"` is text: read as delimited text, a mostly empty last
 /// column dropped the whole sheet, and a quote merged rows.
-fn sheet_table(name: &str, body: &str) -> Option<Table> {
+fn sheet_table(lang: Lang, name: &str, body: &str) -> Option<Table> {
     let mut records: Vec<Vec<String>> = body
         .lines()
         .map(|l| l.split('\t').map(str::to_string).collect())
@@ -330,7 +374,7 @@ fn sheet_table(name: &str, body: &str) -> Option<Table> {
         return None;
     }
     let header = records.remove(0);
-    Some(shaped(name, header, records))
+    Some(shaped(lang, name, header, records))
 }
 
 fn parse_records(text: &str, delim: char) -> Vec<Vec<String>> {
@@ -376,7 +420,7 @@ fn parse_records(text: &str, delim: char) -> Vec<Vec<String>> {
 
 /// Names every column (blank ones `열N`, repeats `이름 (2)`) and makes every row as wide as
 /// the header.
-fn shaped(name: &str, header: Vec<String>, rows: Vec<Vec<String>>) -> Table {
+fn shaped(lang: Lang, name: &str, header: Vec<String>, rows: Vec<Vec<String>>) -> Table {
     let width = rows
         .iter()
         .map(Vec::len)
@@ -389,7 +433,7 @@ fn shaped(name: &str, header: Vec<String>, rows: Vec<Vec<String>>) -> Table {
             .get(i)
             .map(|h| h.trim().to_string())
             .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| format!("열{}", i + 1));
+            .unwrap_or_else(|| t(lang, "열{n}").replace("{n}", &(i + 1).to_string()));
         let mut candidate = base.clone();
         let mut n = 2;
         while names.contains(&candidate) {
@@ -474,13 +518,13 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn label(self) -> &'static str {
+    fn label(self, lang: Lang) -> &'static str {
         match self {
-            Kind::Number => "숫자",
-            Kind::Date => "날짜",
-            Kind::Bool => "참/거짓",
-            Kind::Text => "글",
-            Kind::Empty => "빈 열",
+            Kind::Number => t(lang, "숫자"),
+            Kind::Date => t(lang, "날짜"),
+            Kind::Bool => t(lang, "참/거짓"),
+            Kind::Text => t(lang, "글"),
+            Kind::Empty => t(lang, "빈 열"),
         }
     }
 }
@@ -602,13 +646,25 @@ fn column(table: &Table, name: &str) -> Option<usize> {
         .position(|h| h.trim().to_lowercase() == want)
 }
 
-/// The report on one table, in markdown.
-pub fn report(table: &Table, spec: &Spec) -> String {
+/// A report section's heading and its table's header row and rule.
+fn section(title: &str, columns: &[&str]) -> String {
+    format!(
+        "\n### {title}\n| {} |\n|{}\n",
+        columns.join(" | "),
+        "---|".repeat(columns.len())
+    )
+}
+
+/// The report on one table, in markdown, in the screen's language `lang`.
+pub fn report(lang: Lang, table: &Table, spec: &Spec) -> String {
     let rows = table.rows.len();
     let mut out = format!(
-        "## 데이터 분석: {}\n행 {rows}개 · 열 {}개\n",
+        "## {}: {}\n{}\n",
+        t(lang, "데이터 분석"),
         table.name,
-        table.header.len()
+        t(lang, "행 {rows}개 · 열 {cols}개")
+            .replace("{rows}", &rows.to_string())
+            .replace("{cols}", &table.header.len().to_string())
     );
     let mut missing: Vec<String> = Vec::new();
     let picked: Vec<usize> = if spec.columns.is_empty() {
@@ -651,7 +707,21 @@ pub fn report(table: &Table, spec: &Spec) -> String {
         .filter(|c| kinds[*c] == Kind::Number)
         .collect();
     if !num_cols.is_empty() {
-        out.push_str("\n### 숫자 열\n| 열 | 값 | 빈 칸 | 고유 | 최소 | 최대 | 합계 | 평균 | 중앙값 | 표준편차 |\n|---|---|---|---|---|---|---|---|---|---|\n");
+        out.push_str(&section(
+            t(lang, "숫자 열"),
+            &[
+                t(lang, "열"),
+                t(lang, "값 수"),
+                t(lang, "빈 칸"),
+                t(lang, "고유"),
+                t(lang, "최소"),
+                t(lang, "최대"),
+                t(lang, "합계"),
+                t(lang, "평균"),
+                t(lang, "중앙값"),
+                t(lang, "표준편차"),
+            ],
+        ));
         for &c in &num_cols {
             let vals: Vec<f64> = numbers(c).into_iter().flatten().collect();
             let Some(s) = num_stats(&vals) else { continue };
@@ -676,9 +746,17 @@ pub fn report(table: &Table, spec: &Spec) -> String {
         .filter(|c| kinds[*c] == Kind::Date)
         .collect();
     if !date_cols.is_empty() {
-        out.push_str(
-            "\n### 날짜 열\n| 열 | 값 | 빈 칸 | 처음 | 마지막 | 기간(일) |\n|---|---|---|---|---|---|\n",
-        );
+        out.push_str(&section(
+            t(lang, "날짜 열"),
+            &[
+                t(lang, "열"),
+                t(lang, "값 수"),
+                t(lang, "빈 칸"),
+                t(lang, "처음"),
+                t(lang, "마지막"),
+                t(lang, "기간(일)"),
+            ],
+        ));
         for &c in &date_cols {
             let days: Vec<NaiveDate> = values(c).into_iter().filter_map(date).collect();
             let (Some(first), Some(last)) = (days.iter().min(), days.iter().max()) else {
@@ -699,16 +777,24 @@ pub fn report(table: &Table, spec: &Spec) -> String {
         .filter(|c| matches!(kinds[*c], Kind::Text | Kind::Bool | Kind::Empty))
         .collect();
     if !text_cols.is_empty() {
-        out.push_str(
-            "\n### 글·분류 열\n| 열 | 종류 | 값 | 빈 칸 | 고유 | 많이 나온 값 |\n|---|---|---|---|---|---|\n",
-        );
+        out.push_str(&section(
+            t(lang, "글·분류 열"),
+            &[
+                t(lang, "열"),
+                t(lang, "종류"),
+                t(lang, "값 수"),
+                t(lang, "빈 칸"),
+                t(lang, "고유"),
+                t(lang, "많이 나온 값"),
+            ],
+        ));
         for &c in &text_cols {
             let seen = distinct(c);
             let filled: usize = seen.values().sum();
             let mut top: Vec<(&str, usize)> = seen.iter().map(|(k, v)| (*k, *v)).collect();
             top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
             let common = if !seen.is_empty() && seen.len() == filled && filled > 1 {
-                "모두 다름 (식별자일 수 있음)".to_string()
+                t(lang, "모두 다름 (식별자일 수 있음)").to_string()
             } else {
                 top.iter()
                     .take(5)
@@ -719,7 +805,7 @@ pub fn report(table: &Table, spec: &Spec) -> String {
             out.push_str(&format!(
                 "| {} | {} | {filled} | {} | {} | {} |\n",
                 cell(&table.header[c]),
-                kinds[c].label(),
+                kinds[c].label(lang),
                 blanks(c),
                 seen.len(),
                 cell(&common)
@@ -739,16 +825,20 @@ pub fn report(table: &Table, spec: &Spec) -> String {
         let (lo, hi) = (s.q1 - 1.5 * iqr, s.q3 + 1.5 * iqr);
         let count = vals.iter().filter(|v| **v < lo || **v > hi).count();
         if count > 0 {
-            outliers.push(format!(
-                "- {}: {count}개 ({} 미만 또는 {} 초과)",
-                table.header[c],
-                fmt_num(lo),
-                fmt_num(hi)
-            ));
+            outliers.push(
+                t(lang, "- {col}: {count}개 ({lo} 미만 또는 {hi} 초과)")
+                    .replace("{count}", &count.to_string())
+                    .replace("{lo}", &fmt_num(lo))
+                    .replace("{hi}", &fmt_num(hi))
+                    .replace("{col}", &table.header[c]),
+            );
         }
     }
     if !outliers.is_empty() {
-        out.push_str("\n### 이상치 (사분위 범위 1.5배 밖)\n");
+        out.push_str(&format!(
+            "\n### {}\n",
+            t(lang, "이상치 (사분위 범위 1.5배 밖)")
+        ));
         out.push_str(&outliers.join("\n"));
         out.push('\n');
     }
@@ -780,7 +870,7 @@ pub fn report(table: &Table, spec: &Spec) -> String {
         }
         if !pairs.is_empty() {
             pairs.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
-            out.push_str("\n### 상관 (피어슨 r, 강한 순)\n");
+            out.push_str(&format!("\n### {}\n", t(lang, "상관 (피어슨 r, 강한 순)")));
             for (_, line) in pairs.iter().take(MAX_CORRELATIONS) {
                 out.push_str(line);
                 out.push('\n');
@@ -793,19 +883,23 @@ pub fn report(table: &Table, spec: &Spec) -> String {
             missing.push(name.clone());
             continue;
         };
-        out.push_str(&group_report(table, g, &kinds, &numbers));
+        out.push_str(&group_report(lang, table, g, &kinds, &numbers));
     }
     if !missing.is_empty() {
         out.push_str(&format!(
-            "\n[없는 열: {}] (있는 열: {})\n",
-            missing.join(", "),
-            table.header.join(", ")
+            "\n{}\n",
+            t(lang, "[없는 열: {missing}] (있는 열: {have})")
+                .replace("{have}", &table.header.join(", "))
+                .replace("{missing}", &missing.join(", "))
         ));
     }
 
     // A few rows, to see what the data looks like.
     let cols = table.header.len().min(SAMPLE_COLS);
-    out.push_str(&format!("\n### 앞 {}행\n|", rows.min(SAMPLE_ROWS)));
+    out.push_str(&format!(
+        "\n### {}\n|",
+        t(lang, "앞 {n}행").replace("{n}", &rows.min(SAMPLE_ROWS).to_string())
+    ));
     for h in &table.header[..cols] {
         out.push_str(&format!(" {} |", cell(&short(h, SAMPLE_CELL))));
     }
@@ -819,8 +913,10 @@ pub fn report(table: &Table, spec: &Spec) -> String {
     }
     if table.header.len() > cols {
         out.push_str(&format!(
-            "(열 {}개 중 앞 {cols}개만 보임)\n",
-            table.header.len()
+            "{}\n",
+            t(lang, "(열 {total}개 중 앞 {cols}개만 보임)")
+                .replace("{total}", &table.header.len().to_string())
+                .replace("{cols}", &cols.to_string())
         ));
     }
     out
@@ -829,6 +925,7 @@ pub fn report(table: &Table, spec: &Spec) -> String {
 /// Rows, and the sum and mean of each number column, per value of column `g`; the
 /// biggest groups first.
 fn group_report(
+    lang: Lang,
     table: &Table,
     g: usize,
     kinds: &[Kind],
@@ -842,7 +939,7 @@ fn group_report(
     let mut index: HashMap<String, usize> = HashMap::new();
     for (i, r) in table.rows.iter().enumerate() {
         let key = if blank(&r[g]) {
-            "(빈 칸)".to_string()
+            t(lang, "(빈 칸)").to_string()
         } else {
             r[g].clone()
         };
@@ -854,15 +951,19 @@ fn group_report(
     }
     groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
     let mut out = format!(
-        "\n### 묶음: {} (묶음 {}개)\n| {} | 행 |",
-        table.header[g],
-        groups.len(),
-        cell(&table.header[g])
+        "\n### {}\n| {} | {} |",
+        t(lang, "묶음: {col} (묶음 {n}개)")
+            .replace("{n}", &groups.len().to_string())
+            .replace("{col}", &table.header[g]),
+        cell(&table.header[g]),
+        t(lang, "행")
     );
     for c in &num_cols {
+        let h = cell(&table.header[*c]);
         out.push_str(&format!(
-            " {h} 합계 | {h} 평균 |",
-            h = cell(&table.header[*c])
+            " {} | {} |",
+            t(lang, "{h} 합계").replace("{h}", &h),
+            t(lang, "{h} 평균").replace("{h}", &h)
         ));
     }
     out.push_str(&format!(
@@ -892,8 +993,10 @@ fn group_report(
     }
     if groups.len() > MAX_GROUPS {
         out.push_str(&format!(
-            "(묶음 {}개 중 행이 많은 {MAX_GROUPS}개만 보임)\n",
-            groups.len()
+            "{}\n",
+            t(lang, "(묶음 {n}개 중 행이 많은 {max}개만 보임)")
+                .replace("{n}", &groups.len().to_string())
+                .replace("{max}", &MAX_GROUPS.to_string())
         ));
     }
     out
@@ -901,12 +1004,46 @@ fn group_report(
 
 #[cfg(test)]
 mod tests {
+    /// F2: a workbook read only in part: the line saying so was a row of its last sheet (a
+    /// row more, a column read as text), and the figures read as the whole workbook's.
+    #[test]
+    fn a_workbook_read_in_part_is_analysed_as_such() {
+        let notice = crate::attach::cut_notice();
+        let text = format!("[시트 S]\n이름\t금액\na\t1\nb\t2\n\n{notice}\n");
+        let out = super::analyze(
+            crate::i18n::Lang::Ko,
+            "",
+            &[],
+            &[crate::exec::InputDoc {
+                title: "big.xlsx".to_string(),
+                text,
+            }],
+        )
+        .unwrap();
+        assert!(
+            out.contains(&format!("행 2개 · 열 2개\n{notice}\n")),
+            "{out}"
+        );
+        // A whole one says nothing of the kind.
+        let whole = super::analyze(
+            crate::i18n::Lang::Ko,
+            "",
+            &[],
+            &[crate::exec::InputDoc {
+                title: "small.xlsx".to_string(),
+                text: "[시트 S]\n이름\t금액\na\t1\nb\t2\n".to_string(),
+            }],
+        )
+        .unwrap();
+        assert!(!whole.contains(&notice), "{whole}");
+    }
+
     use super::*;
 
     const SALES: &str = "지역,제품,매출,수량,날짜\n서울,A,\"1,200\",3,2026-01-02\n부산,B,800,2,2026-01-05\n서울,B,1000,,2026-02-01\n대구,A,N/A,1,2026/02/10\n서울,A,5000,10,2026-03-01\n";
 
     fn table(text: &str) -> Table {
-        tables_from_text("t", text, false).remove(0)
+        tables_from_text(Lang::Ko, "t", text, false).remove(0)
     }
 
     #[test]
@@ -924,7 +1061,7 @@ mod tests {
 
     #[test]
     fn the_report_holds_exact_numbers() {
-        let r = report(&table(SALES), &Spec::default());
+        let r = report(Lang::Ko, &table(SALES), &Spec::default());
         // 매출: 1200 + 800 + 1000 + 5000 = 8000 over 4 values; N/A is a blank.
         assert!(
             r.contains("| 매출 | 4 | 1 | 4 | 800 | 5000 | 8000 | 2000 | 1100 |"),
@@ -949,7 +1086,7 @@ mod tests {
         let spec = Spec::parse("묶기: 지역\n열: 매출, 없는열\n이건 질문입니다");
         assert_eq!(spec.group_by, ["지역"]);
         assert_eq!(spec.columns, ["매출", "없는열"]);
-        let r = report(&table(SALES), &spec);
+        let r = report(Lang::Ko, &table(SALES), &spec);
         assert!(r.contains("### 묶음: 지역 (묶음 3개)"), "{r}");
         // 서울: 매출 1200 + 1000 + 5000 = 7200, mean 2400; 수량 3 + 10 = 13 over 2.
         assert!(r.contains("| 서울 | 3 | 7200 | 2400 | 13 | 6.5 |"), "{r}");
@@ -1013,6 +1150,7 @@ mod tests {
         let tsv = table("a\tb\n1\t2\n");
         assert_eq!(tsv.header, ["a", "b"]);
         let book = tables_from_text(
+            Lang::Ko,
             "b.xlsx",
             "[시트 매출]\n월\t금액\n1\t10\n\n[시트 비용]\n월\t금액\n1\t3\n",
             false,
@@ -1023,6 +1161,7 @@ mod tests {
         // A last column mostly empty (its empty cells left off), and a cell that starts
         // with a quote: still the sheet, a row a line.
         let notes = tables_from_text(
+            Lang::Ko,
             "c.xlsx",
             "[시트 목록]\n이름\t금액\t비고\n가\t1\n나\t2\n다\t3\t급함\n\"따옴표\t4\n",
             false,
@@ -1036,11 +1175,12 @@ mod tests {
     #[test]
     fn prose_from_another_node_is_no_table() {
         let prose = "오늘 회의에서는 예산을 정했습니다.\n다음 주에 다시 봅니다.";
-        assert!(tables_from_text("요약", prose, true).is_empty());
+        assert!(tables_from_text(Lang::Ko, "요약", prose, true).is_empty());
         // A sentence with commas is not a table either: its lines disagree on width.
         let commas = "가, 나, 다를 샀습니다\n그리고 집에 갔습니다\n끝, 정말 끝\n또 한 줄\n";
-        assert!(tables_from_text("글", commas, true).is_empty());
+        assert!(tables_from_text(Lang::Ko, "글", commas, true).is_empty());
         let err = analyze(
+            Lang::Ko,
             "",
             &[],
             &[InputDoc {
@@ -1073,7 +1213,7 @@ mod tests {
             csv.to_string_lossy().into_owned(),
             dir.join("없음.csv").to_string_lossy().into_owned(),
         ];
-        let out = analyze("묶기: 제품", &files, &[]).unwrap();
+        let out = analyze(Lang::Ko, "묶기: 제품", &files, &[]).unwrap();
         assert!(
             out.starts_with("[읽지 못한 파일]\n- 없음.csv: 파일을 찾지 못했습니다"),
             "{out}"
@@ -1082,6 +1222,7 @@ mod tests {
         assert!(out.contains("### 묶음: 제품 (묶음 2개)"), "{out}");
         // An input that holds a table is analyzed too, under its title.
         let out = analyze(
+            Lang::Ko,
             "",
             &[],
             &[InputDoc {
@@ -1094,13 +1235,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// I7: the report is in the screen's language, every heading, column name and note
+    /// (it was Korean whatever the screen); the numbers and the data's own words stay.
+    #[test]
+    fn the_report_follows_the_screen_language() {
+        let dir = std::env::temp_dir().join(format!("dataprof-en-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("sales.csv");
+        let text = "region,item,amount,qty,day,flag,\nN,A,\"1,200\",3,2026-01-02,true,\nS,B,800,2,2026-01-05,false,\nN,B,1000,,2026-02-01,true,\nE,A,N/A,1,2026/02/10,true,\nN,A,5000,10,2026-03-01,false,\nN,A,10,1,2026-03-02,true,\nN,A,12,1,2026-03-03,true,\nN,A,11,1,2026-03-04,true,\n";
+        std::fs::write(&csv, text).unwrap();
+        let files = vec![
+            csv.to_string_lossy().into_owned(),
+            dir.join("gone.csv").to_string_lossy().into_owned(),
+        ];
+        let has_korean = |s: &str| s.chars().any(|c| ('가'..='힣').contains(&c));
+        let en = analyze(
+            Lang::En,
+            "group: region\ncolumns: amount, qty, day, region, flag, nope",
+            &files,
+            &[],
+        )
+        .unwrap();
+        for want in [
+            "[Files not read]\n- gone.csv: File not found (",
+            "## Data analysis: sales.csv\n8 rows · 7 columns\n",
+            "| Column | Count | Blank | Unique | Min | Max | Sum | Mean | Median | Std dev |",
+            "| Column | Count | Blank | First | Last | Span (days) |",
+            "| Column | Kind | Count | Blank | Unique | Most common values |",
+            "| flag | True/false |",
+            "| region | Text |",
+            "### Outliers (outside 1.5 × the interquartile range)\n- amount: ",
+            "### Groups by region (3 groups)\n| region | Rows | amount sum | amount mean |",
+            "[Column not found: nope] (available: region, item, amount, qty, day, flag, Column 7)",
+            "### First 5 rows\n",
+        ] {
+            assert!(en.contains(want), "{want:?} not in:\n{en}");
+        }
+        // The system's own words for the missing file may be Korean on this PC: the
+        // report after the note is checked.
+        let (_, reports) = en.split_once("\n\n").unwrap();
+        assert!(!has_korean(reports), "{reports}");
+        // Another language uses its own words; Korean stays as it was.
+        let ja = analyze(Lang::Ja, "", &files[..1], &[]).unwrap();
+        assert!(ja.starts_with(&format!("## {}: sales.csv", t(Lang::Ja, "데이터 분석"))));
+        assert!(!has_korean(&ja), "{ja}");
+        let ko = analyze(Lang::Ko, "", &files[..1], &[]).unwrap();
+        assert!(
+            ko.contains("행 8개 · 열 7개") && ko.contains("| 열 | 값 수 | 빈 칸 |"),
+            "{ko}"
+        );
+        let none = analyze(Lang::En, "", &[], &[]).unwrap_err();
+        assert!(none.starts_with("No table to analyze."), "{none}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn outliers_beyond_the_interquartile_range() {
         let mut text = "v\n".to_string();
         for v in [10, 11, 12, 13, 12, 11, 10, 500] {
             text.push_str(&format!("{v}\n"));
         }
-        let r = report(&table(&text), &Spec::default());
+        let r = report(Lang::Ko, &table(&text), &Spec::default());
         assert!(r.contains("- v: 1개"), "{r}");
     }
 

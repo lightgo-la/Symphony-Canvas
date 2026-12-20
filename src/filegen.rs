@@ -1,5 +1,7 @@
 //! Turns a node's text into the file its name asks for: real Word, Excel, PowerPoint, Hanword,
 //! PDF and web files from markdown, tables or JSON, and the text itself for anything else.
+use crate::i18n::{Lang, t};
+use chrono::Datelike;
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -16,8 +18,9 @@ pub(crate) enum Block {
     Rule,
 }
 
-/// The file's content for its extension. `title` names documents with no heading of their own.
-pub fn render(path: &Path, text: &str, title: &str) -> Result<Vec<u8>, String> {
+/// The file's content for its extension. `title` names documents with no heading of their own;
+/// `lang` is the screen's language, for the names the app gives (sheets, continued slides).
+pub fn render(lang: Lang, path: &Path, text: &str, title: &str) -> Result<Vec<u8>, String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -25,15 +28,15 @@ pub fn render(path: &Path, text: &str, title: &str) -> Result<Vec<u8>, String> {
         .to_ascii_lowercase();
     match ext.as_str() {
         "docx" => docx(text),
-        "xlsx" => xlsx(text),
-        "pptx" => pptx(text, title),
+        "xlsx" => xlsx(lang, text),
+        "pptx" => pptx(lang, text, title),
         "hwpx" => hwpx(text),
         "pdf" => pdf(text, title),
         "html" | "htm" => Ok(html_file(text, title).into_bytes()),
         "rtf" => Ok(rtf(text).into_bytes()),
-        "csv" => Ok(delimited(text, ',', true).into_bytes()),
-        "tsv" => Ok(delimited(text, '\t', false).into_bytes()),
-        "json" => Ok(json(text).into_bytes()),
+        "csv" => Ok(delimited(lang, text, ',', true).into_bytes()),
+        "tsv" => Ok(delimited(lang, text, '\t', false).into_bytes()),
+        "json" => Ok(json(lang, text).into_bytes()),
         "txt" | "md" | "markdown" | "log" | "" => Ok(text.as_bytes().to_vec()),
         // Source and data files: a model wraps these in a code fence.
         _ => Ok(unfenced(text).into_bytes()),
@@ -43,7 +46,7 @@ pub fn render(path: &Path, text: &str, title: &str) -> Result<Vec<u8>, String> {
 /// `render` for a text that may hold outside words (an AI answer about web pages): a web
 /// page is always laid out by the app, under its safety policy. A code fence of HTML in
 /// the answer became the whole file, the report dropped and its scripts able to run.
-pub fn render_as_text(path: &Path, text: &str, title: &str) -> Result<Vec<u8>, String> {
+pub fn render_as_text(lang: Lang, path: &Path, text: &str, title: &str) -> Result<Vec<u8>, String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -56,7 +59,7 @@ pub fn render_as_text(path: &Path, text: &str, title: &str) -> Result<Vec<u8>, S
             Ok(html_page(text, title).into_bytes())
         }
         "svg" => Ok(svg_page(text, title).into_bytes()),
-        _ => render(path, text, title),
+        _ => render(lang, path, text, title),
     }
 }
 
@@ -442,6 +445,8 @@ struct Sheet {
     name: String,
     rows: Vec<Vec<String>>,
     header: bool,
+    /// Joined cells: `[r0, c0, r1, c1]`.
+    merges: Vec<[usize; 4]>,
 }
 
 fn json_cell(value: &serde_json::Value) -> String {
@@ -531,13 +536,14 @@ fn delimited_rows(text: &str) -> Option<Vec<Vec<String>>> {
     .or_else(|| same(lines.iter().map(|l| csv_line(l)).collect()))
 }
 
-fn sheets(text: &str) -> Vec<Sheet> {
+fn sheets(lang: Lang, text: &str) -> Vec<Sheet> {
     let inner = unfenced(text);
     if let Some(rows) = json_rows(&inner) {
         return vec![Sheet {
-            name: "데이터".to_string(),
+            name: t(lang, "데이터").to_string(),
             rows,
             header: true,
+            merges: Vec::new(),
         }];
     }
     let parsed = blocks(text);
@@ -551,14 +557,15 @@ fn sheets(text: &str) -> Vec<Sheet> {
                 rest.push(vec![plain(t)]);
             }
             Block::Table(rows) => out.push(Sheet {
-                name: heading_text
-                    .take()
-                    .unwrap_or_else(|| format!("표 {}", out.len() + 1)),
+                name: heading_text.take().unwrap_or_else(|| {
+                    t(lang, "표 {n}").replace("{n}", &(out.len() + 1).to_string())
+                }),
                 rows: rows
                     .iter()
                     .map(|r| r.iter().map(|c| plain(c)).collect())
                     .collect(),
                 header: true,
+                merges: Vec::new(),
             }),
             Block::Bullet(t) | Block::Numbered(t) | Block::Para(t) => rest.push(vec![plain(t)]),
             Block::Code(lines) => rest.extend(lines.iter().map(|l| vec![l.clone()])),
@@ -568,15 +575,17 @@ fn sheets(text: &str) -> Vec<Sheet> {
     if out.is_empty() {
         if let Some(rows) = delimited_rows(&inner) {
             return vec![Sheet {
-                name: "데이터".to_string(),
+                name: t(lang, "데이터").to_string(),
                 rows,
                 header: true,
+                merges: Vec::new(),
             }];
         }
         return vec![Sheet {
-            name: "내용".to_string(),
+            name: t(lang, "내용").to_string(),
             rows: rest,
             header: false,
+            merges: Vec::new(),
         }];
     }
     // Words around the tables are kept, on a sheet of their own.
@@ -586,9 +595,10 @@ fn sheets(text: &str) -> Vec<Sheet> {
         .count();
     if rest.len() > headings {
         out.push(Sheet {
-            name: "본문".to_string(),
+            name: t(lang, "본문").to_string(),
             rows: rest,
             header: false,
+            merges: Vec::new(),
         });
     }
     out
@@ -637,6 +647,30 @@ fn sheet_names(sheets: &[Sheet]) -> Vec<String> {
 }
 
 fn sheet_xml(sheet: &Sheet) -> String {
+    // A column of numbers as people write them (`1,234`, `4,000원`, `₩3,000`, `7.5%`, a
+    // date) goes in as values with their format, so Excel adds them up: written as words,
+    // 10 of 12 such cells summed to nothing (OFFICE_FORMS 12-20, 1.3). One cell of words
+    // leaves its column as written.
+    let start = usize::from(sheet.header);
+    let cols = sheet
+        .rows
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0)
+        .min(16_384);
+    let valued: Vec<bool> = (0..cols)
+        .map(|c| {
+            let filled: Vec<&String> = sheet
+                .rows
+                .iter()
+                .skip(start)
+                .filter_map(|r| r.get(c))
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            !filled.is_empty() && filled.iter().all(|s| xlsx_value(s).is_some())
+        })
+        .collect();
     let mut widths: Vec<usize> = Vec::new();
     let mut body = String::new();
     for (r, row) in sheet.rows.iter().take(1_048_576).enumerate() {
@@ -651,13 +685,25 @@ fn sheet_xml(sheet: &Sheet) -> String {
                 .sum();
             widths[c] = widths[c].max(shown);
             let at = format!("{}{}", column_name(c), r + 1);
-            let style = if sheet.header && r == 0 {
-                " s=\"1\""
-            } else {
-                ""
+            let style = match (sheet.header && r == 0, cell.contains('\n')) {
+                (true, false) => " s=\"1\"".to_string(),
+                (true, true) => format!(" s=\"{WRAP_HEAD_STYLE}\""),
+                (false, true) => format!(" s=\"{WRAP_STYLE}\""),
+                (false, false) => String::new(),
             };
-            if is_number(cell) && !(sheet.header && r == 0) {
-                body.push_str(&format!("<c r=\"{at}\"><v>{cell}</v></c>"));
+            let head = sheet.header && r == 0;
+            // A plain number is a value in any column; one written another way, in a
+            // column of such numbers. Either only as Excel shows it as written.
+            let value = (!head && (valued.get(c) == Some(&true) || is_number(cell)))
+                .then(|| xlsx_value(cell))
+                .flatten();
+            if let Some((v, s)) = value {
+                let s = if s == 0 {
+                    String::new()
+                } else {
+                    format!(" s=\"{s}\"")
+                };
+                body.push_str(&format!("<c r=\"{at}\"{s}><v>{v}</v></c>"));
             } else if !cell.is_empty() {
                 // An inline string is text to Excel, so a cell starting with `=` is no formula.
                 let cell: String = cell.chars().take(32_767).collect();
@@ -685,14 +731,186 @@ fn sheet_xml(sheet: &Sheet) -> String {
     } else {
         format!("<cols>{cols}</cols>")
     };
+    let merged: String = sheet
+        .merges
+        .iter()
+        .map(|[r0, c0, r1, c1]| {
+            format!(
+                "<mergeCell ref=\"{}{}:{}{}\"/>",
+                column_name(*c0),
+                r0 + 1,
+                column_name(*c1),
+                r1 + 1
+            )
+        })
+        .collect();
+    let merged = if merged.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<mergeCells count=\"{}\">{merged}</mergeCells>",
+            sheet.merges.len()
+        )
+    };
     format!(
-        "{XML_HEAD}<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">{cols}<sheetData>{body}</sheetData></worksheet>"
+        "{XML_HEAD}<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">{cols}<sheetData>{body}</sheetData>{merged}</worksheet>"
     )
 }
 
-fn xlsx(text: &str) -> Result<Vec<u8>, String> {
-    let sheets = sheets(text);
-    let names = sheet_names(&sheets);
+/// The formats a number cell can take, as (style index, number format id, format code;
+/// empty for Excel's own). Style 0 is plain and 1 the bold header.
+const NUMBER_STYLES: [(usize, u32, &str); 13] = [
+    (2, 3, ""),
+    (3, 4, ""),
+    (4, 9, ""),
+    (5, 164, "0.0%"),
+    (6, 10, ""),
+    (7, 165, "#,##0\"원\""),
+    (8, 166, "#,##0.00\"원\""),
+    (9, 167, "\"₩\"#,##0"),
+    (10, 168, "\"$\"#,##0"),
+    (11, 169, "\"$\"#,##0.00"),
+    (12, 170, "yyyy-mm-dd"),
+    (13, 2, ""),
+    (14, 1, ""),
+];
+
+/// The style of a body cell with a line break in it (wrapped, or Excel shows one line),
+/// and of such a header cell (bold too).
+const WRAP_STYLE: usize = NUMBER_STYLES.len() + 2;
+const WRAP_HEAD_STYLE: usize = NUMBER_STYLES.len() + 3;
+
+/// A cell as Excel's value and the style that shows it as written: `1,234` → 1234 with
+/// `#,##0`, `7.5%` → 0.075 with `0.0%`, `4,000원`, `₩3,000`, `$1.50`, `2026-01-05` → day
+/// 46027. `None` keeps it as words: a code with a leading zero (`007`), more digits than
+/// Excel keeps (a card number), a formula, anything else.
+fn xlsx_value(cell: &str) -> Option<(f64, usize)> {
+    static NUMBER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^([+-]?)(₩|\$)?([+-]?)(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(%|원)?$")
+            .unwrap()
+    });
+    let t = cell.trim();
+    if let Some(day) = ["%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"]
+        .iter()
+        .find_map(|f| chrono::NaiveDate::parse_from_str(t, f).ok())
+        .filter(|d| t.len() == 10 && d.year() >= 1900)
+    {
+        let base = chrono::NaiveDate::from_ymd_opt(1899, 12, 30)?;
+        return Some(((day - base).num_days() as f64, 12));
+    }
+    let caps = NUMBER.captures(t)?;
+    let (sign_a, sign_b) = (&caps[1], &caps[3]);
+    if !sign_a.is_empty() && !sign_b.is_empty() {
+        return None;
+    }
+    let prefix = caps.get(2).map(|m| m.as_str());
+    let suffix = caps.get(6).map(|m| m.as_str());
+    let int = caps[4].replace(',', "");
+    let frac = caps.get(5).map_or("", |m| m.as_str());
+    if int.len() > 1 && int.starts_with('0') {
+        return None;
+    }
+    if int.trim_start_matches('0').len() + frac.len() > 15 {
+        return None;
+    }
+    let mut v: f64 = format!("{int}.{}", if frac.is_empty() { "0" } else { frac })
+        .parse()
+        .ok()?;
+    if sign_a == "-" || sign_b == "-" {
+        v = -v;
+    }
+    let grouped = caps[4].contains(',');
+    // Only where a format shows it as written: `1,200.5` under `#,##0.00` showed
+    // `1,200.50`, and `12.345%` under `0.00%` showed `12.35%`. Those stay words.
+    let style = match (prefix, suffix, frac.len()) {
+        (None, Some("%"), 0) => 4,
+        (None, Some("%"), 1) => 5,
+        (None, Some("%"), 2) => 6,
+        (None, Some("%"), _) => return None,
+        (None, Some(_), 0) => 7,
+        (None, Some(_), 2) => 8,
+        (Some("₩"), None, 0) => 9,
+        (Some("$"), None, 0) => 10,
+        (Some("$"), None, 2) => 11,
+        (None, None, 0) if grouped => 2,
+        (None, None, 2) if grouped => 3,
+        // Excel's General shows 11 characters: a longer number turned to `1.23457E+11`.
+        (None, None, _) if grouped => return None,
+        (None, None, 0) if int.len() > 11 => 14,
+        (None, None, 0) => 0,
+        // General drops a last zero (`1.50` showed `1.5`); `0.00` keeps two.
+        (None, None, 2) if frac.ends_with('0') => 13,
+        (None, None, _) if !frac.ends_with('0') && int.len() + frac.len() <= 10 => 0,
+        _ => return None,
+    };
+    if suffix == Some("%") {
+        v /= 100.0;
+    }
+    Some((v, style))
+}
+
+/// The workbook's styles: the plain cell, the bold header and the number formats.
+fn styles_xml() -> String {
+    let custom: Vec<String> = NUMBER_STYLES
+        .iter()
+        .filter(|(_, _, code)| !code.is_empty())
+        .map(|(_, id, code)| format!("<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>", xml(code)))
+        .collect();
+    let xfs: String = NUMBER_STYLES
+        .iter()
+        .map(|(_, id, _)| {
+            format!(
+                "<xf numFmtId=\"{id}\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>"
+            )
+        })
+        .collect();
+    format!(
+        "{XML_HEAD}<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><numFmts count=\"{}\">{}</numFmts><fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Malgun Gothic\"/></font><font><b/><sz val=\"11\"/><name val=\"Malgun Gothic\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"{}\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>{xfs}<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment vertical=\"top\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment vertical=\"top\" wrapText=\"1\"/></xf></cellXfs></styleSheet>",
+        custom.len(),
+        custom.join(""),
+        NUMBER_STYLES.len() + 4
+    )
+}
+
+fn xlsx(lang: Lang, text: &str) -> Result<Vec<u8>, String> {
+    workbook(&sheets(lang, text))
+}
+
+/// A canvas table as a workbook of one sheet: its header bold, its joined cells joined,
+/// its numbers as values.
+pub(crate) fn xlsx_of_table(lang: Lang, table: &crate::node::NoteTable) -> Result<Vec<u8>, String> {
+    workbook(&[Sheet {
+        name: t(lang, "표").to_string(),
+        rows: table.rows.clone(),
+        header: table.header,
+        merges: table.merges.iter().map(|m| m.range()).collect(),
+    }])
+}
+
+/// The first Markdown table in a text (an AI answer), its cells as plain words: `**` taken
+/// off, a link as its words and address, a `<br>` a line break.
+pub(crate) fn first_table(text: &str) -> Option<Vec<Vec<String>>> {
+    blocks(text).into_iter().find_map(|b| match b {
+        Block::Table(rows) if !rows.is_empty() => Some(
+            rows.iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|c| {
+                            plain(c)
+                                .replace("<br />", "\n")
+                                .replace("<br/>", "\n")
+                                .replace("<br>", "\n")
+                        })
+                        .collect()
+                })
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+
+fn workbook(sheets: &[Sheet]) -> Result<Vec<u8>, String> {
+    let names = sheet_names(sheets);
     let mut types = String::new();
     let mut listed = String::new();
     let mut rels = String::new();
@@ -715,7 +933,7 @@ fn xlsx(text: &str) -> Result<Vec<u8>, String> {
     parts.push(part("_rels/.rels", format!("{XML_HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")));
     parts.push(part("xl/workbook.xml", format!("{XML_HEAD}<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>{listed}</sheets></workbook>")));
     parts.push(part("xl/_rels/workbook.xml.rels", format!("{XML_HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{rels}<Relationship Id=\"rId{styles_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>")));
-    parts.push(part("xl/styles.xml", format!("{XML_HEAD}<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Malgun Gothic\"/></font><font><b/><sz val=\"11\"/><name val=\"Malgun Gothic\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/></cellXfs></styleSheet>")));
+    parts.push(part("xl/styles.xml", styles_xml()));
     zipped(&parts)
 }
 
@@ -723,10 +941,42 @@ fn xlsx(text: &str) -> Result<Vec<u8>, String> {
 /// CSV and TSV the app writes goes through this (results tables, node files); an `.xlsx`
 /// writes its text cells as inline strings, which Excel never runs.
 pub(crate) fn safe_cell(cell: &str) -> String {
-    if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(cell) {
+    if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) && !plain_number(cell) {
         format!("'{cell}")
     } else {
         cell.to_string()
+    }
+}
+
+/// A signed number as people write it (`-1,234`, `-3.5%`, `+5`): a spreadsheet reads it as
+/// the number, and it holds no formula. Marked as text, a column of them turned to words
+/// with a `'` in front. `- 항목` keeps the mark: read as typed, it is a formula (`#NAME?`).
+fn plain_number(cell: &str) -> bool {
+    static NUMBER: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^[+-]?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?%?$").unwrap());
+    is_number(cell) || NUMBER.is_match(cell)
+}
+
+#[cfg(test)]
+mod safe_cell_tests {
+    /// F9: a signed number as people write it is a number, not text with a `'` in front;
+    /// what a spreadsheet would read as a formula is still marked.
+    #[test]
+    fn signed_numbers_are_not_marked_but_formulas_are() {
+        for cell in ["-1,234", "-3.5%", "+5", "-0.25", "+1,000,000.5", "-12"] {
+            assert_eq!(super::safe_cell(cell), cell, "a number was marked");
+        }
+        for cell in [
+            "- 항목",
+            "=1+1",
+            "-1+2",
+            "+82 10 1234 5678",
+            "-1,23",
+            "@SUM(A1)",
+            "-2+3+cmd|' /C calc'!A0",
+        ] {
+            assert_eq!(super::safe_cell(cell), format!("'{cell}"), "not marked");
+        }
     }
 }
 
@@ -781,9 +1031,9 @@ fn guard_fields(text: &str, separator: char) -> String {
     }
 }
 
-fn delimited(text: &str, separator: char, excel_bom: bool) -> String {
+fn delimited(lang: Lang, text: &str, separator: char, excel_bom: bool) -> String {
     let inner = unfenced(text);
-    let found = sheets(text);
+    let found = sheets(lang, text);
     let table = found.iter().find(|s| s.header);
     let Some(table) = table else {
         // Text that is no table, already in the shape asked for or not, stays as written,
@@ -815,13 +1065,13 @@ fn delimited(text: &str, separator: char, excel_bom: bool) -> String {
     out
 }
 
-fn json(text: &str) -> String {
+fn json(lang: Lang, text: &str) -> String {
     let inner = unfenced(text);
     // Valid JSON is kept as written: parsing and printing it would sort its keys.
     if serde_json::from_str::<serde_json::Value>(&inner).is_ok() {
         return inner;
     }
-    let found = sheets(text);
+    let found = sheets(lang, text);
     let quoted = |s: &str| serde_json::to_string(s).unwrap_or_default();
     match found.iter().find(|s| s.header).filter(|s| s.rows.len() > 1) {
         // Written by hand so the fields keep the table's column order.
@@ -850,8 +1100,11 @@ struct Slide {
     lines: Vec<(String, bool)>,
 }
 
-/// Slides from a text: one per heading, continuing when the words would not fit.
-fn slides(text: &str, title: &str) -> Vec<Slide> {
+/// Slides from a text: one per heading, continuing when the words would not fit (the
+/// continued title in the screen's language `lang`).
+fn slides(lang: Lang, text: &str, title: &str) -> Vec<Slide> {
+    let more = t(lang, "{title} (계속)");
+    let (before, after) = more.split_once("{title}").unwrap_or(("", ""));
     const ROOM: usize = 9;
     const LINE_CHARS: usize = 46;
     let weight = |t: &str| 1 + t.chars().count() / LINE_CHARS;
@@ -864,9 +1117,15 @@ fn slides(text: &str, title: &str) -> Vec<Slide> {
         let last = out.last().unwrap();
         let used: usize = last.lines.iter().map(|(t, _)| weight(t)).sum();
         if !last.lines.is_empty() && used + weight(&line) > ROOM {
-            let base = last.title.trim_end_matches(" (계속)").to_string();
+            let base = last
+                .title
+                .strip_prefix(before)
+                .and_then(|t| t.strip_suffix(after))
+                .filter(|_| !after.is_empty() || !before.is_empty())
+                .unwrap_or(&last.title)
+                .to_string();
             out.push(Slide {
-                title: format!("{base} (계속)"),
+                title: more.replace("{title}", &base),
                 lines: Vec::new(),
             });
         }
@@ -975,8 +1234,8 @@ fn theme_xml() -> String {
     )
 }
 
-fn pptx(text: &str, title: &str) -> Result<Vec<u8>, String> {
-    let slides = slides(text, title);
+fn pptx(lang: Lang, text: &str, title: &str) -> Result<Vec<u8>, String> {
+    let slides = slides(lang, text, title);
     let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     let rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships";
     let frame = |x: u32, y: u32, w: u32, h: u32| {
@@ -1596,8 +1855,10 @@ mod tests {
     fn an_answer_quoting_html_is_saved_as_the_report() {
         let answer =
             "## 요약\n본문\n\n```html\n<html><script>alert(1)</script></html>\n```\n\n출처 [1]";
-        let page = String::from_utf8(render_as_text(Path::new("r.html"), answer, "보고").unwrap())
-            .unwrap();
+        let page = String::from_utf8(
+            render_as_text(Lang::Ko, Path::new("r.html"), answer, "보고").unwrap(),
+        )
+        .unwrap();
         assert!(page.contains("Content-Security-Policy"), "{page}");
         assert!(page.contains("요약") && page.contains("출처"), "{page}");
         assert!(!page.contains("<script>"), "{page}");
@@ -1607,7 +1868,7 @@ mod tests {
     }
 
     fn made(name: &str, text: &str) -> Vec<u8> {
-        render(Path::new(name), text, "제목").unwrap()
+        render(Lang::Ko, Path::new(name), text, "제목").unwrap()
     }
 
     fn string(name: &str, text: &str) -> String {
@@ -1728,6 +1989,7 @@ mod tests {
             name: name.to_string(),
             rows: vec![],
             header: false,
+            merges: Vec::new(),
         };
         let names = sheet_names(&[
             sheet("a/b*c"),
@@ -1749,16 +2011,20 @@ mod tests {
 
     #[test]
     fn slides_follow_headings_and_continue_when_full() {
-        let parsed = slides("# 표지\n## 다음\n", "제목");
+        let parsed = slides(Lang::Ko, "# 표지\n## 다음\n", "제목");
         assert_eq!(parsed.len(), 2, "the second heading replaced the first");
         assert_eq!(parsed[0].title, "표지");
-        let parsed = slides("# 처음\n- 하나\n## 둘째\n본문\n### 작은 제목\n", "제목");
+        let parsed = slides(
+            Lang::Ko,
+            "# 처음\n- 하나\n## 둘째\n본문\n### 작은 제목\n",
+            "제목",
+        );
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].title, "처음");
         assert_eq!(parsed[1].title, "둘째");
         assert_eq!(parsed[1].lines.len(), 2);
         let long: String = (0..30).map(|i| format!("- 항목 {i}\n")).collect();
-        let parsed = slides(&long, "제목");
+        let parsed = slides(Lang::Ko, &long, "제목");
         assert_eq!(parsed[0].title, "제목");
         assert!(parsed.len() >= 3);
         assert_eq!(parsed[1].title, "제목 (계속)");
@@ -1767,6 +2033,32 @@ mod tests {
         let bytes = made("a.pptx", "# 표지\n\n## 다음 <쪽>\n- 내용");
         assert!(entry(&bytes, "ppt/slides/slide2.xml").contains("다음 &lt;쪽&gt;"));
         assert!(entry(&bytes, "ppt/presentation.xml").contains("r:id=\"rId3\""));
+    }
+
+    /// I7: the names the app gives in a file follow the screen's language: a workbook's
+    /// sheets ("데이터", "표 1", "본문") and a continued slide ("(계속)").
+    #[test]
+    fn generated_names_follow_the_screen_language() {
+        let en = |name: &str, text: &str| render(Lang::En, Path::new(name), text, "Title").unwrap();
+        let book = en(
+            "a.xlsx",
+            "intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nmore\n\n| c | d |\n|---|---|\n| 3 | 4 |\n",
+        );
+        let names = entry(&book, "xl/workbook.xml");
+        for want in ["name=\"Table 1\"", "name=\"Table 2\"", "name=\"Text\""] {
+            assert!(names.contains(want), "{want} not in {names}");
+        }
+        assert!(!names.contains("표") && !names.contains("본문"), "{names}");
+        let data = entry(&en("d.xlsx", "x,y\n1,2\n"), "xl/workbook.xml");
+        assert!(data.contains("name=\"Data\""), "{data}");
+        let long: String = (0..30).map(|i| format!("- item {i}\n")).collect();
+        let parsed = slides(Lang::En, &long, "Title");
+        assert_eq!(parsed[1].title, "Title (continued)");
+        assert_eq!(parsed[2].title, "Title (continued)", "not continued twice");
+        let de = slides(Lang::De, &long, "Titel");
+        let more = t(Lang::De, "{title} (계속)").replace("{title}", "Titel");
+        assert_eq!(de[1].title, more);
+        assert_eq!(de[2].title, more);
     }
 
     #[test]
@@ -1895,6 +2187,7 @@ mod tests {
             name: "s".into(),
             rows: vec![vec!["=1+1".into()]],
             header: false,
+            merges: Vec::new(),
         });
         assert!(sheet.contains("t=\"inlineStr\""), "{sheet}");
         assert!(!sheet.contains("<f>"), "{sheet}");
@@ -1953,5 +2246,177 @@ mod tests {
         let bytes = made("a.pdf", DOC);
         assert!(bytes.starts_with(b"%PDF"));
         assert!(bytes.len() > 1000);
+    }
+
+    /// OFFICE_FORMS 12-20 E1: numbers as people write them go into Excel as values with
+    /// their look; codes, card numbers and anything else stay words.
+    #[test]
+    fn excel_values_are_numbers_as_written() {
+        assert_eq!(xlsx_value("1,234"), Some((1234.0, 2)));
+        assert_eq!(xlsx_value("1,234.50"), Some((1234.5, 3)));
+        assert_eq!(xlsx_value("7.5%"), Some((0.075, 5)));
+        assert_eq!(xlsx_value("12%"), Some((0.12, 4)));
+        assert_eq!(xlsx_value("4,000원"), Some((4000.0, 7)));
+        assert_eq!(xlsx_value("₩3,000"), Some((3000.0, 9)));
+        assert_eq!(xlsx_value("$1.50"), Some((1.5, 11)));
+        assert_eq!(xlsx_value("-₩500"), Some((-500.0, 9)));
+        assert_eq!(xlsx_value("42"), Some((42.0, 0)));
+        assert_eq!(xlsx_value("2026-01-05"), Some((46027.0, 12)));
+        assert_eq!(xlsx_value("2026.01.05"), Some((46027.0, 12)));
+        for words in [
+            "007",
+            "1234567890123456",
+            "=1+1",
+            "1,23",
+            "12abc",
+            "",
+            "2026-13-01",
+            "₩",
+        ] {
+            assert_eq!(xlsx_value(words), None, "{words}");
+        }
+    }
+
+    /// A column of written numbers sums in Excel; one cell of words leaves its column as
+    /// written. The styles the cells name are there.
+    #[test]
+    fn excel_writes_a_column_of_written_numbers_as_values() {
+        let doc = "| 품목 | 금액 | 코드 |\n|---|---|---|\n| 사과 | 4,000원 | 007 |\n| 배 | 12,500원 | 12 |\n";
+        let sheet = entry(&made("a.xlsx", doc), "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains("<c r=\"B2\" s=\"7\"><v>4000</v></c>"),
+            "{sheet}"
+        );
+        assert!(
+            sheet.contains("<c r=\"B3\" s=\"7\"><v>12500</v></c>"),
+            "{sheet}"
+        );
+        assert!(sheet.contains(">007<"), "a code stays words: {sheet}");
+        let styles = entry(&made("a.xlsx", doc), "xl/styles.xml");
+        assert!(styles.contains("<cellXfs count=\"17\">"), "{styles}");
+        assert!(
+            styles.contains("formatCode=\"#,##0&quot;원&quot;\""),
+            "{styles}"
+        );
+        assert!(styles.contains("formatCode=\"yyyy-mm-dd\""), "{styles}");
+    }
+
+    /// 4.3-16: a canvas table as a workbook: joined cells joined, the header bold only
+    /// when it is one, and read back as the app reads any workbook.
+    #[test]
+    fn a_canvas_table_saves_as_a_workbook_and_reads_back() {
+        let (mut table, _) = crate::node::NoteTable::from_rows(vec![
+            vec!["품목".into(), "수량".into(), "날짜".into()],
+            vec!["사과".into(), "1,234".into(), "2026-01-05".into()],
+            vec!["배".into(), "20".into(), "2026-02-01".into()],
+        ]);
+        assert!(table.merge([0, 0, 0, 1]));
+        let bytes = xlsx_of_table(Lang::Ko, &table).unwrap();
+        let sheet = entry(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains("<mergeCells count=\"1\"><mergeCell ref=\"A1:B1\"/></mergeCells>"),
+            "{sheet}"
+        );
+        assert!(sheet.contains("s=\"1\""), "{sheet}");
+        assert!(sheet.contains("<v>46027</v>"), "{sheet}");
+        let text = crate::attach::text_of("t.xlsx", &bytes).unwrap();
+        assert!(text.contains("2026-01-05"), "{text}");
+        assert!(text.contains("1234") || text.contains("1,234"), "{text}");
+        table.header = false;
+        let sheet = entry(
+            &xlsx_of_table(Lang::Ko, &table).unwrap(),
+            "xl/worksheets/sheet1.xml",
+        );
+        assert!(!sheet.contains("s=\"1\""), "no header, no bold: {sheet}");
+    }
+
+    /// 4.3-16: a canvas table saved as a workbook and read back is the table as written:
+    /// its numbers as they were typed (values in the file), its cells' line breaks, its
+    /// codes and words. What Excel would show otherwise stays words.
+    #[test]
+    fn a_table_saved_to_excel_reads_back_as_written() {
+        let rows: Vec<Vec<String>> = [
+            ["품목", "수량", "단가", "비율", "금액", "메모", "번호"],
+            [
+                "사과",
+                "1,200",
+                "4,000원",
+                "12.5%",
+                "$3.50",
+                "국산\n부사",
+                "123456789012",
+            ],
+            ["배", "7", "2,500.50원", "3%", "$1", "", "007"],
+            ["귤", "1.50", "₩3,000", "0.25%", "$2.25", "=1+1", "1.25"],
+            [
+                "감",
+                "1,234,567",
+                "500원",
+                "100%",
+                "$10",
+                "2026-01-05",
+                "-4",
+            ],
+        ]
+        .iter()
+        .map(|r| r.iter().map(|c| c.to_string()).collect())
+        .collect();
+        let (table, _) = crate::node::NoteTable::from_rows(rows.clone());
+        let bytes = xlsx_of_table(Lang::Ko, &table).unwrap();
+        let sheet = entry(&bytes, "xl/worksheets/sheet1.xml");
+        // Numbers are values Excel adds up; the line break wraps.
+        assert!(
+            sheet.contains("<c r=\"B2\" s=\"2\"><v>1200</v></c>"),
+            "{sheet}"
+        );
+        assert!(
+            sheet.contains("<c r=\"G2\" s=\"14\"><v>123456789012</v></c>"),
+            "{sheet}"
+        );
+        assert!(
+            sheet.contains("<c r=\"F2\" s=\"15\" t=\"inlineStr\">"),
+            "{sheet}"
+        );
+        let dir = std::env::temp_dir().join(format!("symphony-xlsx-back-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.xlsx");
+        std::fs::write(&path, &bytes).unwrap();
+        let back = crate::tables::read_table_file(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(back.unwrap(), rows);
+    }
+
+    /// A number Excel would show otherwise is kept as words: `1,200.5` under `#,##0.00`
+    /// showed `1,200.50`, `12.345%` showed `12.35%`, `1.0` under General showed `1`.
+    #[test]
+    fn excel_keeps_as_words_what_a_format_would_change() {
+        for cell in [
+            "1,200.5",
+            "12.345%",
+            "1.0",
+            "4,000.5원",
+            "₩1,000.50",
+            "$3.5",
+        ] {
+            assert_eq!(xlsx_value(cell), None, "{cell}");
+        }
+        assert_eq!(xlsx_value("1.50"), Some((1.5, 13)));
+        assert_eq!(xlsx_value("123456789012"), Some((123456789012.0, 14)));
+        assert_eq!(xlsx_value("12.375"), Some((12.375, 0)));
+    }
+
+    /// 4.3-17: the first Markdown table of an AI answer, as plain cells.
+    #[test]
+    fn the_first_table_of_an_answer_is_found() {
+        let answer = "요약입니다.\n\n| **이름** | 메모 |\n|---|---|\n| [가](http://x) | 첫 줄<br>둘째 줄 |\n\n| 다른 | 표 |\n|---|---|\n| 1 | 2 |\n";
+        let rows = first_table(answer).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["이름".to_string(), "메모".into()],
+                vec!["가 (http://x)".into(), "첫 줄\n둘째 줄".into()],
+            ]
+        );
+        assert_eq!(first_table("표가 없는 답"), None);
     }
 }

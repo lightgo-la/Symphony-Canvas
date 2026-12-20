@@ -6,6 +6,8 @@
 //! - Blueprint placement: random plans laid onto a live app, extending random canvases.
 //! - UI: random input (clicks, right clicks, drags, keys, typing, wheel) and actions on a
 //!   live headless app, frame by frame, checking the app state after every frame.
+//! - Canvas items (12-20): text boxes, tables, picture notes and the canvas picture, through
+//!   the app's own operations, undo and redo, saving and opening.
 //!
 //! Every case is generated from its seed by a deterministic PRNG, so a failure names a seed
 //! that reproduces it.
@@ -630,6 +632,9 @@ fn ui_session(seed: u64, frames: usize) -> Vec<String> {
         let _ = b;
     }
     app.add_note(None);
+    app.add_text_box(Some([60.0, 420.0]));
+    app.add_table_note(Some([420.0, 380.0]), 3, 3);
+    let shots = crate::store::TestDir::new(&format!("qc-shots-{seed}"));
     let mut fails = Vec::new();
     let mut held: Option<(egui::PointerButton, usize)> = None;
     let mut at = egui::pos2(500.0, 300.0);
@@ -732,7 +737,7 @@ fn ui_session(seed: u64, frames: usize) -> Vec<String> {
                         modifiers: mods,
                     });
                 }
-                _ => match rng.below(14) {
+                _ => match rng.below(20) {
                     0 => {
                         let id = app.next_id;
                         app.add_node(format!("추가 {id}"), "p".to_string(), rng.coin());
@@ -776,11 +781,68 @@ fn ui_session(seed: u64, frames: usize) -> Vec<String> {
                     10 => app.blueprint_open = !app.blueprint_open,
                     11 => app.select_all(),
                     12 if rng.below(20) == 0 => app.reset_workspace(),
+                    13 => {
+                        app.add_text_box(Some([rng.f(-200.0, 1000.0), rng.f(-100.0, 700.0)]));
+                    }
+                    14 => {
+                        let p = [rng.f(-200.0, 1000.0), rng.f(-100.0, 700.0)];
+                        app.add_table_note(Some(p), 1 + rng.below(8), 1 + rng.below(8));
+                    }
+                    15..=17 => {
+                        let tables: Vec<usize> = app
+                            .notes
+                            .iter()
+                            .filter(|n| n.is_table())
+                            .map(|n| n.id)
+                            .collect();
+                        if !tables.is_empty() {
+                            let id = tables[rng.below(tables.len())];
+                            let (rows, cols) = table_dims(&app, id);
+                            let (r, c) = (rng.below(rows + 1), rng.below(cols + 1));
+                            match rng.below(3) {
+                                0 => app.table_op(id, [r, c], random_table_op(&mut rng)),
+                                1 => {
+                                    let text = random_range(&mut rng);
+                                    app.paste_into_table(id, r, c, &text);
+                                }
+                                _ => {
+                                    // A click on a cell, as the table's own click does.
+                                    app.note_cell = Some((id, r, c));
+                                    app.note_cell_focus = true;
+                                }
+                            }
+                        }
+                    }
+                    18 => {
+                        let path = shots.path().join(format!("shot-{f}.png"));
+                        app.shoot_canvas(&path, rng.coin());
+                    }
                     _ => app.canvas = [rng.f(-800.0, 800.0), rng.f(-600.0, 600.0)],
                 },
             }
         }
         let out = run(&mut app, &mut frame, events);
+        // The window's picture: most come back, some never do (a window not drawn).
+        let asked: Vec<egui::ScreenshotCallback> = out
+            .viewport_output
+            .values()
+            .flat_map(|v| v.commands.iter())
+            .filter_map(|c| match c {
+                egui::ViewportCommand::Screenshot(cb) => Some(cb.clone()),
+                _ => None,
+            })
+            .collect();
+        for cb in asked {
+            if rng.below(8) != 0 {
+                let ppp = out.pixels_per_point;
+                let px = [(size[0] * ppp) as usize, (size[1] * ppp) as usize];
+                cb.complete(std::sync::Arc::new(egui::ColorImage::filled(
+                    px,
+                    egui::Color32::from_rgb(20, 120, 220),
+                )));
+            }
+            STATS.with(|s| s.borrow_mut()[12] += 1);
+        }
         if std::env::var("QC_STATS").is_ok() {
             let popup = egui::Popup::is_any_open(&ctx);
             STATS.with(|s| {
@@ -795,10 +857,13 @@ fn ui_session(seed: u64, frames: usize) -> Vec<String> {
                 s[7] += app.editing_title.is_some() as usize;
                 s[8] += app.groups.len().min(1);
                 s[9] += ctx.memory(|m| m.focused()).is_some() as usize;
+                s[10] += app.note_cell.is_some() as usize;
+                s[11] = s[11].max(app.notes.iter().filter(|n| n.is_table()).count());
             });
         }
         let tag = format!("ui seed {seed} frame {f}");
         fails.extend(app_fails(&tag, &app));
+        fails.extend(item_fails(&tag, &app));
         if f % 250 == 249 {
             for p in seam_holes(out, &ctx, &app) {
                 fails.push(format!("{tag}: unpainted panel seam at {p:?}"));
@@ -806,6 +871,37 @@ fn ui_session(seed: u64, frames: usize) -> Vec<String> {
         }
         if fails.len() > 20 {
             break;
+        }
+    }
+    // Every canvas picture written is a whole picture of no more than the window.
+    for _ in 0..200 {
+        if app.canvas_save.is_none() {
+            break;
+        }
+        let _ = run(&mut app, &mut frame, vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for entry in std::fs::read_dir(shots.path())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        match image::open(entry.path()) {
+            Ok(img) if img.width() > 0 && img.height() > 0 => {
+                if img.width() as f32 > size[0] + 1.0 || img.height() as f32 > size[1] + 1.0 {
+                    fails.push(format!(
+                        "ui seed {seed}: picture {}x{}",
+                        img.width(),
+                        img.height()
+                    ));
+                }
+                STATS.with(|s| s.borrow_mut()[13] += 1);
+            }
+            other => fails.push(format!(
+                "ui seed {seed}: canvas picture {:?} unreadable: {:?}",
+                entry.file_name(),
+                other.err()
+            )),
         }
     }
     fails
@@ -854,7 +950,7 @@ fn qc_blueprint_ten_thousand_placements() {
 }
 
 thread_local! {
-    static STATS: std::cell::RefCell<[usize; 10]> = const { std::cell::RefCell::new([0; 10]) };
+    static STATS: std::cell::RefCell<[usize; 14]> = const { std::cell::RefCell::new([0; 14]) };
 }
 
 /// 10,000 frames of random input over 20 live sessions.
@@ -870,9 +966,10 @@ fn qc_ui_ten_thousand_frames() {
     if std::env::var("QC_STATS").is_ok() {
         STATS.with(|s| {
             eprintln!(
-                "QC frames with: popup {} · text menu {} · max nodes {} · max notes {} · selection {} · preview {} · linking {} · title edit {} · groups {} · focus {}",
+                "QC frames with: popup {} · text menu {} · max nodes {} · max notes {} · selection {} · preview {} · linking {} · title edit {} · groups {} · focus {} · cell typed in {} · max tables {} · pictures asked {} · pictures saved {}",
                 s.borrow()[0], s.borrow()[1], s.borrow()[2], s.borrow()[3], s.borrow()[4],
-                s.borrow()[5], s.borrow()[6], s.borrow()[7], s.borrow()[8], s.borrow()[9]
+                s.borrow()[5], s.borrow()[6], s.borrow()[7], s.borrow()[8], s.borrow()[9],
+                s.borrow()[10], s.borrow()[11], s.borrow()[12], s.borrow()[13]
             )
         });
     }
@@ -888,4 +985,468 @@ fn qc_layout_keeps_columns() {
     .unwrap();
     assert_eq!(flow_layout(&plan)[1][0], COL_W);
     let _: Option<&PromptNode> = None;
+}
+
+// ---- Canvas items (12-20): text boxes, tables, picture notes and the canvas picture ----
+
+/// What must hold for every table on the canvas, and for a picture of the canvas.
+fn item_fails(tag: &str, app: &App) -> Vec<String> {
+    use crate::node::{
+        NOTE_HEAD, TABLE_CELL_MAX, TABLE_COL_MIN, TABLE_MAX_COLS, TABLE_MAX_ROWS, TABLE_PAD,
+        TABLE_ROW_H,
+    };
+    let mut out = Vec::new();
+    for n in &app.notes {
+        if n.table.is_some() && (n.text_box || n.image.is_some()) {
+            out.push(format!(
+                "{tag}: note {} is a table and something else",
+                n.id
+            ));
+        }
+        let Some(t) = &n.table else {
+            continue;
+        };
+        let (rows, cols) = (t.rows.len(), t.cols());
+        if rows == 0 || rows > TABLE_MAX_ROWS || cols == 0 || cols > TABLE_MAX_COLS {
+            out.push(format!("{tag}: table {} is {rows}x{cols}", n.id));
+            continue;
+        }
+        if t.rows.iter().any(|r| r.len() != cols) {
+            out.push(format!("{tag}: table {} has ragged rows", n.id));
+        }
+        for cell in t.rows.iter().flatten() {
+            // A cell may hold lines (12-20), never tabs or CRs. Spaces at its end are words
+            // still being typed.
+            if cell.chars().count() > TABLE_CELL_MAX || cell.contains(['\r', '\t']) {
+                out.push(format!(
+                    "{tag}: table {} cell {:?}",
+                    n.id,
+                    cell.chars().take(30).collect::<String>()
+                ));
+                break;
+            }
+        }
+        if !t.widths.is_empty()
+            && (t.widths.len() != cols || !t.widths.iter().all(|w| w.is_finite() && *w > 0.0))
+        {
+            out.push(format!("{tag}: table {} widths {:?}", n.id, t.widths));
+        }
+        let shares = t.shares();
+        let sum: f32 = shares.iter().sum();
+        if (sum - 1.0).abs() > 1e-3 {
+            out.push(format!("{tag}: table {} shares add up to {sum}", n.id));
+        }
+        if !t.heights.is_empty()
+            && (t.heights.len() != rows || !t.heights.iter().all(|h| h.is_finite() && *h > 0.0))
+        {
+            out.push(format!("{tag}: table {} heights {:?}", n.id, t.heights));
+        }
+        let row_shares = t.row_shares();
+        let row_sum: f32 = row_shares.iter().sum();
+        if (row_sum - 1.0).abs() > 1e-3 {
+            out.push(format!("{tag}: table {} rows add up to {row_sum}", n.id));
+        }
+        // Every row and column can be seen and pointed at: the rows (a total row under them
+        // one average row more) share the room under the header.
+        let cells_h = n.size[1] - NOTE_HEAD - 1.5 * TABLE_PAD;
+        let data_h = cells_h * rows as f32 / (rows + usize::from(t.total.is_some())) as f32;
+        let row_h = row_shares.iter().fold(f32::MAX, |m, s| m.min(s * data_h));
+        if row_h < TABLE_ROW_H / 2.0 - 0.01 {
+            out.push(format!("{tag}: table {} rows {row_h} high", n.id));
+        }
+        if !t.aligns.is_empty() && t.aligns.len() != cols {
+            out.push(format!(
+                "{tag}: table {} has {} column alignments",
+                n.id,
+                t.aligns.len()
+            ));
+        }
+        // Joined cells inside the table, two cells or more, none over another.
+        for (i, m) in t.merges.iter().enumerate() {
+            let [r0, c0, r1, c1] = m.range();
+            let overlaps = t.merges[..i].iter().any(|o| {
+                let [a0, b0, a1, b1] = o.range();
+                r0 <= a1 && a0 <= r1 && c0 <= b1 && b0 <= c1
+            });
+            if r1 >= rows || c1 >= cols || m.rows * m.cols < 2 || overlaps {
+                out.push(format!("{tag}: table {} joins {:?}", n.id, m.range()));
+            }
+        }
+        if t.fills.iter().any(|f| f.r >= rows || f.c >= cols) {
+            out.push(format!("{tag}: table {} colours a cell outside it", n.id));
+        }
+        let inner = n.size[0] - 2.0 * TABLE_PAD;
+        let narrowest = shares.iter().map(|s| s * inner).fold(f32::MAX, f32::min);
+        if narrowest < TABLE_COL_MIN - 0.01 {
+            out.push(format!("{tag}: table {} column {narrowest} wide", n.id));
+        }
+    }
+    if app.canvas_shot.is_none() && app.shooting {
+        out.push(format!(
+            "{tag}: overlays hidden with no picture being taken"
+        ));
+    }
+    out
+}
+
+/// One cell as a spreadsheet's clipboard holds it.
+fn random_cell(rng: &mut Rng) -> String {
+    match rng.below(14) {
+        0 => String::new(),
+        1 => "=SUM(A1:A3)".into(),
+        2 => "\"따옴표 \"\"안\"\" 글\"".into(),
+        3 => "\"두 줄\n셀\"".into(),
+        4 if rng.below(40) == 0 => "가".repeat(1990 + rng.below(30)),
+        5 => "-12.5".into(),
+        6 => "🎨 emoji | pipe".into(),
+        7 => "  앞뒤 공백  ".into(),
+        8 => "@mention".into(),
+        9 => "\"탭\t든 셀\"".into(),
+        10 => "1,234".into(),
+        11 => "제어\u{7}글자".into(),
+        _ => format!("값{}", rng.below(1000)),
+    }
+}
+
+/// A range copied from a spreadsheet: tab-separated rows, often with a last line break.
+fn random_range(rng: &mut Rng) -> String {
+    let most_rows = if rng.below(12) == 0 { 60 } else { 4 };
+    let most_cols = if rng.below(12) == 0 { 30 } else { 4 };
+    let rows = 1 + rng.below(most_rows);
+    let cols = 1 + rng.below(most_cols);
+    let mut out = String::new();
+    for r in 0..rows {
+        for c in 0..cols {
+            if c > 0 {
+                out.push('\t');
+            }
+            out.push_str(&random_cell(rng));
+        }
+        if r + 1 < rows || rng.coin() {
+            out.push_str(if rng.coin() { "\r\n" } else { "\n" });
+        }
+    }
+    out
+}
+
+/// A cell as the table keeps a pasted one (the spec `NoteTable::paste` follows): its lines
+/// kept (a CR, alone or before a LF, one line break), a tab a space, other control
+/// characters out, each line without the spaces it ends in, no empty lines at the end.
+fn kept_cell(cell: &str) -> String {
+    let mut chars: Vec<char> = Vec::new();
+    let mut it = cell.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\r' => {
+                if it.peek() == Some(&'\n') {
+                    it.next();
+                }
+                chars.push('\n');
+            }
+            '\t' => chars.push(' '),
+            '\n' => chars.push('\n'),
+            c if c.is_control() => {}
+            c => chars.push(c),
+        }
+    }
+    let one: String = chars
+        .into_iter()
+        .take(crate::node::TABLE_CELL_MAX)
+        .collect();
+    let lines: Vec<&str> = one.split('\n').map(str::trim_end).collect();
+    let mut out = lines.join("\n");
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+/// Takes a note out as the canvas's delete does.
+fn delete_note(app: &mut App, id: usize) {
+    app.push_undo();
+    app.notes.retain(|n| n.id != id);
+    app.note_textures.remove(&id);
+    if app.note_cell.is_some_and(|c| c.0 == id) {
+        app.note_cell = None;
+    }
+}
+
+fn random_table_op(rng: &mut Rng) -> crate::state::TableOp {
+    use crate::state::TableOp;
+    *rng.pick(&[
+        TableOp::RowAbove,
+        TableOp::RowBelow,
+        TableOp::ColLeft,
+        TableOp::ColRight,
+        TableOp::DelRow,
+        TableOp::DelCol,
+    ])
+}
+
+/// Whether note `id` is drawn whole in the canvas, zoomed in enough for its text.
+fn on_screen(app: &App, id: usize) -> bool {
+    let (Some(n), Some(c)) = (app.notes.iter().find(|n| n.id == id), app.central_rect) else {
+        return false;
+    };
+    let z = app.zoom;
+    let [x0, y0] = [app.canvas[0] + n.pos[0] * z, app.canvas[1] + n.pos[1] * z];
+    let [x1, y1] = [x0 + n.size[0] * z, y0 + n.size[1] * z];
+    z >= crate::node::LAYOUT_ZOOM_FLOOR && x0 > c[0] && y0 > c[1] && x1 < c[2] && y1 < c[3]
+}
+
+fn table_dims(app: &App, id: usize) -> (usize, usize) {
+    app.notes
+        .iter()
+        .find(|n| n.id == id)
+        .and_then(|n| n.table.as_ref())
+        .map_or((0, 0), |t| (t.rows.len(), t.cols()))
+}
+
+/// 10,000 random operations on the text boxes, tables and picture notes of a live app: as
+/// the canvas menu, the cell menu, pasting a spreadsheet range, undo and redo, deleting,
+/// saving and opening do them, with the canvas drawn every few steps.
+#[test]
+fn qc_canvas_items_ten_thousand_ops() {
+    let ctx = egui::Context::default();
+    let (mut app, mut frame) = test_app(&ctx);
+    let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1100.0, 700.0));
+    let draw = |app: &mut App, frame: &mut eframe::Frame| {
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let _ = crate::theme::test_pass(&ctx, input, |ctx| App::update(app, ctx, frame));
+    };
+    draw(&mut app, &mut frame);
+    let mut rng = Rng::new(0x7AB1E5);
+    let mut fails = Vec::new();
+    let mut seen = [0usize; 16];
+    for step in 0..10_000 {
+        let tag = format!("items step {step}");
+        let tables: Vec<usize> = app
+            .notes
+            .iter()
+            .filter(|n| n.is_table())
+            .map(|n| n.id)
+            .collect();
+        let before = app.notes.clone();
+        let pos = [rng.f(-300.0, 1200.0), rng.f(-200.0, 800.0)];
+        let mut check_undo = false;
+        let kind = rng.below(15);
+        match kind {
+            0 => {
+                app.add_text_box(Some(pos));
+                check_undo = true;
+            }
+            1 => {
+                let cols = *rng.pick(&[0, 1, 2, 3, 5, 8, 26, 40]);
+                let rows = *rng.pick(&[0, 1, 2, 3, 8, 30, 200, 250]);
+                let id = app.add_table_note(Some(pos), cols, rows);
+                let (r, c) = table_dims(&app, id);
+                if (r, c) != (rows.clamp(1, 200), cols.clamp(1, 26)) {
+                    fails.push(format!("{tag}: asked {cols}x{rows}, made {c}x{r}"));
+                }
+                check_undo = true;
+            }
+            2..=4 if !tables.is_empty() => {
+                let id = tables[rng.below(tables.len())];
+                let (rows, cols) = table_dims(&app, id);
+                let at = [rng.below(rows + 2), rng.below(cols + 2)];
+                let op = random_table_op(&mut rng);
+                app.table_op(id, at, op);
+                let (r2, c2) = table_dims(&app, id);
+                use crate::state::TableOp;
+                let want = match op {
+                    TableOp::RowAbove | TableOp::RowBelow => ((rows + 1).min(200), cols),
+                    TableOp::ColLeft | TableOp::ColRight => (rows, (cols + 1).min(26)),
+                    TableOp::DelRow => (rows.saturating_sub(1).max(1), cols),
+                    TableOp::DelCol => (rows, cols.saturating_sub(1).max(1)),
+                };
+                if (r2, c2) != want {
+                    fails.push(format!(
+                        "{tag}: {op:?} at {at:?} on {rows}x{cols} gave {r2}x{c2}"
+                    ));
+                }
+                check_undo = true;
+            }
+            5 | 6 if !tables.is_empty() => {
+                let id = tables[rng.below(tables.len())];
+                let (rows, cols) = table_dims(&app, id);
+                let (r, c) = (rng.below(rows + 1), rng.below(cols + 1));
+                let text = random_range(&mut rng);
+                let cells = crate::node::parse_tsv(&text);
+                let old = app
+                    .notes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .and_then(|n| n.table.clone())
+                    .unwrap();
+                app.paste_into_table(id, r, c, &text);
+                let t = app
+                    .notes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .and_then(|n| n.table.clone())
+                    .unwrap();
+                for (i, line) in cells.iter().enumerate() {
+                    for (j, cell) in line.iter().enumerate() {
+                        if let Some(got) = t.rows.get(r + i).and_then(|row| row.get(c + j))
+                            && *got != kept_cell(cell)
+                        {
+                            fails.push(format!(
+                                "{tag}: pasted cell ({},{}) is {got:?}",
+                                r + i,
+                                c + j
+                            ));
+                        }
+                    }
+                }
+                // What is outside the pasted range is as it was.
+                for (i, row) in old.rows.iter().enumerate() {
+                    for (j, cell) in row.iter().enumerate() {
+                        let inside = i >= r
+                            && i < r + cells.len()
+                            && j >= c
+                            && cells.get(i - r).is_some_and(|l| j - c < l.len());
+                        if !inside && t.rows[i][j] != *cell {
+                            fails.push(format!("{tag}: paste changed cell ({i},{j}) outside it"));
+                        }
+                    }
+                }
+                check_undo = true;
+            }
+            7 => app.undo(),
+            8 => app.redo(),
+            9 if !app.notes.is_empty() => {
+                let id = app.notes[rng.below(app.notes.len())].id;
+                delete_note(&mut app, id);
+                check_undo = true;
+            }
+            10 => {
+                // Saved and opened again: the same notes, nothing being typed in.
+                let json = app.snapshot().to_json().unwrap();
+                let back = crate::store::StoredDoc::from_json(&json).unwrap();
+                app.apply_doc(back);
+                if app.notes != before {
+                    fails.push(format!("{tag}: notes changed through saving and opening"));
+                }
+                if app.note_cell.is_some() {
+                    fails.push(format!("{tag}: a cell is typed in after opening"));
+                }
+            }
+            11 if !tables.is_empty() => {
+                // Copied out for a spreadsheet and pasted back: the same cells.
+                let id = tables[rng.below(tables.len())];
+                let t = app
+                    .notes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .and_then(|n| n.table.clone())
+                    .unwrap();
+                let want: Vec<Vec<String>> = t
+                    .rows
+                    .iter()
+                    .map(|r| r.iter().map(|c| crate::filegen::safe_cell(c)).collect())
+                    .collect();
+                let back = crate::node::parse_tsv(&t.to_tsv());
+                if back != want {
+                    fails.push(format!(
+                        "{tag}: table {}x{} copied and pasted back is {}x{}",
+                        t.cols(),
+                        t.rows.len(),
+                        back.first().map_or(0, Vec::len),
+                        back.len()
+                    ));
+                }
+                let md = t.to_markdown();
+                if md.lines().count() != t.rows.len() + 1 {
+                    fails.push(format!("{tag}: Markdown has {} lines", md.lines().count()));
+                }
+            }
+            12 if !tables.is_empty() => {
+                // A click on a cell, maybe one an undo has since taken away.
+                let id = tables[rng.below(tables.len())];
+                let (rows, cols) = table_dims(&app, id);
+                app.note_cell = Some((id, rng.below(rows + 3), rng.below(cols + 3)));
+                app.note_cell_focus = true;
+                draw(&mut app, &mut frame);
+                // A table drawn in full lets go of a cell it does not have.
+                if let Some((cid, r, c)) = app.note_cell {
+                    let (rows, cols) = table_dims(&app, cid);
+                    if (r >= rows || c >= cols) && on_screen(&app, cid) {
+                        fails.push(format!("{tag}: cell ({r},{c}) typed in on {rows}x{cols}"));
+                    }
+                }
+            }
+            13 => {
+                let w = 1 + rng.below(80);
+                let h = 1 + rng.below(60);
+                let img = egui::ColorImage::filled(
+                    [w, h],
+                    egui::Color32::from_rgb(rng.below(255) as u8, 90, 200),
+                );
+                if app.paste_image_note(&img, Some(pos)).is_none() {
+                    fails.push(format!(
+                        "{tag}: a pasted picture was not kept: {}",
+                        app.status
+                    ));
+                }
+                check_undo = true;
+            }
+            _ => {
+                app.zoom = *rng.pick(&[0.15_f32, 0.3, 0.5, 1.0, 1.7, 3.0]);
+                app.canvas = [rng.f(-800.0, 800.0), rng.f(-600.0, 600.0)];
+            }
+        }
+        seen[kind] += 1;
+        // A change made one undo step: undo gives back the notes before it, redo the after.
+        if check_undo && app.notes != before && rng.below(3) == 0 {
+            let after = app.notes.clone();
+            app.undo();
+            if app.notes != before {
+                fails.push(format!(
+                    "{tag}: undo of step kind {kind} did not give the notes back"
+                ));
+            }
+            app.redo();
+            if app.notes != after {
+                fails.push(format!(
+                    "{tag}: redo of step kind {kind} did not bring it back"
+                ));
+            }
+            seen[15] += 1;
+        }
+        // Not too many: the undo copies grow with every table.
+        while app.notes.len() > 12 {
+            let id = app.notes[0].id;
+            delete_note(&mut app, id);
+        }
+        if step % 20 == 19 {
+            draw(&mut app, &mut frame);
+        }
+        fails.extend(app_fails(&tag, &app));
+        fails.extend(item_fails(&tag, &app));
+        if fails.len() > 50 {
+            break;
+        }
+    }
+    if std::env::var("QC_STATS").is_ok() {
+        eprintln!(
+            "QC items: text {} · table {} · table op {} · paste {} · undo {} · redo {} · delete {} · save+open {} · copy {} · cell {} · picture {} · view {} · undo checks {}",
+            seen[0],
+            seen[1],
+            seen[2] + seen[3] + seen[4],
+            seen[5] + seen[6],
+            seen[7],
+            seen[8],
+            seen[9],
+            seen[10],
+            seen[11],
+            seen[12],
+            seen[13],
+            seen[14],
+            seen[15]
+        );
+    }
+    report("canvas items", fails);
 }

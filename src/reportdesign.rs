@@ -105,13 +105,13 @@ pub struct Design {
 fn default_radius() -> u8 {
     8
 }
-fn default_title() -> f32 {
+pub(crate) fn default_title() -> f32 {
     20.0
 }
-fn default_body() -> f32 {
+pub(crate) fn default_body() -> f32 {
     10.5
 }
-fn default_pad() -> f32 {
+pub(crate) fn default_pad() -> f32 {
     7.0
 }
 fn default_true() -> bool {

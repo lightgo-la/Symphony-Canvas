@@ -715,7 +715,7 @@ fn run_node(
             .unwrap_or(provider.default_model()),
     );
     let system = if node.system.trim().is_empty() {
-        node.mode.system_preset().unwrap_or("").to_string()
+        node.mode.system_preset_in(cfg.lang).unwrap_or_default()
     } else {
         node.system.clone()
     };
@@ -737,7 +737,7 @@ fn run_node(
                 found,
             ));
             let system = if node.system.trim().is_empty() {
-                crate::i18n::t(cfg.lang, crate::kbapp::ANSWER_SYSTEM).to_string()
+                crate::kbapp::answer_system(cfg.lang)
             } else {
                 node.system.clone()
             };
@@ -777,7 +777,13 @@ fn run_node(
             let steps = node.max_steps.clamp(1, 10);
             match crate::agent::run_agent(&**client, tools, &req, steps, timeout, &ptx) {
                 Ok(done) => Ok((
-                    format!("{}\n[에이전트 {}단계]", done.answer, done.steps),
+                    format!(
+                        "{}\n{}",
+                        done.answer,
+                        crate::i18n::t(cfg.lang, "[에이전트 {n}단계{skills}]")
+                            .replace("{n}", &done.steps.to_string())
+                            .replace("{skills}", "")
+                    ),
                     done.usage,
                     req.model.clone(),
                     None,
@@ -843,7 +849,7 @@ fn run_node(
                 })
                 .collect();
             let req = LlmRequest::new(
-                crate::exec::judge_prompt(&node.prompt, direct.len()),
+                crate::exec::judge_prompt(cfg.lang, &node.prompt, direct.len()),
                 blocks,
                 model,
             )
@@ -869,9 +875,10 @@ fn run_node(
                 .with_options(node.temperature, node.max_tokens, system)
                 .with_effort(node.effort.map(|e| e.key()));
             req.web_search = mode == NodeMode::AiSearch;
+            req.lang = cfg.lang;
             let data =
                 (mode == NodeMode::DataAnswer).then(|| (node.prompt.clone(), direct.clone()));
-            crate::run::add_data_analysis(&mut req, &data, &node.attachments)?;
+            crate::run::add_data_analysis(cfg.lang, &mut req, &data, &node.attachments)?;
             if extract {
                 req = req
                     .with_schema(crate::exec::field_schema(&node.prompt).map_err(JobError::Other)?);
@@ -1280,6 +1287,77 @@ mod tests {
         );
     }
 
+    /// I3/I7: on an English screen what goes to the model is English and names the language
+    /// to answer in (presets, the data overview, the judge's defaults), the statistics are
+    /// in English, and a web search request carries the language of its sources heading.
+    /// They went in Korean whatever the screen.
+    #[test]
+    fn an_english_sub_canvas_asks_the_model_in_english() {
+        let seen = Arc::new(Seen(Default::default()));
+        let mut r = runner();
+        r.cfg.lang = crate::i18n::Lang::En;
+        let c: Arc<dyn LlmClient> = seen.clone();
+        r.clients.insert(Provider::Mock, c);
+        let has_korean = |s: &str| s.chars().any(|c| ('가'..='힣').contains(&c));
+        let table = "x,y\n1,10\n2,20\n3,30\n";
+        let nodes = vec![
+            node(1, NodeMode::Template, table, &[]),
+            node(2, NodeMode::DataAnswer, "", &[1]),
+            node(3, NodeMode::Summarize, "", &[1]),
+            node(4, NodeMode::AiSearch, "news", &[]),
+        ];
+        run_sub(&r, nodes, "", &AtomicBool::new(false), &|_, _| {}).unwrap();
+        let reqs = seen.0.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3);
+        let data = reqs
+            .iter()
+            .find(|q| q.context.iter().any(|b| b.source == "data:analysis"))
+            .unwrap();
+        assert_eq!(
+            data.prompt,
+            crate::run::data_overview(crate::i18n::Lang::En)
+        );
+        assert!(
+            data.prompt.ends_with("Answer in English."),
+            "{}",
+            data.prompt
+        );
+        assert!(!has_korean(&data.system), "{}", data.system);
+        let stats = &data
+            .context
+            .iter()
+            .find(|b| b.source == "data:analysis")
+            .unwrap()
+            .text;
+        assert!(stats.starts_with("## Data analysis: "), "{stats}");
+        assert!(stats.contains("| Column | Count | Blank |"), "{stats}");
+        assert!(!has_korean(stats), "{stats}");
+        let summary = reqs
+            .iter()
+            .find(|q| q.system.starts_with("Summarize the following text"))
+            .expect("the summary preset in English");
+        assert!(summary.system.ends_with("Answer in English."));
+        let search = reqs.iter().find(|q| q.web_search).unwrap();
+        assert_eq!(search.lang, crate::i18n::Lang::En);
+        // A judge with no criteria of its own: the defaults and reasons in the screen's.
+        seen.0.lock().unwrap().clear();
+        let nodes = vec![
+            node(1, NodeMode::Template, "a", &[]),
+            node(2, NodeMode::Template, "b", &[]),
+            node(3, NodeMode::Judge, "", &[1, 2]),
+        ];
+        let _ = run_sub(&r, nodes, "", &AtomicBool::new(false), &|_, _| {});
+        let reqs = seen.0.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(
+            reqs[0].prompt.contains("accuracy, completeness, clarity")
+                && reqs[0].prompt.contains("reasons in English."),
+            "{}",
+            reqs[0].prompt
+        );
+        assert!(!has_korean(&reqs[0].prompt), "{}", reqs[0].prompt);
+    }
+
     /// X10: a memory read gives the file's memory, marked as outside, so a sending node
     /// after it does not run; a memory write is refused (nothing here is saved).
     #[test]
@@ -1386,6 +1464,34 @@ mod tests {
         let out = run_sub(&r, vec![agent], "", &AtomicBool::new(false), &|_, _| {}).unwrap();
         assert!(
             out.text.contains("12월 말") && out.text.contains("2단계"),
+            "{}",
+            out.text
+        );
+        // I3/I7: on an English screen the knowledge answer is asked in English (it went
+        // translated while the presets went in Korean), and the agent's marker is English.
+        r.cfg.lang = crate::i18n::Lang::En;
+        let seen = Arc::new(Seen(Default::default()));
+        let c: Arc<dyn LlmClient> = seen.clone();
+        r.clients.insert(Provider::Mock, c);
+        let mut ask = node(1, NodeMode::KnowledgeAnswer, "납기 언제?", &[]);
+        ask.knowledge = name.clone();
+        run_sub(&r, vec![ask], "", &AtomicBool::new(false), &|_, _| {}).unwrap();
+        let system = seen.0.lock().unwrap()[0].system.clone();
+        assert_eq!(system, crate::kbapp::answer_system(crate::i18n::Lang::En));
+        assert!(system.ends_with("Answer in English."), "{system}");
+        let script: Arc<dyn LlmClient> = Arc::new(Script(std::sync::Mutex::new(
+            [
+                r#"{"action":"tool","server":"knowledge","tool":"search_knowledge","arguments":{"query":"납기"}}"#.to_string(),
+                r#"{"action":"done","answer":"12월 말"}"#.to_string(),
+            ]
+            .into(),
+        )));
+        r.clients.insert(Provider::Mock, script);
+        let mut agent = node(1, NodeMode::Agent, "납기 언제?", &[]);
+        agent.knowledge = name.clone();
+        let out = run_sub(&r, vec![agent], "", &AtomicBool::new(false), &|_, _| {}).unwrap();
+        assert!(
+            out.text.ends_with("12월 말\n[Agent: 2 steps]"),
             "{}",
             out.text
         );

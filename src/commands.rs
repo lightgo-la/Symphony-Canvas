@@ -33,6 +33,8 @@ pub(crate) enum Cmd {
     Export,
     SaveResults,
     SaveImage,
+    SaveCanvas,
+    SaveCanvasWhole,
     // Run
     RunAll,
     RunSelected,
@@ -47,6 +49,9 @@ pub(crate) enum Cmd {
     Blueprint,
     Recording,
     Note,
+    Text,
+    Table,
+    Image,
     Duplicate,
     Rename,
     EditPrompt,
@@ -208,18 +213,25 @@ impl Chord {
 
     pub(crate) fn parse(text: &str) -> Option<Chord> {
         let mut parts: Vec<&str> = text.split('+').collect();
-        let key = Key::from_name(parts.pop()?)?;
+        let name = parts.pop()?;
+        let key = Key::from_name(name).or_else(|| {
+            Key::ALL
+                .iter()
+                .copied()
+                .find(|k| k.name().eq_ignore_ascii_case(name))
+        })?;
         let mut chord = Chord {
             key,
             ctrl: false,
             alt: false,
             shift: false,
         };
+        // As a person writes them in the settings file too: "ctrl+s".
         for part in parts {
-            match part {
-                "Ctrl" => chord.ctrl = true,
-                "Alt" => chord.alt = true,
-                "Shift" => chord.shift = true,
+            match part.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => chord.ctrl = true,
+                "alt" => chord.alt = true,
+                "shift" => chord.shift = true,
                 _ => return None,
             }
         }
@@ -337,6 +349,15 @@ pub(crate) static TABLE: LazyLock<Vec<Spec>> = LazyLock::new(|| {
     add(g, Cmd::Export, "export", "", Canvas, "E");
     add(g, Cmd::SaveResults, "save-results", "", Canvas, "R");
     add(g, Cmd::SaveImage, "save-image", "", Canvas, "I");
+    add(g, Cmd::SaveCanvas, "save-canvas-image", "", Canvas, "C");
+    add(
+        g,
+        Cmd::SaveCanvasWhole,
+        "save-whole-canvas-image",
+        "",
+        Canvas,
+        "W",
+    );
 
     let g = Group::Run;
     add(g, Cmd::RunAll, "run-all", "Ctrl+Enter", Canvas, "R");
@@ -366,6 +387,9 @@ pub(crate) static TABLE: LazyLock<Vec<Spec>> = LazyLock::new(|| {
     add(g, Cmd::Blueprint, "blueprint", "", Canvas, "B");
     add(g, Cmd::Recording, "recording", "", Canvas, "V");
     add(g, Cmd::Note, "note", "", Canvas, "M");
+    add(g, Cmd::Text, "text", "", Canvas, "W");
+    add(g, Cmd::Table, "table", "", Canvas, "C");
+    add(g, Cmd::Image, "image", "", Canvas, "F");
     add(g, Cmd::Duplicate, "duplicate", "Ctrl+D", Canvas, "D");
     add(g, Cmd::Rename, "rename", "F2", Plain, "T");
     add(g, Cmd::EditPrompt, "edit-prompt", "Enter", Plain, "P");
@@ -520,6 +544,8 @@ impl Cmd {
             Cmd::Export => t(lang, "공유용 내보내기 (키 제외)"),
             Cmd::SaveResults => t(lang, "문서 저장"),
             Cmd::SaveImage => t(lang, "이미지 저장"),
+            Cmd::SaveCanvas => t(lang, "캔버스 이미지 저장"),
+            Cmd::SaveCanvasWhole => t(lang, "전체 캔버스 이미지 저장"),
             Cmd::RunAll => t(lang, "켜진 노드 모두 실행"),
             Cmd::RunSelected => t(lang, "선택한 노드 실행"),
             Cmd::RunFailed => t(lang, "실패한 노드만 다시 실행"),
@@ -532,6 +558,9 @@ impl Cmd {
             Cmd::Blueprint => t(lang, "블루프린트"),
             Cmd::Recording => t(lang, "녹음으로 문서 만들기"),
             Cmd::Note => t(lang, "새 메모지"),
+            Cmd::Text => t(lang, "텍스트 추가"),
+            Cmd::Table => t(lang, "표 추가"),
+            Cmd::Image => t(lang, "이미지 추가"),
             Cmd::Duplicate => t(lang, "선택 복제"),
             Cmd::Rename => t(lang, "선택한 노드 제목 편집"),
             Cmd::EditPrompt => t(lang, "선택한 노드 프롬프트 편집"),
@@ -548,7 +577,7 @@ impl Cmd {
             Cmd::Palette => t(lang, "명령 팔레트"),
             Cmd::Leader => t(lang, "키 이어 누르기"),
             Cmd::Hint => t(lang, "글자로 노드 고르기"),
-            Cmd::Find => t(lang, "노드 검색"),
+            Cmd::Find => t(lang, "노드·메모·표 검색"),
             Cmd::ShowSelection => t(lang, "선택으로 이동 (없으면 전체 보기)"),
             Cmd::FitAll => t(lang, "전체 보기"),
             Cmd::NextFailed => t(lang, "다음 실패한 노드로"),
@@ -653,9 +682,14 @@ impl KeyMap {
         if self.made_from.as_ref() == Some(saved) {
             return;
         }
+        // Keys none of which can be read keep the table's: "" is "no key", a typo is not.
         self.own = TABLE
             .iter()
-            .filter_map(|s| Some((s.id.as_str(), parse_all(saved.get(&s.id)?))))
+            .filter_map(|s| {
+                let text = saved.get(&s.id)?;
+                let keys = parse_all(text);
+                (!keys.is_empty() || text.trim().is_empty()).then_some((s.id.as_str(), keys))
+            })
             .collect();
         self.made_from = Some(saved.clone());
         let mut swaps: Vec<(String, String)> = Vec::new();
@@ -809,6 +843,8 @@ impl App {
             Cmd::SaveImage => self
                 .file_dialogs
                 .ask(crate::filedialog::FileFor::SaveResultImage, lang),
+            Cmd::SaveCanvas => self.ask_canvas_picture(false),
+            Cmd::SaveCanvasWhole => self.ask_canvas_picture(true),
             Cmd::RunAll => self.run_batch(),
             Cmd::RunSelected => self.run_selected(),
             Cmd::RunFailed => {
@@ -820,7 +856,15 @@ impl App {
                 }
             }
             Cmd::RunDiscounted => self.run_discounted(),
-            Cmd::Estimate => self.spawn_estimate(),
+            Cmd::Estimate => {
+                self.spawn_estimate();
+                // Shown on the run page, which may be folded: it opens, and the status line
+                // says it too (from a key the command did nothing to be seen).
+                self.menu_page = Some(crate::menupage::MenuPage::Run);
+                if let Some(est) = &self.runctl.estimate {
+                    self.status = est.line(lang);
+                }
+            }
             Cmd::CancelAll => self.cancel_all(),
             Cmd::Mode(mode) => {
                 self.config.mode = mode;
@@ -847,6 +891,15 @@ impl App {
             Cmd::Note => {
                 self.add_note(None);
             }
+            Cmd::Text => {
+                self.add_text_box(None);
+            }
+            Cmd::Table => {
+                self.add_table_note(None, 3, 3);
+            }
+            Cmd::Image => self
+                .file_dialogs
+                .ask(crate::filedialog::FileFor::CanvasImage(None), lang),
             Cmd::Duplicate => {
                 let ids = self.selected_in_order();
                 self.clone_nodes(&ids);
@@ -1463,6 +1516,20 @@ mod tests {
             "Delete the selection"
         );
         assert_eq!(with_current_keys("Delete").as_deref(), Some("Ctrl+Delete"));
+        map(&[]);
+    }
+
+    /// Keys written by hand in the settings file: another case is read, and keys that cannot
+    /// be read leave the table's instead of none (K8). An empty entry is still "no key".
+    #[test]
+    fn keys_the_file_spells_wrong_keep_the_tables() {
+        let keys = map(&[("save", "ctrl+s"), ("open", "nonsense"), ("find", "")]);
+        let of = |s: &str| keys.command_of(Chord::parse(s).unwrap()).map(|s| s.cmd);
+        assert_eq!(of("Ctrl+S"), Some(Cmd::Save));
+        assert_eq!(of("Ctrl+O"), Some(Cmd::Open));
+        assert!(!keys.is_own(Cmd::Open));
+        assert_eq!(of("Ctrl+F"), None, "an empty entry is no key");
+        assert_eq!(Chord::parse("shift+ALT+f1"), Chord::parse("Alt+Shift+F1"));
         map(&[]);
     }
 

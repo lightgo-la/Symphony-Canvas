@@ -761,7 +761,12 @@ impl App {
     }
 
     /// One undo step per click or per held drag.
-    fn apply_memo_style(&mut self, ctx: &egui::Context, target: MemoTarget, style: MemoStyle) {
+    pub(crate) fn apply_memo_style(
+        &mut self,
+        ctx: &egui::Context,
+        target: MemoTarget,
+        style: MemoStyle,
+    ) {
         let down = ctx.input(|i| i.pointer.any_down());
         if self.memo_style_of(target) == Some(&style) {
             self.memo_fonts.undo_held &= down;
@@ -775,6 +780,10 @@ impl App {
             MemoTarget::Note(id) => {
                 if let Some(n) = self.notes.iter_mut().find(|n| n.id == id) {
                     n.style = style;
+                    // Bigger words need higher rows: the table grows to fit them.
+                    if n.is_table() {
+                        self.table_fit.push(id);
+                    }
                 }
             }
             MemoTarget::Card(id) => {
@@ -790,6 +799,10 @@ impl App {
     /// text box at any press elsewhere, so the bar outlives the box's focus and hands the
     /// keyboard back once a control has done its work.
     pub(crate) fn render_note_bar(&mut self, ctx: &egui::Context) {
+        // Not in a picture of the canvas.
+        if self.shooting {
+            return;
+        }
         let Some(id) = self.note_bar else {
             return;
         };
@@ -797,14 +810,8 @@ impl App {
             self.note_bar = None;
             return;
         };
-        let z = self.zoom;
-        let r = egui::Rect::from_min_size(
-            egui::pos2(
-                self.canvas[0] + note.pos[0] * z,
-                self.canvas[1] + note.pos[1] * z,
-            ),
-            egui::vec2(note.size[0] * z, note.size[1] * z),
-        );
+        // Zoomed far out, by the note in the lens.
+        let (_, r) = self.note_on_screen(note);
         let before = note.style.clone();
         let bar = egui::Id::unique("note-bar");
         let bar_rect = ctx.memory(|m| m.area_rect(bar));
@@ -815,7 +822,7 @@ impl App {
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         // An open list takes those first: its rows lie outside the bar.
         let ended = (pressed_away || esc) && !egui::Popup::is_any_open(ctx);
-        if ended || z < crate::node::LAYOUT_ZOOM_FLOOR || self.modal_open() {
+        if ended || self.modal_open() {
             self.note_bar = None;
             return;
         }

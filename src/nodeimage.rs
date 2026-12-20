@@ -28,14 +28,26 @@ pub(crate) struct NodeImages {
     ready: HashMap<usize, (String, egui::TextureHandle)>,
     decoding: HashMap<usize, (String, Receiver<Option<egui::ColorImage>>)>,
     failed: HashMap<(usize, String), Instant>,
+    /// The egui pass that last drew each ready picture: tiles past the limit take the place
+    /// of the ones drawn longest ago.
+    used: HashMap<usize, u64>,
+    /// A pass in which no picture could be freed: the rest of its tiles need not look again.
+    full_in: Option<u64>,
     /// Tests that are not about the thread get their image in the frame that asks.
     #[cfg(test)]
     threaded: bool,
+    /// The largest side a picture is decoded at; 0 is a card's `CARD_SIDE`.
+    side: u32,
 }
+
+/// A card shows its picture small: 640 px is sharp there and quick to decode.
+const CARD_SIDE: u32 = 640;
+/// A picture on the canvas is resized up to the whole view: decoded sharper.
+pub(crate) const CANVAS_SIDE: u32 = 2048;
 
 /// The largest picture side a card decodes. A crafted header can claim a huge size; the
 /// release build aborts on a panic or an out-of-memory, so the decoder must refuse it first.
-const MAX_SIDE: u32 = 16_384;
+pub(crate) const MAX_SIDE: u32 = 16_384;
 /// The most one decode may allocate: up to MAX_DECODING run at once, so this keeps them under
 /// 1 GiB together (still room for a 64 MP photo).
 const MAX_ALLOC: u64 = 256 * 1024 * 1024;
@@ -58,8 +70,16 @@ pub(crate) fn read(path: &str) -> Option<image::DynamicImage> {
     reader.decode().ok()
 }
 
-fn decode(path: &str) -> Option<egui::ColorImage> {
-    let rgba = read(path)?.thumbnail(640, 640).to_rgba8();
+fn decode(path: &str, side: u32) -> Option<egui::ColorImage> {
+    let img = read(path)?;
+    // `thumbnail` also enlarges. A card's picture always was (to 640 px); a canvas picture
+    // stays its own size when smaller: enlarged to 2048 px, a small one took 16 MB.
+    let img = if side == CARD_SIDE || img.width() > side || img.height() > side {
+        img.thumbnail(side, side)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
     if rgba.width() == 0 || rgba.height() == 0 {
         return None;
     }
@@ -71,11 +91,24 @@ fn decode(path: &str) -> Option<egui::ColorImage> {
 }
 
 impl NodeImages {
+    /// A cache whose pictures are decoded up to `side` pixels.
+    pub(crate) fn with_side(side: u32) -> Self {
+        Self {
+            side,
+            ..Self::default()
+        }
+    }
+
+    fn side(&self) -> u32 {
+        if self.side == 0 { CARD_SIDE } else { self.side }
+    }
+
     /// The node's image for this frame, starting its decode when needed.
     pub(crate) fn load(&mut self, ctx: &egui::Context, node_id: usize, path: &str) -> NodeImage {
         if let Some((cached, handle)) = self.ready.get(&node_id)
             && cached == path
         {
+            self.used.insert(node_id, ctx.cumulative_pass_nr());
             return NodeImage::Ready(handle.clone());
         }
         let key = (node_id, path.to_string());
@@ -103,7 +136,7 @@ impl NodeImages {
         }
         #[cfg(test)]
         if !self.threaded {
-            let decoded = decode(path);
+            let decoded = decode(path, self.side());
             return self.finish(ctx, key, decoded);
         }
         if self.decoding.len() >= MAX_DECODING {
@@ -115,9 +148,9 @@ impl NodeImages {
             return NodeImage::Loading;
         }
         let (tx, rx) = mpsc::channel();
-        let (file, repaint) = (path.to_string(), ctx.clone());
+        let (file, repaint, side) = (path.to_string(), ctx.clone(), self.side());
         std::thread::spawn(move || {
-            let _ = tx.send(decode(&file));
+            let _ = tx.send(decode(&file, side));
             repaint.request_repaint();
         });
         self.decoding.insert(node_id, (path.to_string(), rx));
@@ -125,7 +158,8 @@ impl NodeImages {
     }
 
     /// The same for a card drawn as a tile: zoomed out, thousands can be in view at once, and
-    /// each picture holds over a megabyte of graphics memory. Past the limit, none.
+    /// each picture holds over a megabyte of graphics memory. Past the limit, a picture no
+    /// tile drew of late makes room; with none, no picture.
     pub(crate) fn load_for_tile(
         &mut self,
         ctx: &egui::Context,
@@ -135,6 +169,7 @@ impl NodeImages {
         if self.ready.len() + self.decoding.len() >= MAX_ON_TILES
             && !self.ready.contains_key(&node_id)
             && !self.decoding.contains_key(&node_id)
+            && !self.free_oldest(ctx)
         {
             return None;
         }
@@ -142,6 +177,31 @@ impl NodeImages {
             NodeImage::Ready(tex) => Some(tex),
             NodeImage::Loading | NodeImage::Missing => None,
         }
+    }
+
+    /// Drops the picture drawn longest ago, when neither this pass nor the one before drew
+    /// it. The limit was never freed before: once 200 pictures were held, every other tile
+    /// showed its symbol for the rest of the session, wherever the view went.
+    fn free_oldest(&mut self, ctx: &egui::Context) -> bool {
+        let now = ctx.cumulative_pass_nr();
+        if self.full_in == Some(now) {
+            return false;
+        }
+        let recent = now.saturating_sub(1);
+        let oldest = self
+            .ready
+            .keys()
+            .map(|id| (self.used.get(id).copied().unwrap_or(0), *id))
+            .filter(|(at, _)| *at < recent)
+            .min();
+        let Some((_, id)) = oldest else {
+            // Every picture held was drawn just now: later tiles of this pass find the same.
+            self.full_in = Some(now);
+            return false;
+        };
+        self.ready.remove(&id);
+        self.used.remove(&id);
+        true
     }
 
     /// Frees the slots of decodes that ended, keeping their pictures for when the card
@@ -168,8 +228,10 @@ impl NodeImages {
         decoded: Option<egui::ColorImage>,
     ) -> NodeImage {
         let Some(color) = decoded else {
+            // Only waits that ran out go: clearing them all let 257 or more missing pictures
+            // be tried again at once, every frame, with a thread and a repaint each.
             if self.failed.len() > 256 {
-                self.failed.clear();
+                self.failed.retain(|_, at| at.elapsed() < RETRY_AFTER);
             }
             self.failed.insert(key, Instant::now());
             return NodeImage::Missing;
@@ -182,21 +244,25 @@ impl NodeImages {
             egui::TextureOptions::LINEAR,
         );
         self.ready.insert(node_id, (path, handle.clone()));
+        self.used.insert(node_id, ctx.cumulative_pass_nr());
         NodeImage::Ready(handle)
     }
 
     pub(crate) fn remove(&mut self, node_id: &usize) {
         self.ready.remove(node_id);
+        self.used.remove(node_id);
         self.decoding.remove(node_id);
     }
 
     pub(crate) fn clear(&mut self) {
         self.ready.clear();
+        self.used.clear();
         self.decoding.clear();
     }
 
     pub(crate) fn retain_ids(&mut self, keep: impl Fn(&usize) -> bool) {
         self.ready.retain(|id, _| keep(id));
+        self.used.retain(|id, _| keep(id));
         self.decoding.retain(|id, _| keep(id));
     }
 
@@ -287,6 +353,55 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Ends one egui pass, as a frame of the app does.
+    fn pass(ctx: &egui::Context) {
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+    }
+
+    /// C3: tiles that left the view give their pictures' places to the ones that came in;
+    /// the ones drawn in this pass keep theirs.
+    #[test]
+    fn tiles_in_view_take_the_places_of_tiles_that_left_it() {
+        let ctx = egui::Context::default();
+        let path = png("tiles_move", 2);
+        let mut images = NodeImages::default();
+        pass(&ctx);
+        for id in 0..MAX_ON_TILES {
+            assert!(images.load_for_tile(&ctx, id, &path).is_some());
+        }
+        // The same pass: every picture is in view, none is dropped for a new one.
+        assert!(images.load_for_tile(&ctx, 5000, &path).is_none());
+        assert_eq!(images.ready.len(), MAX_ON_TILES);
+        // The view moves on: the first 200 tiles are out of it for a couple of frames.
+        pass(&ctx);
+        pass(&ctx);
+        let shown = (1000..1000 + MAX_ON_TILES)
+            .filter(|id| images.load_for_tile(&ctx, *id, &path).is_some())
+            .count();
+        assert_eq!(shown, MAX_ON_TILES, "the new tiles got no pictures");
+        assert!(images.ready.len() <= MAX_ON_TILES);
+        assert!(!images.contains_key(&0), "the oldest went first");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// C10: past 256 missing pictures, the ones still waiting keep waiting. Clearing the
+    /// whole list made every one of them try again each frame.
+    #[test]
+    fn many_missing_pictures_all_keep_their_wait() {
+        let ctx = egui::Context::default();
+        let mut images = NodeImages::default();
+        let gone = "C:/definitely/not/here.png";
+        for id in 0..300 {
+            assert!(matches!(images.load(&ctx, id, gone), NodeImage::Missing));
+        }
+        let waiting = (0..300)
+            .filter(|id| images.failed.contains_key(&(*id, gone.to_string())))
+            .count();
+        assert_eq!(waiting, 300);
+    }
+
     #[test]
     fn a_file_that_does_not_decode_waits_before_the_next_try() {
         let ctx = egui::Context::default();
@@ -299,6 +414,20 @@ mod tests {
         // Would start a new decode (Loading) if it were not waiting.
         assert!(matches!(images.load(&ctx, 1, gone), NodeImage::Missing));
         assert!(images.decoding.is_empty());
+    }
+
+    #[test]
+    fn a_canvas_picture_is_decoded_sharper_and_never_enlarged() {
+        let small = png_sized("canvas_small", 16, 8);
+        let big = png_sized("canvas_big", 3000, 1500);
+        let size = |path: &str, side: u32| decode(path, side).unwrap().size;
+        assert_eq!(size(&small, CANVAS_SIDE), [16, 8]);
+        assert_eq!(size(&big, CANVAS_SIDE), [2048, 1024]);
+        // A card's as before: fit to 640 px, a small one too.
+        assert_eq!(size(&big, CARD_SIDE), [640, 320]);
+        assert_eq!(size(&small, CARD_SIDE), [640, 320]);
+        let _ = std::fs::remove_file(&small);
+        let _ = std::fs::remove_file(&big);
     }
 
     #[test]
@@ -364,7 +493,7 @@ mod tests {
         // before it allocates, since the release build cannot recover from running out.
         let wide = png_sized("too_wide", MAX_SIDE + 1, 1);
         let fits = png_sized("fits", 64, 1);
-        let (refused, decoded) = (decode(&wide), decode(&fits));
+        let (refused, decoded) = (decode(&wide, CARD_SIDE), decode(&fits, CARD_SIDE));
         let _ = std::fs::remove_file(&wide);
         let _ = std::fs::remove_file(&fits);
         assert!(refused.is_none(), "a side past MAX_SIDE is refused");

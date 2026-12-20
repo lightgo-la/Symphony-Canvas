@@ -681,7 +681,7 @@ impl App {
             (SkillJob::Trigger(name), Ok(report)) => {
                 self.skill_report = t(lang, "트리거 평가 '{name}': {report}")
                     .replace("{name}", &name)
-                    .replace("{report}", &report);
+                    .replace("{report}", &crate::i18n::translated(lang, &report));
             }
             (SkillJob::Upload(name, hash), Ok(skill_id)) => {
                 self.config.skill_uploads.retain(|u| u.name != name);

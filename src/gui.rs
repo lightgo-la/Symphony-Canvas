@@ -623,6 +623,20 @@ pub(crate) fn fit_text(
 /// The smallest a fitted label gets before it is cut.
 const TEXT_FIT_MIN: f32 = 9.0;
 
+/// The keyboard focus of a painted widget: a ring in the text colour just outside it. egui
+/// draws focus only on its own widgets, so Tab moved onto a tile, row or rail button nobody
+/// could see, and Space or Enter then pressed it.
+pub(crate) fn focus_ring(ui: &egui::Ui, resp: &egui::Response, rect: Rect, radius: u8) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same(radius.saturating_add(1)),
+            Stroke::new(2.0, ui.visuals().text_color()),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
 /// How a tile reads: plain, a warning (loses work), or the page's primary action.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tone {
@@ -722,6 +736,7 @@ pub(crate) fn tile(
         let top = icon_rect.bottom() + 6.0;
         let x = rect.center().x - galley.rect.center().x;
         painter.galley(pos2(x, top), galley, ink);
+        focus_ring(ui, &resp, rect, 10);
     }
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -819,6 +834,7 @@ pub(crate) fn action_row(
         let detail_y = top + title_g.size().y + 2.0;
         painter.galley(pos2(x, top), title_g, legible_on(ink, fill));
         painter.galley(pos2(x, detail_y), detail_g, legible_on(subtle_ink(), fill));
+        focus_ring(ui, &resp, rect, 10);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -862,6 +878,7 @@ pub(crate) fn choice_row(
             g,
             ink,
         );
+        focus_ring(ui, &resp, rect, 8);
     }
     resp
 }
@@ -1004,6 +1021,7 @@ pub(crate) fn icon_button(
         ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
         let ink = legible_on(ui.visuals().text_color(), fill);
         paint_icon(ui.painter(), rect.shrink(7.0), icon, ink);
+        focus_ring(ui, &resp, rect, 8);
     }
     resp.on_hover_text(label)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1066,6 +1084,7 @@ pub(crate) fn list_row(
                 legible_on(subtle_ink(), fill),
             );
         }
+        focus_ring(ui, &resp, rect, 8);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -1075,6 +1094,9 @@ pub(crate) fn list_row(
 pub(crate) fn os_frame(fill: Color32) -> egui::Frame {
     egui::Frame::new().fill(fill).inner_margin(Margin::same(14))
 }
+
+/// The least room a window header leaves its title beside the controls.
+const HEADER_TITLE_MIN: f32 = 120.0;
 
 /// The header of a window drawn in its own body (the OS windows): an icon plate, a title
 /// and a line under it, then a hairline. `right` adds controls at the right end.
@@ -1086,11 +1108,22 @@ pub(crate) fn window_header(
     subtitle: &str,
     right: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.horizontal(|ui| {
-        let (plate, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-        ui.painter()
-            .rect_filled(plate, CornerRadius::same(9), pal.accent);
-        paint_icon(ui.painter(), plate.shrink(7.5), icon, on_fill(pal.accent));
+    // The controls first, from the right end, and the title in what they leave: laid out
+    // after a title that took the row, they were drawn over it (a long language at the
+    // window's least width). Too wide to leave the title some room, they go on a row of
+    // their own under it (their width is the last pass's).
+    let id = ui.scope_id().with("window-header-controls");
+    let controls_w: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let gap = ui.spacing().item_spacing.x;
+    let one_row = ui.available_width() >= 32.0 + 2.0 * gap + controls_w + HEADER_TITLE_MIN;
+    let mut right = Some(right);
+    let mut measured = controls_w;
+    let mut controls = |ui: &mut egui::Ui| {
+        if let Some(right) = right.take() {
+            measured = ui.scope(right).response.rect.width();
+        }
+    };
+    let titles = |ui: &mut egui::Ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.add(
@@ -1100,8 +1133,33 @@ pub(crate) fn window_header(
                 ui.add(egui::Label::new(subtle(subtitle).size(TEXT_SMALL)).truncate());
             }
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+    };
+    ui.horizontal(|ui| {
+        let (plate, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+        ui.painter()
+            .rect_filled(plate, CornerRadius::same(9), pal.accent);
+        paint_icon(ui.painter(), plate.shrink(7.5), icon, on_fill(pal.accent));
+        if one_row {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                controls(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), titles);
+            });
+        } else {
+            titles(ui);
+        }
     });
+    if !one_row {
+        // A row as tall as the controls (alone in the body, the layout took all of it).
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                controls(ui);
+            });
+        });
+    }
+    if (measured - controls_w).abs() > 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(id, measured));
+        ui.ctx().request_discard("window header controls measured");
+    }
     ui.add_space(6.0);
     let w = ui.available_width();
     let (line, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
@@ -1159,6 +1217,7 @@ pub(crate) fn segmented<T: PartialEq + Copy>(
         };
         let size = g.size();
         ui.painter().galley(seg.center() - size / 2.0, g, ink);
+        focus_ring(ui, &resp, seg.shrink(2.0), 6);
         if resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
@@ -1231,6 +1290,7 @@ pub(crate) fn stat_tile(
             name_g,
             legible_on(subtle_ink(), fill),
         );
+        focus_ring(ui, &resp, rect, 10);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -1277,6 +1337,7 @@ pub(crate) fn toggle_chip(
             g,
             ink,
         );
+        focus_ring(ui, &resp, rect, 8);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

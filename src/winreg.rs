@@ -137,13 +137,40 @@ impl Win {
             Win::Palette => app.keys.palette = None,
             Win::Shortcuts => app.shortcuts_open = false,
             Win::Notices => app.notices_open = false,
-            Win::History => app.runctl.history_open = false,
+            Win::History => {
+                // Its records hold every node's output: let them go, as its ✕ does.
+                app.runctl.history_open = false;
+                app.runctl.history = None;
+                crate::runctl::forget_kept_records();
+            }
             Win::Vars => app.runctl.vars_open = false,
             Win::Suites => app.suites_open = false,
             Win::Versions => app.versions_open = false,
             Win::Memory => app.memory_open = false,
             Win::McpAsk | Win::Resume => {}
         }
+    }
+
+    /// The open window Esc closes that is drawn in front of all the others, dialog or side
+    /// window: the shortcut window opened over the settings is closed first.
+    pub(crate) fn esc_front(app: &App, ctx: &eframe::egui::Context) -> Option<Win> {
+        ctx.memory(|m| {
+            let layers: Vec<eframe::egui::LayerId> = m.layer_ids().collect();
+            layers.iter().rev().find_map(|l| {
+                Win::ALL.into_iter().find(|w| {
+                    l.id == eframe::egui::Id::unique(w.id()) && w.esc_closes() && w.is_open(app)
+                })
+            })
+        })
+    }
+
+    /// Brings it in front of the other windows: a button that opens a window already open
+    /// behind another left it hidden there.
+    pub(crate) fn raise(self, ctx: &eframe::egui::Context) {
+        ctx.move_to_top(eframe::egui::LayerId::new(
+            eframe::egui::Order::Foreground,
+            eframe::egui::Id::unique(self.id()),
+        ));
     }
 
     /// The open window of `kind` drawn in front (that Esc may close when `esc_only`).

@@ -444,6 +444,15 @@ impl PromptNode {
         if (self.view() == CardView::Image) != (view == CardView::Image) {
             // Far apart in size: the old one must not stand in until the next layout.
             self.size = None;
+        } else if view == CardView::Whole
+            && self.view() != CardView::Whole
+            && let Some([w, _]) = self.size
+        {
+            // Measured as a shorter view. Zoomed out nothing measures the card again, and
+            // its tile kept the simple card's height: until the next layout it is estimated
+            // as a whole card never laid out.
+            let extra = (self.height_scale.max(MIN_SCALE) - 1.0) * PROMPT_BOX_H;
+            self.size = Some([w, (WHOLE_CARD_H + extra) * fit_of(w)]);
         }
         self.title_only = false;
         self.prompt_only = view == CardView::Prompt;
@@ -505,7 +514,7 @@ impl PromptNode {
         if self.is_bare() {
             return self.bare_size();
         }
-        let [w, h] = self.size.unwrap_or([320.0, 420.0]);
+        let [w, h] = self.size.unwrap_or([320.0, WHOLE_CARD_H]);
         [
             w,
             if self.title_only {
@@ -957,11 +966,16 @@ pub enum CardView {
 
 /// Canvas height of a folded card, title bar only.
 const FOLDED_CARD_H: f32 = 48.0;
+/// Canvas height a whole card is taken to have before it is laid out.
+const WHOLE_CARD_H: f32 = 420.0;
 /// Canvas width one unit of `width_scale` is worth.
 const CARD_W: f32 = 300.0;
 /// The least scale of a card, either way: still large enough to see and to take hold of.
-/// There is no largest one.
+/// There is no largest one to drag to (a file keeps `store::MAX_CARD_SCALE` at most).
 pub const MIN_SCALE: f32 = 0.05;
+/// Longest symbol words: what the symbol text box takes (`char_limit` in cards.rs). A file
+/// keeps no more.
+pub const SYMBOL_TEXT_MAX: usize = 80;
 /// Narrower than this (canvas units) a card's text and buttons shrink along with it: they
 /// used to hold it at the width they need. A whole card's may need more; see `render_cards`.
 pub const FIT_W: f32 = 150.0;
@@ -1641,10 +1655,93 @@ impl NodeMode {
                 "함께 온 '데이터 분석' 블록의 숫자는 이 PC가 데이터 전체로 정확히 계산한 값입니다. 숫자는 그 블록에서 가져오고 직접 세거나 어림하지 마세요. 질문에 답하면서 근거가 된 통계를 밝히고, 데이터로 알 수 없는 것은 모른다고 말하세요. 질문이 없으면 데이터의 핵심 특징, 눈에 띄는 점, 더 살펴볼 것을 정리하세요.",
             ),
             NodeMode::WebAnswer => Some(
-                "함께 온 웹 검색 결과만 근거로 질문에 답하세요. 문장마다 근거가 된 결과 번호를 [1]처럼                  붙이고, 결과에 없는 내용은 모른다고 말하세요. 마지막에 참고한 링크를 나열하세요.",
+                "함께 온 웹 검색 결과만 근거로 질문에 답하세요. 문장마다 근거가 된 결과 번호를 [1]처럼 붙이고, 결과에 없는 내용은 모른다고 말하세요. 마지막에 참고한 링크를 나열하세요.",
             ),
             _ => None,
         }
+    }
+
+    /// The preset a run sends, for the screen's language (`Lang::instruction`): the Korean
+    /// above on a Korean screen, else English with the language to answer in (a translation
+    /// has its own target, polishing keeps the text's language). Added at run time, so no
+    /// saved node holds a copy.
+    pub fn system_preset_in(&self, lang: crate::i18n::Lang) -> Option<String> {
+        let ko = self.system_preset()?;
+        let (en, prose) = match self {
+            NodeMode::Summarize => (
+                "Summarize the following text in three lines, keeping only the key points.",
+                true,
+            ),
+            NodeMode::TranslateEn => (
+                "Translate the following text into natural English. Output only the translation.",
+                false,
+            ),
+            NodeMode::TranslateKo => (
+                "Translate the following text into natural Korean. Output only the translation.",
+                false,
+            ),
+            NodeMode::Polish => (
+                "Correct the spelling and polish the sentences of the following text, in its own language. Do not change the meaning.",
+                false,
+            ),
+            NodeMode::Bullets => ("Sum up the following in five bullet points.", true),
+            NodeMode::Table => ("Arrange the following as a Markdown table.", true),
+            NodeMode::Expand => (
+                "Vary and expand the following idea into ten versions.",
+                true,
+            ),
+            NodeMode::Critique => (
+                "Name three weaknesses of the following argument and how to improve it.",
+                true,
+            ),
+            NodeMode::Questions => (
+                "Write five questions that check whether the following was understood.",
+                true,
+            ),
+            NodeMode::ExplainCode => (
+                "Explain the following code line by line, in plain words.",
+                true,
+            ),
+            NodeMode::WriteCode => (
+                "Write code that meets the following requirements. Output only the code and a short explanation.",
+                true,
+            ),
+            NodeMode::Email => (
+                "Write the following as a polite email. Output a subject and a body.",
+                true,
+            ),
+            NodeMode::Sns => (
+                "Turn the following into three short posts for Instagram or Threads.",
+                true,
+            ),
+            NodeMode::Title => ("Suggest five titles for the following text.", true),
+            NodeMode::Keywords => (
+                "List the ten key keywords of the following text, separated by commas.",
+                true,
+            ),
+            NodeMode::Plan => (
+                "Make a step-by-step plan to reach the following goal.",
+                true,
+            ),
+            NodeMode::ProsCons => (
+                "Give three pros and three cons of the following proposal.",
+                true,
+            ),
+            NodeMode::Eli5 => (
+                "Explain the following simply enough for a middle-school student.",
+                true,
+            ),
+            NodeMode::DataAnswer => (
+                "The numbers in the accompanying data analysis block (data:analysis) were computed exactly by this PC over the whole data. Take the numbers from that block; do not count or estimate them yourself. Answer the question naming the statistics it rests on, and say so when the data cannot tell. With no question, sum up the data's key features, what stands out and what to look into next.",
+                true,
+            ),
+            NodeMode::WebAnswer => (
+                "Answer the question only from the accompanying web search results. Mark each sentence with the number of the result it rests on, like [1], and say so when the results do not hold the answer. List the links you used at the end.",
+                true,
+            ),
+            _ => return None,
+        };
+        Some(lang.instruction(ko, en, prose))
     }
 }
 
@@ -1801,6 +1898,1112 @@ pub struct CanvasNote {
     pub color: [u8; 3],
     #[serde(default, skip_serializing_if = "MemoStyle::is_default")]
     pub style: MemoStyle,
+    /// A picture note: the app's own copy of the picture (`canvasimage`), shown in place of
+    /// the text. `Some("")` is a picture note whose file was not kept (a network path in a
+    /// file from elsewhere): it shows as missing instead of turning into an empty text note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// A text box: words straight on the canvas, with no paper behind them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_box: bool,
+    /// A table note: its cells take the place of the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<NoteTable>,
+}
+
+impl CanvasNote {
+    pub fn is_image(&self) -> bool {
+        self.image.is_some()
+    }
+
+    /// A table note (a picture note stays a picture note whatever else a file says).
+    pub fn is_table(&self) -> bool {
+        self.image.is_none() && self.table.is_some()
+    }
+
+    /// A text box: no paper, its words on the canvas itself.
+    pub fn is_text_box(&self) -> bool {
+        self.text_box && self.image.is_none() && self.table.is_none()
+    }
+
+    /// The words in it, for a search: its text, or every cell of its table.
+    pub fn words(&self) -> String {
+        match &self.table {
+            Some(t) if self.image.is_none() => t
+                .rows
+                .iter()
+                .map(|r| r.join(" "))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => self.text.clone(),
+        }
+    }
+}
+
+/// A table on the canvas: rows of cells, the first row its header (unless turned off).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NoteTable {
+    #[serde(default)]
+    pub rows: Vec<Vec<String>>,
+    /// Each column's share of the table's width. Empty, or the wrong length: equal shares.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub widths: Vec<f32>,
+    /// Each row's share of the cells' height. Empty, or the wrong length: equal shares.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heights: Vec<f32>,
+    /// Each column's alignment; the columns past its end are `Auto`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aligns: Vec<CellAlign>,
+    /// The first row is the header: shaded, bold, and kept on top in a sort.
+    #[serde(default = "table_header_default", skip_serializing_if = "Clone::clone")]
+    pub header: bool,
+    /// Words go on to the next line in their cell (the row grows to hold them); otherwise
+    /// each line is cut at the cell's edge with "…".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wrap: bool,
+    /// A row under the cells, worked out and never typed: each column's sum or average.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<TableTotal>,
+    /// Cells joined into one; its words are the top-left cell's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merges: Vec<CellMerge>,
+    /// Cells with a colour of their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fills: Vec<CellFill>,
+    /// Only the rows whose cell in one column holds one value are shown. Not saved: a filter
+    /// left on in a file hid rows from the next person to open it, who could not tell.
+    #[serde(skip)]
+    pub filter: Option<TableFilter>,
+}
+
+fn table_header_default() -> bool {
+    true
+}
+
+impl Default for NoteTable {
+    fn default() -> Self {
+        NoteTable {
+            rows: Vec::new(),
+            widths: Vec::new(),
+            heights: Vec::new(),
+            aligns: Vec::new(),
+            header: true,
+            wrap: false,
+            total: None,
+            merges: Vec::new(),
+            fills: Vec::new(),
+            filter: None,
+        }
+    }
+}
+
+/// Where a column's words sit in their cells. `Auto`: numbers on the right, words on the left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CellAlign {
+    #[default]
+    Auto,
+    Left,
+    Center,
+    Right,
+}
+
+/// What a table's worked-out row under its cells shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TableTotal {
+    Sum,
+    Average,
+}
+
+/// Cells joined into one: from row `r`, column `c`, `rows` by `cols` cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CellMerge {
+    pub r: usize,
+    pub c: usize,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl CellMerge {
+    pub fn contains(&self, r: usize, c: usize) -> bool {
+        r >= self.r && r < self.r + self.rows && c >= self.c && c < self.c + self.cols
+    }
+
+    /// Rows and columns, first and last: `[r0, c0, r1, c1]`.
+    pub fn range(&self) -> [usize; 4] {
+        [
+            self.r,
+            self.c,
+            self.r + self.rows - 1,
+            self.c + self.cols - 1,
+        ]
+    }
+}
+
+/// A cell's own colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CellFill {
+    pub r: usize,
+    pub c: usize,
+    pub rgb: [u8; 3],
+}
+
+/// The rows a filtered table shows: those whose cell in column `col` is `value`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableFilter {
+    pub col: usize,
+    pub value: String,
+}
+
+/// The most rows and columns a table holds, and the most characters in one cell.
+pub const TABLE_MAX_ROWS: usize = 200;
+pub const TABLE_MAX_COLS: usize = 26;
+pub const TABLE_CELL_MAX: usize = 2_000;
+/// The table sizes the canvas menu offers: columns by rows.
+pub const TABLE_PICK: [usize; 2] = [8, 8];
+/// A new table row's height, and the margin around a table (canvas units).
+pub const TABLE_ROW_H: f32 = 26.0;
+pub const TABLE_PAD: f32 = 4.0;
+/// The space above and below a cell's words, and beside them (canvas units).
+pub const TABLE_CELL_PAD: f32 = 3.0;
+pub const TABLE_CELL_INSET: f32 = 4.0;
+/// The narrowest a column gets when its edge is dragged (canvas units).
+pub const TABLE_COL_MIN: f32 = 24.0;
+/// The widest a column is made to fit its words (canvas units).
+pub const TABLE_COL_FIT_MAX: f32 = 480.0;
+/// A text box's size and text size when it is added (canvas units).
+pub const TEXT_BOX_SIZE: [f32; 2] = [280.0, 70.0];
+pub const TEXT_BOX_TEXT: f32 = 22.0;
+
+/// One line of words `px` high takes this much of a row (canvas units): egui's row height
+/// for the app's fonts is about 1.3 times the size.
+pub fn table_line_h(px: f32) -> f32 {
+    px * 1.3
+}
+
+/// The least height of a table row with one line of words `px` high (canvas units): a row
+/// squeezed below it drew its words over the next row's (analysis 12-20, 2.1).
+pub fn table_row_min(px: f32) -> f32 {
+    (table_line_h(px) + 2.0 * TABLE_CELL_PAD).max(TABLE_ROW_H / 2.0)
+}
+
+/// A rectangle of cells `[r0, c0, r1, c1]` from any two corners.
+pub fn cell_range(a: [usize; 2], b: [usize; 2]) -> [usize; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+    ]
+}
+
+fn ranges_meet(a: [usize; 4], b: [usize; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+
+fn range_holds(outer: [usize; 4], inner: [usize; 4]) -> bool {
+    outer[0] <= inner[0] && outer[1] <= inner[1] && inner[2] <= outer[2] && inner[3] <= outer[3]
+}
+
+impl NoteTable {
+    /// An empty table, `cols` by `rows` within the limits.
+    pub fn new(cols: usize, rows: usize) -> NoteTable {
+        let (cols, rows) = (cols.clamp(1, TABLE_MAX_COLS), rows.clamp(1, TABLE_MAX_ROWS));
+        NoteTable {
+            rows: vec![vec![String::new(); cols]; rows],
+            ..NoteTable::default()
+        }
+    }
+
+    /// A table of these cells (a file's, an AI answer's), made whole within the limits.
+    /// True with it when some of the cells did not fit.
+    pub fn from_rows(rows: Vec<Vec<String>>) -> (NoteTable, bool) {
+        let cut = rows.len() > TABLE_MAX_ROWS
+            || rows.iter().any(|r| r.len() > TABLE_MAX_COLS)
+            || rows.iter().flatten().any(|c| cell_too_long(c));
+        let mut t = NoteTable {
+            rows,
+            ..NoteTable::default()
+        };
+        t.clean();
+        (t, cut)
+    }
+
+    pub fn cols(&self) -> usize {
+        self.rows.first().map_or(0, Vec::len)
+    }
+
+    /// Made whole whatever a file holds: one row and column at least, rows of one length
+    /// within the limits, cells within their limit, widths and heights that can be drawn,
+    /// joined cells inside the table and apart from each other.
+    pub fn clean(&mut self) {
+        self.rows.truncate(TABLE_MAX_ROWS);
+        let cols = self
+            .rows
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+            .clamp(1, TABLE_MAX_COLS);
+        if self.rows.is_empty() {
+            self.rows.push(Vec::new());
+        }
+        for row in &mut self.rows {
+            row.resize(cols, String::new());
+            for cell in row.iter_mut() {
+                *cell = clean_cell(cell);
+            }
+        }
+        let rows = self.rows.len();
+        if self.widths.len() != cols || !self.widths.iter().all(|w| w.is_finite() && *w > 0.0) {
+            self.widths.clear();
+        }
+        if self.heights.len() != rows || !self.heights.iter().all(|h| h.is_finite() && *h > 0.0) {
+            self.heights.clear();
+        }
+        self.aligns.truncate(cols);
+        if self.aligns.iter().all(|a| *a == CellAlign::Auto) {
+            self.aligns.clear();
+        }
+        let mut kept: Vec<CellMerge> = Vec::new();
+        for m in std::mem::take(&mut self.merges) {
+            let inside = m.rows >= 1
+                && m.cols >= 1
+                && m.rows * m.cols > 1
+                && m.r.checked_add(m.rows).is_some_and(|end| end <= rows)
+                && m.c.checked_add(m.cols).is_some_and(|end| end <= cols);
+            if inside && !kept.iter().any(|k| ranges_meet(k.range(), m.range())) {
+                kept.push(m);
+            }
+        }
+        self.merges = kept;
+        let mut fills: Vec<CellFill> = Vec::new();
+        for f in std::mem::take(&mut self.fills) {
+            if f.r < rows && f.c < cols && !self.covered(f.r, f.c) {
+                fills.retain(|k| (k.r, k.c) != (f.r, f.c));
+                fills.push(f);
+            }
+        }
+        self.fills = fills;
+        if self.filter.as_ref().is_some_and(|f| f.col >= cols) {
+            self.filter = None;
+        }
+    }
+
+    /// Each column's share of the width, adding up to one.
+    pub fn shares(&self) -> Vec<f32> {
+        let cols = self.cols().max(1);
+        let sum: f32 = self.widths.iter().sum();
+        if self.widths.len() == cols && sum.is_finite() && sum > 0.0 {
+            self.widths.iter().map(|w| w / sum).collect()
+        } else {
+            vec![1.0 / cols as f32; cols]
+        }
+    }
+
+    /// Each row's share of the cells' height, adding up to one.
+    pub fn row_shares(&self) -> Vec<f32> {
+        let rows = self.rows.len().max(1);
+        let sum: f32 = self.heights.iter().sum();
+        if self.heights.len() == rows && sum.is_finite() && sum > 0.0 {
+            self.heights.iter().map(|h| h / sum).collect()
+        } else {
+            vec![1.0 / rows as f32; rows]
+        }
+    }
+
+    /// Whether row `r` is the header row.
+    pub fn is_head(&self, r: usize) -> bool {
+        self.header && r == 0
+    }
+
+    /// Where `text` in column `c` sits: the column's alignment, or for `Auto` the right
+    /// for a number and the left for words.
+    pub fn align(&self, c: usize, text: &str) -> CellAlign {
+        match self.aligns.get(c).copied().unwrap_or_default() {
+            CellAlign::Auto if crate::dataprof::number(text).is_some() => CellAlign::Right,
+            CellAlign::Auto => CellAlign::Left,
+            set => set,
+        }
+    }
+
+    /// The joined cells cell (`r`, `c`) is part of.
+    pub fn merge_at(&self, r: usize, c: usize) -> Option<CellMerge> {
+        self.merges.iter().copied().find(|m| m.contains(r, c))
+    }
+
+    /// The cell that holds cell (`r`, `c`)'s words: its joined cells' top left, or itself.
+    pub fn anchor(&self, r: usize, c: usize) -> [usize; 2] {
+        self.merge_at(r, c).map_or([r, c], |m| [m.r, m.c])
+    }
+
+    /// A cell hidden under joined cells (not their top left).
+    pub fn covered(&self, r: usize, c: usize) -> bool {
+        self.merge_at(r, c).is_some_and(|m| (m.r, m.c) != (r, c))
+    }
+
+    /// The cells from `a` to `b`, grown until no joined cells stick out of it, within the
+    /// table.
+    pub fn span(&self, a: [usize; 2], b: [usize; 2]) -> [usize; 4] {
+        let (rows, cols) = (self.rows.len().max(1), self.cols().max(1));
+        let mut range = cell_range(a, b);
+        range[2] = range[2].min(rows - 1);
+        range[3] = range[3].min(cols - 1);
+        range[0] = range[0].min(range[2]);
+        range[1] = range[1].min(range[3]);
+        loop {
+            let mut grown = range;
+            for m in &self.merges {
+                let mr = m.range();
+                if ranges_meet(grown, mr) {
+                    grown = [
+                        grown[0].min(mr[0]),
+                        grown[1].min(mr[1]),
+                        grown[2].max(mr[2]),
+                        grown[3].max(mr[3]),
+                    ];
+                }
+            }
+            if grown == range {
+                return range;
+            }
+            range = grown;
+        }
+    }
+
+    /// A cell's own colour.
+    pub fn fill_of(&self, r: usize, c: usize) -> Option<[u8; 3]> {
+        self.fills
+            .iter()
+            .find(|f| (f.r, f.c) == (r, c))
+            .map(|f| f.rgb)
+    }
+
+    /// The rows shown: all of them, or with a filter the header and the rows it keeps.
+    pub fn shown_rows(&self) -> Vec<usize> {
+        match &self.filter {
+            None => (0..self.rows.len()).collect(),
+            Some(f) => (0..self.rows.len())
+                .filter(|&r| self.is_head(r) || self.rows[r].get(f.col) == Some(&f.value))
+                .collect(),
+        }
+    }
+
+    /// Whether joined cells reach over more than one row: rows can then not be sorted,
+    /// filtered or moved one by one.
+    pub fn joins_rows(&self) -> bool {
+        self.merges.iter().any(|m| m.rows > 1)
+    }
+
+    /// A row of empty cells before row `at`, as high as the rows are on average. False at
+    /// the limit.
+    pub fn insert_row(&mut self, at: usize) -> bool {
+        if self.rows.len() >= TABLE_MAX_ROWS {
+            return false;
+        }
+        let cols = self.cols().max(1);
+        let at = at.min(self.rows.len());
+        if !self.heights.is_empty() {
+            let mean = self.heights.iter().sum::<f32>() / self.heights.len() as f32;
+            self.heights.insert(at, mean);
+        }
+        self.rows.insert(at, vec![String::new(); cols]);
+        for m in &mut self.merges {
+            if at <= m.r {
+                m.r += 1;
+            } else if at < m.r + m.rows {
+                m.rows += 1;
+            }
+        }
+        for f in &mut self.fills {
+            if f.r >= at {
+                f.r += 1;
+            }
+        }
+        true
+    }
+
+    /// A column of empty cells before column `at`, as wide as an equal share. False at the
+    /// limit.
+    pub fn insert_col(&mut self, at: usize) -> bool {
+        let cols = self.cols();
+        if cols >= TABLE_MAX_COLS {
+            return false;
+        }
+        let at = at.min(cols);
+        let mut shares = self.shares();
+        for row in &mut self.rows {
+            row.insert(at, String::new());
+        }
+        // The new column takes an equal share; the others give it up in proportion.
+        let new = 1.0 / (cols + 1) as f32;
+        for s in &mut shares {
+            *s *= 1.0 - new;
+        }
+        shares.insert(at, new);
+        self.widths = shares;
+        if at < self.aligns.len() {
+            self.aligns.insert(at, CellAlign::Auto);
+        }
+        for m in &mut self.merges {
+            if at <= m.c {
+                m.c += 1;
+            } else if at < m.c + m.cols {
+                m.cols += 1;
+            }
+        }
+        for f in &mut self.fills {
+            if f.c >= at {
+                f.c += 1;
+            }
+        }
+        true
+    }
+
+    /// Takes row `at` out. False when it is the last row.
+    pub fn remove_row(&mut self, at: usize) -> bool {
+        if self.rows.len() <= 1 || at >= self.rows.len() {
+            return false;
+        }
+        self.rows.remove(at);
+        if at < self.heights.len() {
+            self.heights.remove(at);
+        }
+        for m in &mut self.merges {
+            if at < m.r {
+                m.r -= 1;
+            } else if at < m.r + m.rows {
+                m.rows -= 1;
+            }
+        }
+        self.merges.retain(|m| m.rows >= 1 && m.rows * m.cols > 1);
+        self.fills.retain(|f| f.r != at);
+        for f in &mut self.fills {
+            if f.r > at {
+                f.r -= 1;
+            }
+        }
+        true
+    }
+
+    /// Takes column `at` out. False when it is the last column.
+    pub fn remove_col(&mut self, at: usize) -> bool {
+        let cols = self.cols();
+        if cols <= 1 || at >= cols {
+            return false;
+        }
+        let mut shares = self.shares();
+        for row in &mut self.rows {
+            row.remove(at);
+        }
+        shares.remove(at);
+        self.widths = shares;
+        if at < self.aligns.len() {
+            self.aligns.remove(at);
+        }
+        for m in &mut self.merges {
+            if at < m.c {
+                m.c -= 1;
+            } else if at < m.c + m.cols {
+                m.cols -= 1;
+            }
+        }
+        self.merges.retain(|m| m.cols >= 1 && m.rows * m.cols > 1);
+        self.fills.retain(|f| f.c != at);
+        for f in &mut self.fills {
+            if f.c > at {
+                f.c -= 1;
+            }
+        }
+        true
+    }
+
+    /// Swaps row `r` with the one below it (`down`) or above it, with their heights and
+    /// colours. False at the edge, or when joined cells reach over either row.
+    pub fn move_row(&mut self, r: usize, down: bool) -> bool {
+        let other = if down { r + 1 } else { r.wrapping_sub(1) };
+        if r >= self.rows.len() || other >= self.rows.len() {
+            return false;
+        }
+        if self
+            .merges
+            .iter()
+            .any(|m| m.rows > 1 && (m.contains(r, m.c) || m.contains(other, m.c)))
+        {
+            return false;
+        }
+        self.rows.swap(r, other);
+        if self.heights.len() == self.rows.len() {
+            self.heights.swap(r, other);
+        }
+        let swap = |x: &mut usize| {
+            if *x == r {
+                *x = other;
+            } else if *x == other {
+                *x = r;
+            }
+        };
+        for m in &mut self.merges {
+            swap(&mut m.r);
+        }
+        for f in &mut self.fills {
+            swap(&mut f.r);
+        }
+        true
+    }
+
+    /// Swaps column `c` with the one on its right (`right`) or left, with their widths,
+    /// alignments and colours. False at the edge, or when joined cells reach over either.
+    pub fn move_col(&mut self, c: usize, right: bool) -> bool {
+        let cols = self.cols();
+        let other = if right { c + 1 } else { c.wrapping_sub(1) };
+        if c >= cols || other >= cols {
+            return false;
+        }
+        if self
+            .merges
+            .iter()
+            .any(|m| m.cols > 1 && (m.contains(m.r, c) || m.contains(m.r, other)))
+        {
+            return false;
+        }
+        for row in &mut self.rows {
+            row.swap(c, other);
+        }
+        let mut shares = self.shares();
+        shares.swap(c, other);
+        self.widths = shares;
+        if self.aligns.len() <= c.max(other) {
+            self.aligns.resize(c.max(other) + 1, CellAlign::Auto);
+        }
+        self.aligns.swap(c, other);
+        if self.aligns.iter().all(|a| *a == CellAlign::Auto) {
+            self.aligns.clear();
+        }
+        let swap = |x: &mut usize| {
+            if *x == c {
+                *x = other;
+            } else if *x == other {
+                *x = c;
+            }
+        };
+        for m in &mut self.merges {
+            swap(&mut m.c);
+        }
+        for f in &mut self.fills {
+            swap(&mut f.c);
+        }
+        true
+    }
+
+    /// Puts the rows under the header in order of column `col` (numbers by value, words as
+    /// written, empty cells last), largest first with `desc`. A row keeps its height and
+    /// colours. False when joined cells reach into those rows.
+    pub fn sort(&mut self, col: usize, desc: bool) -> bool {
+        let start = usize::from(self.header);
+        if col >= self.cols() || self.merges.iter().any(|m| m.r + m.rows > start) {
+            return false;
+        }
+        let mut order: Vec<usize> = (start..self.rows.len()).collect();
+        order.sort_by(|&a, &b| {
+            let (x, y) = (self.rows[a][col].trim(), self.rows[b][col].trim());
+            match (x.is_empty(), y.is_empty()) {
+                (true, true) => return std::cmp::Ordering::Equal,
+                (true, false) => return std::cmp::Ordering::Greater,
+                (false, true) => return std::cmp::Ordering::Less,
+                _ => {}
+            }
+            let by = match (crate::dataprof::number(x), crate::dataprof::number(y)) {
+                (Some(p), Some(q)) => p.total_cmp(&q),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => x.to_lowercase().cmp(&y.to_lowercase()).then(x.cmp(y)),
+            };
+            if desc { by.reverse() } else { by }
+        });
+        let mut new_at = vec![0; self.rows.len()];
+        for (i, &old) in order.iter().enumerate() {
+            new_at[old] = start + i;
+        }
+        for (r, at) in new_at.iter_mut().enumerate().take(start) {
+            *at = r;
+        }
+        let old_rows = std::mem::take(&mut self.rows);
+        let mut rows = vec![Vec::new(); old_rows.len()];
+        for (old, row) in old_rows.into_iter().enumerate() {
+            rows[new_at[old]] = row;
+        }
+        self.rows = rows;
+        if self.heights.len() == self.rows.len() {
+            let old = std::mem::take(&mut self.heights);
+            let mut heights = vec![0.0; old.len()];
+            for (r, h) in old.into_iter().enumerate() {
+                heights[new_at[r]] = h;
+            }
+            self.heights = heights;
+        }
+        for f in &mut self.fills {
+            f.r = new_at[f.r];
+        }
+        true
+    }
+
+    /// Joins the cells of `range` into one, their words kept in its top-left cell. False
+    /// when it is one cell, or joined cells stick out of it.
+    pub fn merge(&mut self, range: [usize; 4]) -> bool {
+        let [r0, c0, r1, c1] = range;
+        if r1 >= self.rows.len() || c1 >= self.cols() || (r0 == r1 && c0 == c1) {
+            return false;
+        }
+        if self
+            .merges
+            .iter()
+            .any(|m| ranges_meet(m.range(), range) && !range_holds(range, m.range()))
+        {
+            return false;
+        }
+        self.merges.retain(|m| !range_holds(range, m.range()));
+        let words: Vec<String> = (r0..=r1)
+            .flat_map(|r| (c0..=c1).map(move |c| (r, c)))
+            .map(|(r, c)| std::mem::take(&mut self.rows[r][c]))
+            .filter(|w| !w.is_empty())
+            .collect();
+        self.rows[r0][c0] = clean_cell(&words.join(" "));
+        self.fills
+            .retain(|f| (f.r, f.c) == (r0, c0) || !range_holds(range, [f.r, f.c, f.r, f.c]));
+        self.merges.push(CellMerge {
+            r: r0,
+            c: c0,
+            rows: r1 - r0 + 1,
+            cols: c1 - c0 + 1,
+        });
+        true
+    }
+
+    /// Splits the joined cells cell (`r`, `c`) is part of. False when it is not joined.
+    pub fn unmerge(&mut self, r: usize, c: usize) -> bool {
+        let before = self.merges.len();
+        self.merges.retain(|m| !m.contains(r, c));
+        self.merges.len() != before
+    }
+
+    /// Gives the cells of `range` a colour of their own, or takes it away (`None`).
+    pub fn set_fill(&mut self, range: [usize; 4], rgb: Option<[u8; 3]>) {
+        self.fills
+            .retain(|f| !range_holds(range, [f.r, f.c, f.r, f.c]));
+        if let Some(rgb) = rgb {
+            for r in range[0]..=range[2].min(self.rows.len().saturating_sub(1)) {
+                for c in range[1]..=range[3].min(self.cols().saturating_sub(1)) {
+                    if !self.covered(r, c) {
+                        self.fills.push(CellFill { r, c, rgb });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Empties the cells of `range`; how many had words.
+    pub fn clear(&mut self, range: [usize; 4]) -> usize {
+        let mut n = 0;
+        for row in self.rows.iter_mut().take(range[2] + 1).skip(range[0]) {
+            for cell in row.iter_mut().take(range[3] + 1).skip(range[1]) {
+                if !cell.is_empty() {
+                    cell.clear();
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Puts `cells` in from row `r`, column `c` (as a spreadsheet pastes a range), adding
+    /// rows and columns as needed within the limits. Joined cells the paste reaches are
+    /// split, so no words go under them. True when some of it did not fit.
+    pub fn paste(&mut self, r: usize, c: usize, cells: &[Vec<String>]) -> bool {
+        let mut cut = false;
+        let want_cols = c + cells.iter().map(Vec::len).max().unwrap_or(0);
+        while self.cols() < want_cols.min(TABLE_MAX_COLS) {
+            self.insert_col(self.cols());
+        }
+        cut |= want_cols > TABLE_MAX_COLS;
+        let want_rows = r + cells.len();
+        while self.rows.len() < want_rows.min(TABLE_MAX_ROWS) {
+            self.insert_row(self.rows.len());
+        }
+        cut |= want_rows > TABLE_MAX_ROWS;
+        let cols = self.cols();
+        for (i, line) in cells.iter().enumerate() {
+            let Some(row) = self.rows.get_mut(r + i) else {
+                break;
+            };
+            for (j, cell) in line.iter().enumerate() {
+                if let Some(slot) = row.get_mut(c + j).filter(|_| c + j < cols) {
+                    // Cut only when its words went past the cell limit: a control character
+                    // or a space at the end left out is no cut (QA 12-20: a spreadsheet cell
+                    // ending in a space said the table was full).
+                    cut |= cell_too_long(cell);
+                    *slot = clean_cell(cell);
+                }
+            }
+        }
+        if !cells.is_empty() && want_cols > c {
+            let reach = [
+                r,
+                c,
+                (want_rows - 1).min(self.rows.len() - 1),
+                (want_cols - 1).min(cols - 1),
+            ];
+            self.merges.retain(|m| !ranges_meet(m.range(), reach));
+        }
+        cut
+    }
+
+    /// Each column's sum or average over the rows shown (not the header), as its cells
+    /// write numbers (`1,500`, `₩3,000`, `7.5%`, `4,000원`): `None` where a column has no
+    /// numbers, or is mostly words. `None` with no total row.
+    pub fn totals(&self) -> Option<Vec<Option<String>>> {
+        let kind = self.total?;
+        let body: Vec<usize> = self
+            .shown_rows()
+            .into_iter()
+            .filter(|r| !self.is_head(*r))
+            .collect();
+        Some(
+            (0..self.cols())
+                .map(|c| {
+                    let filled: Vec<&str> = body
+                        .iter()
+                        .map(|r| self.rows[*r][c].trim())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let nums: Vec<NumberLook> =
+                        filled.iter().filter_map(|s| NumberLook::of(s)).collect();
+                    if nums.is_empty() || nums.len() * 2 < filled.len() {
+                        return None;
+                    }
+                    let sum: f64 = nums.iter().map(|n| n.value).sum();
+                    let value = match kind {
+                        TableTotal::Sum => sum,
+                        TableTotal::Average => sum / nums.len() as f64,
+                    };
+                    Some(NumberLook::write(&nums, value, kind))
+                })
+                .collect(),
+        )
+    }
+
+    /// The table as a spreadsheet takes it from the clipboard: tab-separated rows, each
+    /// ended by a line break as a spreadsheet's own copy is (without it, a last row of empty
+    /// cells in one column was lost when pasted back: QC 12-20). A cell that starts like a
+    /// formula is written as text, as every table the app writes.
+    pub fn to_tsv(&self) -> String {
+        let last = [
+            0,
+            0,
+            self.rows.len().saturating_sub(1),
+            self.cols().saturating_sub(1),
+        ];
+        self.range_tsv(last)
+    }
+
+    /// The cells of `range` as `to_tsv` writes them.
+    pub fn range_tsv(&self, range: [usize; 4]) -> String {
+        self.rows
+            .iter()
+            .take(range[2] + 1)
+            .skip(range[0])
+            .map(|row| {
+                row.iter()
+                    .take(range[3] + 1)
+                    .skip(range[1])
+                    .map(|cell| quoted(&crate::filegen::safe_cell(cell), &['\t', '"', '\n']))
+                    .collect::<Vec<_>>()
+                    .join("\t")
+                    + "\r\n"
+            })
+            .collect()
+    }
+
+    /// The table as a CSV file a spreadsheet opens as it is: UTF-8 with its mark (without
+    /// it Excel reads Korean as another encoding), commas, rows ended by CRLF.
+    pub fn to_csv(&self) -> String {
+        let body: String = self
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| quoted(&crate::filegen::safe_cell(cell), &[',', '"', '\n']))
+                    .collect::<Vec<_>>()
+                    .join(",")
+                    + "\r\n"
+            })
+            .collect();
+        format!("\u{feff}{body}")
+    }
+
+    /// The table as a Markdown table, for a prompt or a document: the header row (an empty
+    /// one when the table has none, as Markdown needs one), alignments in the rule, line
+    /// breaks in a cell as `<br>`.
+    pub fn to_markdown(&self) -> String {
+        let line = |row: &[String]| {
+            let cells: Vec<String> = row
+                .iter()
+                .map(|c| {
+                    let c = c.replace('|', "\\|").replace('\n', "<br>");
+                    if c.is_empty() { " ".to_string() } else { c }
+                })
+                .collect();
+            format!("| {} |", cells.join(" | "))
+        };
+        let cols = self.cols().max(1);
+        let mut out = Vec::new();
+        let blank = vec![String::new(); cols];
+        let (head, body) = match self.rows.split_first() {
+            Some((head, rest)) if self.header => (head.as_slice(), rest),
+            _ => (blank.as_slice(), self.rows.as_slice()),
+        };
+        out.push(line(head));
+        let rule: Vec<&str> = (0..cols)
+            .map(|c| match self.aligns.get(c).copied().unwrap_or_default() {
+                CellAlign::Auto => "---",
+                CellAlign::Left => ":---",
+                CellAlign::Center => ":---:",
+                CellAlign::Right => "---:",
+            })
+            .collect();
+        out.push(format!("|{}|", rule.join("|")));
+        out.extend(body.iter().map(|r| line(r)));
+        out.join("\n")
+    }
+}
+
+/// `cell` in quotes (inner quotes doubled) when it holds any of `special`, else as it is.
+fn quoted(cell: &str, special: &[char]) -> String {
+    if cell.contains(special) || cell.contains('\r') {
+        format!("\"{}\"", cell.replace('"', "\"\""))
+    } else {
+        cell.to_string()
+    }
+}
+
+/// A number as a cell writes it: its value and how it looks (a currency sign before it, a
+/// unit after it, decimals, thousands commas), so a total is written the same way.
+#[derive(Clone, Debug, PartialEq)]
+struct NumberLook {
+    value: f64,
+    prefix: &'static str,
+    suffix: &'static str,
+    decimals: usize,
+    grouped: bool,
+}
+
+impl NumberLook {
+    fn of(cell: &str) -> Option<NumberLook> {
+        let value = crate::dataprof::number(cell)?;
+        let t = cell.trim();
+        let prefix = ["₩", "$", "€", "£", "¥"]
+            .into_iter()
+            .find(|p| t.trim_start_matches(['+', '-']).starts_with(p))
+            .unwrap_or("");
+        let suffix = ["원", "%"]
+            .into_iter()
+            .find(|s| t.ends_with(s))
+            .unwrap_or("");
+        let core = t.trim_end_matches(suffix);
+        let decimals = core.split_once('.').map_or(0, |(_, d)| {
+            d.chars().take_while(char::is_ascii_digit).count()
+        });
+        Some(NumberLook {
+            value,
+            prefix,
+            suffix,
+            decimals,
+            grouped: core.contains(','),
+        })
+    }
+
+    /// `value` written as the cells it came from: their sign and unit when all share one,
+    /// their most decimals (an average two more, up to four), commas when any had them.
+    fn write(looks: &[NumberLook], value: f64, kind: TableTotal) -> String {
+        let first = &looks[0];
+        let same = |f: fn(&NumberLook) -> &'static str| looks.iter().all(|l| f(l) == f(first));
+        let prefix = if same(|l| l.prefix) { first.prefix } else { "" };
+        let suffix = if same(|l| l.suffix) { first.suffix } else { "" };
+        let most = looks.iter().map(|l| l.decimals).max().unwrap_or(0);
+        let decimals = match kind {
+            TableTotal::Sum => most,
+            TableTotal::Average if (value * 10f64.powi(most as i32)).fract().abs() > 1e-9 => {
+                (most + 2).min(4)
+            }
+            TableTotal::Average => most,
+        };
+        let digits = format!("{:.*}", decimals, value.abs());
+        let digits = if looks.iter().any(|l| l.grouped) {
+            group_thousands(&digits)
+        } else {
+            digits
+        };
+        let sign = if value < 0.0 && digits.chars().any(|c| c.is_ascii_digit() && c != '0') {
+            "-"
+        } else {
+            ""
+        };
+        format!("{sign}{prefix}{digits}{suffix}")
+    }
+}
+
+/// `1234567.5` as `1,234,567.5`.
+fn group_thousands(digits: &str) -> String {
+    let (int, frac) = digits
+        .split_once('.')
+        .map_or((digits, None), |(i, f)| (i, Some(f)));
+    let mut out = String::new();
+    for (i, ch) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if let Some(f) = frac {
+        out.push('.');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Whether a cell's words go past the cell limit, so `clean_cell` cuts some of them.
+pub fn cell_too_long(cell: &str) -> bool {
+    cell.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        .count()
+        > TABLE_CELL_MAX
+}
+
+/// A cell as the table keeps it: its lines (a tab is a space, a CR a line break), no control
+/// characters, no spaces at a line's end or empty lines at its end, within the cell limit.
+pub fn clean_cell(cell: &str) -> String {
+    let kept: String = cell
+        .replace("\r\n", "\n")
+        .chars()
+        .map(|c| match c {
+            '\t' => ' ',
+            '\r' => '\n',
+            c => c,
+        })
+        .filter(|c| *c == '\n' || !c.is_control())
+        .take(TABLE_CELL_MAX)
+        .collect();
+    let lines: Vec<&str> = kept.split('\n').map(str::trim_end).collect();
+    lines.join("\n").trim_end_matches('\n').to_string()
+}
+
+/// Cells from text copied out of a spreadsheet (tab-separated rows; a quoted cell may hold
+/// tabs, line breaks and doubled quotes). A last empty line is not a row.
+pub fn parse_tsv(text: &str) -> Vec<Vec<String>> {
+    parse_delimited(text, '\t')
+}
+
+/// Cells from rows split by `delim` (RFC 4180 quotes: a quoted cell may hold `delim`, line
+/// breaks and doubled quotes). A last empty line is not a row.
+pub fn parse_delimited(text: &str, delim: char) -> Vec<Vec<String>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut cell = String::new();
+    let mut chars = text.chars().peekable();
+    let mut quoted = false;
+    let mut at_start = true;
+    while let Some(ch) = chars.next() {
+        if quoted {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cell.push('"');
+                } else {
+                    quoted = false;
+                }
+            } else {
+                cell.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' if at_start => {
+                quoted = true;
+                at_start = false;
+            }
+            c if c == delim => {
+                row.push(std::mem::take(&mut cell));
+                at_start = true;
+            }
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' | '\r' => {
+                row.push(std::mem::take(&mut cell));
+                rows.push(std::mem::take(&mut row));
+                at_start = true;
+            }
+            _ => {
+                cell.push(ch);
+                at_start = false;
+            }
+        }
+    }
+    if !cell.is_empty() || !row.is_empty() {
+        row.push(cell);
+        rows.push(row);
+    }
+    rows
+}
+
+/// Tables a file holds are made whole (`NoteTable::clean`): a hand-edited file could hold
+/// ragged rows, or widths that cannot be drawn.
+pub fn clean_note_tables(notes: &mut [CanvasNote]) {
+    for n in notes {
+        if let Some(t) = n.table.as_mut() {
+            t.clean();
+        }
+    }
+}
+
+/// A picture note's header strip and the margin around its picture (canvas units).
+pub const NOTE_HEAD: f32 = 18.0;
+pub const IMAGE_PAD: f32 = 4.0;
+/// A new picture note fits in this box (canvas units), keeping the picture's shape.
+pub const IMAGE_NOTE_MAX: [f32; 2] = [360.0, 300.0];
+/// A picture note's frame when none is picked: a print's white border.
+pub const IMAGE_FRAME: [u8; 3] = [255, 255, 255];
+
+/// The note size that shows a `w`×`h` picture whole at `width` canvas units wide (None:
+/// as large as `IMAGE_NOTE_MAX` allows), never under `NOTE_MIN`.
+pub fn image_note_size(w: u32, h: u32, width: Option<f32>) -> [f32; 2] {
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    let inner_w = match width {
+        Some(width) if width.is_finite() => width - 2.0 * IMAGE_PAD,
+        _ => {
+            let room_w = IMAGE_NOTE_MAX[0] - 2.0 * IMAGE_PAD;
+            let room_h = IMAGE_NOTE_MAX[1] - NOTE_HEAD - 1.5 * IMAGE_PAD;
+            // A small picture is not blown up past its own size.
+            w.min(room_w).min(room_h * w / h)
+        }
+    };
+    let inner_w = inner_w.max(1.0);
+    [
+        (inner_w + 2.0 * IMAGE_PAD).max(NOTE_MIN[0]),
+        (inner_w * h / w + NOTE_HEAD + 1.5 * IMAGE_PAD).max(NOTE_MIN[1]),
+    ]
+}
+
+/// A picture path a file names is not followed onto the network: opening `\\host\share`
+/// makes Windows sign in to that host. The note stays a picture note, shown as missing.
+pub fn clean_note_images(notes: &mut [CanvasNote]) {
+    for n in notes {
+        if n.image
+            .as_deref()
+            .is_some_and(crate::media::is_network_path)
+        {
+            n.image = Some(String::new());
+        }
+    }
 }
 
 /// How a memo's text is drawn, for the whole memo. The default draws it as it always was.
@@ -2124,37 +3327,96 @@ pub fn in_port(rect: [f32; 4]) -> [f32; 2] {
     [rect[0] - port_gap(rect), (rect[1] + rect[3]) / 2.0]
 }
 
-/// Detects whether output text is an error. Checks both Korean and English prefixes.
+/// The mark a node's output starts with when its last run gave no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailMark {
+    /// `[오류] ` / `[error] `.
+    Error,
+    /// `[건너뜀] ` / `[skipped] `: after a failed or rejected input, or a run's limit.
+    Skipped,
+    /// `[거절됨] ` / `[rejected] `: a person said no at an approval.
+    Rejected,
+    /// `[취소됨] ` / `[cancelled] `.
+    Cancelled,
+}
+
+/// The failure marks in every UI language. An output keeps the language the app was in
+/// when it was written (`[Fehler] …`), and a document is opened in any language: knowing
+/// only Korean and English, a failed node in 32 languages counted as answered.
+struct FailMarks {
+    /// The bracketed word, lowercased (`[fehler]`), and what it marks.
+    words: HashMap<String, FailMark>,
+    /// The skip after a person's rejection, in every language.
+    stopped: Vec<&'static str>,
+}
+
+fn fail_marks() -> &'static FailMarks {
+    static MARKS: std::sync::LazyLock<FailMarks> = std::sync::LazyLock::new(|| {
+        use crate::i18n::{Lang, keys_starting_with, t};
+        let mut words = HashMap::new();
+        for (ko, mark) in [
+            ("[오류]", FailMark::Error),
+            ("[건너뜀]", FailMark::Skipped),
+            ("[거절됨]", FailMark::Rejected),
+            ("[취소됨]", FailMark::Cancelled),
+        ] {
+            // Every message the app writes with the mark, so one translated with another
+            // word still counts.
+            for key in keys_starting_with(ko) {
+                for lang in Lang::ALL {
+                    if let Some(word) = bracket_word(t(lang, key)) {
+                        words.entry(word.to_lowercase()).or_insert(mark);
+                    }
+                }
+            }
+        }
+        let stopped = Lang::ALL
+            .iter()
+            .map(|&lang| t(lang, "[건너뜀] 앞 노드에서 사람이 거절했습니다."))
+            .collect();
+        FailMarks { words, stopped }
+    });
+    &MARKS
+}
+
+/// The `[…]` a text starts with, brackets included (a short word, not a JSON array).
+fn bracket_word(s: &str) -> Option<&str> {
+    if !s.starts_with('[') {
+        return None;
+    }
+    let (end, _) = s.char_indices().take(40).find(|&(_, c)| c == ']')?;
+    Some(&s[..end + 1])
+}
+
+/// What a node's output marks it as, in any UI language: `[Fehler] …` is an error whatever
+/// language the app is in now. None for an answer.
+pub fn fail_mark(s: &str) -> Option<FailMark> {
+    let word = bracket_word(s)?;
+    if !s[word.len()..].starts_with(' ') {
+        return None;
+    }
+    fail_marks().words.get(&word.to_lowercase()).copied()
+}
+
+/// Detects whether output text is an error, in any UI language.
 pub fn is_error_output(s: &str) -> bool {
-    s.starts_with("[오류] ") || s.starts_with("[error] ")
+    fail_mark(s) == Some(FailMark::Error)
 }
 
 /// Output of a node that did not produce an answer in its last run: an error, a skip after
 /// a failed input, a person's rejection, a cancel.
 pub fn is_failed_output(s: &str) -> bool {
-    is_error_output(s)
-        || [
-            "[건너뜀] ",
-            "[skipped] ",
-            "[거절됨] ",
-            "[rejected] ",
-            "[취소됨] ",
-            "[cancelled] ",
-        ]
-        .iter()
-        .any(|p| s.starts_with(p))
+    fail_mark(s).is_some()
 }
 
 /// Output of a node a person rejected at an approval.
 pub fn is_rejected_output(s: &str) -> bool {
-    s.starts_with("[거절됨] ") || s.starts_with("[rejected] ")
+    fail_mark(s) == Some(FailMark::Rejected)
 }
 
 /// Output of a node stopped by a person: rejected, or skipped after a rejection.
 pub fn is_stopped_by_person(s: &str) -> bool {
-    is_rejected_output(s)
-        || s.starts_with("[건너뜀] 앞 노드에서 사람이 거절했습니다.")
-        || s.starts_with("[skipped] a person rejected an earlier node.")
+    is_rejected_output(s) || fail_marks().stopped.iter().any(|m| s.starts_with(m))
 }
 
 /// Most automatic retries a node can ask for.
@@ -2183,7 +3445,7 @@ impl FailPolicy {
     pub fn label(&self, lang: crate::i18n::Lang) -> &'static str {
         use crate::i18n::t;
         match self {
-            Self::Skip => t(lang, "건너뜀"),
+            Self::Skip => t(lang, "건너뛰기"),
             Self::Available => t(lang, "답한 입력만으로 실행"),
             Self::Always => t(lang, "실패 내용까지 받아 실행"),
         }
@@ -2784,7 +4046,7 @@ pub fn fitted_results(nodes: &[PromptNode], budget: usize) -> (String, usize, us
     if full.chars().count() <= budget {
         return (full, total, total);
     }
-    with.sort_by_key(|n| (!is_failed_output_or_skip(&n.output), n.id));
+    with.sort_by_key(|n| (!is_failed_output(&n.output), n.id));
     const MIN_SHARE: usize = 300;
     let share = (budget / total.max(1)).max(MIN_SHARE);
     let mut out = String::new();
@@ -2815,20 +4077,6 @@ pub fn fitted_results(nodes: &[PromptNode], budget: usize) -> (String, usize, us
         ));
     }
     (out, used, total)
-}
-
-fn is_failed_output_or_skip(output: &str) -> bool {
-    is_failed_output(output)
-        || [
-            "[건너뜀] ",
-            "[skipped] ",
-            "[거절됨] ",
-            "[rejected] ",
-            "[취소됨] ",
-            "[cancelled] ",
-        ]
-        .iter()
-        .any(|p| output.starts_with(p))
 }
 
 pub fn combined_results(nodes: &[PromptNode]) -> String {
@@ -3095,6 +4343,44 @@ mod tests {
         assert_eq!(old, NodeMode::Agent);
         let img: NodeMode = serde_json::from_str("\"image\"").unwrap();
         assert_eq!(img, NodeMode::Image);
+    }
+
+    /// I3: a preset goes to the model in Korean on a Korean screen and in English on every
+    /// other, naming the language to answer in (a translation has its target, polishing
+    /// keeps the text's language). Every preset went in Korean whatever the screen.
+    #[test]
+    fn presets_follow_the_screen_language() {
+        use crate::i18n::Lang;
+        let with_preset: Vec<NodeMode> = NodeMode::ALL
+            .into_iter()
+            .filter(|m| m.system_preset().is_some())
+            .collect();
+        assert!(with_preset.len() >= 20, "{with_preset:?}");
+        for mode in &with_preset {
+            assert_eq!(
+                mode.system_preset_in(Lang::Ko).as_deref(),
+                mode.system_preset()
+            );
+            let own_target = matches!(
+                mode,
+                NodeMode::TranslateEn | NodeMode::TranslateKo | NodeMode::Polish
+            );
+            for lang in Lang::ALL.into_iter().filter(|l| *l != Lang::Ko) {
+                let p = mode.system_preset_in(lang).unwrap();
+                assert!(
+                    !p.chars().any(|c| ('가'..='힣').contains(&c)),
+                    "{mode:?} {lang:?}: {p}"
+                );
+                let answer_in = format!(" Answer in {}.", lang.english_name());
+                assert_eq!(
+                    p.ends_with(&answer_in),
+                    !own_target,
+                    "{mode:?} {lang:?}: {p}"
+                );
+            }
+        }
+        assert!(NodeMode::Normal.system_preset_in(Lang::En).is_none());
+        assert!(!NodeMode::WebAnswer.system_preset().unwrap().contains("  "));
     }
 
     #[test]
@@ -3914,6 +5200,78 @@ mod tests {
         assert!(!is_error_output(""));
     }
 
+    /// I1: every message the app writes with a failure mark is that failure in every UI
+    /// language, and no language's word for one mark is another language's word for a
+    /// different one.
+    #[test]
+    fn failure_marks_are_known_in_every_language() {
+        use crate::i18n::{Lang, keys_starting_with, t};
+        let mut seen: HashMap<String, (FailMark, &str)> = HashMap::new();
+        let mut keys = 0;
+        for (ko, mark) in [
+            ("[오류]", FailMark::Error),
+            ("[건너뜀]", FailMark::Skipped),
+            ("[거절됨]", FailMark::Rejected),
+            ("[취소됨]", FailMark::Cancelled),
+        ] {
+            for key in keys_starting_with(ko) {
+                keys += 1;
+                for lang in Lang::ALL {
+                    let text = t(lang, key);
+                    let word = bracket_word(text)
+                        .unwrap_or_else(|| panic!("{}: no mark in {text:?}", lang.code()));
+                    let before = seen.insert(word.to_lowercase(), (mark, lang.code()));
+                    if let Some((other, code)) = before {
+                        assert_eq!(other, mark, "{word} is {other:?} in {code}");
+                    }
+                    // As written: holes filled, and the bare mark the live AI shows.
+                    let out = if text.ends_with(']') {
+                        format!("{text} x")
+                    } else {
+                        text.replace("{e}", "x").replace("{hint}", "")
+                    };
+                    assert_eq!(fail_mark(&out), Some(mark), "{}: {out}", lang.code());
+                }
+            }
+        }
+        assert!(keys >= 10, "only {keys} keys with a mark");
+        assert!(is_stopped_by_person(t(
+            Lang::Ja,
+            "[건너뜀] 앞 노드에서 사람이 거절했습니다."
+        )));
+        assert!(!is_stopped_by_person(t(
+            Lang::Ja,
+            "[건너뜀] 연결된 이전 노드가 실패했습니다."
+        )));
+        assert!(is_rejected_output("[abgelehnt] nein") && !is_rejected_output("[Fehler] x"));
+        // Answers that start with brackets are answers.
+        for answer in [
+            "[1] first",
+            "[ ] todo",
+            "[note] x",
+            "[Fehler]x",
+            "[",
+            "[]",
+            "정상",
+        ] {
+            assert_eq!(fail_mark(answer), None, "{answer}");
+        }
+    }
+
+    /// I1: a document written in one language and opened in another still knows its failed
+    /// nodes: an error path from a node that failed in German fires.
+    #[test]
+    fn a_failure_written_in_another_language_fires_the_error_path() {
+        let mut src = PromptNode::new(1, "a".into(), "p".into(), true, [0.0, 0.0]);
+        src.output = "[Fehler] Zeitüberschreitung der Anfrage.".into();
+        let mut dst = PromptNode::new(2, "b".into(), "p".into(), true, [0.0, 0.0]);
+        dst.inputs = vec![1];
+        dst.error_inputs = vec![1];
+        assert!(dst.edge_active(&src));
+        src.output = "Antwort".into();
+        assert!(!dst.edge_active(&src));
+    }
+
     #[test]
     fn new_node_defaults_fold_image_secs() {
         let n = PromptNode::new(1, "t".into(), "p".into(), true, [0.0, 0.0]);
@@ -4264,5 +5622,366 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn spreadsheet_text_is_read_as_cells() {
+        // Excel's clipboard: tabs between cells, CRLF after rows, quotes around odd cells.
+        let rows = parse_tsv("이름\t금액\r\n\"a\tb\"\t\"say \"\"hi\"\"\"\r\n\"two\nlines\"\t3\r\n");
+        assert_eq!(
+            rows,
+            vec![
+                vec!["이름".to_string(), "금액".to_string()],
+                vec!["a\tb".to_string(), "say \"hi\"".to_string()],
+                vec!["two\nlines".to_string(), "3".to_string()],
+            ]
+        );
+        assert_eq!(parse_tsv("one"), vec![vec!["one".to_string()]]);
+        assert_eq!(
+            parse_tsv("a\t\n"),
+            vec![vec!["a".to_string(), String::new()]]
+        );
+        assert!(parse_tsv("").is_empty());
+    }
+
+    #[test]
+    fn only_words_past_the_cell_limit_are_a_cut_paste() {
+        let mut t = NoteTable::new(2, 1);
+        // A space at the end, a bell, a line break in a cell: kept tidy (the line break
+        // kept, 12-20), nothing cut.
+        assert!(!t.paste(
+            0,
+            0,
+            &[vec!["값 ".into(), "a\u{7}b".into()], vec!["두\n줄".into()]]
+        ));
+        assert_eq!(t.rows, vec![vec!["값", "ab"], vec!["두\n줄", ""]]);
+        assert!(!t.paste(0, 0, &[vec!["가".repeat(TABLE_CELL_MAX)]]));
+        assert!(t.paste(0, 0, &[vec!["가".repeat(TABLE_CELL_MAX + 1)]]));
+        assert_eq!(t.rows[0][0].chars().count(), TABLE_CELL_MAX);
+    }
+
+    #[test]
+    fn a_table_is_written_for_a_spreadsheet_and_for_markdown() {
+        let t = NoteTable {
+            rows: vec![
+                vec!["항목".into(), "금액".into()],
+                vec!["=HYPERLINK(1)".into(), "-1,234".into()],
+                vec!["a|b".into(), "say \"hi\"".into()],
+                vec![String::new(), "x".into()],
+            ],
+            widths: Vec::new(),
+            ..NoteTable::default()
+        };
+        assert_eq!(
+            t.to_tsv(),
+            "항목\t금액\r\n'=HYPERLINK(1)\t-1,234\r\na|b\t\"say \"\"hi\"\"\"\r\n\tx\r\n"
+        );
+        // What the app writes, read back the way a spreadsheet reads it.
+        let back = parse_tsv(&t.to_tsv());
+        assert_eq!(back[2], t.rows[2]);
+        assert_eq!(back.len(), 4);
+        // One column whose last cells are empty: every row comes back (QC 12-20).
+        for rows in [vec![""], vec!["a", ""], vec!["", "", ""]] {
+            let t = NoteTable {
+                rows: rows.iter().map(|c| vec![c.to_string()]).collect(),
+                widths: Vec::new(),
+                ..NoteTable::default()
+            };
+            assert_eq!(parse_tsv(&t.to_tsv()), t.rows, "{rows:?}");
+        }
+        assert_eq!(
+            t.to_markdown(),
+            "| 항목 | 금액 |\n|---|---|\n| =HYPERLINK(1) | -1,234 |\n| a\\|b | say \"hi\" |\n|   | x |"
+        );
+    }
+
+    #[test]
+    fn columns_put_in_and_taken_out_keep_the_others_widths() {
+        let mut t = NoteTable::new(2, 1);
+        t.widths = vec![3.0, 1.0];
+        assert!(t.insert_col(1));
+        let s = t.shares();
+        assert_eq!(s.len(), 3);
+        assert!((s[1] - 1.0 / 3.0).abs() < 1e-5, "{s:?}");
+        // The first column stays three times the last.
+        assert!((s[0] / s[2] - 3.0).abs() < 1e-4, "{s:?}");
+        assert!((s.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!(t.remove_col(1));
+        let s = t.shares();
+        assert!(
+            (s[0] - 0.75).abs() < 1e-5 && (s[1] - 0.25).abs() < 1e-5,
+            "{s:?}"
+        );
+        assert!(t.remove_col(0));
+        assert!(!t.remove_col(0), "the last column stays");
+        assert!(!t.remove_row(0), "the last row stays");
+        let mut full = NoteTable::new(TABLE_MAX_COLS, 1);
+        assert!(!full.insert_col(0));
+        assert_eq!(full.cols(), TABLE_MAX_COLS);
+    }
+
+    #[test]
+    fn a_pasted_range_grows_the_table_within_its_limits() {
+        let mut t = NoteTable::new(2, 2);
+        let cut = t.paste(1, 1, &parse_tsv("a\tb\tc\nd\te\tf"));
+        assert!(!cut);
+        assert_eq!((t.rows.len(), t.cols()), (3, 4));
+        assert_eq!(t.rows[1], vec!["", "a", "b", "c"]);
+        assert_eq!(t.rows[2], vec!["", "d", "e", "f"]);
+        let wide = vec![vec!["x".to_string(); TABLE_MAX_COLS + 3]];
+        assert!(t.paste(0, 0, &wide), "too wide is said");
+        assert_eq!(t.cols(), TABLE_MAX_COLS);
+        assert!(!t.paste(0, 0, &[vec!["long\r\nline \r".to_string()]]));
+        assert_eq!(t.rows[0][0], "long\nline");
+    }
+
+    #[test]
+    fn a_table_from_a_file_is_made_whole() {
+        let mut notes = vec![CanvasNote {
+            id: 1,
+            text: String::new(),
+            pos: [0.0, 0.0],
+            size: [200.0, 100.0],
+            color: NOTE_COLORS[0],
+            style: Default::default(),
+            image: None,
+            text_box: false,
+            table: Some(NoteTable {
+                rows: vec![
+                    vec!["a".into()],
+                    vec!["b\u{7}".into(), "c".into(), "d".into()],
+                ],
+                widths: vec![1.0, f32::NAN, 2.0],
+                ..NoteTable::default()
+            }),
+        }];
+        clean_note_tables(&mut notes);
+        let t = notes[0].table.as_ref().unwrap();
+        assert_eq!(t.rows, vec![vec!["a", "", ""], vec!["b", "c", "d"]]);
+        assert!(t.widths.is_empty());
+        assert_eq!(notes[0].words(), "a  \nb c d");
+        let mut empty = NoteTable {
+            rows: Vec::new(),
+            widths: Vec::new(),
+            ..NoteTable::default()
+        };
+        empty.clean();
+        assert_eq!((empty.rows.len(), empty.cols()), (1, 1));
+    }
+
+    fn grid(rows: &[&[&str]]) -> NoteTable {
+        let (t, cut) = NoteTable::from_rows(
+            rows.iter()
+                .map(|r| r.iter().map(|c| c.to_string()).collect())
+                .collect(),
+        );
+        assert!(!cut);
+        t
+    }
+
+    /// 12-20 (4.2-6): numbers as people write them stand to the right, words to the left,
+    /// unless the column was set otherwise.
+    #[test]
+    fn numbers_stand_right_unless_a_column_is_set() {
+        let mut t = grid(&[&["품목", "수량"], &["사과", "1,234"], &["배", "₩3,000"]]);
+        assert_eq!(t.align(1, "1,234"), CellAlign::Right);
+        assert_eq!(t.align(1, "₩3,000"), CellAlign::Right);
+        assert_eq!(t.align(0, "사과"), CellAlign::Left);
+        t.aligns = vec![CellAlign::Auto, CellAlign::Center];
+        assert_eq!(t.align(1, "1,234"), CellAlign::Center);
+        t.clean();
+        assert_eq!(t.aligns.len(), 2);
+    }
+
+    /// 4.3-14: sorting keeps the header, puts numbers by value (not as words: 9 before 10)
+    /// and empty cells last either way; the rows' heights and colours go with them.
+    #[test]
+    fn sorting_keeps_the_header_and_orders_numbers_by_value() {
+        let mut t = grid(&[
+            &["이름", "점수"],
+            &["가", "10"],
+            &["나", ""],
+            &["다", "9"],
+            &["라", "1,000"],
+        ]);
+        t.heights = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        t.set_fill([1, 0, 1, 0], Some([1, 2, 3]));
+        assert!(t.sort(1, false));
+        let col: Vec<&str> = t.rows.iter().map(|r| r[1].as_str()).collect();
+        assert_eq!(col, vec!["점수", "9", "10", "1,000", ""]);
+        assert_eq!(t.heights, vec![1.0, 4.0, 2.0, 5.0, 3.0]);
+        assert_eq!(t.fill_of(2, 0), Some([1, 2, 3]), "가's colour went with it");
+        assert!(t.sort(1, true));
+        let col: Vec<&str> = t.rows.iter().map(|r| r[1].as_str()).collect();
+        assert_eq!(col, vec!["점수", "1,000", "10", "9", ""]);
+        // Joined cells over the body rows: not sorted.
+        assert!(t.merge([1, 0, 2, 0]));
+        assert!(!t.sort(1, false));
+    }
+
+    /// 4.3-13: the total row adds up each column as its cells write numbers, over the rows
+    /// a filter shows; a column of words has none.
+    #[test]
+    fn totals_add_up_columns_as_written_over_the_rows_shown() {
+        let mut t = grid(&[
+            &["품목", "수량", "금액", "비고"],
+            &["사과", "1,200", "4,000원", "맛있음"],
+            &["배", "800", "2,500원", "x"],
+            &["귤", "2", "500원", ""],
+        ]);
+        assert_eq!(t.totals(), None, "no total row");
+        t.total = Some(TableTotal::Sum);
+        let sums = t.totals().unwrap();
+        assert_eq!(
+            sums,
+            vec![None, Some("2,002".into()), Some("7,000원".into()), None]
+        );
+        t.total = Some(TableTotal::Average);
+        let avg = t.totals().unwrap();
+        assert_eq!(avg[2].as_deref(), Some("2,333.33원"));
+        t.total = Some(TableTotal::Sum);
+        t.filter = Some(TableFilter {
+            col: 0,
+            value: "배".into(),
+        });
+        assert_eq!(t.shown_rows(), vec![0, 2]);
+        assert_eq!(t.totals().unwrap()[1].as_deref(), Some("800"));
+    }
+
+    /// 4.3-15: joined cells are one cell: their words in the top left, the rest covered;
+    /// a pick that touches them grows over all of them; rows and columns added inside
+    /// them make them bigger, taken out make them smaller.
+    #[test]
+    fn joined_cells_are_one_cell_and_follow_rows_and_columns() {
+        let mut t = grid(&[&["a", "b", "c"], &["d", "e", "f"], &["g", "h", "i"]]);
+        assert!(t.merge([0, 0, 1, 1]));
+        assert_eq!(t.rows[0][0], "a b d e");
+        assert_eq!((t.rows[0][1].as_str(), t.rows[1][1].as_str()), ("", ""));
+        assert!(t.covered(1, 1) && !t.covered(0, 0));
+        assert_eq!(t.anchor(1, 1), [0, 0]);
+        assert_eq!(t.span([1, 1], [2, 2]), [0, 0, 2, 2]);
+        assert!(!t.merge([1, 1, 2, 2]), "over other joined cells");
+        assert!(t.insert_row(1));
+        assert_eq!(t.merges[0].range(), [0, 0, 2, 1]);
+        assert!(t.remove_col(0));
+        assert_eq!(t.merges[0].range(), [0, 0, 2, 0]);
+        assert!(t.unmerge(2, 0));
+        assert!(t.merges.is_empty());
+        // One cell is nothing to join.
+        assert!(!t.merge([0, 0, 0, 0]));
+    }
+
+    /// 4.3-12: cells hold lines; a range copies them quoted as a spreadsheet does, and a
+    /// range copied from one comes back the same.
+    #[test]
+    fn cells_keep_lines_through_the_clipboard() {
+        let t = grid(&[&["주소", "메모"], &["서울\n강남", "a\tb"]]);
+        assert_eq!(t.rows[1][1], "a b", "a tab is a space");
+        let tsv = t.range_tsv([1, 0, 1, 1]);
+        assert_eq!(tsv, "\"서울\n강남\"\ta b\r\n");
+        assert_eq!(
+            parse_tsv(&tsv),
+            vec![vec!["서울\n강남".to_string(), "a b".into()]]
+        );
+        assert_eq!(clean_cell("끝 \r\n둘\r\r"), "끝\n둘");
+    }
+
+    /// 4.3-16: CSV for Excel: a BOM, commas, CRLF, quotes where needed, formulas as text.
+    #[test]
+    fn csv_is_written_for_excel() {
+        let t = grid(&[
+            &["이름", "메모"],
+            &["김, 철수", "=1+1"],
+            &["따옴\"표", "두\n줄"],
+        ]);
+        let csv = t.to_csv();
+        assert!(csv.starts_with('\u{feff}'));
+        let body = csv.trim_start_matches('\u{feff}');
+        assert_eq!(
+            body,
+            "이름,메모\r\n\"김, 철수\",'=1+1\r\n\"따옴\"\"표\",\"두\n줄\"\r\n"
+        );
+        assert_eq!(
+            parse_delimited(body, ','),
+            vec![
+                vec!["이름".to_string(), "메모".into()],
+                vec!["김, 철수".into(), "'=1+1".into()],
+                vec!["따옴\"표".into(), "두\n줄".into()],
+            ]
+        );
+    }
+
+    /// 4.2-7: without a header row the Markdown table's header is blank, so the first row
+    /// is read as data; columns keep their alignment.
+    #[test]
+    fn markdown_follows_the_header_and_alignment() {
+        let mut t = grid(&[&["a", "1"], &["b", "2"]]);
+        t.aligns = vec![CellAlign::Center, CellAlign::Right];
+        assert_eq!(t.to_markdown(), "| a | 1 |\n|:---:|---:|\n| b | 2 |");
+        t.header = false;
+        assert!(!t.is_head(0));
+        assert_eq!(
+            t.to_markdown(),
+            "|   |   |\n|:---:|---:|\n| a | 1 |\n| b | 2 |"
+        );
+    }
+
+    /// 4.3-14 and moves: a row or column moves past its neighbour with its heights,
+    /// colours and alignment; never past the header row's edge it does not have.
+    #[test]
+    fn rows_and_columns_move_with_what_belongs_to_them() {
+        let mut t = grid(&[&["h1", "h2"], &["a", "1"], &["b", "2"]]);
+        t.heights = vec![1.0, 2.0, 3.0];
+        t.aligns = vec![CellAlign::Left, CellAlign::Right];
+        t.set_fill([1, 1, 1, 1], Some([9, 9, 9]));
+        assert!(t.move_row(1, true));
+        assert_eq!(t.rows[2], vec!["a", "1"]);
+        assert_eq!(t.heights, vec![1.0, 3.0, 2.0]);
+        assert_eq!(t.fill_of(2, 1), Some([9, 9, 9]));
+        assert!(!t.move_row(2, true), "past the end");
+        assert!(t.move_col(0, true));
+        assert_eq!(t.rows[0], vec!["h2", "h1"]);
+        assert_eq!(t.aligns, vec![CellAlign::Right, CellAlign::Left]);
+        assert_eq!(t.fill_of(2, 0), Some([9, 9, 9]));
+    }
+
+    /// A saved table with broken parts is mended on load: no row weights of NaN, no joined
+    /// cells outside it or over each other, no colours outside it.
+    #[test]
+    fn clean_mends_heights_joins_and_colours() {
+        let mut t = grid(&[&["a", "b"], &["c", "d"]]);
+        t.heights = vec![f32::NAN, 1.0];
+        t.merges = vec![
+            CellMerge {
+                r: 0,
+                c: 0,
+                rows: 2,
+                cols: 1,
+            },
+            CellMerge {
+                r: 1,
+                c: 0,
+                rows: 1,
+                cols: 2,
+            },
+            CellMerge {
+                r: 5,
+                c: 0,
+                rows: 2,
+                cols: 2,
+            },
+        ];
+        t.fills = vec![CellFill {
+            r: 9,
+            c: 0,
+            rgb: [0, 0, 0],
+        }];
+        t.clean();
+        assert!(t.heights.is_empty());
+        assert_eq!(t.merges.len(), 1);
+        assert!(t.fills.is_empty());
+        let once = t.clone();
+        t.clean();
+        assert_eq!(t, once);
     }
 }

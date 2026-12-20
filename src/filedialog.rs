@@ -30,9 +30,21 @@ pub(crate) enum FileFor {
     SaveResults,
     /// The results as one picture.
     SaveResultImage,
+    /// The canvas as a picture: the view as it is, or (true) fitted to all of it. Holds
+    /// the suggested file name.
+    SaveCanvasImage(bool, String),
     /// An AI answer of the live results (its id), as any kind of file or only one.
     SaveAiAnswer(u64, crate::liveai::SaveAs),
     CardImage(usize),
+    /// A picture for the canvas: its top left at this canvas point, else the view's center.
+    CanvasImage(Option<[f32; 2]>),
+    /// A new picture for this picture note.
+    NoteImage(usize),
+    /// This table note as a CSV or Excel file. Holds the suggested file name.
+    SaveTable(usize, crate::tables::TableFile, String),
+    /// A CSV or Excel file as a new table: its top left at this canvas point, else the
+    /// view's center.
+    ImportTable(Option<[f32; 2]>),
     AttachFiles(usize),
     SkillDir,
     FileNodeDir,
@@ -111,9 +123,25 @@ impl FileFor {
                 .add_filter("PNG", &["png"])
                 .set_file_name("symphony-result.md")
                 .save_file(),
+            Self::SaveTable(_, crate::tables::TableFile::Csv, name) => new()
+                .add_filter("CSV", &["csv"])
+                .set_file_name(name.clone())
+                .save_file(),
+            Self::SaveTable(_, crate::tables::TableFile::Xlsx, name) => new()
+                .add_filter("Excel", &["xlsx"])
+                .set_file_name(name.clone())
+                .save_file(),
+            Self::ImportTable(_) => new()
+                .add_filter(t(lang, "표 파일"), &["csv", "tsv", "txt", "xlsx"])
+                .pick_file(),
             Self::SaveResultImage => new()
                 .add_filter("PNG", &["png"])
                 .set_file_name("symphony-result.png")
+                .save_file(),
+            Self::SaveCanvasImage(_, name) => new()
+                .add_filter("PNG", &["png"])
+                .add_filter("JPEG", &["jpg", "jpeg"])
+                .set_file_name(name.clone())
                 .save_file(),
             Self::SaveAiAnswer(_, crate::liveai::SaveAs::Word) => new()
                 .add_filter("Word", &["docx"])
@@ -136,7 +164,7 @@ impl FileFor {
             Self::SuiteData(_) => new()
                 .add_filter("CSV / JSONL", &["csv", "jsonl"])
                 .pick_file(),
-            Self::CardImage(_) => new()
+            Self::CardImage(_) | Self::CanvasImage(_) | Self::NoteImage(_) => new()
                 .add_filter(
                     t(lang, "이미지"),
                     &["png", "jpg", "jpeg", "webp", "bmp", "gif"],
@@ -270,6 +298,13 @@ impl App {
         }
     }
 
+    /// Asks where to save a picture of the canvas (`whole`: fitted to all of it first).
+    pub(crate) fn ask_canvas_picture(&mut self, whole: bool) {
+        let name = crate::canvasshot::suggested_name(&self.config.doc_path);
+        self.file_dialogs
+            .ask(FileFor::SaveCanvasImage(whole, name), self.config.lang);
+    }
+
     /// Draws the results to a PNG file, on a thread: a long one takes a second or more.
     pub(crate) fn save_result_image(&mut self, path: &Path) {
         let lang = self.config.lang;
@@ -344,8 +379,19 @@ impl App {
                 };
             }
             FileFor::SaveResultImage => self.save_result_image(path),
+            FileFor::SaveCanvasImage(whole, _) => {
+                self.shoot_canvas(&crate::canvasshot::picture_path(path), whole)
+            }
             FileFor::SaveAiAnswer(id, as_) => self.save_live_ai(id, as_, path),
             FileFor::CardImage(id) => self.set_card_image(id, path),
+            FileFor::CanvasImage(at) => {
+                self.add_image_note(path, at);
+            }
+            FileFor::NoteImage(id) => self.set_note_image(id, path),
+            FileFor::SaveTable(id, kind, _) => self.save_table_file(id, kind, path),
+            FileFor::ImportTable(at) => {
+                self.import_table_file(path, at);
+            }
             FileFor::AttachFiles(id) => {
                 if self.nodes.iter().any(|n| n.id == id) {
                     self.push_undo();
@@ -551,6 +597,89 @@ mod tests {
         assert_eq!(app.undo.len(), undo_before + 1);
         app.undo();
         assert_eq!(app.nodes[0].image_path, None);
+    }
+
+    /// A picture file for the given size, in a folder of its own.
+    fn picture_file(w: u32, h: u32) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("pc_dlg_pic_{}", crate::media::unique_stem("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("picked.png");
+        image::RgbaImage::from_pixel(w, h, image::Rgba([10, 120, 200, 255]))
+            .save(&path)
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn a_picked_canvas_picture_lands_where_asked_in_one_undo_step() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        let src = picture_file(300, 150);
+        let undo_before = app.undo.len();
+        let picked = src.display().to_string();
+        app.file_dialogs.ask_with(
+            FileFor::CanvasImage(Some([40.0, 60.0])),
+            answer_with(&picked),
+        );
+        settle(&mut app, &ctx);
+        assert_eq!(app.notes.len(), 1, "{}", app.status);
+        let note = &app.notes[0];
+        assert!(note.is_image());
+        assert_eq!(note.pos, [40.0, 60.0]);
+        assert_eq!(note.size, crate::node::image_note_size(300, 150, None));
+        assert_eq!(app.undo.len(), undo_before + 1);
+        app.undo();
+        assert!(app.notes.is_empty());
+        let _ = std::fs::remove_dir_all(src.parent().unwrap());
+    }
+
+    #[test]
+    fn a_new_picture_keeps_the_note_width_and_takes_its_shape() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        let first = picture_file(200, 200);
+        let id = app.add_image_note(&first, Some([0.0, 0.0])).unwrap();
+        let width = app.notes[0].size[0];
+        let old = app.notes[0].image.clone();
+        let tall = picture_file(100, 300);
+        let picked = tall.display().to_string();
+        app.file_dialogs
+            .ask_with(FileFor::NoteImage(id), answer_with(&picked));
+        settle(&mut app, &ctx);
+        let note = &app.notes[0];
+        assert_ne!(note.image, old, "{}", app.status);
+        assert_eq!(
+            note.size,
+            crate::node::image_note_size(100, 300, Some(width))
+        );
+        assert_eq!(note.size[0], width);
+        app.undo();
+        assert_eq!(app.notes[0].image, old);
+        for f in [first, tall] {
+            let _ = std::fs::remove_dir_all(f.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_picture_note_deleted_during_the_dialog_is_left_alone() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        let src = picture_file(10, 10);
+        let id = app.add_image_note(&src, None).unwrap();
+        let (release, wait) = mpsc::channel::<()>();
+        let picked = src.clone();
+        app.file_dialogs.ask_with(FileFor::NoteImage(id), move || {
+            let _ = wait.recv();
+            vec![picked]
+        });
+        app.notes.clear();
+        let undo_before = app.undo.len();
+        release.send(()).unwrap();
+        settle(&mut app, &ctx);
+        assert_eq!(app.undo.len(), undo_before);
+        assert!(app.notes.is_empty());
+        let _ = std::fs::remove_dir_all(src.parent().unwrap());
     }
 
     #[test]

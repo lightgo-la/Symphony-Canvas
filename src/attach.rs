@@ -454,15 +454,12 @@ fn unescape(text: &str) -> String {
         .into_owned()
 }
 
-/// Every sheet as tab-separated rows under its name.
-fn excel_text(zip: &mut Zip<'_>) -> Result<String, String> {
-    static SHEET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<sheet\b[^>]*>").unwrap());
-    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bname="([^"]*)""#).unwrap());
+/// The strings a workbook's cells point to. They count toward what the document unpacked
+/// to, like its sheets.
+fn shared_strings(zip: &mut Zip<'_>, unpacked: &mut Budget) -> Result<Vec<String>, String> {
     static SI: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?s)<si\b[^>]*?(?:/>|>(.*?)</si>)").unwrap());
-    // The shared strings count toward what the document unpacked to, like its sheets.
-    let mut unpacked = Budget::new(MAX_TOTAL_XML_BYTES);
-    let shared: Vec<String> = match entry(zip, "xl/sharedStrings.xml") {
+    Ok(match entry(zip, "xl/sharedStrings.xml") {
         Ok(xml) => {
             unpacked.spend(xml.len())?;
             SI.captures_iter(&xml)
@@ -476,23 +473,92 @@ fn excel_text(zip: &mut Zip<'_>) -> Result<String, String> {
         }
         // A workbook of numbers only has none.
         Err(_) => Vec::new(),
-    };
-    let workbook = entry(zip, "xl/workbook.xml")?;
+    })
+}
+
+/// Each sheet's name and file, in tab order.
+fn sheet_list(zip: &mut Zip<'_>, workbook: &str) -> Vec<(String, Option<String>)> {
+    static SHEET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<sheet\b[^>]*>").unwrap());
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bname="([^"]*)""#).unwrap());
     static RID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\br:id="([^"]*)""#).unwrap());
     // Each sheet's file by its relationship id: chart sheets live elsewhere and tabs can
     // be reordered, so "the i-th tab is sheet{i}.xml" named the wrong sheets.
     let rels = entry(zip, "xl/_rels/workbook.xml.rels")
         .map(|x| workbook_rels(&x))
         .unwrap_or_default();
-    let sheets: Vec<(String, Option<String>)> = SHEET
-        .find_iter(&workbook)
+    SHEET
+        .find_iter(workbook)
         .filter_map(|s| {
             let tag = s.as_str();
             let name = NAME.captures(tag).map(|n| unescape(&n[1]))?;
             let target = RID.captures(tag).and_then(|r| rels.get(&r[1]).cloned());
             Some((name, target))
         })
+        .collect()
+}
+
+/// A sheet's part: from its relationship, or, with none, numbered in creation order
+/// (usually the tab order). `None` for what is not a worksheet (a chart sheet, a dialog
+/// sheet): no cells to read.
+fn sheet_part(i: usize, target: &Option<String>) -> Option<String> {
+    match target {
+        Some(t) if !t.contains("worksheets/") => None,
+        Some(t) => Some(t.clone()),
+        None => Some(format!("xl/worksheets/sheet{}.xml", i + 1)),
+    }
+}
+
+/// The first worksheet's cells, for a canvas table: a cell's line breaks kept, and a number
+/// as its cell's format shows it (`1,200`, `4,000원`, `12.5%`, a date), not the bare value
+/// the sheet holds (`1200`, `4000`, `0.125`). Rows empty at the end are left out.
+pub(crate) fn excel_table(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|_| "문서를 열지 못했습니다 (암호가 걸렸거나 손상된 파일)".to_string())?;
+    let zip = &mut zip;
+    let mut unpacked = Budget::new(MAX_TOTAL_XML_BYTES);
+    let shared = shared_strings(zip, &mut unpacked)?;
+    let workbook = entry(zip, "xl/workbook.xml")?;
+    let sheets = sheet_list(zip, &workbook);
+    let styles = entry(zip, "xl/styles.xml").ok();
+    let dates = styles.as_deref().map(date_styles).unwrap_or_default();
+    let shapes = styles.as_deref().map(number_shapes).unwrap_or_default();
+    let base_1904 = workbook.contains("date1904=\"1\"") || workbook.contains("date1904=\"true\"");
+    let part = sheets
+        .iter()
+        .enumerate()
+        .find_map(|(i, (_, target))| sheet_part(i, target))
+        .ok_or_else(|| "문서에서 시트를 찾지 못했습니다".to_string())?;
+    let xml = entry(zip, &part)?;
+    unpacked.spend(xml.len())?;
+    let mut room = Budget::new(MAX_OFFICE_TEXT);
+    let (rows, _) = sheet_cells(&xml, &shared, &dates, Some(&shapes), base_1904, &mut room);
+    let mut rows: Vec<Vec<String>> = rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|c| {
+                    c.replace("\r\n", "\n")
+                        .replace(['\r'], "\n")
+                        .replace('\t', " ")
+                })
+                .collect()
+        })
         .collect();
+    while rows
+        .last()
+        .is_some_and(|r| r.iter().all(|c| c.trim().is_empty()))
+    {
+        rows.pop();
+    }
+    Ok(rows)
+}
+
+/// Every sheet as tab-separated rows under its name.
+fn excel_text(zip: &mut Zip<'_>) -> Result<String, String> {
+    let mut unpacked = Budget::new(MAX_TOTAL_XML_BYTES);
+    let shared = shared_strings(zip, &mut unpacked)?;
+    let workbook = entry(zip, "xl/workbook.xml")?;
+    let sheets = sheet_list(zip, &workbook);
     let dates = entry(zip, "xl/styles.xml")
         .map(|x| date_styles(&x))
         .unwrap_or_default();
@@ -501,13 +567,8 @@ fn excel_text(zip: &mut Zip<'_>) -> Result<String, String> {
     // What the sheets expand to: every cell that names a shared string copies it.
     let mut room = Budget::new(MAX_OFFICE_TEXT);
     for (i, (name, target)) in sheets.iter().enumerate() {
-        let path = match target {
-            // Not a worksheet (a chart sheet, a dialog sheet): no cells to read.
-            Some(t) if !t.contains("worksheets/") => continue,
-            Some(t) => t.clone(),
-            // No relationships: sheet files are numbered in creation order, usually the
-            // tab order.
-            None => format!("xl/worksheets/sheet{}.xml", i + 1),
+        let Some(path) = sheet_part(i, target) else {
+            continue;
         };
         let Ok(xml) = entry(zip, &path) else {
             continue;
@@ -525,10 +586,8 @@ fn excel_text(zip: &mut Zip<'_>) -> Result<String, String> {
         if !fitted {
             // Cut, and said so in the text: the model, or a search of the knowledge base,
             // must not take the first part for the whole workbook.
-            out.push_str(&format!(
-                "[문서가 너무 커서 앞 {}MB만 읽었습니다]\n",
-                MAX_OFFICE_TEXT / 1024 / 1024
-            ));
+            out.push_str(&cut_notice());
+            out.push('\n');
             break;
         }
     }
@@ -536,6 +595,24 @@ fn excel_text(zip: &mut Zip<'_>) -> Result<String, String> {
         return Err("문서에서 시트를 찾지 못했습니다".to_string());
     }
     Ok(out)
+}
+
+/// The line that ends a workbook's text read only in part (in Korean: the model reads it,
+/// and the data analysis finds it by it).
+pub(crate) fn cut_notice() -> String {
+    cut_notice_in(crate::i18n::Lang::Ko)
+}
+
+/// The same notice in the screen's language, for the data analysis report.
+pub(crate) fn cut_notice_in(lang: crate::i18n::Lang) -> String {
+    t(lang, "[문서가 너무 커서 앞 {n}MB만 읽었습니다]")
+        .replace("{n}", &(MAX_OFFICE_TEXT / 1024 / 1024).to_string())
+}
+
+/// Whether `line` is the line a workbook read only in part ends with (`cut_notice`): no row
+/// of the sheet, and what the data analysis must say its figures are short of.
+pub(crate) fn is_cut_notice(line: &str) -> bool {
+    line.trim_end() == cut_notice()
 }
 
 /// `rId` → part path under the zip root, from `xl/_rels/workbook.xml.rels`.
@@ -571,27 +648,36 @@ enum Shown {
     Elapsed,
 }
 
-fn date_styles(xml: &str) -> Vec<Shown> {
-    static FMT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"<numFmt\b[^>]*numFmtId="(\d+)"[^>]*formatCode="([^"]*)""#).unwrap()
-    });
-    static XFS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?s)<cellXfs\b[^>]*>(.*?)</cellXfs>").unwrap());
-    static XF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<xf\b[^>]*>").unwrap());
-    static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bnumFmtId="(\d+)""#).unwrap());
-    let custom: std::collections::HashMap<u32, Shown> = FMT
-        .captures_iter(xml)
-        .filter_map(|c| Some((c[1].parse().ok()?, date_code(&unescape(&c[2])))))
-        .collect();
+static FMT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"<numFmt\b[^>]*numFmtId="(\d+)"[^>]*formatCode="([^"]*)""#).unwrap()
+});
+static XFS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<cellXfs\b[^>]*>(.*?)</cellXfs>").unwrap());
+static XF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<xf\b[^>]*>").unwrap());
+static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bnumFmtId="(\d+)""#).unwrap());
+
+/// Each cell style's number format id, in `cellXfs` order.
+fn style_format_ids(xml: &str) -> Vec<u32> {
     let Some(xfs) = XFS.captures(xml) else {
         return Vec::new();
     };
     XF.find_iter(&xfs[1])
         .map(|xf| {
-            let id: u32 = NUM
-                .captures(xf.as_str())
+            NUM.captures(xf.as_str())
                 .and_then(|n| n[1].parse().ok())
-                .unwrap_or(0);
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+fn date_styles(xml: &str) -> Vec<Shown> {
+    let custom: std::collections::HashMap<u32, Shown> = FMT
+        .captures_iter(xml)
+        .filter_map(|c| Some((c[1].parse().ok()?, date_code(&unescape(&c[2])))))
+        .collect();
+    style_format_ids(xml)
+        .into_iter()
+        .map(|id| {
             // Excel's built-in formats: 14-22 and 45-47, and the East Asian dates 27-36
             // and 50-58 (`yyyy"년" m"월" d"일"` in Korean Excel), which the file does not
             // spell out.
@@ -602,6 +688,144 @@ fn date_styles(xml: &str) -> Vec<Shown> {
             }
         })
         .collect()
+}
+
+/// For each cell style (`cellXfs` index): how its number format shows a plain number, when
+/// it is one this reader can follow (see `NumShape`).
+fn number_shapes(xml: &str) -> Vec<Option<NumShape>> {
+    let custom: std::collections::HashMap<u32, String> = FMT
+        .captures_iter(xml)
+        .filter_map(|c| Some((c[1].parse().ok()?, unescape(&c[2]))))
+        .collect();
+    style_format_ids(xml)
+        .into_iter()
+        .map(|id| {
+            // Excel's built-in number formats, which the file does not spell out (the
+            // accounting ones, 41-44, without their padding and currency).
+            let code = match id {
+                1 => Some("0"),
+                2 => Some("0.00"),
+                3 | 37 | 38 | 41 | 42 => Some("#,##0"),
+                4 | 39 | 40 | 43 | 44 => Some("#,##0.00"),
+                9 => Some("0%"),
+                10 => Some("0.00%"),
+                _ => custom.get(&id).map(String::as_str),
+            };
+            code.and_then(NumShape::parse)
+        })
+        .collect()
+}
+
+/// How a number format shows a number: words before and after it, its decimals, its
+/// thousands grouped, times 100 with `%`. Only the first section is read (a negative number
+/// is shown with `-`). Formats this does not follow (scientific, fractions, text, a
+/// thousands scale) give `None`: the cell keeps its bare value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NumShape {
+    before: String,
+    after: String,
+    decimals: usize,
+    grouped: bool,
+    percent: bool,
+}
+
+impl NumShape {
+    fn parse(code: &str) -> Option<NumShape> {
+        let (mut before, mut after) = (String::new(), String::new());
+        let (mut decimals, mut grouped, mut percent) = (0_usize, false, false);
+        // In the digits; past them; after the decimal point.
+        let (mut digits, mut past, mut point) = (false, false, false);
+        let mut chars = code.chars().peekable();
+        while let Some(c) = chars.next() {
+            let words: Option<String> = match c {
+                ';' => break,
+                '"' => Some(chars.by_ref().take_while(|&d| d != '"').collect()),
+                '\\' => chars.next().map(String::from),
+                // `_x` is a space as wide as x; `*x` fills the cell with x.
+                '_' | '*' => {
+                    chars.next();
+                    None
+                }
+                '[' => {
+                    let inside: String = chars.by_ref().take_while(|&d| d != ']').collect();
+                    // `[$₩-412]` is a currency with its locale; `[Red]` and `[>=100]` show
+                    // nothing.
+                    inside
+                        .strip_prefix('$')
+                        .map(|cur| cur.split('-').next().unwrap_or("").to_string())
+                }
+                '0' | '#' | '?' if !past => {
+                    digits = true;
+                    if point {
+                        decimals += 1;
+                    }
+                    None
+                }
+                '.' if !past && !point => {
+                    point = true;
+                    digits = true;
+                    None
+                }
+                // Between digit places it groups thousands; after them it divides by 1,000.
+                ',' if digits && !past && !point => {
+                    if !matches!(chars.peek(), Some('0' | '#' | '?')) {
+                        return None;
+                    }
+                    grouped = true;
+                    None
+                }
+                '%' => {
+                    percent = true;
+                    Some("%".to_string())
+                }
+                '$' | '-' | '+' | '(' | ')' | ':' | ' ' | '/' | '!' | '&' | '\'' | '~' | '{'
+                | '}' | '<' | '>' | '=' | '^' => Some(c.to_string()),
+                // `원` or `₩` written bare.
+                c if !c.is_ascii() => Some(c.to_string()),
+                // `E+00`, `@`, `General`, a date's letters, digit places after words.
+                _ => return None,
+            };
+            if let Some(w) = words {
+                if digits {
+                    past = true;
+                    after.push_str(&w);
+                } else {
+                    before.push_str(&w);
+                }
+            }
+        }
+        digits.then_some(NumShape {
+            before,
+            after,
+            decimals,
+            grouped,
+            percent,
+        })
+    }
+
+    fn show(&self, value: f64) -> String {
+        let v = if self.percent { value * 100.0 } else { value };
+        // Halves away from zero, as Excel rounds what it shows.
+        let scale = 10_f64.powi(self.decimals.min(15) as i32);
+        let v = (v.abs() * scale).round() / scale * v.signum();
+        let text = format!("{:.*}", self.decimals, v.abs());
+        let (int, frac) = text.split_once('.').unwrap_or((&text, ""));
+        let int = if self.grouped {
+            let n = int.len();
+            int.chars()
+                .enumerate()
+                .flat_map(|(i, d)| {
+                    let comma = i > 0 && (n - i) % 3 == 0;
+                    comma.then_some(',').into_iter().chain(std::iter::once(d))
+                })
+                .collect()
+        } else {
+            int.to_string()
+        };
+        let sign = if v < 0.0 { "-" } else { "" };
+        let point = if frac.is_empty() { "" } else { "." };
+        format!("{sign}{}{int}{point}{frac}{}", self.before, self.after)
+    }
 }
 
 /// A custom format code shows a date or time: d, m, y or h outside quotes and brackets
@@ -686,6 +910,43 @@ fn sheet_rows(
     base_1904: bool,
     room: &mut Budget,
 ) -> (String, bool) {
+    let (rows, all) = sheet_cells(xml, shared, dates, None, base_1904, room);
+    let mut out = String::new();
+    for line in rows {
+        // A line break (Alt+Enter) or tab in a cell would split the row or its columns
+        // in this tab text: a space keeps the cell where it is.
+        let line: Vec<String> = line
+            .into_iter()
+            .map(|value| {
+                if value.contains(['\n', '\r', '\t']) {
+                    value
+                        .split(['\n', '\r', '\t'])
+                        .filter(|p| !p.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    value
+                }
+            })
+            .collect();
+        if line.iter().any(|c| !c.is_empty()) {
+            out.push_str(line.join("\t").trim_end_matches('\t'));
+            out.push('\n');
+        }
+    }
+    (out, all)
+}
+
+/// The sheet's rows of cells, as far as `room` allows; false with them when it ran out.
+/// With `shapes`, a number is shown as its cell's number format shows it.
+fn sheet_cells(
+    xml: &str,
+    shared: &[String],
+    dates: &[Shown],
+    shapes: Option<&[Option<NumShape>]>,
+    base_1904: bool,
+    room: &mut Budget,
+) -> (Vec<Vec<String>>, bool) {
     static ROW: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?s)<row\b[^>]*?>(.*?)</row>").unwrap());
     static CELL: LazyLock<Regex> =
@@ -695,7 +956,7 @@ fn sheet_rows(
     static STYLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bs="(\d+)""#).unwrap());
     static VALUE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?s)<v\b[^>]*>(.*?)</v>").unwrap());
-    let mut out = String::new();
+    let mut out: Vec<Vec<String>> = Vec::new();
     for row in ROW.captures_iter(xml) {
         let mut line: Vec<String> = Vec::new();
         for cell in CELL.captures_iter(&row[1]) {
@@ -729,15 +990,19 @@ fn sheet_rows(
                 },
                 // A number in a date-formatted cell is a serial day.
                 None | Some("n") => {
-                    let shown = STYLE
+                    let style = STYLE
                         .captures(attrs)
-                        .and_then(|s| s[1].parse::<usize>().ok())
+                        .and_then(|s| s[1].parse::<usize>().ok());
+                    let shown = style
                         .and_then(|s| dates.get(s).copied())
                         .unwrap_or_default();
                     let raw = raw.unwrap_or_default();
                     let value = raw.parse::<f64>().ok();
                     match shown {
-                        Shown::Number => None,
+                        Shown::Number => shapes
+                            .and_then(|all| all.get(style?)?.as_ref())
+                            .zip(value)
+                            .map(|(shape, v)| shape.show(v)),
                         Shown::Date => value.and_then(|v| excel_date(v, base_1904)),
                         Shown::Elapsed => value.and_then(elapsed),
                     }
@@ -751,21 +1016,10 @@ fn sheet_rows(
                     line.push(String::new());
                 }
             }
-            // A line break (Alt+Enter) or tab in a cell would split the row or its columns
-            // in this tab text: a space keeps the cell where it is.
-            line.push(if value.contains(['\n', '\r', '\t']) {
-                value
-                    .split(['\n', '\r', '\t'])
-                    .filter(|p| !p.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else {
-                value
-            });
+            line.push(value);
         }
         if line.iter().any(|c| !c.is_empty()) {
-            out.push_str(line.join("\t").trim_end_matches('\t'));
-            out.push('\n');
+            out.push(line);
         }
     }
     (out, true)
@@ -989,6 +1243,11 @@ pub(crate) mod tests {
                     text.len() / 1024 / 1024
                 );
                 assert!(text.contains("앞 4MB만 읽었습니다"), "the cut is said");
+                // On a line of its own, as the data analysis finds it.
+                assert!(
+                    text.lines().any(is_cut_notice),
+                    "the cut is no line of its own"
+                );
             }
         }
         // Columns far to the right pad within the budget too.
@@ -1138,7 +1397,8 @@ pub(crate) mod tests {
             ("xl/worksheets/sheet1.xml", sheet),
         ]);
         let text = office_text(&bytes, Office::Excel).unwrap();
-        let tables = crate::dataprof::tables_from_text("b.xlsx", &text, false);
+        let tables =
+            crate::dataprof::tables_from_text(crate::i18n::Lang::Ko, "b.xlsx", &text, false);
         assert_eq!(tables.len(), 1, "{text:?}");
         assert_eq!(tables[0].header.len(), 2, "{:?}", tables[0]);
         assert_eq!(
@@ -1208,6 +1468,40 @@ pub(crate) mod tests {
             vec![Shown::Number, Shown::Elapsed, Shown::Date, Shown::Date]
         );
         assert_eq!(excel_date(1.0, true).as_deref(), Some("1904-01-02"));
+    }
+
+    /// A table read from a workbook shows its numbers as the cells' formats show them.
+    #[test]
+    fn number_formats_show_numbers_as_excel_does() {
+        let shown = |code: &str, v: f64| NumShape::parse(code).map(|s| s.show(v));
+        assert_eq!(shown("#,##0", 1234567.0).as_deref(), Some("1,234,567"));
+        assert_eq!(shown("#,##0.00", 1200.5).as_deref(), Some("1,200.50"));
+        assert_eq!(shown("#,##0\"원\"", 4000.0).as_deref(), Some("4,000원"));
+        assert_eq!(shown("0.0%", 0.125).as_deref(), Some("12.5%"));
+        assert_eq!(shown("0%", 0.07).as_deref(), Some("7%"));
+        assert_eq!(shown("\"$\"#,##0.00", 3.5).as_deref(), Some("$3.50"));
+        assert_eq!(shown("\"₩\"#,##0", -1500.0).as_deref(), Some("-₩1,500"));
+        // A currency with its locale, padding and fill, a colour for negatives.
+        assert_eq!(
+            shown("_-[$₩-412]* #,##0_-;-[$₩-412]* #,##0_-", 1200.0).as_deref(),
+            Some("₩1,200")
+        );
+        assert_eq!(shown("#,##0;[Red]-#,##0", 5.0).as_deref(), Some("5"));
+        // Halves away from zero, as Excel shows them.
+        assert_eq!(shown("0", 2.5).as_deref(), Some("3"));
+        assert_eq!(shown("0", -0.2).as_deref(), Some("0"));
+        assert_eq!(shown("0", 123456789012.0).as_deref(), Some("123456789012"));
+        // What it does not follow keeps the bare value.
+        for code in ["General", "@", "0.00E+00", "# ?/?", "#,##0,", "yyyy-mm-dd"] {
+            assert_eq!(NumShape::parse(code), None, "{code}");
+        }
+        let styles = r##"<styleSheet><numFmts count="1"><numFmt numFmtId="165" formatCode="#,##0&quot;원&quot;"/></numFmts><cellXfs count="4"><xf numFmtId="0"/><xf numFmtId="3"/><xf numFmtId="165"/><xf numFmtId="10"/></cellXfs></styleSheet>"##;
+        let shapes = number_shapes(styles);
+        let show = |i: usize, v: f64| shapes[i].as_ref().map(|s| s.show(v));
+        assert_eq!(show(0, 1.0), None);
+        assert_eq!(show(1, 1200.0).as_deref(), Some("1,200"));
+        assert_eq!(show(2, 4000.0).as_deref(), Some("4,000원"));
+        assert_eq!(show(3, 0.12345).as_deref(), Some("12.35%"));
     }
 
     #[test]

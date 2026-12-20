@@ -65,7 +65,10 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // A picture of the canvas being taken is of a frame without its overlays.
+        self.canvas_shot_begin(root.ctx());
         self.frame_ui(root);
+        self.canvas_shot_end(&root.ctx().clone());
     }
 
     /// eframe's periodic hook (every 30 s with the `persistence` feature). Only starts the
@@ -191,9 +194,9 @@ impl App {
 
     /// One frame as eframe runs it: logic, then the window.
     #[cfg(test)]
-    pub(crate) fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    pub(crate) fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.frame_logic(ctx);
-        ctx.root_ui(|root| self.frame_ui(root));
+        ctx.root_ui(|root| eframe::App::ui(self, root, frame));
     }
 
     /// One frame of the window, drawn into the root `Ui`.
@@ -235,17 +238,26 @@ impl App {
         // A new or opened document starts with fresh widget memory: ids are per node id, and
         // node ids restart at 1, so old text-edit undo history and open sections carried over.
         if std::mem::take(&mut self.reset_ui_memory) {
-            // Panels are the user's layout, not the document's.
-            let keep: Vec<_> = [crate::cards::MENU_PANEL_ID, crate::cards::RESULTS_PANEL_ID]
+            // Panels are the user's layout, not the document's (and the widths chosen).
+            let salts = [crate::cards::MENU_PANEL_ID, crate::cards::RESULTS_PANEL_ID];
+            let keep: Vec<_> = salts
                 .into_iter()
                 .map(|salt| crate::cards::panel_id(ctx, salt))
                 .filter_map(|id| Some((id, egui::containers::panel::PanelState::load(ctx, id)?)))
+                .collect();
+            let chosen: Vec<(egui::Id, [f32; 2])> = salts
+                .into_iter()
+                .map(|salt| crate::rightpage::chosen_width_id(ctx, salt))
+                .filter_map(|id| Some((id, ctx.data_mut(|d| d.get_persisted(id))?)))
                 .collect();
             let folds = crate::cards::layout_folds(ctx);
             ctx.data_mut(|d| {
                 d.clear();
                 for (id, state) in keep {
                     d.insert_persisted(id, state);
+                }
+                for (id, width) in chosen {
+                    d.insert_persisted(id, width);
                 }
             });
             for fold in folds {
@@ -395,6 +407,9 @@ impl App {
             }
         }
 
+        // Cells picked in a table take the clipboard and keys first.
+        self.table_range_keys(ctx);
+
         // ── Clipboard on the canvas: Ctrl+C / X / V arrive as events, not keys ──
         // Skipped while typing, or when text is selected in an output (that copy is the text's).
         // egui 0.37 reports a selection in any window and keeps a closed window's: back in
@@ -410,7 +425,12 @@ impl App {
             .plugin::<egui::text_selection::LabelSelectionState>()
             .lock()
             .has_selection();
-        if !text_focused(ctx) && !self.modal_open() && !self.pointer_over_window(ctx) {
+        // Not while a new key is picked either: there Ctrl+X is a key refused, not a cut.
+        if !text_focused(ctx)
+            && !self.modal_open()
+            && !self.pointer_over_window(ctx)
+            && self.keys.capture.is_none()
+        {
             let events = ctx.input(|i| i.events.clone());
             for ev in events {
                 match ev {
@@ -440,6 +460,18 @@ impl App {
                                 .map(|_| self.to_canvas([p.x, p.y]))
                         });
                         self.paste_text(&text, at);
+                    }
+                    // A copied picture or screenshot (the clipboard had no text): a picture
+                    // note, at the pointer when it is over the canvas.
+                    egui::Event::PasteImage(img) => {
+                        let at = ctx.pointer_hover_pos().and_then(|p| {
+                            self.central_rect
+                                .filter(|c| {
+                                    p.x >= c[0] && p.x <= c[2] && p.y >= c[1] && p.y <= c[3]
+                                })
+                                .map(|_| self.to_canvas([p.x, p.y]))
+                        });
+                        self.paste_image_note(&img, at);
                     }
                     _ => {}
                 }
@@ -479,35 +511,53 @@ impl App {
                 && self.editing_title.is_none()
                 && !self.typing_prev
                 && !egui::Popup::is_any_open(ctx);
-            // With a dialog open, Esc closes it instead of cancelling the batch behind it.
-            if esc && self.modal_open() {
-                self.close_front_modal(ctx);
-            } else if esc && self.closable_side_window_open() {
-                self.close_front_side_window(ctx);
+            let running = !self.pending.is_empty() || self.batch.is_active();
+            // The Esc press's own modifiers: the frame's modifier state can lag a press.
+            let shift = ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.shift)
+                })
+            });
+            if esc && running && shift {
+                // Shift+Esc stops the run at once, whatever windows are open, as the stop
+                // button and the status line say: it used to close one window per press.
+                // Nothing else takes this press (the palette would close too).
+                self.esc_armed = None;
+                self.cancel_all();
+                ctx.input_mut(|i| {
+                    i.events.retain(|e| {
+                        !matches!(
+                            e,
+                            egui::Event::Key {
+                                key: egui::Key::Escape,
+                                pressed: true,
+                                ..
+                            }
+                        )
+                    });
+                });
+            } else if esc && (self.modal_open() || self.closable_side_window_open()) {
+                // With a window open, Esc closes the one in front instead of cancelling the
+                // batch behind it, whether dialog or side window.
+                match crate::winreg::Win::esc_front(self, ctx) {
+                    Some(w) => w.close(self),
+                    None if self.modal_open() => self.close_front_modal(ctx),
+                    None => self.close_front_side_window(ctx),
+                }
             } else if esc && self.memo_format.is_some() {
                 self.memo_format = None;
             } else if esc {
                 // Esc undoes the smallest thing first: link mode, then the selection. Stopping
                 // a paid run takes Shift+Esc or a second Esc: one key used to cancel a 100-node
                 // run when all that was meant was to deselect.
-                let running = !self.pending.is_empty() || self.batch.is_active();
-                // The Esc press's own modifiers: the frame's modifier state can lag a press.
-                let shift = ctx.input(|i| {
-                    i.events.iter().any(|e| {
-                        matches!(e, egui::Event::Key {
-                            key: egui::Key::Escape,
-                            pressed: true,
-                            modifiers,
-                            ..
-                        } if modifiers.shift)
-                    })
-                });
                 if self.linking.is_some() {
                     self.linking = None;
                     self.status = t(lang, "연결 모드를 취소했습니다.").to_string();
-                } else if running && shift {
-                    self.esc_armed = None;
-                    self.cancel_all();
                 } else if !self.selected.is_empty() || self.band_start.is_some() {
                     // Deselecting first even when armed: a click on a card between the two
                     // presses meant this Esc for the selection, not for the run.
@@ -807,6 +857,8 @@ impl App {
         // Links and ports from where the cards are now, not where they were last frame.
         self.paint_canvas_overlay(ctx);
         self.lift_tiles(ctx);
+        // Over the tiles, which are on the canvas's layer too.
+        self.render_note_lens(ctx);
         if let Some((id, frames)) = self.refocus.take() {
             if frames == 0 {
                 self.focus_node(id);
@@ -1203,7 +1255,12 @@ impl App {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod canvas_images;
+    mod canvas_shot;
+    mod canvas_tables;
     mod keys;
+    mod panels;
+    mod table_editing;
 
     use super::*;
     use crate::node::{NodeMode, PromptNode, out_port, rects_overlap};
@@ -1627,8 +1684,11 @@ pub(crate) mod tests {
         app.add_node("A".to_string(), "before".to_string(), true);
         app.nodes[0].pos = [400.0, 60.0];
         settle(&mut app, &mut frame, &ctx);
+        // A step undone, for a redo to keep (a step that changed nothing is passed over).
         app.push_undo();
+        app.nodes[0].pos = [420.0, 60.0];
         app.undo();
+        assert_eq!(app.nodes[0].pos, [400.0, 60.0]);
         let (undo_len, redo_len) = (app.undo.len(), app.redo.len());
         assert_eq!(redo_len, 1);
         let field = egui::Id::unique(("card-prompt", app.nodes[0].id));
@@ -3091,6 +3151,48 @@ pub(crate) mod tests {
         assert!(app.status.contains("출력 창의 글"), "{}", app.status);
     }
 
+    /// F10: the history window compares a version saved before 12-12 (no error paths) by
+    /// the error paths the canvas has now: it named a link change that was never made.
+    #[test]
+    fn the_history_window_names_no_link_change_for_an_old_version() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.add_node("A".to_string(), "a".to_string(), true);
+        app.add_node("B".to_string(), "b".to_string(), true);
+        app.nodes[1].inputs = vec![1];
+        app.nodes[1].error_inputs = vec![1];
+        let hash = app.save_version().expect("version saved");
+        // The file as it was written before 12-12.
+        let path = crate::versions::dir(&app.doc_id())
+            .unwrap()
+            .join(format!("{hash}.json"));
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("error_paths");
+        for n in v["nodes"].as_array_mut().unwrap() {
+            n.as_object_mut().unwrap().remove("error_inputs");
+        }
+        std::fs::write(&path, v.to_string()).unwrap();
+        app.nodes[1].prompt = "changed".to_string();
+        app.versions_open = true;
+        app.version_pick = Some(hash);
+        // The prompt's change is listed: the comparison is on screen.
+        text_rect(&ctx, "'B': 프롬프트", |ctx| {
+            app.render_versions_window(ctx)
+        });
+        let out = crate::theme::test_pass(&ctx, frame_input(screen_rect(), vec![]), |ctx| {
+            app.render_versions_window(ctx)
+        });
+        let update = out.platform_output.accesskit_update.expect("accesskit on");
+        let links: Vec<String> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().or(n.value()).map(str::to_string))
+            .filter(|l| l.contains("연결선"))
+            .collect();
+        assert!(links.is_empty(), "a link change never made: {links:?}");
+    }
+
     /// Where every widget labelled exactly `text` sits, lowest on screen last.
     fn labels_at(
         ctx: &egui::Context,
@@ -3276,6 +3378,41 @@ pub(crate) mod tests {
                 "{name} is cut: {shown:?} of {whole:?} px"
             );
         }
+    }
+
+    /// I8: the inspector's names are shown whole in every language, not only in English:
+    /// the column was 74 px in Korean and 112 px in every other one ("Höchstzahl…").
+    #[test]
+    fn inspector_names_are_not_cut_in_any_language() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.results_open = true;
+        app.add_node("a".into(), "x".into(), true);
+        app.selected.insert(app.nodes[0].id);
+        let mut cut = Vec::new();
+        for lang in crate::i18n::Lang::ALL {
+            app.config.lang = lang;
+            for _ in 0..2 {
+                run_frame(&mut app, &mut frame, &ctx, vec![]);
+            }
+            for key in ["온도", "최대 토큰"] {
+                let name = crate::i18n::t(lang, key);
+                let free = |ctx: &egui::Context| {
+                    egui::Area::new(egui::Id::unique(("free-label", name))).show(ctx, |ui| {
+                        ui.add(egui::Label::new(crate::theme::subtle(name)).extend());
+                    });
+                };
+                let _ = label_widths(&ctx, name, free);
+                let whole = label_widths(&ctx, name, free);
+                let shown = label_widths(&ctx, name, |ctx| app.update(ctx, &mut frame));
+                assert!(!shown.is_empty(), "{lang:?}: {name} is in the inspector");
+                if shown.iter().any(|w| *w + 0.5 < whole[0]) {
+                    cut.push(format!("{lang:?} {name}: {shown:?} of {whole:?} px"));
+                }
+            }
+        }
+        assert!(cut.is_empty(), "cut names: {cut:#?}");
     }
 
     /// The frames of a left click in `draw`.
@@ -4875,6 +5012,31 @@ pub(crate) mod tests {
         assert_eq!(outcome(en, "[건너뜀] x"), Outcome::NotRun("Skipped"));
         assert_eq!(outcome(en, "[거절됨] x"), Outcome::NotRun("Rejected"));
         assert_eq!(outcome(en, "[취소됨] x"), Outcome::NotRun("Cancelled"));
+        // I8: every language reads the state in its own words (the badge read "Skipped"
+        // in German and Japanese too), and the state is not the policy "Skip".
+        use crate::i18n::t;
+        for lang in crate::i18n::Lang::ALL {
+            for (out, key) in [
+                ("[건너뜀] x", "건너뜀"),
+                ("[거절됨] x", "거절됨"),
+                ("[취소됨] x", "취소됨"),
+            ] {
+                assert_eq!(
+                    outcome(lang, out),
+                    Outcome::NotRun(t(lang, key)),
+                    "{lang:?}"
+                );
+            }
+            if lang != ko {
+                assert_ne!(
+                    t(lang, "건너뜀"),
+                    crate::node::FailPolicy::Skip.label(lang),
+                    "{lang:?}"
+                );
+            }
+        }
+        let de = crate::i18n::Lang::De;
+        assert_ne!(outcome(de, "[건너뜀] x"), Outcome::NotRun("Skipped"));
     }
 
     /// An approval node is pending but waiting: its card says so, and nothing on it says
@@ -5613,7 +5775,12 @@ pub(crate) mod tests {
         let _tall = TallWindow::new();
         let ctx = egui::Context::default();
         let (mut app, mut frame) = headless_app(&ctx);
-        inspector_on(&mut app, &mut frame, &ctx);
+        let id = inspector_on(&mut app, &mut frame, &ctx);
+        // The card's prompt was "프롬프트": the input's value passed for the section's title.
+        if let Some(n) = app.nodes.iter_mut().find(|n| n.id == id) {
+            n.prompt = "다른 글".to_string();
+        }
+        settle(&mut app, &mut frame, &ctx);
         for name in [
             "프롬프트",
             "모델",
@@ -5879,14 +6046,27 @@ pub(crate) mod tests {
             click_at(&mut app, &mut frame, &ctx, at);
         }
         // The selected node's output sits under its editor; the panel's scroll reaches it.
+        // Its "크게 보기" is the one under the "출력" title: the editor's top tile has the
+        // same name, and the first of them passed before any scroll.
         let panel = egui::pos2(edge + 120.0, 400.0);
-        let screen_h = screen_rect().max.y;
+        let output_in_view = |app: &mut App, frame: &mut eframe::Frame| {
+            let bottom = app.central_rect.unwrap()[3];
+            let title = in_panel(app, frame, &ctx, "출력")
+                .into_iter()
+                .rfind(|p| p.y < bottom);
+            title.is_some_and(|t| {
+                in_panel(app, frame, &ctx, "크게 보기")
+                    .iter()
+                    .any(|p| p.y > t.y && p.y < bottom)
+            })
+        };
+        assert!(
+            !output_in_view(&mut app, &mut frame),
+            "the output was in view before any scroll"
+        );
         let mut reached = false;
         for _ in 0..200 {
-            if in_panel(&mut app, &mut frame, &ctx, "크게 보기")
-                .first()
-                .is_some_and(|p| p.y < screen_h)
-            {
+            if output_in_view(&mut app, &mut frame) {
                 reached = true;
                 break;
             }
@@ -6140,6 +6320,59 @@ pub(crate) mod tests {
             walk(&cs.shape, &mut texts);
         }
         texts
+    }
+
+    /// I6: a skill notice (two skills with one name) reads in the screen's language in the
+    /// skills settings, not in Korean.
+    #[test]
+    fn a_skill_notice_reads_in_the_screen_language() {
+        let root = std::env::temp_dir().join(format!("sc-skill-notice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["a/brief", "b/brief"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(
+                root.join(dir).join("SKILL.md"),
+                "---\nname: brief\ndescription: d\n---\nbody",
+            )
+            .unwrap();
+        }
+        let (_, notes) = crate::skills::discover(&[
+            (root.join("a"), crate::skills::Origin::App),
+            (root.join("b"), crate::skills::Origin::Custom),
+        ]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.skills_loaded = true;
+        app.skill_notes = notes;
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::De] {
+            app.config.lang = lang;
+            let out = crate::theme::test_pass(&ctx, frame_input(screen_rect(), vec![]), |ctx| {
+                crate::theme::central(ctx, |ui| app.settings_skills(ui));
+            });
+            let shown: Vec<String> = drawn_texts(&out)
+                .into_iter()
+                .filter(|t| t.starts_with("'brief'"))
+                .collect();
+            assert_eq!(shown.len(), 1, "{lang:?}: notice not drawn");
+            assert!(
+                !shown[0].chars().any(|c| ('가'..='힣').contains(&c)),
+                "{lang:?}: {}",
+                shown[0]
+            );
+        }
+        let out = crate::theme::test_pass(&ctx, frame_input(screen_rect(), vec![]), |ctx| {
+            app.config.lang = crate::i18n::Lang::En;
+            crate::theme::central(ctx, |ui| app.settings_skills(ui));
+        });
+        assert!(
+            drawn_texts(&out)
+                .iter()
+                .any(|t| t.starts_with("'brief' is used twice: the one in ")),
+            "{:?}",
+            drawn_texts(&out)
+        );
     }
 
     /// A memo shows on the card face (first lines only); without one, no note is drawn.
@@ -11346,7 +11579,20 @@ pub(crate) mod tests {
         refocus(&mut app, &mut frame);
         app.zoom = 0.2;
         run_frame(&mut app, &mut frame, &ctx, vec![]);
-        assert_eq!(app.note_bar, None, "no text box to serve");
+        run_frame(&mut app, &mut frame, &ctx, vec![]);
+        // Zoomed far out the note is typed in in the lens, and the bar is by it there.
+        assert_eq!(app.note_lens, Some(id));
+        assert_eq!(app.note_bar, Some(id), "by the note in the lens");
+        let (_, lens) = app.note_on_screen(&app.notes[0]);
+        let bar = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("note-bar")))
+            .expect("the bar is up");
+        assert!(
+            (bar.max.y - (lens.min.y - 6.0)).abs() < 1.0
+                || (bar.min.y - (lens.max.y + 6.0)).abs() < 1.0,
+            "{bar:?} {lens:?}"
+        );
+        assert!(!bar.intersects(lens), "{bar:?} {lens:?}");
         app.zoom = 1.0;
         run_frame(&mut app, &mut frame, &ctx, vec![]);
         refocus(&mut app, &mut frame);
@@ -11879,16 +12125,27 @@ pub(crate) mod tests {
         assert_eq!(app.nodes.len(), 2);
     }
 
-    /// QA U3: a note added while zoomed far out has no box to type in, so it does not wait
-    /// for the keyboard.
+    /// QA U3 (12-20): a note added while zoomed far out is typed in at once, in the lens
+    /// (it had no box to type in, and the status said to zoom in).
     #[test]
-    fn note_added_far_out_does_not_claim_the_keyboard() {
+    fn a_note_added_far_out_is_typed_in_at_once() {
         let ctx = egui::Context::default();
-        let (mut app, _frame) = headless_app(&ctx);
+        let (mut app, mut frame) = headless_app(&ctx);
+        run_frame(&mut app, &mut frame, &ctx, vec![]);
         app.zoom = 0.2;
-        app.add_note(Some([0.0, 0.0]));
-        assert!(app.note_focus.is_none());
-        assert!(app.status.contains("확대"));
+        let at = app.to_canvas(app.zoom_center());
+        let id = app.add_note(Some(at));
+        assert!(app.status.contains("바로 입력"), "{}", app.status);
+        run_frame(&mut app, &mut frame, &ctx, vec![]);
+        run_frame(
+            &mut app,
+            &mut frame,
+            &ctx,
+            vec![egui::Event::Text("가".to_string())],
+        );
+        run_frame(&mut app, &mut frame, &ctx, vec![]);
+        assert_eq!(app.notes.iter().find(|n| n.id == id).unwrap().text, "가");
+        assert_eq!(app.note_lens, Some(id));
     }
 
     /// QA U10/U11: "select all" in a password field selects to the end; typing while the
@@ -12203,7 +12460,7 @@ pub(crate) mod tests {
         assert!(matches!(rows[4], LinkMenuRow::Sep));
         match &rows[0] {
             LinkMenuRow::Item(it) => {
-                assert_eq!(it.label, "연결 끊기");
+                assert_eq!(it.label, "연결선 끊기");
                 assert!(it.enabled);
                 assert_eq!(it.action, LinkMenuAction::Unlink { src: 1, dst: 2 });
             }
@@ -13102,7 +13359,8 @@ for line in sys.stdin:
             .map(|e| e.path())
             .filter(|p| {
                 let name = p.file_name().unwrap().to_string_lossy().to_string();
-                name.starts_with(&stem) && name.contains("unreadable-")
+                // `ThreadId2` is not to take `ThreadId23`'s file.
+                name.starts_with(&format!("{stem}.unreadable-"))
             })
             .collect();
         assert_eq!(aside.len(), 1, "status={}", app.status);
@@ -20827,22 +21085,32 @@ for line in sys.stdin:
     fn repro_1125_d8_a_json_object_is_not_a_comma_table() {
         let text =
             "{\n  \"results\": [\n    {\"a\": 1, \"b\": 2},\n    {\"a\": 3, \"b\": 4}\n  ]\n}\n";
-        let tables = crate::dataprof::tables_from_text("dump.json", text, false);
+        let tables =
+            crate::dataprof::tables_from_text(crate::i18n::Lang::Ko, "dump.json", text, false);
         assert_eq!(tables.len(), 1, "{tables:#?}");
         assert_eq!(tables[0].header, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(tables[0].rows.len(), 2);
         // One object with no list in it is one row.
-        let one = crate::dataprof::tables_from_text("one.json", "{\"a\": 1, \"b\": 2}", false);
+        let one = crate::dataprof::tables_from_text(
+            crate::i18n::Lang::Ko,
+            "one.json",
+            "{\"a\": 1, \"b\": 2}",
+            false,
+        );
         assert_eq!(one[0].rows, vec![vec!["1".to_string(), "2".to_string()]]);
         // Broken JSON is no table, not fragments split on commas.
         let broken = "{\"a\": 1, \"b\": [1, 2,}";
-        assert!(crate::dataprof::tables_from_text("x.json", broken, false).is_empty());
+        assert!(
+            crate::dataprof::tables_from_text(crate::i18n::Lang::Ko, "x.json", broken, false)
+                .is_empty()
+        );
         // Over several lines, split on commas it made a table of fragments.
         let broken = "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3,\n}\n";
         assert!(
-            crate::dataprof::tables_from_text("x.json", broken, false).is_empty(),
+            crate::dataprof::tables_from_text(crate::i18n::Lang::Ko, "x.json", broken, false)
+                .is_empty(),
             "{:#?}",
-            crate::dataprof::tables_from_text("x.json", broken, false)
+            crate::dataprof::tables_from_text(crate::i18n::Lang::Ko, "x.json", broken, false)
         );
     }
 
@@ -20850,7 +21118,7 @@ for line in sys.stdin:
     #[test]
     fn repro_1125_d11_an_escaped_bar_stays_in_its_cell() {
         let text = "| 이름 | 값 |\n|---|---|\n| a \\| b | 2 |\n";
-        let tables = crate::dataprof::tables_from_text("t", text, true);
+        let tables = crate::dataprof::tables_from_text(crate::i18n::Lang::Ko, "t", text, true);
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0].header.len(), 2, "{:?}", tables[0]);
         assert_eq!(

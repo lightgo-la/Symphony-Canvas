@@ -557,6 +557,11 @@ pub struct Pace {
     pub poll_rtzr: Duration,
     pub poll_clova: Duration,
     pub poll_gemini: Duration,
+    /// Failures that may pass (a 5xx, the network, a reply that is not JSON) in a row a
+    /// status check of an accepted job waits out before it gives up (see `poll`).
+    pub poll_failures: u32,
+    /// The longest of the growing waits between those tries.
+    pub backoff_cap: Duration,
 }
 
 impl Pace {
@@ -568,6 +573,9 @@ impl Pace {
         poll_rtzr: Duration::from_secs(5),
         poll_clova: Duration::from_secs(5),
         poll_gemini: Duration::from_secs(2),
+        // 2, 4, 8 … 60 s: about six minutes of an unreachable service.
+        poll_failures: 10,
+        backoff_cap: Duration::from_secs(60),
     };
 
     #[cfg(test)]
@@ -579,7 +587,16 @@ impl Pace {
         poll_rtzr: Duration::from_millis(30),
         poll_clova: Duration::from_millis(30),
         poll_gemini: Duration::from_millis(30),
+        poll_failures: 4,
+        backoff_cap: Duration::from_millis(200),
     };
+
+    /// The wait before the `n`th try in a row (1 = the first): doubling from `retry_wait`
+    /// up to `backoff_cap`.
+    pub fn backoff(&self, n: u32) -> Duration {
+        let factor = 1u32 << n.saturating_sub(1).min(16);
+        self.retry_wait.saturating_mul(factor).min(self.backoff_cap)
+    }
 
     /// What the app runs with.
     pub fn for_app() -> Pace {
@@ -677,16 +694,20 @@ pub fn scrub(text: &str, secrets: &[String]) -> String {
     out
 }
 
+/// The readable line of an error body with the secrets out. Scrubbed before it is cut:
+/// cut first, a secret across the cut left its first part behind.
+pub fn error_line(body: &str, secrets: &[String]) -> String {
+    scrub(&error_text(&scrub(body, secrets)), secrets)
+}
+
 /// A failed send: a time-out, or the network (without the address, which can carry a
 /// presigned signature).
 pub fn send_failed(e: reqwest::Error, secrets: &[String]) -> JobError {
     if e.is_timeout() {
         JobError::Timeout
     } else {
-        JobError::Network(scrub(
-            &crate::llm::trim_error(&e.without_url().to_string()),
-            secrets,
-        ))
+        let text = scrub(&e.without_url().to_string(), secrets);
+        JobError::Network(scrub(&crate::llm::trim_error(&text), secrets))
     }
 }
 
@@ -736,7 +757,7 @@ pub fn send<'g>(
         let wait = crate::llm::retry_after(resp.headers()).map(Duration::from_secs);
         let body = resp.text().unwrap_or_default();
         drop(turn);
-        let msg = scrub(&error_text(&body), t.secrets);
+        let msg = error_line(&body, t.secrets);
         if status != 429 {
             return Err(JobError::ApiStatus(status, msg));
         }
@@ -759,6 +780,101 @@ pub fn json_of(held: Held<'_>, secrets: &[String]) -> Result<serde_json::Value, 
     held.resp
         .json()
         .map_err(|e| JobError::Parse(scrub(&e.without_url().to_string(), secrets)))
+}
+
+/// What one status check came back with.
+enum Checked {
+    Json(serde_json::Value),
+    /// A 429 that waiting fixes, with the wait it asked for.
+    Busy(Option<Duration>),
+    Failed(JobError),
+}
+
+/// A failure a status check waits out: the network, the one request's time-out, a 408 or
+/// 5xx, or a 200 whose body is not JSON (a gateway's page).
+fn passing(e: &JobError) -> bool {
+    matches!(
+        e,
+        JobError::Network(_)
+            | JobError::Timeout
+            | JobError::Parse(_)
+            | JobError::ApiStatus(408 | 500..=599, _)
+    )
+}
+
+/// Asks a service about a job it has accepted, and bills, or fetches what the job made
+/// (GET only: asking twice is harmless). Unlike `send`, a failure that may pass never ends
+/// the job: a 429 waits for its `Retry-After` (however long) or a growing wait and asks
+/// again, until the deadline or a cancel; a failure of `passing` asks again after a growing
+/// wait, up to `pace.poll_failures` of them in a row. A quota 429, a refused key or a job
+/// the service does not know ends it, as `send` would. Ended by a 429 or a time-out here,
+/// a node used to be run again, which uploaded every recording (and paid) once more.
+pub fn poll(
+    t: &Try<'_, '_>,
+    build: &mut dyn FnMut() -> Result<reqwest::blocking::RequestBuilder, JobError>,
+) -> Result<serde_json::Value, JobError> {
+    let (mut failures, mut busy) = (0u32, 0u32);
+    loop {
+        if (t.stop)() {
+            return Err(JobError::Cancelled);
+        }
+        if Instant::now() >= t.deadline {
+            return Err(JobError::Timeout);
+        }
+        let turn = match t.gate {
+            Some(g) => Some(g.enter(t.deadline, &mut || (t.stop)())?),
+            None => None,
+        };
+        let checked = match build()?.send() {
+            Err(e) => Checked::Failed(send_failed(e, t.secrets)),
+            Ok(resp) if resp.status().is_success() => match resp.text() {
+                Err(e) => Checked::Failed(send_failed(e, t.secrets)),
+                Ok(body) => match serde_json::from_str(&body) {
+                    Ok(v) => Checked::Json(v),
+                    Err(e) => Checked::Failed(JobError::Parse(scrub(&e.to_string(), t.secrets))),
+                },
+            },
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let wait = crate::llm::retry_after(resp.headers()).map(Duration::from_secs);
+                let body = resp.text().unwrap_or_default();
+                if status == 429 && !t.final_codes.iter().any(|c| body.contains(c)) {
+                    Checked::Busy(wait)
+                } else {
+                    Checked::Failed(JobError::ApiStatus(status, error_line(&body, t.secrets)))
+                }
+            }
+        };
+        drop(turn);
+        let wait = match checked {
+            Checked::Json(v) => return Ok(v),
+            Checked::Busy(wait) => {
+                busy += 1;
+                wait.unwrap_or_else(|| t.pace.backoff(busy))
+            }
+            Checked::Failed(e) if passing(&e) && failures < t.pace.poll_failures => {
+                failures += 1;
+                t.pace.backoff(failures)
+            }
+            Checked::Failed(e) => return Err(e),
+        };
+        pause(wait, t.deadline, t.stop)?;
+    }
+}
+
+/// A failure after a service took a recording (and bills for it): the job's number goes
+/// along, so the result can still be found with the service, and the failure is not one a
+/// retry would answer by uploading the recording anew. A cancel stays a cancel.
+pub fn after_accept(e: JobError, name: &str, engine: &str, job: &str) -> JobError {
+    match e {
+        JobError::Cancelled => JobError::Cancelled,
+        e => {
+            let e = e.display(crate::i18n::Lang::Ko);
+            JobError::Other(format!(
+                "{name}: {engine} 작업 {job}의 결과를 받지 못했습니다 — {e}"
+            ))
+        }
+    }
 }
 
 // ── Multipart (streamed) ───────────────────────────────────────────
@@ -838,14 +954,6 @@ impl Multipart {
         self
     }
 
-    pub fn bytes(mut self, name: &str, file: &str, mime: &str, data: Vec<u8>) -> Self {
-        self.head(name, Some(file), Some(mime));
-        let mut data = data;
-        data.extend_from_slice(b"\r\n");
-        self.parts.push(Part::Bytes(data));
-        self
-    }
-
     /// `len` bytes of `path` from `offset`, read while sending.
     pub fn file(mut self, name: &str, path: &Path, mime: &str, offset: u64, len: u64) -> Self {
         let file_name = path
@@ -853,6 +961,25 @@ impl Multipart {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "audio".to_string());
         self.head(name, Some(&file_name), Some(mime));
+        self.parts.push(Part::File(path.to_path_buf(), offset, len));
+        self.parts.push(Part::Bytes(b"\r\n".to_vec()));
+        self
+    }
+
+    /// A WAV of its own made of `len` sample bytes of the WAV at `path` from `offset`,
+    /// after the header `info` gives them; read while sending (a 4 GB recording in 24 MB
+    /// pieces was read into memory whole before the first piece went).
+    pub fn wav_piece(
+        mut self,
+        name: &str,
+        file_name: &str,
+        info: &WavInfo,
+        path: &Path,
+        offset: u64,
+        len: u64,
+    ) -> Self {
+        self.head(name, Some(file_name), Some("audio/wav"));
+        self.parts.push(Part::Bytes(wav_header(info, len)));
         self.parts.push(Part::File(path.to_path_buf(), offset, len));
         self.parts.push(Part::Bytes(b"\r\n".to_vec()));
         self
@@ -914,6 +1041,37 @@ pub fn file_label(path: &Path) -> String {
 /// A time limit for sending `bytes`: two minutes plus a slow 256 KB a second.
 pub fn upload_time(bytes: u64) -> Duration {
     Duration::from_secs(120 + bytes / (256 * 1024))
+}
+
+/// How long a service may take to answer once a recording is in: ten minutes, or the
+/// recording's own length when that is longer; half an hour when the length is not known.
+/// A request that waits for its transcript (OpenAI, Gemini) gets this on top of
+/// `upload_time`: on the upload time alone, a 25 MB file had 220 s for the upload and the
+/// transcript together, and a slow answer timed out after the service had billed it.
+pub fn answer_time(seconds: Option<f64>) -> Duration {
+    match seconds.filter(|s| s.is_finite() && *s >= 0.0) {
+        Some(s) => Duration::from_secs(600).max(Duration::from_secs_f64(s.min(86_400.0))),
+        None => Duration::from_secs(1800),
+    }
+}
+
+/// The address to use: the one given, or `default` when the box was left empty (the box
+/// shows the default as its hint, so an empty one means it).
+pub fn base_or<'a>(url: &'a str, default: &'a str) -> &'a str {
+    if url.trim().is_empty() { default } else { url }
+}
+
+impl crate::node::PromptNode {
+    /// Sends speech out to a service that bills for it: a speech-to-text node (every
+    /// engine bills, by the minute, the hour or the token), or an audio node read by Gnani.
+    /// Such a node counts against the run's budget and in its estimate like a model call.
+    pub fn bills_speech(&self) -> bool {
+        match self.mode {
+            crate::node::NodeMode::Transcribe => true,
+            crate::node::NodeMode::Audio => self.tts_engine == TtsEngine::Gnani,
+            _ => false,
+        }
+    }
 }
 
 // ── Audio files ────────────────────────────────────────────────────
@@ -1027,14 +1185,27 @@ fn wav_info_from<R: Read + Seek>(r: &mut R, size: u64) -> Result<WavInfo, String
                 r.read_exact(&mut f)
                     .map_err(|_| "WAV fmt를 읽지 못했습니다".to_string())?;
                 let u16_at = |i: usize| u16::from_le_bytes([f[i], f[i + 1]]);
+                let mut format = u16_at(0);
+                let mut read = 16;
+                // WAVE_FORMAT_EXTENSIBLE (24-bit, more than two channels): the real format
+                // is the first two bytes of the SubFormat GUID, 24 bytes on. A piece's
+                // canonical header then names that format (a 16-byte fmt chunk tagged
+                // 0xFFFE is no WAV a decoder takes).
+                if format == WAVE_EXTENSIBLE && len >= 40 {
+                    let mut ext = [0u8; 24];
+                    r.read_exact(&mut ext)
+                        .map_err(|_| "WAV fmt를 읽지 못했습니다".to_string())?;
+                    format = u16::from_le_bytes([ext[8], ext[9]]);
+                    read = 40;
+                }
                 fmt = Some((
-                    u16_at(0),
+                    format,
                     u16_at(2),
                     u32::from_le_bytes([f[4], f[5], f[6], f[7]]),
                     u16_at(14),
                     u16_at(12),
                 ));
-                let skip = len - 16 + (len & 1);
+                let skip = len - read + (len & 1);
                 r.seek(SeekFrom::Current(skip as i64))
                     .map_err(|e| e.to_string())?;
                 pos += len + (len & 1);
@@ -1156,31 +1327,28 @@ pub fn wav_pieces(info: &WavInfo, max_bytes: u64) -> Vec<(u64, u64)> {
     out
 }
 
-/// Reads one piece of a WAV file as a WAV of its own.
-pub fn read_wav_piece(
-    path: &Path,
-    info: &WavInfo,
-    offset: u64,
-    len: u64,
-) -> Result<Vec<u8>, String> {
-    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-    let mut out = wav_header(info, len);
-    let mut data = Vec::with_capacity(len as usize);
-    f.take(len)
-        .read_to_end(&mut data)
-        .map_err(|e| e.to_string())?;
-    out.extend_from_slice(&data);
-    Ok(out)
+/// The tag of WAVE_FORMAT_EXTENSIBLE, whose real format is inside the fmt chunk.
+pub const WAVE_EXTENSIBLE: u16 = 0xFFFE;
+
+/// Whether pieces of this WAV can stand on their own behind a canonical 44-byte header:
+/// plain samples (PCM, or IEEE float) only. A compressed WAV (ADPCM and the like) needs
+/// the extra fields of its fmt chunk, which that header leaves out.
+pub fn splits(info: &WavInfo) -> bool {
+    matches!(info.format, 1 | 3)
 }
 
-/// "12분 30초" / "45초" for a length of speech.
-pub fn duration_text(seconds: f64) -> String {
+/// "12분 30초" / "45초" for a length of speech, in the UI's language.
+pub fn duration_text(lang: crate::i18n::Lang, seconds: f64) -> String {
+    use crate::i18n::t;
     let s = seconds.max(0.0).round() as u64;
     match (s / 3600, (s % 3600) / 60, s % 60) {
-        (0, 0, sec) => format!("{sec}초"),
-        (0, m, sec) => format!("{m}분 {sec}초"),
-        (h, m, _) => format!("{h}시간 {m}분"),
+        (0, 0, sec) => t(lang, "{s}초").replace("{s}", &sec.to_string()),
+        (0, m, sec) => t(lang, "{m}분 {s}초")
+            .replace("{m}", &m.to_string())
+            .replace("{s}", &sec.to_string()),
+        (h, m, _) => t(lang, "{h}시간 {m}분")
+            .replace("{h}", &h.to_string())
+            .replace("{m}", &m.to_string()),
     }
 }
 
@@ -1298,6 +1466,14 @@ pub(crate) mod fake {
             self.headers.push((name.to_string(), value.to_string()));
             self
         }
+        /// No answer at all: the connection is closed (a dropped connection).
+        pub fn dropped() -> Reply {
+            Reply {
+                status: 0,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+        }
     }
 
     type Handler = dyn Fn(&Req) -> Reply + Send + Sync;
@@ -1408,6 +1584,10 @@ pub(crate) mod fake {
         };
         log.lock().unwrap().push(req.clone());
         let reply = handler(&req);
+        if reply.status == 0 {
+            let _ = conn.shutdown(std::net::Shutdown::Both);
+            return;
+        }
         let mut out = format!("HTTP/1.1 {} X\r\n", reply.status);
         for (k, v) in &reply.headers {
             out.push_str(&format!("{k}: {v}\r\n"));
@@ -1542,6 +1722,17 @@ mod tests {
         assert_eq!(live.poll_clova, Duration::from_secs(5));
         assert_eq!(live.retry_wait, Duration::from_secs(2));
         assert!(live.max_retries >= 1 && live.max_retries <= 5);
+    }
+
+    /// V7: a request that waits for its transcript gets time for the recording's length,
+    /// not only for its bytes (25 MB had 220 s for the upload and the answer together).
+    #[test]
+    fn a_transcript_request_waits_as_long_as_its_recording() {
+        assert_eq!(upload_time(25 * 1024 * 1024), Duration::from_secs(220));
+        assert_eq!(answer_time(Some(30.0)), Duration::from_secs(600));
+        assert_eq!(answer_time(Some(1_500.0)), Duration::from_secs(1_500));
+        assert_eq!(answer_time(None), Duration::from_secs(1_800));
+        assert_eq!(answer_time(Some(f64::NAN)), Duration::from_secs(1_800));
     }
 
     #[test]
@@ -1744,6 +1935,9 @@ mod tests {
             origin_of("http://127.0.0.1:81/v1/responses").as_deref(),
             Some("http://127.0.0.1:81")
         );
-        assert_eq!(duration_text(750.0), "12분 30초");
+        assert_eq!(duration_text(crate::i18n::Lang::Ko, 750.0), "12분 30초");
+        assert_eq!(duration_text(crate::i18n::Lang::En, 750.0), "12m 30s");
+        assert_eq!(duration_text(crate::i18n::Lang::En, 7300.0), "2h 1m");
+        assert_eq!(duration_text(crate::i18n::Lang::De, 45.0), "45 s");
     }
 }

@@ -183,6 +183,10 @@ pub(crate) struct RunCtl {
     /// The node `spawn_generate` filled with values an MCP caller passed: its prompt no
     /// longer shows the `{{var.NAME}}` that `hold_reason` looks for.
     pub(crate) caller_filled: Option<usize>,
+    /// The node `spawn_generate` starts with its run variables already filled into its
+    /// prompt: what it is approved with is that prompt as it is, not filled again (a value
+    /// holding `{{var.…}}` came out twice filled, and every approval held it again).
+    pub(crate) prefilled: Option<usize>,
     /// Acting nodes waiting for a person (shown like an approval), and why.
     pub(crate) held: HashMap<usize, Hold>,
     /// Nodes a person let through: the next start of each goes ahead without asking.

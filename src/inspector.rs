@@ -22,11 +22,55 @@ fn label_w_id() -> Id {
     Id::unique("insp-label-w")
 }
 
-fn label_w(lang: Lang) -> f32 {
-    match lang {
-        Lang::Ko => LABEL_W,
-        _ => LABEL_W_EN,
+/// The names of the inspector's rows (`prop_row`), for the width of its name column.
+const ROW_NAMES: [&str; 18] = [
+    "지식 묶음",
+    "대체 {n}",
+    "모드",
+    "AI",
+    "모델",
+    "온도",
+    "최대 토큰",
+    "추론 깊이",
+    "입력 범위",
+    "샌드박스",
+    "AI 일괄",
+    "정렬",
+    "실행 횟수",
+    "출력",
+    "걸린 시간",
+    "토큰",
+    "비용",
+    "마지막 실행",
+];
+/// The name column takes no more than this, so the controls keep their room; a longer
+/// name is cut ("…").
+const LABEL_W_MAX: f32 = 160.0;
+
+/// Width of the name column: Korean keeps its column; another language gets its widest
+/// row name, at least the English column ("Maximale Tokens", "Максимум токенов" read
+/// "Maximale Toke…" at 112 px).
+fn label_w(ui: &egui::Ui, lang: Lang) -> f32 {
+    if lang == Lang::Ko {
+        return LABEL_W;
     }
+    ROW_NAMES
+        .iter()
+        .map(|key| {
+            let name = t(lang, key).replace("{n}", "9");
+            egui::WidgetText::from(subtle(name))
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Body,
+                )
+                .size()
+                .x
+                .ceil()
+        })
+        .fold(LABEL_W_EN, f32::max)
+        .min(LABEL_W_MAX)
 }
 
 /// Edits that need an undo step first and `&mut self`, applied after the panel is drawn.
@@ -696,7 +740,8 @@ impl App {
     pub(crate) fn render_inspector(&mut self, ui: &mut egui::Ui) {
         let lang = self.config.lang;
         let pal = palette(self.config.theme);
-        ui.data_mut(|d| d.insert_temp(label_w_id(), label_w(lang)));
+        let name_w = label_w(ui, lang);
+        ui.data_mut(|d| d.insert_temp(label_w_id(), name_w));
         // Drop vanished node ids from the selection: one set of ids, not a search of every
         // card for each selected one (k*n a frame).
         if !self.selected.is_empty() {
@@ -1033,7 +1078,7 @@ impl App {
                             .on_hover_text(t(lang, "최근 쓴 모델"));
                         }
                     });
-                    if node.model.is_some() && ui.small_button(t(lang, "모델 기본값")).clicked()
+                    if node.model.is_some() && ui.small_button(t(lang, "기본 모델로")).clicked()
                     {
                         bits.push(Bit::ResetModel);
                     }
@@ -1510,7 +1555,7 @@ impl App {
                 ui.vertical(|ui| self.align_buttons(ui));
             });
             ui.horizontal_wrapped(|ui| {
-                if ui.small_button(t(lang, "그룹으로 묶기")).clicked() {
+                if ui.small_button(t(lang, "선택을 그룹으로")).clicked() {
                     self.group_selected();
                 }
                 if ui.small_button(t(lang, "모두 삭제")).clicked() {

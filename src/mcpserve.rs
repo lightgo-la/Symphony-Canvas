@@ -244,23 +244,23 @@ fn read_request(stream: &mut TcpStream) -> Result<(String, String), String> {
     let read = |stream: &mut TcpStream, chunk: &mut [u8]| -> Result<usize, String> {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
-            return Err("요청이 너무 느립니다".to_string());
+            return Err("the request is too slow".to_string());
         }
         let _ = stream.set_read_timeout(Some(left));
         stream.read(chunk).map_err(|e| match e.kind() {
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
-                "요청이 너무 느립니다".to_string()
+                "the request is too slow".to_string()
             }
             _ => e.to_string(),
         })
     };
     loop {
         if std::time::Instant::now() > deadline {
-            return Err("요청이 너무 느립니다".to_string());
+            return Err("the request is too slow".to_string());
         }
         let n = read(stream, &mut chunk)?;
         if n == 0 {
-            return Err("요청이 끝나기 전에 연결이 닫혔습니다".to_string());
+            return Err("the connection closed before the request ended".to_string());
         }
         buf.extend_from_slice(&chunk[..n]);
         if let Some(split) = find(&buf, b"\r\n\r\n") {
@@ -269,13 +269,13 @@ fn read_request(stream: &mut TcpStream) -> Result<(String, String), String> {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(0);
             if len > MAX_BODY {
-                return Err("요청이 너무 큽니다".to_string());
+                return Err("the request is too large".to_string());
             }
             while buf.len() < split + 4 + len {
                 // The whole request has one deadline: a byte every few seconds held the
                 // connection for good, before its token was even looked at.
                 if std::time::Instant::now() > deadline {
-                    return Err("요청이 너무 느립니다".to_string());
+                    return Err("the request is too slow".to_string());
                 }
                 let n = read(stream, &mut chunk)?;
                 if n == 0 {
@@ -288,7 +288,7 @@ fn read_request(stream: &mut TcpStream) -> Result<(String, String), String> {
             return Ok((head, body));
         }
         if buf.len() > 64 * 1024 {
-            return Err("헤더가 너무 큽니다".to_string());
+            return Err("the header is too large".to_string());
         }
     }
 }
@@ -858,6 +858,8 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+        // I4: the client reads it in English, as the server's other errors (it was Korean).
+        assert_eq!(got.unwrap_err(), "the request is too slow");
     }
 
     /// A sender that goes quiet after its headers is cut off at the request's deadline,

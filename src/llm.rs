@@ -46,6 +46,8 @@ pub struct LlmRequest {
     /// Lets the provider search the web itself (Claude web search tool, Gemini Google
     /// Search grounding); the answer gets the sources it cites.
     pub web_search: bool,
+    /// The screen's language, for the heading of those sources (set with `web_search`).
+    pub lang: crate::i18n::Lang,
 }
 
 impl LlmRequest {
@@ -62,6 +64,7 @@ impl LlmRequest {
             images: Vec::new(),
             documents: Vec::new(),
             web_search: false,
+            lang: crate::i18n::Lang::Ko,
         }
     }
 
@@ -2163,7 +2166,7 @@ struct ClaudeBlock {
 }
 
 /// "Sources" list for an answer, numbered, without duplicates.
-fn with_sources(text: String, sources: Vec<(String, String)>) -> String {
+fn with_sources(lang: crate::i18n::Lang, text: String, sources: Vec<(String, String)>) -> String {
     let mut seen: Vec<String> = Vec::new();
     let mut lines = Vec::new();
     for (title, url) in sources {
@@ -2181,7 +2184,11 @@ fn with_sources(text: String, sources: Vec<(String, String)>) -> String {
     if lines.is_empty() {
         text
     } else {
-        format!("{text}\n\n출처:\n{}", lines.join("\n"))
+        format!(
+            "{text}\n\n{}:\n{}",
+            crate::i18n::t(lang, "출처"),
+            lines.join("\n")
+        )
     }
 }
 
@@ -2190,7 +2197,11 @@ fn with_sources(text: String, sources: Vec<(String, String)>) -> String {
 /// `structured`: the request asked for JSON by a schema; cut at `max_tokens` its text is
 /// half an object, no answer (as OpenAI's `openai_cut`), with the tokens it billed. Prose
 /// cut there still stands.
-fn parse_claude(resp: &ClaudeResponse, structured: bool) -> Result<String, LlmError> {
+fn parse_claude(
+    resp: &ClaudeResponse,
+    structured: bool,
+    lang: crate::i18n::Lang,
+) -> Result<String, LlmError> {
     let stop = resp.stop_reason.as_deref();
     if stop == Some("refusal") {
         return Err(LlmError::BadResponse(
@@ -2225,7 +2236,7 @@ fn parse_claude(resp: &ClaudeResponse, structured: bool) -> Result<String, LlmEr
                 )
             })
             .collect();
-        return Ok(with_sources(text, sources));
+        return Ok(with_sources(lang, text, sources));
     }
     if stop == Some("max_tokens") {
         return Err(LlmError::NoAnswer(
@@ -2299,7 +2310,7 @@ impl ClaudeClient {
                 before.append(&mut parsed.content);
                 parsed.content = before;
                 // The sum of every turn's tokens, not the last turn's alone.
-                let text = parse_claude(&parsed, req.json_schema.is_some())
+                let text = parse_claude(&parsed, req.json_schema.is_some(), req.lang)
                     .map_err(|e| e.replace_usage(usage))?;
                 return Ok(LlmOutput { text, usage });
             }
@@ -2562,9 +2573,9 @@ impl ClaudeClient {
                         .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))
                         .and_then(|m| {
                             // The batch takes only plain calls without a schema
-                            // (`App::batchable`).
+                            // (`App::batchable`), and no web search: no sources heading.
                             Ok(LlmOutput {
-                                text: parse_claude(&m, false)?,
+                                text: parse_claude(&m, false, crate::i18n::Lang::Ko)?,
                                 usage: m.usage.as_ref().map(ClaudeUsage::to_usage),
                             })
                         })
@@ -2743,7 +2754,7 @@ impl LlmClient for ClaudeClient {
             .json()
             .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
         Ok(LlmOutput {
-            text: parse_claude(&parsed, req.json_schema.is_some())?,
+            text: parse_claude(&parsed, req.json_schema.is_some(), req.lang)?,
             usage: parsed.usage.as_ref().map(ClaudeUsage::to_usage),
         })
     }
@@ -2768,7 +2779,7 @@ impl LlmClient for ClaudeClient {
             let parsed: ClaudeResponse = resp
                 .json()
                 .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
-            let text = parse_claude(&parsed, req.json_schema.is_some())?;
+            let text = parse_claude(&parsed, req.json_schema.is_some(), req.lang)?;
             if !on_delta(&text) {
                 return Err(LlmError::Cancelled);
             }
@@ -2837,7 +2848,7 @@ impl LlmClient for ClaudeClient {
         };
         let usage = usage.as_ref().map(ClaudeUsage::to_usage);
         Ok(LlmOutput {
-            text: parse_claude(&parsed, req.json_schema.is_some())
+            text: parse_claude(&parsed, req.json_schema.is_some(), req.lang)
                 .map_err(|e| e.with_usage(usage))?,
             usage,
         })
@@ -3267,7 +3278,11 @@ fn whole_json(req: &LlmRequest, text: String) -> Result<String, LlmError> {
 }
 
 /// `structured`: as in `parse_claude`, a JSON answer cut at `MAX_TOKENS` is no answer.
-fn parse_gemini(resp: &GeminiResponse, structured: bool) -> Result<String, LlmError> {
+fn parse_gemini(
+    resp: &GeminiResponse,
+    structured: bool,
+    lang: crate::i18n::Lang,
+) -> Result<String, LlmError> {
     // A stop by a content filter: whatever text came first is not an answer.
     if let Some(reason) = resp
         .candidates
@@ -3339,7 +3354,7 @@ fn parse_gemini(resp: &GeminiResponse, structured: bool) -> Result<String, LlmEr
                 )
             })
             .collect();
-        return Ok(with_sources(text, sources));
+        return Ok(with_sources(lang, text, sources));
     }
     match first.and_then(|c| c.finish_reason.as_deref()) {
         // Thinking tokens count against maxOutputTokens, so a low limit can leave no answer.
@@ -3535,7 +3550,7 @@ impl LlmClient for GeminiClient {
                 ..Usage::default()
             }),
         };
-        let text = match parse_gemini(&parsed, req.json_schema.is_some()) {
+        let text = match parse_gemini(&parsed, req.json_schema.is_some(), req.lang) {
             Ok(text) => text,
             Err(LlmError::NoAnswer(msg, _)) => return Err(LlmError::NoAnswer(msg, usage)),
             Err(e) => return Err(e),
@@ -3632,7 +3647,8 @@ impl LlmClient for GeminiClient {
         Ok(LlmOutput {
             text: whole_json(
                 req,
-                parse_gemini(&whole, req.json_schema.is_some()).map_err(|e| e.with_usage(usage))?,
+                parse_gemini(&whole, req.json_schema.is_some(), req.lang)
+                    .map_err(|e| e.with_usage(usage))?,
             )?,
             usage,
         })
@@ -3908,7 +3924,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            parse_claude(&claude, false).unwrap(),
+            parse_claude(&claude, false, crate::i18n::Lang::Ko).unwrap(),
             "답입니다 끝\n\n출처:\n1. A — https://a.example\n2. https://b.example — https://b.example"
         );
         let gemini: GeminiResponse = serde_json::from_value(serde_json::json!({
@@ -3919,8 +3935,22 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            parse_gemini(&gemini, false).unwrap(),
+            parse_gemini(&gemini, false, crate::i18n::Lang::Ko).unwrap(),
             "그라운딩 답\n\n출처:\n1. G — https://g.example"
+        );
+        // I7: the heading the app adds is in the screen's language, not "출처:" for all.
+        let en = parse_claude(&claude, false, crate::i18n::Lang::En).unwrap();
+        assert!(
+            en.ends_with(
+                "끝\n\nSources:\n1. A — https://a.example\n2. https://b.example — https://b.example"
+            ),
+            "{en}"
+        );
+        let de = parse_gemini(&gemini, false, crate::i18n::Lang::De).unwrap();
+        let heading = crate::i18n::t(crate::i18n::Lang::De, "출처");
+        assert!(
+            de.contains(&format!("\n\n{heading}:\n1. G")) && !de.contains("출처"),
+            "{de}"
         );
         let ds = MetaClient::deepseek(
             "http://127.0.0.1:9",
@@ -5005,7 +5035,13 @@ mod tests {
     /// Refusals come back as HTTP 200; they and an empty max_tokens stop are errors, not "".
     #[test]
     fn claude_refusal_and_empty_answers_are_errors() {
-        let parse = |json: &str| parse_claude(&serde_json::from_str(json).unwrap(), false);
+        let parse = |json: &str| {
+            parse_claude(
+                &serde_json::from_str(json).unwrap(),
+                false,
+                crate::i18n::Lang::Ko,
+            )
+        };
         assert!(matches!(
             parse(r#"{"content":[],"stop_reason":"refusal"}"#),
             Err(LlmError::BadResponse(m)) if m.contains("refusal")
@@ -5251,7 +5287,13 @@ mod tests {
     /// Blocked prompts and empty answers are errors that say why, not "".
     #[test]
     fn gemini_blocks_and_empty_answers_are_errors() {
-        let parse = |json: &str| parse_gemini(&serde_json::from_str(json).unwrap(), false);
+        let parse = |json: &str| {
+            parse_gemini(
+                &serde_json::from_str(json).unwrap(),
+                false,
+                crate::i18n::Lang::Ko,
+            )
+        };
         assert!(matches!(
             parse(r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#),
             Err(LlmError::BadResponse(m)) if m.contains("SAFETY")

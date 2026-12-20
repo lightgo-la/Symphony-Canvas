@@ -3,7 +3,9 @@
 //! Two copies both autosaved the same file (each overwriting the other's canvas), and the
 //! second offered to "resume" the run the first was still making, paying for it twice. A
 //! lock is taken at start (a named mutex on Windows, a locked file elsewhere); a second
-//! copy brings the first window forward when it can, says so, and exits.
+//! copy brings the first window forward when it can, says so, and exits. On Windows a
+//! locked file next to the save file is taken too: the mutex is seen only in its own
+//! session, and the save file is the same from every one.
 
 /// What starting found.
 #[derive(Debug)]
@@ -20,7 +22,6 @@ pub struct Lock {
     #[cfg(windows)]
     handle: isize,
     /// The locked file; None when no lock could be had.
-    #[cfg(not(windows))]
     _file: Option<std::fs::File>,
 }
 
@@ -30,9 +31,61 @@ impl Lock {
         Lock {
             #[cfg(windows)]
             handle: 0,
-            #[cfg(not(windows))]
             _file: None,
         }
+    }
+}
+
+/// Takes the locks for the save file `store`: `acquire` of its `lock_name`, and on Windows
+/// also a locked file next to it (`<save>.lock`), which a copy in another session (another
+/// Remote Desktop or switched-to login of the same person) holds too.
+pub fn acquire_for(store: &std::path::Path) -> Start {
+    with_file_lock(acquire(&lock_name(store)), store)
+}
+
+#[cfg(windows)]
+fn with_file_lock(start: Start, store: &std::path::Path) -> Start {
+    match start {
+        Start::First(mut lock) => match lock_file(&store.with_extension("lock")) {
+            Ok(file) => {
+                lock._file = file;
+                Start::First(lock)
+            }
+            Err(Taken) => Start::AlreadyRunning,
+        },
+        other => other,
+    }
+}
+
+#[cfg(not(windows))]
+fn with_file_lock(start: Start, _store: &std::path::Path) -> Start {
+    start
+}
+
+/// Another process holds the file lock.
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+struct Taken;
+
+/// Locks the file at `path` (made if missing) while the returned file lives. Ok(None): no
+/// lock to be had (the folder cannot be written), which does not stop a start.
+#[cfg(any(windows, test))]
+fn lock_file(path: &std::path::Path) -> Result<Option<std::fs::File>, Taken> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+    else {
+        return Ok(None);
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Taken),
+        Err(std::fs::TryLockError::Error(_)) => Ok(None),
     }
 }
 
@@ -58,12 +111,18 @@ pub fn lock_name(store: &std::path::Path) -> String {
 /// Takes the lock `name`, or says another process (or an earlier call) has it.
 #[cfg(windows)]
 pub fn acquire(name: &str) -> Start {
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `wide` is a NUL-terminated UTF-16 string alive for the call.
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
     if handle.is_null() {
+        // SAFETY: reads the calling thread's last error, set by CreateMutexW just above.
+        if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+            // The mutex is there, made by a copy this one may not open: one run as
+            // administrator. Taken for "no lock", the second copy started anyway.
+            return Start::AlreadyRunning;
+        }
         // No lock to be had (out of handles, a name taken by another kind of object):
         // starting anyway is better than not starting at all.
         return Start::First(Lock::none());
@@ -72,6 +131,7 @@ pub fn acquire(name: &str) -> Start {
     let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     let lock = Lock {
         handle: handle as isize,
+        _file: None,
     };
     if existed {
         drop(lock);
@@ -321,6 +381,81 @@ mod tests {
         assert!(matches!(acquire(&name), Start::AlreadyRunning));
         drop(first);
         assert!(matches!(acquire(&name), Start::First(_)), "not released");
+    }
+
+    /// F6: a copy in another session (its `Local\` mutex is its session's own) finds the
+    /// first by the locked file next to the save file; it is free again once dropped.
+    #[test]
+    fn a_copy_in_another_session_finds_the_first_by_its_file() {
+        let dir = crate::store::TestDir::new("pc_instance_file");
+        let store = dir.path().join("save.json");
+        let lock = store.with_extension("lock");
+        // The first copy as another session sees it: its file lock only.
+        let other = lock_file(&lock)
+            .expect("setup: taken")
+            .expect("setup: no lock");
+        assert!(
+            matches!(lock_file(&lock), Err(Taken)),
+            "a second lock was had"
+        );
+        #[cfg(windows)]
+        assert!(
+            matches!(acquire_for(&store), Start::AlreadyRunning),
+            "the copy in the other session was not found"
+        );
+        drop(other);
+        let first = acquire_for(&store);
+        assert!(matches!(first, Start::First(_)));
+        assert!(matches!(acquire_for(&store), Start::AlreadyRunning));
+        drop(first);
+        assert!(
+            matches!(acquire_for(&store), Start::First(_)),
+            "not released"
+        );
+    }
+
+    /// F6: a first copy run as administrator: its mutex is one this copy may not open, and
+    /// that was taken for "no lock" (the second copy started).
+    #[cfg(windows)]
+    #[test]
+    fn a_mutex_this_copy_may_not_open_is_a_running_copy() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::{
+            ACL, ACL_REVISION, InitializeAcl, InitializeSecurityDescriptor, SECURITY_ATTRIBUTES,
+            SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
+        };
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let name = format!(
+            "Local\\SymphonyCanvasTest-{}-{}",
+            std::process::id(),
+            crate::otel::random_hex(4)
+        );
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // An empty access list: nobody may open it, as a copy run as administrator's
+        // mutex is to one that is not.
+        let mut acl = [0u64; 8];
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        // SAFETY: the list, the descriptor and the name outlive the calls; the handle is
+        // closed below.
+        let handle = unsafe {
+            let acl = acl.as_mut_ptr().cast::<ACL>();
+            assert_ne!(InitializeAcl(acl, 64, ACL_REVISION), 0);
+            let sd = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
+            // 1: SECURITY_DESCRIPTOR_REVISION.
+            assert_ne!(InitializeSecurityDescriptor(sd, 1), 0);
+            assert_ne!(SetSecurityDescriptorDacl(sd, 1, acl, 0), 0);
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            CreateMutexW(&sa, 0, wide.as_ptr())
+        };
+        assert!(!handle.is_null(), "setup: no mutex");
+        let second = acquire(&name);
+        // SAFETY: the handle from CreateMutexW above, closed once.
+        unsafe { CloseHandle(handle) };
+        assert!(matches!(second, Start::AlreadyRunning), "{second:?}");
     }
 
     #[test]

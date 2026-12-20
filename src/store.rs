@@ -392,6 +392,11 @@ pub struct AppConfig {
     /// PC through a synced folder). Never in the document itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc_stamp: Option<[u64; 2]>,
+    /// Document files this app wrote, as it left them (path, `doc_stamp`), newest first:
+    /// opening one unchanged opens the person's own document, whose card pictures stay.
+    /// This PC's paths, never in the document itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_docs: Vec<(String, [u64; 2])>,
     /// OTLP/HTTP traces endpoint (empty: no telemetry), e.g. `http://localhost:4318/v1/traces`.
     #[serde(default)]
     pub otel_endpoint: String,
@@ -769,6 +774,7 @@ impl Default for AppConfig {
             doc_dirty: false,
             doc_held: DocHeld::default(),
             doc_stamp: None,
+            own_docs: Vec::new(),
             ui_scale: default_ui_scale(),
             otel_endpoint: String::new(),
             otel_headers: String::new(),
@@ -936,26 +942,46 @@ fn positive_or(v: &mut f32, default: f32) {
     }
 }
 
-/// One card's floats made finite (positions to 0, scales to 1, the rest to their default).
+/// Largest card scale a file keeps: dragging has no limit now, but a card a thousand times
+/// its width (300,000 points) is past any board, and a file's 3e38 overflowed the layout.
+pub(crate) const MAX_CARD_SCALE: f32 = 1000.0;
+
+/// One card's floats made finite (positions to 0, scales to 1, the rest to their default),
+/// its scale within `MAX_CARD_SCALE` and its symbol words as long as their box allows.
 pub(crate) fn sanitize_node_floats(n: &mut PromptNode) {
     for axis in n.pos.iter_mut() {
         finite_or(axis, 0.0);
     }
     positive_or(&mut n.width_scale, 1.0);
     positive_or(&mut n.height_scale, 1.0);
+    n.width_scale = n.width_scale.min(MAX_CARD_SCALE);
+    n.height_scale = n.height_scale.min(MAX_CARD_SCALE);
     finite_or(&mut n.pass_score, 0.0);
     n.temperature = n.temperature.filter(|t| t.is_finite());
     n.last_secs = n.last_secs.filter(|s| s.is_finite());
     n.last_cost = n.last_cost.filter(|c| c.is_finite());
     n.memo_style.size = n.memo_style.size.filter(|s| s.is_finite() && *s > 0.0);
+    if let Some((cut, _)) = n
+        .symbol_text
+        .char_indices()
+        .nth(crate::node::SYMBOL_TEXT_MAX)
+    {
+        n.symbol_text.truncate(cut);
+    }
 }
 
 fn node_floats_ok(n: &PromptNode) -> bool {
     n.pos.iter().all(|v| v.is_finite())
         && n.width_scale.is_finite()
         && n.width_scale > 0.0
+        && n.width_scale <= MAX_CARD_SCALE
         && n.height_scale.is_finite()
         && n.height_scale > 0.0
+        && n.height_scale <= MAX_CARD_SCALE
+        && n.symbol_text
+            .chars()
+            .nth(crate::node::SYMBOL_TEXT_MAX)
+            .is_none()
         && n.pass_score.is_finite()
         && n.temperature.is_none_or(f32::is_finite)
         && n.last_secs.is_none_or(f32::is_finite)
@@ -973,6 +999,10 @@ fn doc_floats_ok(doc: &StoredDoc) -> bool {
             .iter()
             .all(|v| v.is_finite())
         && c.budget_usd.is_finite()
+        && c.speech.gnani.tts_speed.is_finite()
+        && c.speech.gnani.tts_speed > 0.0
+        && c.report_design.iter().all(design_sizes_ok)
+        && c.report_designs.iter().all(|d| design_sizes_ok(&d.design))
         && doc
             .groups
             .iter()
@@ -980,8 +1010,27 @@ fn doc_floats_ok(doc: &StoredDoc) -> bool {
         && doc.notes.iter().all(|n| {
             n.pos.iter().chain(n.size.iter()).all(|v| v.is_finite())
                 && n.style.size.is_none_or(f32::is_finite)
+                && n.table
+                    .as_ref()
+                    .is_none_or(|t| t.widths.iter().chain(&t.heights).all(|w| w.is_finite()))
         })
         && doc.extras.ai_answers.iter().all(|a| a.secs.is_finite())
+}
+
+/// A report design's sizes: written as `null`, one failed every later save (the read-back
+/// refused it) and the next start.
+fn design_sizes_ok(d: &crate::reportdesign::Design) -> bool {
+    d.title_pt.is_finite()
+        && d.title_pt > 0.0
+        && d.body_pt.is_finite()
+        && d.body_pt > 0.0
+        && d.pad.is_finite()
+}
+
+fn sanitize_design_sizes(d: &mut crate::reportdesign::Design) {
+    positive_or(&mut d.title_pt, crate::reportdesign::default_title());
+    positive_or(&mut d.body_pt, crate::reportdesign::default_body());
+    finite_or(&mut d.pad, crate::reportdesign::default_pad());
 }
 
 fn all_finite(doc: &StoredDoc) -> bool {
@@ -1004,6 +1053,16 @@ pub(crate) fn sanitize_floats(doc: &mut StoredDoc) {
     if !c.budget_usd.is_finite() {
         c.budget_usd = 0.0;
     }
+    positive_or(
+        &mut c.speech.gnani.tts_speed,
+        crate::speech::GnaniSpeech::default().tts_speed,
+    );
+    for d in c.report_design.iter_mut() {
+        sanitize_design_sizes(d);
+    }
+    for d in c.report_designs.iter_mut() {
+        sanitize_design_sizes(&mut d.design);
+    }
     for n in doc.nodes.iter_mut() {
         sanitize_node_floats(n);
     }
@@ -1019,6 +1078,14 @@ pub(crate) fn sanitize_floats(doc: &mut StoredDoc) {
         finite_or(&mut n.size[0], 220.0);
         finite_or(&mut n.size[1], 150.0);
         n.style.size = n.style.size.filter(|s| s.is_finite() && *s > 0.0);
+        if let Some(t) = n.table.as_mut() {
+            if !t.widths.iter().all(|w| w.is_finite()) {
+                t.widths.clear();
+            }
+            if !t.heights.iter().all(|h| h.is_finite()) {
+                t.heights.clear();
+            }
+        }
     }
     for a in doc.extras.ai_answers.iter_mut() {
         finite_or(&mut a.secs, 0.0);
@@ -1060,7 +1127,60 @@ pub fn store_path() -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 fn test_store_dir() -> std::path::PathBuf {
+    static SWEEP: std::sync::Once = std::sync::Once::new();
+    SWEEP.call_once(|| sweep_ended_runs_in(&std::env::temp_dir()));
     std::env::temp_dir().join(format!("pc_store_test_{}", std::process::id()))
+}
+
+/// Removes, from `dir`, the folders earlier test runs of this app left: the per-process
+/// ones (the test store, the stand-in Desktop, …) stay until the process's last test, so
+/// none of them was ever removed and %TEMP% gained a few at every run. Only folders named
+/// as a test of this app names them, whose process has ended.
+#[cfg(test)]
+fn sweep_ended_runs_in(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = test_folder_pid(&name) else {
+            continue;
+        };
+        if pid == std::process::id() || crate::instance::process_alive(pid) {
+            continue;
+        }
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// The process id in the name of a folder this app's tests make, if `name` is one:
+/// `pc_store_test_<pid>`, `pc_sysout_<pid>`, `pc_img_win_<pid>_<tag>`, `pc_pdf_<pid>_<n>`,
+/// `dataprof-en-<pid>` and `symphony-kb-<tag>-<pid>-<nanos>` (whose last number is a time,
+/// not a process).
+#[cfg(test)]
+fn test_folder_pid(name: &str) -> Option<u32> {
+    fn leading(rest: &str) -> Option<u32> {
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let after = &rest[digits..];
+        let ends = after.is_empty() || after.starts_with('_');
+        (digits > 0 && ends).then(|| rest[..digits].parse().ok())?
+    }
+    for prefix in ["pc_store_test_", "pc_sysout_", "pc_img_win_", "pc_pdf_"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            return leading(rest);
+        }
+    }
+    if let Some(rest) = name.strip_prefix("dataprof-en-") {
+        return (!rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+            .then(|| rest.parse().ok())?;
+    }
+    let rest = name.strip_prefix("symphony-kb-")?;
+    let mut parts = rest.rsplitn(3, '-');
+    let (nanos, pid, tag) = (parts.next()?, parts.next()?, parts.next()?);
+    let number = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    (number(nanos) && number(pid) && !tag.is_empty()).then(|| pid.parse().ok())?
 }
 
 /// A temp folder for one test, removed when it goes out of scope (a failing assert
@@ -1119,6 +1239,7 @@ impl StoredDoc {
         doc.config.doc_dirty = false;
         doc.config.doc_held = DocHeld::default();
         doc.config.doc_stamp = None;
+        doc.config.own_docs.clear();
         // A variable named like a secret keeps its name, not its value: this is the file
         // that gets passed around.
         for var in &mut doc.vars {
@@ -1197,10 +1318,24 @@ impl StoredDoc {
         doc.config.skill_approvals.clear();
         doc.config.skill_dirs.clear();
         doc.config.skill_uploads.clear();
-        // Paths on this PC, which also show the user's folders.
+        // Paths on this PC, which also show the user's folders (a card's picture and audio
+        // too: `C:\Users\<name>\…`; the next PC drops any that are not its own media anyway).
         for node in &mut doc.nodes {
             node.attachments.clear();
+            node.image_path = None;
+            node.audio_path = None;
         }
+        // A picture note's copy sits in this PC's app folder, under the user's name: the
+        // note stays a picture note, shown as missing on the next PC.
+        for note in &mut doc.notes {
+            if note.image.is_some() {
+                note.image = Some(String::new());
+            }
+        }
+        // This PC's speech settings: engines, languages and service addresses (a company's
+        // own endpoint). Opening a file never takes them from it: in a shared file they
+        // only gave this PC's setup away.
+        doc.config.speech = crate::speech::SpeechConfig::default();
         // The person's own lists, not the canvas: what they asked blueprints for, their
         // saved role instructions and report designs.
         doc.config.blueprint_history.clear();
@@ -1671,6 +1806,45 @@ pub fn remove_stale_tmp(path: &std::path::Path) -> usize {
 mod tests {
     use super::*;
     use crate::llm::ContextBlock;
+
+    /// P8: a test run removes the folders earlier runs left whose process has ended, and
+    /// nothing else: its own, other programs', and a name whose last number is a time.
+    #[test]
+    fn a_test_run_sweeps_the_folders_of_ended_runs() {
+        assert_eq!(test_folder_pid("pc_store_test_123"), Some(123));
+        assert_eq!(test_folder_pid("pc_img_win_77_output"), Some(77));
+        assert_eq!(test_folder_pid("pc_pdf_9_0"), Some(9));
+        assert_eq!(test_folder_pid("dataprof-en-31"), Some(31));
+        assert_eq!(
+            test_folder_pid("symphony-kb-suite-stop-4242-1766000000000000000"),
+            Some(4242)
+        );
+        for not_ours in [
+            "symphony-kb-x-1766000000000000000",
+            "pc_store_test_12abc",
+            "pc_sysout_full.txt",
+            "praatio-studio-review 3",
+            "pc_store_test_",
+        ] {
+            assert_eq!(test_folder_pid(not_ours), None, "{not_ours}");
+        }
+        let root = TestDir::new("sweep");
+        let dead = 4_294_967_290_u32;
+        let me = std::process::id();
+        let names = [
+            format!("pc_store_test_{dead}"),
+            format!("symphony-kb-paid-{dead}-1766000000000000000"),
+            format!("pc_store_test_{me}"),
+            "praatio-studio-review 3".to_string(),
+            format!("symphony-kb-x-{dead}"),
+        ];
+        for n in &names {
+            std::fs::create_dir_all(root.path().join(n).join("inside")).unwrap();
+        }
+        sweep_ended_runs_in(root.path());
+        let left: Vec<bool> = names.iter().map(|n| root.path().join(n).exists()).collect();
+        assert_eq!(left, [false, false, true, true, true], "{names:?}");
+    }
 
     #[test]
     fn roundtrip_preserves_opt_in_key() {
@@ -2199,6 +2373,36 @@ mod tests {
                     size: [f32::INFINITY, 2.0],
                     color: [0, 0, 0],
                     style: Default::default(),
+                    image: None,
+                    text_box: false,
+                    // Column widths dragged to nothing were written as `null`.
+                    table: Some(crate::node::NoteTable {
+                        rows: vec![vec!["a".into(), "b".into()]],
+                        widths: vec![f32::NAN, 0.5],
+                        ..Default::default()
+                    }),
+                });
+                d
+            }),
+            // Injection T17 (12-20): with only a table's width not a number, nothing else
+            // made the save fix it, and the file would not load.
+            ("table width only", {
+                let mut d = base();
+                d.notes.push(crate::node::CanvasNote {
+                    id: 1,
+                    text: String::new(),
+                    pos: [0.0, 0.0],
+                    size: [200.0, 100.0],
+                    color: [255, 255, 255],
+                    style: Default::default(),
+                    image: None,
+                    text_box: false,
+                    table: Some(crate::node::NoteTable {
+                        rows: vec![vec!["a".into(), "b".into()]],
+                        widths: vec![0.5, f32::INFINITY],
+                        heights: vec![f32::NAN],
+                        ..Default::default()
+                    }),
                 });
                 d
             }),
@@ -2210,6 +2414,22 @@ mod tests {
                 d.config.text_size = f32::NAN;
                 d.config.ui_scale = f32::NAN;
                 d.config.budget_usd = f64::NAN;
+                d
+            }),
+            ("speech and report sizes", {
+                let mut d = base();
+                d.config.speech.gnani.tts_speed = f32::INFINITY;
+                let mut design = crate::reportdesign::Preset::default().design();
+                design.title_pt = f32::NAN;
+                design.pad = f32::INFINITY;
+                d.config.report_design = Some(design.clone());
+                design.body_pt = f32::NEG_INFINITY;
+                d.config
+                    .report_designs
+                    .push(crate::reportdesign::SavedDesign {
+                        name: "x".to_string(),
+                        design,
+                    });
                 d
             }),
         ];
@@ -2230,9 +2450,25 @@ mod tests {
                         for n in &back.notes {
                             floats.extend(n.pos);
                             floats.extend(n.size);
+                            floats.extend(n.table.iter().flat_map(|t| t.widths.iter().copied()));
+                            floats.extend(n.table.iter().flat_map(|t| t.heights.iter().copied()));
                         }
                         let c = &back.config;
                         floats.extend([c.board_w, c.board_h, c.image_h, c.text_size, c.ui_scale]);
+                        floats.push(c.speech.gnani.tts_speed);
+                        for d in c
+                            .report_design
+                            .iter()
+                            .chain(c.report_designs.iter().map(|s| &s.design))
+                        {
+                            floats.extend([d.title_pt, d.body_pt, d.pad]);
+                            if d.title_pt <= 0.0 || d.body_pt <= 0.0 {
+                                problems.push(format!("{what}: a type size came back as zero"));
+                            }
+                        }
+                        if c.speech.gnani.tts_speed <= 0.0 {
+                            problems.push(format!("{what}: the voice speed came back as zero"));
+                        }
                         if floats.iter().any(|f| !f.is_finite()) || !c.budget_usd.is_finite() {
                             problems.push(format!("{what}: came back non-finite"));
                         }
@@ -2258,6 +2494,45 @@ mod tests {
             }
         }
         assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// C12: a file's card scale past any board (3e38 overflowed the layout) and symbol
+    /// words longer than their box takes are held to the app's own limits, on open and on
+    /// save.
+    #[test]
+    fn a_files_scale_and_symbol_words_are_held_to_the_apps_limits() {
+        let mut d = StoredDoc {
+            zoom: 1.0,
+            nodes: vec![card(1)],
+            next_id: 2,
+            ..Default::default()
+        };
+        d.nodes[0].width_scale = 3e38;
+        d.nodes[0].height_scale = 2000.0;
+        d.nodes[0].symbol_text = "가".repeat(500);
+        let check = |n: &PromptNode, how: &str| {
+            assert_eq!(n.width_scale, MAX_CARD_SCALE, "{how}");
+            assert_eq!(n.height_scale, MAX_CARD_SCALE, "{how}");
+            assert_eq!(
+                n.symbol_text.chars().count(),
+                crate::node::SYMBOL_TEXT_MAX,
+                "{how}"
+            );
+        };
+        // As another program wrote it.
+        let raw = serde_json::to_string(&d).unwrap();
+        check(&StoredDoc::from_json(&raw).unwrap().nodes[0], "opened");
+        // As this app saves it.
+        let saved: StoredDoc = serde_json::from_str(&d.to_json().unwrap()).unwrap();
+        check(&saved.nodes[0], "saved");
+        // What the app makes itself stays as it is.
+        let mut fine = card(1);
+        fine.width_scale = 12.5;
+        fine.symbol_text = "짧은 글".to_string();
+        let mut n = fine.clone();
+        sanitize_node_floats(&mut n);
+        assert_eq!(n.width_scale, 12.5);
+        assert_eq!(n.symbol_text, fine.symbol_text);
     }
 
     /// A value a newer build wrote (a provider, theme, search API, effort …) loads as the
@@ -2356,6 +2631,7 @@ mod tests {
             "doc_dirty",
             "doc_held",
             "doc_stamp",
+            "own_docs",
             "otel_endpoint",
             "otel_headers",
             "otel_content",
@@ -2391,6 +2667,7 @@ mod tests {
             doc_path: "C:/me/doc.json".into(),
             doc_dirty: true,
             doc_stamp: Some([1, 2]),
+            own_docs: vec![("C:/me/doc.json".into(), [1, 2])],
             otel_endpoint: "http://otel".into(),
             otel_content: true,
             skill_dirs: vec!["C:/me/skills".into()],
@@ -2423,6 +2700,23 @@ mod tests {
             ..AppConfig::default()
         };
         cfg.keymap.insert("save".into(), "F5".into());
+        // Every part of the speech settings away from its default: left at the default,
+        // the check below passed whatever sharing did with them.
+        cfg.speech.stt_engine = crate::speech::SttEngine::Gnani;
+        cfg.speech.stt_language = "en".into();
+        cfg.speech.stt_diarize = true;
+        cfg.speech.openai_model = "my-model".into();
+        cfg.speech.gemini_model = "my-gemini".into();
+        cfg.speech.rtzr.base_url = "https://stt.my-company.example".into();
+        cfg.speech.rtzr.model = "my-rtzr".into();
+        cfg.speech.gnani.base_url = "https://gnani.my-company.example".into();
+        cfg.speech.gnani.stt_language = "ta-IN".into();
+        cfg.speech.clova.language = "ja".into();
+        assert_ne!(
+            serde_json::to_value(&cfg.speech).unwrap(),
+            serde_json::to_value(crate::speech::SpeechConfig::default()).unwrap(),
+            "setup: the speech settings are their defaults"
+        );
         cfg.doc_held.memory.push(("k".into(), "v".into()));
         cfg.alarm.telegram_token = "tg".into();
         cfg.skill_approvals.push(crate::skills::Approval {
@@ -2480,5 +2774,42 @@ mod tests {
         assert!(!shared.endpoint.contains("SECRET") && !shared.endpoint.contains("pw"));
         assert!(shared.endpoint.contains("v=2"), "{}", shared.endpoint);
         assert!(!shared.profiles[0].endpoint.contains("SECRET2"));
+    }
+
+    /// C13: a shared canvas names no file of this PC. Its attachments were dropped, but a
+    /// card's picture and audio went out as `C:\Users\<name>\…` paths; the symbol, which is
+    /// no path, stays.
+    #[test]
+    fn a_shared_canvas_carries_no_picture_or_audio_path() {
+        let mut node =
+            crate::node::PromptNode::new(1, "n".to_string(), "p".to_string(), true, [0.0, 0.0]);
+        node.image_path = Some(r"C:\Users\me\Pictures\cat.png".into());
+        node.audio_path = Some(r"C:\Users\me\AppData\Local\Temp\prompt_canvas_media\a.wav".into());
+        node.symbol = "gear".into();
+        node.attachments = vec![r"C:\Users\me\notes.txt".into()];
+        let doc = StoredDoc {
+            nodes: vec![node],
+            notes: vec![crate::node::CanvasNote {
+                id: 1,
+                text: String::new(),
+                pos: [0.0, 0.0],
+                size: [200.0, 150.0],
+                color: crate::node::IMAGE_FRAME,
+                style: Default::default(),
+                image: Some(r"C:\Users\me\AppData\Roaming\canvas-images\ab.png".into()),
+                text_box: false,
+                table: None,
+            }],
+            ..Default::default()
+        };
+        let shared = doc.for_sharing();
+        assert_eq!(shared.notes[0].image.as_deref(), Some(""));
+        assert_eq!(shared.nodes[0].image_path, None);
+        assert_eq!(shared.nodes[0].audio_path, None);
+        assert_eq!(shared.nodes[0].symbol, "gear");
+        let json = shared.to_json().unwrap();
+        assert!(!json.contains("Users"), "{json}");
+        // The person's own file keeps them.
+        assert!(doc.without_secrets().nodes[0].image_path.is_some());
     }
 }

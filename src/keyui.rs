@@ -10,6 +10,7 @@ use crate::gui::{Icon, Shell, fit_text};
 use crate::i18n::t;
 use crate::state::App;
 use crate::theme::*;
+use crate::winreg::Win;
 
 /// Commands kept at the top of an empty palette.
 const RECENT: usize = 5;
@@ -34,6 +35,8 @@ pub(crate) struct Finder {
     pub(crate) at: usize,
     /// The picked row moved by key: bring it into view.
     follow: bool,
+    /// Its search has had the cursor: a text box that takes it afterwards was clicked.
+    had_cursor: bool,
 }
 
 pub(crate) struct Hints {
@@ -58,6 +61,9 @@ pub(crate) struct KeyUi {
     recent: Vec<Cmd>,
     /// A node whose prompt gets the cursor once it is drawn, and the frames left to wait.
     pub(crate) prompt_focus: Option<(usize, u8)>,
+    /// A key that ran a command and is still held: its auto-repeat is no one's, or a held
+    /// Enter typed new lines into the prompt it had just opened.
+    held: Option<Key>,
 }
 
 impl KeyUi {
@@ -78,9 +84,23 @@ impl KeyUi {
 
 /// Takes a key press out of the frame, so nothing after this reads it as well.
 fn eat(ctx: &egui::Context, key: Key) {
+    take_presses(ctx, key, false);
+}
+
+/// Takes the presses of `key` (only its auto-repeats, when `repeats`) out of the frame, with
+/// the text each typed: egui-winit sends that right after the key, leaving it out only with
+/// Ctrl, and a text box in focus took it (Alt+1 opened a page and typed "1"). What an IME
+/// composes comes as `Event::Ime` and stays.
+fn take_presses(ctx: &egui::Context, key: Key, repeats: bool) {
     ctx.input_mut(|i| {
-        i.events
-            .retain(|e| !matches!(e, egui::Event::Key { key: k, pressed: true, .. } if *k == key));
+        let mut after_it = false;
+        i.events.retain(|e| {
+            let it = matches!(e, egui::Event::Key { key: k, pressed: true, repeat, .. }
+                if *k == key && (*repeat || !repeats));
+            let keep = !it && !(after_it && matches!(e, egui::Event::Text(_)));
+            after_it = it;
+            keep
+        });
     });
 }
 
@@ -114,6 +134,16 @@ impl App {
     pub(crate) fn run_shortcuts(&mut self, ctx: &egui::Context) {
         self.keys.map.follow(&self.config.keymap);
         self.end_stale_key_modes(ctx);
+        if let Some(key) = self.keys.held {
+            if ctx.input(|i| i.key_down(key)) {
+                take_presses(ctx, key, true);
+            } else {
+                self.keys.held = None;
+            }
+        }
+        if self.keys.capture.is_some() {
+            self.capture_clipboard_keys(ctx);
+        }
         let presses: Vec<(Key, egui::Modifiers, bool)> = ctx.input(|i| {
             i.events
                 .iter()
@@ -135,11 +165,19 @@ impl App {
             }
             let chord = Chord::pressed(key, modifiers);
             if self.keys.in_mode() {
-                eat(ctx, key);
-                if !repeat {
-                    self.mode_key(key, chord);
+                // A key with Ctrl or Alt (or an F key) is no letter of the leader's or the
+                // cards': it ends their wait and is its own command (Ctrl+S saves). A new
+                // key being picked takes any.
+                if self.keys.capture.is_some() || chord.is_plain() {
+                    eat(ctx, key);
+                    if !repeat {
+                        self.keys.held = Some(key);
+                        self.mode_key(key, chord);
+                    }
+                    continue;
                 }
-                continue;
+                self.keys.leader = None;
+                self.keys.hints = None;
             }
             let Some(spec) = self.keys.map.command_of(chord) else {
                 continue;
@@ -147,8 +185,12 @@ impl App {
             if repeat && !spec.repeat {
                 continue;
             }
-            // The palette's own key closes it again.
+            // The palette's own key closes it again; one without Ctrl or Alt is typed into
+            // its search instead (the search always has the cursor).
             if spec.cmd == Cmd::Palette && self.keys.palette.is_some() {
+                if chord.is_plain() && crate::app::text_focused(ctx) {
+                    continue;
+                }
                 eat(ctx, key);
                 self.close_palette(ctx);
                 continue;
@@ -160,7 +202,38 @@ impl App {
             if matches!(spec.scope, Scope::Always | Scope::Anywhere) {
                 eat(ctx, key);
             }
+            if !spec.repeat {
+                self.keys.held = Some(key);
+            }
             self.run_command(spec.cmd, true);
+        }
+    }
+
+    /// Ctrl+C, X and V come as clipboard events, not keys: while a new key is picked they
+    /// are said to be refused like any reserved key, and copy, cut or paste nothing (with
+    /// the pointer on the canvas, the selected cards were cut).
+    fn capture_clipboard_keys(&mut self, ctx: &egui::Context) {
+        let mut pressed: Vec<Key> = Vec::new();
+        ctx.input_mut(|i| {
+            i.events.retain(|e| {
+                let key = match e {
+                    egui::Event::Copy => Key::C,
+                    egui::Event::Cut => Key::X,
+                    egui::Event::Paste(_) | egui::Event::PasteImage(_) => Key::V,
+                    _ => return true,
+                };
+                pressed.push(key);
+                false
+            });
+        });
+        for key in pressed {
+            let chord = Chord {
+                key,
+                ctrl: true,
+                alt: false,
+                shift: false,
+            };
+            self.mode_key(key, chord);
         }
     }
 
@@ -193,7 +266,27 @@ impl App {
             self.keys.leader = None;
             self.keys.hints = None;
         }
-        if typing || !focused || !self.shortcuts_open {
+        // Letters no card in sight wears can no longer be pressed: the view moved away
+        // (no click ends that) or their cards are gone.
+        let unseen = self.keys.hints.as_ref().is_some_and(|h| {
+            !h.labels.iter().any(|(id, _)| {
+                self.nodes
+                    .iter()
+                    .any(|n| n.id == *id && self.hint_spot(n).is_some())
+            })
+        });
+        if unseen {
+            self.keys.hints = None;
+            self.status = t(self.config.lang, "화면에 보이는 노드가 없습니다.").to_string();
+        }
+        // A click outside the shortcut window leaves the key being picked: the next key
+        // pressed on the canvas was taken as the new key without a word.
+        let outside = clicked
+            && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| {
+                !ctx.memory(|m| m.area_rect(egui::Id::unique(Win::Shortcuts.id())))
+                    .is_some_and(|r| r.contains(p))
+            });
+        if typing || !focused || !self.shortcuts_open || outside {
             self.keys.capture = None;
         }
         if !self.shortcuts_open {
@@ -495,6 +588,18 @@ impl App {
         self.keys.palette = None;
         // Its text box is gone, but egui would hold the focus for one frame more.
         ctx.memory_mut(|m| m.surrender_focus(palette_field()));
+        // Nor does its place cover the canvas any more: a command it runs ("letters on the
+        // cards") must not leave out the cards under it.
+        if let Some(r) = ctx.memory(|m| m.area_rect(egui::Id::unique(Win::Palette.id()))) {
+            let same = |o: &[f32; 4]| {
+                [r.min.x, r.min.y, r.max.x, r.max.y]
+                    .iter()
+                    .zip(o)
+                    .all(|(a, b)| (a - b).abs() < 1.0)
+            };
+            self.overlay_rects.retain(|o| !same(o));
+            self.overlay_staging.retain(|o| !same(o));
+        }
     }
 
     fn palette_hits(&self, query: &str) -> Vec<Hit> {
@@ -548,7 +653,23 @@ impl App {
         };
         let lang = self.config.lang;
         let pal = palette(self.config.theme);
+        // Another text box was clicked: the person went there. Taking the cursor back each
+        // frame left nothing else to type in, and Enter there would run the picked command.
+        let elsewhere = ctx.memory(|m| m.focused()).is_some_and(|id| {
+            id != palette_field() && egui::TextEdit::load_state(ctx, id).is_some()
+        });
+        if p.had_cursor && elsewhere {
+            self.close_palette(ctx);
+            return;
+        }
         self.stage_modal_rect(ctx, "modal-palette");
+        // Shift+Esc stops a run here too, the palette staying: its search keeps the cursor
+        // (egui lets go of it only on a plain Esc), so the canvas's Esc never sees it.
+        let running = !self.pending.is_empty() || self.batch.is_active();
+        if running && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::Escape)) {
+            self.esc_armed = None;
+            self.cancel_all();
+        }
         // Before the text box: there the arrows move the cursor and Enter leaves the field.
         let none = egui::Modifiers::NONE;
         let (down, up, page_down, page_up, enter, esc) = ctx.input_mut(|i| {
@@ -583,6 +704,10 @@ impl App {
             };
             p.follow = true;
         }
+        if enter {
+            // Held, its repeats would type into a prompt the command opens.
+            self.keys.held = Some(Key::Enter);
+        }
         let mut picked = enter.then(|| p.hits.get(p.at).copied()).flatten();
         let mut open = true;
         let screen = ctx.content_rect();
@@ -605,7 +730,9 @@ impl App {
                     .hint_text(t(lang, "명령이나 노드 이름을 입력하세요")),
             );
             // Nothing else here takes typing, so it keeps the cursor after a click too.
-            if !field.has_focus() {
+            if field.has_focus() {
+                p.had_cursor = true;
+            } else {
                 field.request_focus();
             }
             if field.changed() {
@@ -749,6 +876,17 @@ impl App {
             .keys_of(Cmd::Leader)
             .first()
             .map_or("–".to_string(), |c| c.shown())
+    }
+
+    /// The keys that reach a command now, for a sentence that names them: its first key, or
+    /// its leader sequence when it has none.
+    pub(crate) fn key_name_of(&self, cmd: Cmd) -> Option<String> {
+        if let Some(c) = self.keys.map.keys_of(cmd).first() {
+            return Some(c.shown());
+        }
+        let leader = self.keys.map.keys_of(Cmd::Leader).first()?;
+        let [a, b] = cmd.sequence()?;
+        Some(format!("{} {a} {b}", leader.shown()))
     }
 
     // ── Changing keys ──
@@ -950,7 +1088,13 @@ impl App {
                         ui.add_space(6.0);
                     }
                     if filter.trim().is_empty() {
-                        fixed_keys(ui, lang);
+                        let leader = self
+                            .keys
+                            .map
+                            .keys_of(Cmd::Leader)
+                            .first()
+                            .map(|c| c.shown());
+                        fixed_keys(ui, lang, leader);
                     }
                 });
         });
@@ -1027,15 +1171,18 @@ fn palette_field() -> egui::Id {
     egui::Id::unique("palette-query")
 }
 
-/// The mouse and the keys no command has.
-fn fixed_keys(ui: &mut egui::Ui, lang: crate::i18n::Lang) {
+/// The mouse and the keys no command has. `leader`: the leader key now, which Space follows
+/// for the palette.
+fn fixed_keys(ui: &mut egui::Ui, lang: crate::i18n::Lang, leader: Option<String>) {
     let clip = format!(
         "{} · {} · {}",
         t(lang, "복사"),
         t(lang, "잘라내기"),
         t(lang, "붙여넣기")
     );
-    let rows: [(&str, &str); 11] = [
+    let palette = leader.map(|l| format!("{l} Space"));
+    let title = Cmd::Palette.title(lang);
+    let mut rows: Vec<(&str, &str)> = vec![
         ("Ctrl+C · Ctrl+X · Ctrl+V", &clip),
         (t(lang, "Esc ×2 · Shift+Esc"), t(lang, "실행 모두 취소")),
         (t(lang, "방향키 (Shift: 크게)"), t(lang, "캔버스 이동")),
@@ -1043,11 +1190,13 @@ fn fixed_keys(ui: &mut egui::Ui, lang: crate::i18n::Lang) {
         (t(lang, "빈 곳·가운데 버튼 드래그"), t(lang, "캔버스 이동")),
         (t(lang, "Shift+드래그"), t(lang, "박스 선택")),
         (t(lang, "출력 동그라미 드래그"), t(lang, "연결 만들기")),
-        (t(lang, "선 가운데 클릭"), t(lang, "연결 끊기")),
+        (t(lang, "선 가운데 클릭"), t(lang, "연결선 끊기")),
         (t(lang, "선 우클릭"), t(lang, "연결 메뉴")),
         (t(lang, "우클릭 · Esc"), t(lang, "연결 모드 취소")),
-        ("Space Space", &Cmd::Palette.title(lang)),
     ];
+    if let Some(keys) = &palette {
+        rows.push((keys, &title));
+    }
     ui.label(section_title(t(lang, "마우스와 고정 키")));
     egui::Grid::new("fixed-keys")
         .num_columns(2)
@@ -1059,4 +1208,75 @@ fn fixed_keys(ui: &mut egui::Ui, lang: crate::i18n::Lang) {
                 ui.end_row();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Taking a key takes the text it typed and nothing else: what an IME composed, other
+    /// keys and their text stay. Taking only repeats leaves the first press (K1, K11).
+    #[test]
+    fn a_key_taken_takes_its_text_and_nothing_else() {
+        let ctx = egui::Context::default();
+        let key = |key: Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::ALT,
+        };
+        let text = |s: &str| egui::Event::Text(s.to_string());
+        let events = vec![
+            key(Key::Num1),
+            text("1"),
+            egui::Event::Ime(egui::ImeEvent::Commit("한".to_string())),
+            key(Key::B),
+            text("b"),
+            text("x"),
+        ];
+        let mut left = Vec::new();
+        let raw = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        crate::theme::test_pass(&ctx, raw, |ctx| {
+            eat(ctx, Key::Num1);
+            left = ctx.input(|i| i.events.clone());
+        });
+        let shown: Vec<String> = left.iter().map(|e| format!("{e:?}")).collect();
+        assert_eq!(left.len(), 4, "{shown:?}");
+        assert!(matches!(left[0], egui::Event::Ime(_)), "{shown:?}");
+        assert!(
+            matches!(left[1], egui::Event::Key { key: Key::B, .. }),
+            "{shown:?}"
+        );
+        assert_eq!(left[2], text("b"));
+        assert_eq!(left[3], text("x"));
+        // Held: the second press is a repeat, and only it goes.
+        let raw = egui::RawInput {
+            events: vec![
+                key(Key::Enter),
+                key(Key::P),
+                text("p"),
+                key(Key::P),
+                text("p"),
+            ],
+            ..Default::default()
+        };
+        crate::theme::test_pass(&ctx, raw, |ctx| {
+            take_presses(ctx, Key::P, true);
+            left = ctx.input(|i| i.events.clone());
+        });
+        assert_eq!(left.len(), 3, "{left:?}");
+        assert!(matches!(
+            left[1],
+            egui::Event::Key {
+                key: Key::P,
+                repeat: false,
+                ..
+            }
+        ));
+        assert_eq!(left[2], text("p"));
+    }
 }

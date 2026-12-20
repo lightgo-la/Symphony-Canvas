@@ -141,6 +141,17 @@ fn render_with_vars(
     vars: &[crate::store::RunVar],
     escape: &dyn Fn(&str) -> String,
 ) -> Result<String, String> {
+    render_vars_apart(template, inputs, vars, escape, escape)
+}
+
+/// `render_with_vars` with the run variables escaped by `var_escape`.
+fn render_vars_apart(
+    template: &str,
+    inputs: &[InputDoc],
+    vars: &[crate::store::RunVar],
+    escape: &dyn Fn(&str) -> String,
+    var_escape: &dyn Fn(&str) -> String,
+) -> Result<String, String> {
     let mut out = String::new();
     let mut rest = template;
     let mut unknown: Vec<String> = Vec::new();
@@ -157,10 +168,10 @@ fn render_with_vars(
             .strip_prefix("var.")
             .and_then(|v| vars.iter().find(|r| r.name.trim() == v.trim()));
         match var
-            .map(|r| Ok(r.value.clone()))
-            .unwrap_or_else(|| placeholder(name, inputs))
+            .map(|r| Ok(var_escape(&r.value)))
+            .unwrap_or_else(|| placeholder(name, inputs).map(|text| escape(&text)))
         {
-            Ok(text) => out.push_str(&escape(&text)),
+            Ok(text) => out.push_str(&text),
             Err(()) => unknown.push(name.to_string()),
         }
         rest = &after[end + 2..];
@@ -580,9 +591,16 @@ pub fn render_http_vars(
     let mut out = method.to_string();
     out.push_str(&url[..url.len() - lead.len()]);
     out.push_str(&render_with_vars(whole, inputs, vars, &one_line)?);
-    out.push_str(&render_with_vars(rest, inputs, vars, &|s: &str| {
-        crate::media::url_encode(s)
-    })?);
+    // A run variable is the person's own value (a caller's is shown for approval first):
+    // it keeps its `/`, `?`, `&` and `=`, as specs written before 12-12 expect
+    // (`{{var.path}}` = `v1/users`); only what cannot stand in an address is encoded.
+    out.push_str(&render_vars_apart(
+        rest,
+        inputs,
+        vars,
+        &|s: &str| crate::media::url_encode(s),
+        &url_keep_structure,
+    )?);
     if let Some(headers) = headers {
         out.push('\n');
         out.push_str(&render_with_vars(headers, inputs, vars, &one_line)?);
@@ -601,6 +619,21 @@ pub fn render_http_vars(
         out.push_str(&filled);
     }
     Ok(out)
+}
+
+/// `s` for an address with its structure kept: letters, digits and every character an
+/// address may hold as it is (`/ ? # & = : @ % +` and the like) stay; spaces, line breaks,
+/// quotes, other characters outside ASCII and the rest are percent-encoded.
+fn url_keep_structure(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Environment variables a spec may use: only these, so a node from an imported file or
@@ -749,7 +782,7 @@ const MAP_ITEM_ERROR: &str = "[오류] ";
 pub fn map_has_failed_item(output: &str) -> bool {
     let mut after_heading = false;
     for line in output.lines() {
-        if after_heading && line.starts_with(MAP_ITEM_ERROR) {
+        if after_heading && crate::node::is_error_output(line) {
             return true;
         }
         after_heading = line.starts_with("### ");
@@ -934,12 +967,22 @@ pub fn judge_schema() -> Value {
     })
 }
 
-/// The instruction a judge node sends: criteria plus how to answer.
-pub fn judge_prompt(criteria: &str, count: usize) -> String {
-    let criteria = if criteria.trim().is_empty() {
-        JUDGE_DEFAULT_CRITERIA
+/// The instruction a judge node sends: criteria plus how to answer. With no criteria of
+/// its own the defaults are in the screen's language (`Lang::instruction`), and so are
+/// the analysis and reasons; criteria written in the node set their language.
+pub fn judge_prompt(lang: crate::i18n::Lang, criteria: &str, count: usize) -> String {
+    let (criteria, language) = if criteria.trim().is_empty() {
+        let defaults = lang.instruction(
+            JUDGE_DEFAULT_CRITERIA,
+            "accuracy, completeness, clarity",
+            false,
+        );
+        (defaults, lang.english_name().to_string())
     } else {
-        criteria.trim()
+        (
+            criteria.trim().to_string(),
+            "the language of the criteria".to_string(),
+        )
     };
     format!(
         "You are a strict, impartial judge. The reference data holds {count} candidate answers, \
@@ -947,7 +990,7 @@ pub fn judge_prompt(criteria: &str, count: usize) -> String {
          Judge the content, not the length or the order. Answer with a JSON object: \"analysis\" \
          (a short comparison), \"scores\" (one entry per candidate: \"candidate\" number, \"reason\" \
          with concrete fixes, \"score\"), then \"winner\" (the best candidate's number). Write the \
-         analysis and reasons in the language of the criteria."
+         analysis and reasons in {language}."
     )
 }
 
@@ -1267,8 +1310,15 @@ mod tests {
         let pos = |k: &str| keys.iter().position(|x| *x == k).unwrap();
         assert!(pos("analysis") < pos("winner"));
         assert!(pos("scores") < pos("winner"));
-        assert!(judge_prompt("", 2).contains(JUDGE_DEFAULT_CRITERIA));
-        assert!(judge_prompt("", 3).contains("3 candidate"));
+        use crate::i18n::Lang;
+        assert!(judge_prompt(Lang::Ko, "", 2).contains(JUDGE_DEFAULT_CRITERIA));
+        assert!(judge_prompt(Lang::Ko, "", 3).contains("3 candidate"));
+        // I3: the defaults and the reasons follow the screen, own criteria their own words.
+        let de = judge_prompt(Lang::De, "", 2);
+        assert!(de.contains("accuracy, completeness, clarity") && de.contains("in German."));
+        assert!(!de.contains(JUDGE_DEFAULT_CRITERIA), "{de}");
+        let own = judge_prompt(Lang::De, "Kürze", 2);
+        assert!(own.contains("Kürze") && own.contains("the language of the criteria"));
     }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -1519,8 +1569,12 @@ mod tests {
     fn mock_answers_the_judge_schema_offline() {
         let inputs = docs(&[("A", "a"), ("B", "b")]);
         use crate::llm::LlmClient as _;
-        let req = crate::llm::LlmRequest::new(judge_prompt("", 2), vec![], "mock".to_string())
-            .with_schema(judge_schema());
+        let req = crate::llm::LlmRequest::new(
+            judge_prompt(crate::i18n::Lang::Ko, "", 2),
+            vec![],
+            "mock".to_string(),
+        )
+        .with_schema(judge_schema());
         let answer = crate::llm::MockClient::new(0).generate(&req).unwrap();
         let v = judge_verdict(&answer, &inputs).unwrap();
         assert_eq!((v.winner, v.best_score()), (1, 5.0));
@@ -1576,6 +1630,30 @@ mod tests {
         assert_eq!(
             req.url,
             "https://example.org/a?b=1/x?y=https%3A%2F%2Fexample.org%2Fa%3Fb%3D1"
+        );
+    }
+
+    /// F8: a run variable in the address keeps its `/`, `?`, `&` and `=` (a spec written
+    /// before 12-12 with `{{var.path}}` = `v1/users?limit=10` went to `v1%2Fusers…`); what
+    /// cannot stand in an address is still encoded, and an input's value still is, whole.
+    #[test]
+    fn a_run_variable_keeps_its_address_structure() {
+        let vars = vec![
+            crate::store::RunVar {
+                name: "path".to_string(),
+                value: "v1/users?limit=10&sort=name".to_string(),
+            },
+            crate::store::RunVar {
+                name: "q".to_string(),
+                value: "a b\"<>\n가".to_string(),
+            },
+        ];
+        let inputs = docs(&[("a", "x/y&z=1")]);
+        let spec = "GET https://api.example.com/{{var.path}}&q={{var.q}}&in={{input}}";
+        let req = parse_http(&render_http_vars(spec, &inputs, &vars).unwrap()).unwrap();
+        assert_eq!(
+            req.url,
+            "https://api.example.com/v1/users?limit=10&sort=name&q=a%20b%22%3C%3E%0A%EA%B0%80&in=x%2Fy%26z%3D1"
         );
     }
 

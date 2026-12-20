@@ -21,7 +21,7 @@ pub(crate) const RAIL_PANEL_ID: &str = "tool_rail";
 pub(crate) const RAIL_W: f32 = 56.0;
 
 /// One page of the left menu.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MenuPage {
     File,
     Run,
@@ -31,6 +31,10 @@ pub(crate) enum MenuPage {
     Edit,
     Settings,
 }
+
+/// A search hit among notes: the table cell (note id, row, column) to type in, or none;
+/// where the note is; what kind it is; the line found.
+type NoteHit = (Option<(usize, usize, usize)>, [f32; 2], String, String);
 
 impl MenuPage {
     pub(crate) const ALL: [MenuPage; 7] = [
@@ -155,6 +159,7 @@ pub(crate) fn settings_tab_strip(
                     g,
                     ink,
                 );
+                focus_ring(ui, &resp, rect, 8);
             }
             if resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -182,27 +187,44 @@ impl App {
         let pal = palette(self.config.theme);
         self.drag_menu_edge(ctx);
         // On a small window this page gives way first: the canvas keeps its room beside the
-        // two rails and the right page (as wide as it was last frame).
+        // two rails and the right page (as wide as the person chose it: its width drawn
+        // last frame let this page take the room back from it as the window grew).
         let results_w = if self.results_open {
-            crate::rightpage::panel_width(ctx, crate::cards::RESULTS_PANEL_ID)
-                .unwrap_or(crate::cards::RESULTS_START_WIDTH)
+            crate::rightpage::chosen_width(
+                ctx,
+                crate::cards::RESULTS_PANEL_ID,
+                crate::cards::RESULTS_START_WIDTH,
+            )
+            .clamp(
+                *crate::cards::RESULTS_WIDTH.start(),
+                *crate::cards::RESULTS_WIDTH.end(),
+            )
         } else {
             0.0
         };
         let (widest, _) = crate::rightpage::page_widths(ctx.content_rect().width(), 0.0, results_w);
+        let least = *MENU_WIDTH.start();
+        let chosen = crate::rightpage::fit_page(ctx, MENU_PANEL_ID, true, 224.0, least, widest);
         let menu = egui::Panel::left(MENU_PANEL_ID)
             .resizable(false)
-            .default_size(224.0_f32.min(widest))
-            .size_range(*MENU_WIDTH.start()..=widest)
+            .default_size(chosen.clamp(least, widest.max(least)))
+            .size_range(least..=widest)
             .frame(hud_panel_frame(pal.menu, pal.faint))
             .show(root, |ui| {
                 // A child does not grow its parent, so a row that needs more room can never
-                // push the panel past the width that was dragged.
+                // push the panel past the width that was dragged. Each page in a scope of its
+                // own: they shared one scroll (the run page opened scrolled as far down as the
+                // settings page was), and their widgets' ids, so a field focused on one page
+                // was a row on the next (Enter after Ctrl+F and Alt+3 added a node).
                 let room = ui.available_rect_before_wrap();
-                let mut body = ui.new_child(egui::UiBuilder::new().max_rect(room));
+                let mut body = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(room)
+                        .id_salt(("menu-page", page)),
+                );
                 ui.advance_cursor_after_rect(room);
                 egui::ScrollArea::vertical()
-                    .id_salt("tool-menu-scroll")
+                    .id_salt(("tool-menu-scroll", page))
                     .auto_shrink([false, false])
                     .show(&mut body, |ui| {
                         self.page_header(ui, &pal, page, missing);
@@ -217,6 +239,7 @@ impl App {
                         }
                     });
             });
+        crate::rightpage::keep_choice(ctx, MENU_PANEL_ID, chosen);
         self.menu_edge_grip(ctx, menu.response.rect);
     }
 
@@ -272,6 +295,11 @@ impl App {
                                 ui.add_space(6.0);
                             }
                             let badge = match page {
+                                // A run held by the cost cap, or a canvas to trust, waits on
+                                // the run page for an answer.
+                                MenuPage::Run if !self.run_alerts().is_empty() => {
+                                    Some(warn_ink(ui))
+                                }
                                 MenuPage::Run => running.then_some(pal.accent),
                                 MenuPage::Settings => key_alert.then(|| warn_ink(ui)),
                                 _ => None,
@@ -332,10 +360,16 @@ impl App {
                 let at = pos2(icon.right() + 3.0, icon.top() + 1.0);
                 painter.circle_filled(at, 5.0, if open { on_fill(pal.accent) } else { dot });
             }
+            focus_ring(ui, &resp, rect, 10);
         }
         let mut tip = page.hint(lang).to_string();
         if let Some(key) = self.keys.map.keys_of(Cmd::Page(page)).first() {
             tip = format!("{tip} · {}", key.shown());
+        }
+        if page == MenuPage::Run {
+            for alert in self.run_alerts() {
+                tip = format!("{tip}\n{alert}");
+            }
         }
         if open {
             tip = format!("{tip}\n{}", t(lang, "다시 누르면 페이지를 접습니다"));
@@ -356,7 +390,11 @@ impl App {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
             paint_icon(ui.painter(), rect, page.icon(), legible(pal.accent));
-            ui.label(bold(RichText::new(page.label(lang)).size(TEXT_HEADING)));
+            // Cut with "…" (the whole on hover): a long name ran past the narrow page.
+            ui.add(
+                egui::Label::new(bold(RichText::new(page.label(lang)).size(TEXT_HEADING)))
+                    .truncate(),
+            );
         });
         ui.label(subtle(page.hint(lang)));
         ui.add_space(4.0);
@@ -402,6 +440,7 @@ impl App {
                 .clicked()
             {
                 self.show_settings = true;
+                crate::winreg::Win::Settings.raise(ui.ctx());
             }
             // Looks like a button, so it is one: it opens the key box.
             let key_chip = if !needs_key {
@@ -428,6 +467,7 @@ impl App {
                 {
                     self.key_missing = missing.clone();
                     self.open_key_settings();
+                    crate::winreg::Win::Settings.raise(ui.ctx());
                 }
             }
         });
@@ -506,6 +546,35 @@ impl App {
             {
                 self.file_dialogs.ask(FileFor::ExportCanvas, lang);
             }
+            ui.add_space(4.0);
+            if action_row(
+                ui,
+                pal,
+                Icon::Picture,
+                t(lang, "캔버스 이미지 저장"),
+                t(lang, "보이는 캔버스를 그대로 PNG로 · 확대 바·미니맵은 빼고"),
+                false,
+            )
+            .clicked()
+            {
+                self.ask_canvas_picture(false);
+            }
+            ui.add_space(4.0);
+            if action_row(
+                ui,
+                pal,
+                Icon::Picture,
+                t(lang, "전체 캔버스 이미지 저장"),
+                t(
+                    lang,
+                    "노드·메모·표가 모두 보이게 맞춘 뒤 찍고, 보던 화면으로 돌아옵니다",
+                ),
+                false,
+            )
+            .clicked()
+            {
+                self.ask_canvas_picture(true);
+            }
         });
     }
 
@@ -579,6 +648,8 @@ impl App {
                     self.run_selected();
                 }
             }
+            // A run held by the cost cap, a canvas to trust: under the button they are about.
+            self.run_alert_rows(ui);
         });
         group(ui, pal, t(lang, "실행 모드"), |ui| {
             let prev_mode = self.config.mode;
@@ -648,6 +719,46 @@ impl App {
             if action_row(
                 ui,
                 pal,
+                Icon::Picture,
+                t(lang, "이미지 추가"),
+                t(lang, "파일에서 고르기 · 캡처한 화면은 캔버스에서 Ctrl+V"),
+                false,
+            )
+            .clicked()
+            {
+                self.file_dialogs
+                    .ask(crate::filedialog::FileFor::CanvasImage(None), lang);
+            }
+            ui.add_space(4.0);
+            if action_row(
+                ui,
+                pal,
+                Icon::TextFormat,
+                t(lang, "텍스트 추가"),
+                t(lang, "보이는 곳에 바탕 없는 글 · 캔버스 우클릭으로도"),
+                false,
+            )
+            .clicked()
+            {
+                self.add_text_box(None);
+            }
+            ui.add_space(4.0);
+            if action_row(
+                ui,
+                pal,
+                Icon::Grid,
+                t(lang, "표 추가"),
+                t(lang, "보이는 곳에 3×3 표 · 크기는 캔버스 우클릭에서 고르기"),
+                false,
+            )
+            .clicked()
+            {
+                self.add_table_note(None, 3, 3);
+            }
+            ui.add_space(4.0);
+            if action_row(
+                ui,
+                pal,
                 Icon::Sparkle,
                 t(lang, "블루프린트"),
                 t(lang, "프롬프트로 노드 여러 개 만들기"),
@@ -657,6 +768,7 @@ impl App {
             {
                 self.blueprint_open = true;
                 self.blueprint_status.clear();
+                crate::winreg::Win::Blueprint.raise(ui.ctx());
             }
             ui.add_space(4.0);
             if action_row(
@@ -850,7 +962,7 @@ impl App {
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
                     .desired_width(f32::INFINITY)
-                    .hint_text(t(lang, "제목·메모 검색 (Ctrl+F)")),
+                    .hint_text(t(lang, "제목·메모·표 검색 (Ctrl+F)")),
             );
             if std::mem::take(&mut self.focus_search) {
                 field.request_focus();
@@ -866,15 +978,38 @@ impl App {
                     })
                     .map(|n| (n.id, n.title.clone()))
                     .collect();
-                let note_hits: Vec<([f32; 2], String)> = self
-                    .notes
-                    .iter()
-                    .filter(|n| n.text.to_lowercase().contains(&q))
-                    .map(|n| {
-                        let first = n.text.lines().next().unwrap_or_default();
-                        (n.pos, first.to_string())
-                    })
-                    .collect();
+                // A table's hits are its cells, each taken to; a note's, the line found.
+                let mut note_hits: Vec<NoteHit> = Vec::new();
+                for n in &self.notes {
+                    if let Some(table) = n.table.as_ref().filter(|_| n.is_table()) {
+                        for (r, row) in table.rows.iter().enumerate() {
+                            for (c, cell) in row.iter().enumerate() {
+                                if cell.to_lowercase().contains(&q) {
+                                    let line = cell
+                                        .lines()
+                                        .find(|l| l.to_lowercase().contains(&q))
+                                        .unwrap_or(cell);
+                                    note_hits.push((
+                                        Some((n.id, r, c)),
+                                        n.pos,
+                                        t(lang, "표:").to_string(),
+                                        line.to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let words = n.words();
+                    if let Some(line) = words.lines().find(|l| l.to_lowercase().contains(&q)) {
+                        let kind = if n.is_text_box() {
+                            "텍스트:"
+                        } else {
+                            "메모:"
+                        };
+                        note_hits.push((None, n.pos, t(lang, kind).to_string(), line.to_string()));
+                    }
+                }
                 for (id, title) in hits.iter().take(SEARCH_ROWS) {
                     if ui
                         .add(egui::Button::new(title).truncate())
@@ -885,19 +1020,22 @@ impl App {
                     }
                 }
                 let room = SEARCH_ROWS.saturating_sub(hits.len());
-                for (pos, line) in note_hits.iter().take(room) {
-                    let label = format!("{} {line}", t(lang, "메모:"));
+                for (cell, pos, kind, line) in note_hits.iter().take(room) {
+                    let label = format!("{kind} {}", line.trim());
                     if ui
                         .add(egui::Button::new(label).truncate())
                         .on_hover_text(line)
                         .clicked()
                     {
-                        self.reveal(*pos);
+                        match cell {
+                            Some((id, r, c)) => self.reveal_cell(*id, *r, *c),
+                            None => self.reveal(*pos),
+                        }
                     }
                 }
                 let found = hits.len() + note_hits.len();
                 if found == 0 {
-                    ui.label(subtle(t(lang, "일치하는 노드 없음")));
+                    ui.label(subtle(t(lang, "일치하는 항목 없음")));
                 } else if found > SEARCH_ROWS {
                     ui.label(subtle(
                         t(lang, "외 {n}개 — 검색어를 더 입력하세요")
@@ -1031,6 +1169,7 @@ impl App {
                 {
                     self.settings_tab = tab;
                     self.show_settings = true;
+                    crate::winreg::Win::Settings.raise(ui.ctx());
                 }
                 ui.add_space(3.0);
             }
@@ -1047,6 +1186,7 @@ impl App {
             .clicked()
             {
                 self.show_about = true;
+                crate::winreg::Win::About.raise(ui.ctx());
             }
             for (icon, cmd, hint) in [
                 (
@@ -1068,7 +1208,13 @@ impl App {
                     format!("{hint} · {keys}")
                 };
                 if action_row(ui, pal, icon, &cmd.title(lang), &hint, false).clicked() {
-                    self.run_command(cmd, false);
+                    // The shortcut list open behind another window comes forward; the
+                    // command alone shut it.
+                    if cmd == Cmd::Shortcuts && self.shortcuts_open {
+                        crate::winreg::Win::Shortcuts.raise(ui.ctx());
+                    } else {
+                        self.run_command(cmd, false);
+                    }
                 }
             }
         });

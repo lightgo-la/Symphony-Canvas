@@ -563,6 +563,19 @@ fn is_warning(cell: &str) -> bool {
         ]
         .iter()
         .any(|m| cell.contains(m))
+        || unverified_words().iter().any(|m| cell.contains(m))
+}
+
+/// The verdict "확인 불가" in every language the answer may be written in (its
+/// "contradicted" carries "⚠").
+fn unverified_words() -> &'static [&'static str] {
+    static WORDS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    WORDS.get_or_init(|| {
+        crate::i18n::Lang::ALL
+            .iter()
+            .map(|l| crate::i18n::t(*l, "확인 불가"))
+            .collect()
+    })
 }
 
 /// Column widths by how long each column's cells run, within `width`.
@@ -1678,6 +1691,15 @@ mod tests {
         assert!(!is_figure("—") && !is_figure("만원"), "no digit, no figure");
         assert!(is_warning("⚠ 오래된 값") && is_warning("확인 불가"));
         assert!(is_warning("다름 ⚠") && is_warning("contradicted") && !is_warning("맞음"));
+        // I8: the verdicts as the fact check asks for them in every language.
+        for lang in crate::i18n::Lang::ALL {
+            let t = |k| crate::i18n::t(lang, k);
+            assert!(
+                is_warning(t("확인 불가")) && is_warning(t("다름 ⚠")),
+                "{lang:?}"
+            );
+            assert!(!is_warning(t("맞음")), "{lang:?}: {}", t("맞음"));
+        }
         let w = column_widths(
             &[vec!["a".into(), "긴 설명이 들어가는 칸입니다".into()]],
             300.0,

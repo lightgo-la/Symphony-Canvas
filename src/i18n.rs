@@ -238,6 +238,16 @@ impl Lang {
         }
     }
 
+    /// An instruction for a model: the Korean on a Korean screen; on any other the English
+    /// (models follow it best) and, when it asks for prose, the language to write it in.
+    pub fn instruction(self, ko: &str, en: &str, prose: bool) -> String {
+        match self {
+            Self::Ko => ko.to_string(),
+            _ if prose => format!("{en} Answer in {}.", self.english_name()),
+            _ => en.to_string(),
+        }
+    }
+
     /// The text of a locale file, compiled in.
     fn locale_file(self) -> Option<&'static str> {
         Some(match self {
@@ -330,6 +340,10 @@ impl Lang {
                 Self::ZhTw
             }
             "zh" => Self::ZhCn,
+            // Bosnian, which the app does not have, in the nearest language of its letters:
+            // Croatian in Latin ones (the Serbian here is Cyrillic), Serbian in Cyrillic.
+            "bs" if rest.contains(&"cyrl") => Self::Sr,
+            "bs" => Self::Hr,
             // Norwegian of either written form reads Bokmål; Tagalog is Filipino.
             "no" | "nn" => Self::Nb,
             "tl" => Self::Fil,
@@ -370,7 +384,8 @@ fn langid_tag(langid: u16) -> &'static str {
     let sub = langid >> 10;
     match langid & 0x3ff {
         0x12 => "ko",
-        0x04 if matches!(sub, 0x01 | 0x03 | 0x05) => "zh-TW",
+        // Taiwan, Hong Kong, Macau, and the neutral Traditional Chinese (0x7C04).
+        0x04 if matches!(sub, 0x01 | 0x03 | 0x05 | 0x1f) => "zh-TW",
         0x04 => "zh-CN",
         0x11 => "ja",
         0x0a => "es",
@@ -400,9 +415,12 @@ fn langid_tag(langid: u16) -> &'static str {
         0x14 => "nb",
         0x1b => "sk",
         0x02 => "bg",
-        // Croatian and Serbian share a primary id: Croatian is sublanguage 1 (and 4),
+        // Croatian, Bosnian and Serbian share a primary id: Croatian is sublanguage 1 (and
+        // 4), Bosnian in Latin letters 5 (0x1a and 0x1e neutral), in Cyrillic 8 (0x19),
         // Serbian the rest.
         0x1a if matches!(sub, 0x01 | 0x04) => "hr",
+        0x1a if matches!(sub, 0x05 | 0x1a | 0x1e) => "bs-Latn",
+        0x1a if matches!(sub, 0x08 | 0x19) => "bs-Cyrl",
         0x1a => "sr",
         _ => "en",
     }
@@ -461,8 +479,31 @@ pub fn translated(lang: Lang, text: &str) -> String {
         other => lookup(other, text)
             .map(str::to_string)
             .or_else(|| from_template(other, text))
+            .or_else(|| by_parts(other, text))
             .unwrap_or_else(|| text.to_string()),
     }
+}
+
+/// A message no entry knows as a whole, made of known parts: lines (problems joined one
+/// per line), "name: message" (a file or a service before its error) and "message
+/// (detail)". The known parts are translated, the name and the detail are kept:
+/// "a.wav: 녹음에 소리가 없습니다 (ERROR_AUDIO_EMPTY)" read in Korean in every other
+/// language.
+fn by_parts(lang: Lang, text: &str) -> Option<String> {
+    if text.contains('\n') {
+        let lines: Vec<String> = text.split('\n').map(|l| translated(lang, l)).collect();
+        let joined = lines.join("\n");
+        return (joined != text).then_some(joined);
+    }
+    if let Some((head, tail)) = text.split_once(": ") {
+        let shown = translated(lang, tail);
+        if shown != tail {
+            return Some(format!("{head}: {shown}"));
+        }
+    }
+    let (main, detail) = text.split_once(" (")?;
+    let shown = translated(lang, main);
+    (shown != main).then(|| format!("{shown} ({detail}"))
 }
 
 /// The exact entry for `text` in `lang`, English where that language has none.
@@ -560,21 +601,24 @@ fn from_template(lang: Lang, text: &str) -> Option<String> {
         let mut unnamed = ko
             .holes
             .iter()
-            .zip(&values)
-            .filter(|(h, _)| h.is_empty())
-            .map(|(_, v)| *v);
+            .enumerate()
+            .filter(|(_, h)| h.is_empty())
+            .map(|(p, _)| p);
         let mut out = String::with_capacity(text.len());
         for (i, literal) in english.literals.iter().enumerate() {
             out.push_str(literal);
             let Some(hole) = english.holes.get(i) else {
                 continue;
             };
-            let value = if hole.is_empty() {
+            let at = if hole.is_empty() {
                 unnamed.next()
             } else {
-                ko.holes.iter().position(|h| h == hole).map(|p| values[p])
+                ko.holes.iter().position(|h| h == hole)
             }?;
-            if literal.ends_with('\'') {
+            let value = values[at];
+            // Quoted in the Korean source ('{}'): a translation quotes it its own way
+            // („{}“, «{}», 「{}」), so the language's own mark was not a sign of it.
+            if literal.ends_with('\'') || ko.literals[at].ends_with('\'') {
                 out.push_str(value);
             } else {
                 out.push_str(&translated(lang, value));
@@ -587,6 +631,350 @@ fn from_template(lang: Lang, text: &str) -> Option<String> {
 /// Text that reaches the screen from worker threads, which have no UI language: job errors
 /// and the like. `{...}` holes are filled from the message, see `translated`.
 const EN_RUNTIME: &[(&str, &str)] = &[
+    // 12-19 i18n-text
+    (
+        "{name}: 파일을 읽지 못했습니다 ({e})",
+        "{name}: could not read the file ({e})",
+    ),
+    (
+        "글자로 읽지 않는 형식입니다",
+        "This format is not read as text",
+    ),
+    ("파일이 너무 큽니다", "The file is too large"),
+    ("읽을 수 있는 글자가 없습니다", "There is no text to read"),
+    ("{} (실패: {})", "{} (failed: {})"),
+    ("PDF 만들기 실패: {}", "Could not make the PDF: {}"),
+    (
+        "Gnani Evon은 이미지와 PDF를 받지 않습니다 — 이 노드의 AI를 Claude나 Gemini로 바꾸세요",
+        "Gnani Evon does not take images or PDFs — switch this node's AI to Claude or Gemini",
+    ),
+    (
+        "Gnani의 내용 필터가 답을 막았습니다(content_filter)",
+        "Gnani's content filter blocked the answer (content_filter)",
+    ),
+    (
+        "출력 한도에 닿아 답이 비었습니다. 추론도 한도를 씁니다 — 최대 토큰을 늘리거나 추론 깊이를 낮추세요",
+        "The output limit was reached before any answer. Reasoning counts toward the limit — raise the max tokens or lower the reasoning depth",
+    ),
+    (
+        "응답 스트림이 끝나기 전에 끊겼습니다",
+        "The response stream broke off before it ended",
+    ),
+    ("읽을 글이 없습니다", "There is no text to read aloud"),
+    (
+        "Gnani 음성으로 읽을 글이 너무 깁니다 ({total}자, {TTS_MAX_CHARS}자까지) — 나누어 실행하세요",
+        "The text is too long for Gnani speech ({total} characters, up to {TTS_MAX_CHARS}) — split it and run the parts",
+    ),
+    (
+        "{}번째 조각이 WAV가 아닙니다: {e}",
+        "Piece {} is not a WAV: {e}",
+    ),
+    (
+        "{}번째 조각의 형식이 요청과 다릅니다 ({} Hz·{}채널·{}비트)",
+        "Piece {} is not in the requested format ({} Hz · {} channels · {} bits)",
+    ),
+    (
+        "{name}: Gnani가 받지 않는 형식입니다 (wav·mp3·mp4·flac·ogg·opus·m4a·aac·webm·amr)",
+        "{name}: Gnani does not take this format (wav·mp3·mp4·flac·ogg·opus·m4a·aac·webm·amr)",
+    ),
+    ("{name}: 5GB보다 큽니다", "{name}: larger than 5 GB"),
+    (
+        "Gnani가 작업 번호(job_id)를 주지 않았습니다",
+        "Gnani did not return a job number (job_id)",
+    ),
+    (
+        "Gnani가 올릴 주소를 주지 않았습니다",
+        "Gnani did not return an upload address",
+    ),
+    (
+        "{name}: Gnani 작업이 실패했습니다 ({status}) {why}",
+        "{name}: the Gnani job failed ({status}) {why}",
+    ),
+    (
+        "{name}: Gnani 작업이 끝났지만 완성된 녹취가 없습니다 (일부 실패)",
+        "{name}: the Gnani job ended with no finished transcript (partly failed)",
+    ),
+    (
+        "녹취 주소(transcript_url)가 없습니다",
+        "There is no transcript address (transcript_url)",
+    ),
+    (
+        "차단한 도메인으로 넘어간 페이지: {landed}",
+        "Page led to a blocked domain: {landed}",
+    ),
+    (
+        "검색이 {MAX_CONTINUES}번 이어 보낸 뒤에도 끝나지 않았습니다",
+        "The search had not finished after {MAX_CONTINUES} continuations",
+    ),
+    ("서버 입력 종료", "The server's input closed"),
+    ("응답 JSON 오류: {}", "Response JSON error: {}"),
+    (
+        "서버가 입력을 {INPUT_ROUNDS}번 넘게 요구했습니다(input_required)",
+        "The server asked for input more than {INPUT_ROUNDS} times (input_required)",
+    ),
+    (
+        "서버가 이 앱이 하지 않는 요청을 했습니다: {}",
+        "The server sent a request this app does not handle: {}",
+    ),
+    (
+        "서버가 사람의 입력을 요구하지만(input_required) 물어볼 창이 없는 실행입니다",
+        "The server asks for a person's input (input_required), but this run has no window to ask in",
+    ),
+    (
+        "앱이 질문을 받지 못했습니다",
+        "The app did not get the question",
+    ),
+    ("작업 id가 없습니다", "There is no task id"),
+    ("작업 실패", "Task failed"),
+    (
+        "서버가 작업을 취소했습니다",
+        "The server cancelled the task",
+    ),
+    (
+        "파일 쓰기 실패: 같은 이름의 파일이 너무 많습니다",
+        "Could not write the file: too many files with the same name",
+    ),
+    ("PDF가 {}MB보다 큽니다", "The PDF is larger than {} MB"),
+    (
+        "PDF에 글자가 없습니다(스캔한 문서일 수 있습니다)",
+        "The PDF has no text (it may be a scanned document)",
+    ),
+    (
+        "PDF를 읽다가 멈췄습니다(손상된 파일)",
+        "Reading the PDF stopped (damaged file)",
+    ),
+    (
+        "PDF를 읽는 데 너무 오래 걸립니다",
+        "Reading the PDF is taking too long",
+    ),
+    (
+        "PDF를 읽지 못했습니다 ({first})",
+        "Could not read the PDF ({first})",
+    ),
+    (
+        "스킬이 {MAX_SKILLS}개를 넘어 나머지는 읽지 않았습니다",
+        "Over {MAX_SKILLS} skills: the rest were not read",
+    ),
+    (
+        "'{name}' 이름이 겹칩니다: {kept} 것을 쓰고 {skipped}은(는) 무시합니다",
+        "'{name}' is used twice: the one in {kept} is used, the one in {skipped} is ignored",
+    ),
+    (
+        "통과 {passed}/{} · 켜야 할 질의 {tp}/{pos} 켬 · 켜지 말아야 할 질의 {fp}/{neg} 잘못 켬",
+        "Passed {passed}/{} · should trigger: {tp}/{pos} triggered · should not trigger: {fp}/{neg} triggered wrongly",
+    ),
+    ("WAV 머리가 짧습니다", "The WAV header is too short"),
+    ("WAV(RIFF) 파일이 아닙니다", "Not a WAV (RIFF) file"),
+    ("WAV에 data 부분이 없습니다", "The WAV has no data chunk"),
+    ("WAV fmt 부분이 짧습니다", "The WAV fmt chunk is too short"),
+    (
+        "WAV fmt를 읽지 못했습니다",
+        "Could not read the WAV fmt chunk",
+    ),
+    (
+        "WAV fmt가 data보다 뒤에 있습니다",
+        "The WAV fmt chunk comes after the data chunk",
+    ),
+    (
+        "WAV 형식 값이 올바르지 않습니다",
+        "The WAV format values are not valid",
+    ),
+    ("{}번째 조각: {e}", "Piece {}: {e}"),
+    (
+        "{}번째 조각의 형식이 다릅니다 ({} Hz·{}채널·{}비트, 처음은 {} Hz·{}채널·{}비트)",
+        "Piece {} has a different format ({} Hz · {} channels · {} bits; the first was {} Hz · {} channels · {} bits)",
+    ),
+    ("합칠 소리가 없습니다", "There is no sound to join"),
+    (
+        "소리가 너무 깁니다 (WAV 4GB 한도)",
+        "The sound is too long (the WAV limit is 4 GB)",
+    ),
+    (
+        "{what} 주소는 https여야 합니다 (설정에서 확인하세요)",
+        "The {what} address must be https (check the settings)",
+    ),
+    (
+        "저장할 내용을 다시 읽을 수 없어 이전 파일을 그대로 두었습니다 ({e})",
+        "What was to be saved could not be read back, so the previous file was kept ({e})",
+    ),
+    (
+        "하위 캔버스의 '{}' 노드는 {} 모드라 여기서 실행할 수 없습니다 (승인·시스템 출력은 사람이 필요하고, 기억 쓰기는 저장되지 않습니다)",
+        "The sub-canvas node '{}' is in {} mode and cannot run here (approval and system output need a person, and memory writes are not saved)",
+    ),
+    (
+        "하위 캔버스의 연결이 서로를 기다립니다 (순환)",
+        "The sub-canvas's links wait for each other (a cycle)",
+    ),
+    ("노드 실행이 멈췄습니다", "The node's run stopped"),
+    (
+        "'{}': 음성 → 텍스트 노드는 하위 캔버스 안에서 실행할 수 없습니다",
+        "'{}': speech-to-text nodes cannot run inside a sub-canvas",
+    ),
+    (
+        "'{}': Gnani 음성은 하위 캔버스 안에서 쓸 수 없습니다 — Windows 음성으로 바꾸세요",
+        "'{}': Gnani speech cannot be used inside a sub-canvas — switch to Windows speech",
+    ),
+    (
+        "'{}': 지식 묶음을 고르세요",
+        "'{}': choose a knowledge base",
+    ),
+    (
+        "'{}': 에이전트는 연결된 MCP 서버나 지식 묶음이 필요합니다",
+        "'{}': an agent needs a connected MCP server or a knowledge base",
+    ),
+    (
+        "하위 캔버스는 {MAX_DEPTH}단계까지만 겹칠 수 있습니다",
+        "Sub-canvases can nest only {MAX_DEPTH} levels deep",
+    ),
+    (
+        "하위 캔버스가 자기 자신을 다시 부릅니다: {}",
+        "The sub-canvas calls itself: {}",
+    ),
+    (
+        "{name}: OpenAI가 받지 않는 형식입니다 (flac·mp3·mp4·mpeg·mpga·m4a·ogg·wav·webm)",
+        "{name}: OpenAI does not take this format (flac·mp3·mp4·mpeg·mpga·m4a·ogg·wav·webm)",
+    ),
+    (
+        "{name}: OpenAI는 25MB까지 받습니다 — WAV가 아닌 긴 녹음은 RTZR·CLOVA·Gemini 엔진을 쓰세요",
+        "{name}: OpenAI takes up to 25 MB — for a long recording that is not a WAV, use the RTZR, CLOVA or Gemini engine",
+    ),
+    (
+        "{name}: Gemini가 받지 않는 형식입니다 (wav·mp3·aiff·aac·ogg·flac·m4a·opus·webm)",
+        "{name}: Gemini does not take this format (wav·mp3·aiff·aac·ogg·flac·m4a·opus·webm)",
+    ),
+    (
+        "Gemini 주소가 올바르지 않습니다",
+        "The Gemini address is not valid",
+    ),
+    (
+        "Gemini가 올릴 주소를 주지 않았습니다",
+        "Gemini did not return an upload address",
+    ),
+    (
+        "Gemini가 올린 파일 이름을 주지 않았습니다",
+        "Gemini did not return the uploaded file's name",
+    ),
+    (
+        "{name}: Gemini가 받아 적기를 중단했습니다({finish})",
+        "{name}: Gemini stopped the transcription ({finish})",
+    ),
+    (
+        "{name}: Gemini가 요청을 차단했습니다({reason})",
+        "{name}: Gemini blocked the request ({reason})",
+    ),
+    (
+        "출력 한도에 닿아 녹취가 비었습니다 — 녹음을 나누어 다시 실행하세요",
+        "The output limit was reached before any transcript — split the recording and run again",
+    ),
+    (
+        "Gemini가 올린 녹음을 처리하지 못했습니다 (FAILED)",
+        "Gemini could not process the uploaded recording (FAILED)",
+    ),
+    (
+        "RTZR 인증 실패 — 설정의 client_id·client_secret을 확인하세요 ({m})",
+        "RTZR sign-in failed — check client_id and client_secret in the settings ({m})",
+    ),
+    (
+        "RTZR가 access_token을 주지 않았습니다",
+        "RTZR did not return an access_token",
+    ),
+    (
+        "{name}: RTZR가 받지 않는 형식입니다 (mp4·m4a·mp3·amr·flac·wav)",
+        "{name}: RTZR does not take this format (mp4·m4a·mp3·amr·flac·wav)",
+    ),
+    (
+        "{name}: RTZR는 2GB까지 받습니다",
+        "{name}: RTZR takes up to 2 GB",
+    ),
+    (
+        "RTZR가 작업 번호(id)를 주지 않았습니다",
+        "RTZR did not return a job number (id)",
+    ),
+    (
+        "{name}: RTZR 인식 실패 ({})",
+        "{name}: RTZR recognition failed ({})",
+    ),
+    (
+        "RTZR 사용량 한도를 넘었습니다",
+        "The RTZR usage limit was exceeded",
+    ),
+    ("RTZR: 파일이 너무 큽니다", "RTZR: the file is too large"),
+    (
+        "RTZR: 녹음이 너무 깁니다 (4시간까지)",
+        "RTZR: the recording is too long (up to 4 hours)",
+    ),
+    (
+        "RTZR가 받지 않는 파일 형식입니다",
+        "RTZR does not take this file format",
+    ),
+    (
+        "RTZR 결과가 만료되었습니다 — 다시 실행하세요",
+        "The RTZR result has expired — run again",
+    ),
+    (
+        "Secret Key 또는 Invoke URL이 올바르지 않습니다",
+        "The Secret Key or Invoke URL is not valid",
+    ),
+    (
+        "동시에 처리 중인 작업이 너무 많습니다 — 잠시 뒤 다시 실행하세요",
+        "Too many jobs are running at once — run again in a moment",
+    ),
+    ("녹음에 소리가 없습니다", "The recording has no sound"),
+    (
+        "녹음 형식을 변환하지 못했습니다",
+        "Could not convert the recording's format",
+    ),
+    (
+        "작업 토큰이 올바르지 않습니다",
+        "The job token is not valid",
+    ),
+    (
+        "CLOVA 게이트웨이 시간 초과 — 다시 실행하세요",
+        "CLOVA gateway timeout — run again",
+    ),
+    (
+        "CLOVA 서버가 바쁩니다 — 잠시 뒤 다시 실행하세요",
+        "The CLOVA server is busy — run again in a moment",
+    ),
+    (
+        "CLOVA 처리 시간이 초과되었습니다",
+        "CLOVA processing timed out",
+    ),
+    ("CLOVA 인식에 실패했습니다", "CLOVA recognition failed"),
+    (
+        "{name}: CLOVA Speech가 받지 않는 형식입니다 (mp3·aac·ac3·ogg·flac·wav·m4a·avi·mp4·mov·wmv·flv·mkv)",
+        "{name}: CLOVA Speech does not take this format (mp3·aac·ac3·ogg·flac·wav·m4a·avi·mp4·mov·wmv·flv·mkv)",
+    ),
+    (
+        "{name}: CLOVA Speech는 2GB까지 받습니다",
+        "{name}: CLOVA Speech takes up to 2 GB",
+    ),
+    (
+        "{name}: CLOVA가 콜백 없는 비동기 처리를 받지 않아 동기 처리로 바꾸려 했지만, 2시간이 넘는 녹음은 동기 처리할 수 없습니다 — 녹음을 나누어 올리세요",
+        "{name}: CLOVA takes no asynchronous job without a callback, so a synchronous one was tried, but a recording over 2 hours cannot be processed synchronously — split the recording and upload the parts",
+    ),
+    (
+        "CLOVA가 작업 토큰을 주지 않았습니다",
+        "CLOVA did not return a job token",
+    ),
+    (
+        "OpenAI 주소가 올바르지 않습니다",
+        "The OpenAI address is not valid",
+    ),
+    ("응답 읽기 실패: {}", "Could not read the response: {}"),
+    (
+        "내부 주소라서 건너뜀: {url}",
+        "Skipped, an internal address: {url}",
+    ),
+    (
+        "robots.txt가 막은 페이지: {url}",
+        "Page blocked by robots.txt: {url}",
+    ),
+    (
+        "다른 사이트로 넘어가 건너뜀: {url} → {landed}",
+        "Skipped, it led to another site: {url} → {landed}",
+    ),
+    ("주소가 아닙니다: {url}", "Not an address: {url}"),
     // The MCP question form's checks (askui).
     ("'{name}': 숫자가 아닙니다", "'{name}': not a number"),
     (
@@ -1378,6 +1766,156 @@ const EN_RUNTIME: &[(&str, &str)] = &[
 
 /// English translation table. Keys are Korean source, values are English translations.
 const EN_TABLE: &[(&str, &str)] = &[
+    // 12-19 i18n-text
+    ("행 {rows}개 · 열 {cols}개", "{rows} rows · {cols} columns"),
+    ("숫자 열", "Number columns"),
+    ("날짜 열", "Date columns"),
+    ("글·분류 열", "Text and category columns"),
+    ("열", "Column"),
+    ("값 수", "Count"),
+    ("빈 칸", "Blank"),
+    ("고유", "Unique"),
+    ("최소", "Min"),
+    ("최대", "Max"),
+    ("합계", "Sum"),
+    ("평균", "Mean"),
+    ("중앙값", "Median"),
+    ("표준편차", "Std dev"),
+    ("처음", "First"),
+    ("마지막", "Last"),
+    ("기간(일)", "Span (days)"),
+    ("많이 나온 값", "Most common values"),
+    ("행", "Rows"),
+    ("숫자", "Number"),
+    ("참/거짓", "True/false"),
+    ("글", "Text"),
+    ("빈 열", "Empty"),
+    (
+        "모두 다름 (식별자일 수 있음)",
+        "All different (may be an identifier)",
+    ),
+    (
+        "- {col}: {count}개 ({lo} 미만 또는 {hi} 초과)",
+        "- {col}: {count} (below {lo} or above {hi})",
+    ),
+    (
+        "이상치 (사분위 범위 1.5배 밖)",
+        "Outliers (outside 1.5 × the interquartile range)",
+    ),
+    (
+        "상관 (피어슨 r, 강한 순)",
+        "Correlations (Pearson r, strongest first)",
+    ),
+    (
+        "[없는 열: {missing}] (있는 열: {have})",
+        "[Column not found: {missing}] (available: {have})",
+    ),
+    ("앞 {n}행", "First {n} rows"),
+    (
+        "(열 {total}개 중 앞 {cols}개만 보임)",
+        "(first {cols} of {total} columns shown)",
+    ),
+    ("(빈 칸)", "(blank)"),
+    ("묶음: {col} (묶음 {n}개)", "Groups by {col} ({n} groups)"),
+    ("{h} 합계", "{h} sum"),
+    ("{h} 평균", "{h} mean"),
+    (
+        "(묶음 {n}개 중 행이 많은 {max}개만 보임)",
+        "(the {max} largest of {n} groups shown)",
+    ),
+    ("[읽지 못한 파일]", "[Files not read]"),
+    ("{name}: 표를 찾지 못했습니다", "{name}: no table found"),
+    (
+        "분석할 표가 없습니다. CSV·TSV·xlsx·JSON 파일을 첨부하거나 표가 담긴 입력을 연결하세요",
+        "No table to analyze. Attach a CSV, TSV, xlsx or JSON file, or link an input that holds a table",
+    ),
+    ("파일을 찾지 못했습니다 ({e})", "File not found ({e})"),
+    ("파일이 {n}MB보다 큽니다", "The file is larger than {n} MB"),
+    (
+        "파일을 읽지 못했습니다 ({e})",
+        "Could not read the file ({e})",
+    ),
+    (
+        "[표 {total}개 중 앞 {max}개만 분석했습니다]",
+        "[Only the first {max} of {total} tables were analyzed]",
+    ),
+    ("열{n}", "Column {n}"),
+    ("데이터", "Data"),
+    ("표 {n}", "Table {n}"),
+    ("본문", "Text"),
+    ("{title} (계속)", "{title} (continued)"),
+    ("[저장됨] {path}", "[Saved] {path}"),
+    ("[보냄: {sent}]", "[Sent: {sent}]"),
+    ("대기 완료 ({time})", "Done waiting ({time})"),
+    (" · 스킬 {names}", " · skills {names}"),
+    ("[에이전트 {n}단계{skills}]", "[Agent: {n} steps{skills}]"),
+    ("[파일]", "[Files]"),
+    ("라이트", "Light"),
+    ("다크", "Dark"),
+    ("미드나이트", "Midnight"),
+    ("메타 블루", "Meta Blue"),
+    ("오션", "Ocean"),
+    ("선셋", "Sunset"),
+    ("사쿠라", "Sakura"),
+    ("라벤더", "Lavender"),
+    ("민트", "Mint"),
+    ("샌드", "Sand"),
+    ("페이퍼", "Paper"),
+    ("슬레이트", "Slate"),
+    ("에메랄드", "Emerald"),
+    ("골드", "Gold"),
+    ("그레이프", "Grape"),
+    ("커피", "Coffee"),
+    ("아크틱", "Arctic"),
+    ("코랄", "Coral"),
+    ("모노", "Mono"),
+    ("고대비", "High Contrast"),
+    ("로즈", "Rose"),
+    ("스카이", "Sky"),
+    ("메도우", "Meadow"),
+    ("피치", "Peach"),
+    ("틸", "Teal"),
+    ("인디고", "Indigo"),
+    ("아이보리", "Ivory"),
+    ("더스크", "Dusk"),
+    ("스톰", "Storm"),
+    ("차콜", "Charcoal"),
+    ("거절됨", "Rejected"),
+    ("건너뜀", "Skipped"),
+    ("결론", "Conclusion"),
+    ("핵심 요점", "Key points"),
+    ("사실 확인", "Fact check"),
+    ("맞음", "confirmed"),
+    ("다름 ⚠", "contradicted ⚠"),
+    ("확인 불가", "unverified"),
+    ("인사이트", "Insights"),
+    ("확신도", "Confidence"),
+    ("위험과 기회", "Risks and opportunities"),
+    ("더 알아볼 것", "To look into"),
+    ("덧붙일 점", "Remarks"),
+    ("빠진 관점", "Missing viewpoints"),
+    ("다음 단계", "Next steps"),
+    ("핵심 요약", "Executive summary"),
+    ("주요 결과", "Findings"),
+    ("핵심 수치", "Key figures"),
+    ("위험과 과제", "Risks and issues"),
+    ("권고 사항", "Recommendations"),
+    ("확인이 필요한 점", "To be confirmed"),
+    ("사실 확인 표", "Fact-check table"),
+    ("주장", "Claim"),
+    ("판정", "Verdict"),
+    ("총평", "Summary"),
+    ("같은 점", "Where they agree"),
+    ("다른 점", "Where they differ"),
+    ("종합", "Combined answer"),
+    ("원인", "Cause"),
+    ("고치는 방법", "How to fix it"),
+    ("다시 실행 전 확인", "Before running again"),
+    ("달라진 점", "What changed"),
+    ("영향", "What it means"),
+    ("확인할 것", "To check"),
+    ("답", "Answer"),
+    ("판단 근거", "Basis"),
     ("(없음)", "(none)"),
     ("(출력 없음)", "(no output)"),
     (
@@ -1483,6 +2021,289 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("메모지 글을 복사했습니다.", "Note text copied."),
     ("메모지를 삭제했습니다.", "Note deleted."),
     ("여기에 메모지 추가", "Add a note here"),
+    ("CSV 파일로 저장…", "Save as CSV file…"),
+    (
+        "{n}행 숨김 · 표 메뉴 «정렬·거르기»에서 해제",
+        "{n} rows hidden · clear them in the table menu's «Sort & filter»",
+    ),
+    (
+        "«{name}» 열의 작은 값부터 정렬했습니다. Ctrl+Z로 되돌립니다.",
+        "Sorted by «{name}», smallest first. Ctrl+Z undoes it.",
+    ),
+    (
+        "«{name}» 열의 큰 값부터 정렬했습니다. Ctrl+Z로 되돌립니다.",
+        "Sorted by «{name}», largest first. Ctrl+Z undoes it.",
+    ),
+    (
+        "«{title}» 노드의 프롬프트에 붙이기",
+        "Add to the prompt of «{title}»",
+    ),
+    ("«{value}»인 행만 보기", "Show only rows with «{value}»"),
+    (
+        "«{value}»인 행만 보입니다 ({n}행 숨김). 표 메뉴의 «거르기 해제»로 모두 봅니다.",
+        "Showing only rows with «{value}» ({n} hidden). «Clear filter» in the table menu shows them all.",
+    ),
+    ("가운데", "Center"),
+    ("거르기 해제", "Clear filter"),
+    (
+        "거르기를 해제한 뒤 칸을 합칠 수 있습니다.",
+        "Clear the filter before merging cells.",
+    ),
+    (
+        "고른 노드의 프롬프트에 붙이기",
+        "Add to the selected node's prompt",
+    ),
+    ("내보내기·AI로", "Export & AI"),
+    ("노드 하나를 먼저 고르세요", "Select one node first"),
+    ("노드·메모·표 검색", "Search nodes, notes and tables"),
+    (
+        "다른 합친 칸과 겹쳐 합칠 수 없습니다.",
+        "These cells overlap other merged cells, so they cannot be merged.",
+    ),
+    (
+        "다음 표를 바탕으로 답하세요.",
+        "Answer based on the following table.",
+    ),
+    ("아래 계산 줄", "Total row"),
+    ("아래에 행 {n}개 추가", "Insert {n} rows below"),
+    ("엑셀 파일로 저장…", "Save as Excel file…"),
+    (
+        "여러 행을 합친 칸이 있으면 거를 수 없습니다.",
+        "A table with cells merged across rows cannot be filtered.",
+    ),
+    ("열 {n}개 삭제", "Delete {n} columns"),
+    ("열 너비 같게", "Equal column widths"),
+    ("열 너비를 글에 맞추기", "Fit column widths to the text"),
+    ("열 맞춤", "Column alignment"),
+    ("열을 오른쪽으로", "Move column right"),
+    ("열을 왼쪽으로", "Move column left"),
+    ("오른쪽에 열 {n}개 추가", "Insert {n} columns to the right"),
+    ("왼쪽에 열 {n}개 추가", "Insert {n} columns to the left"),
+    ("위에 행 {n}개 추가", "Insert {n} rows above"),
+    (
+        "이 노드의 출력에 표가 없습니다.",
+        "This node's output has no table.",
+    ),
+    ("이 표로 새 노드 만들기", "New node from this table"),
+    ("일치하는 항목 없음", "No matches"),
+    ("자동 (숫자는 오른쪽)", "Auto (numbers to the right)"),
+    ("작은 값부터 정렬", "Sort smallest first"),
+    ("정렬·거르기", "Sort & filter"),
+    (
+        "제목·메모·표 검색 (Ctrl+F)",
+        "Search titles, notes and tables (Ctrl+F)",
+    ),
+    ("첫 행은 머리글", "First row is a header"),
+    (
+        "출력의 표를 캔버스에 놓기",
+        "Put the output's table on the canvas",
+    ),
+    ("칸", "Cells"),
+    (
+        "칸 {n}개를 복사했습니다. 엑셀에 붙여 넣을 수 있습니다.",
+        "Copied {n} cells. You can paste them into Excel.",
+    ),
+    ("칸 {n}개를 비웠습니다.", "Cleared {n} cells."),
+    ("칸 {n}개를 합쳤습니다.", "Merged {n} cells."),
+    ("칸 나누기", "Unmerge cells"),
+    ("칸 비우기", "Clear cells"),
+    ("칸 색", "Cell color"),
+    ("칸 색 없애기", "Remove cell color"),
+    ("칸 안에서 줄 바꾸기", "Wrap text in cells"),
+    ("칸 합치기", "Merge cells"),
+    ("큰 값부터 정렬", "Sort largest first"),
+    ("텍스트:", "Text:"),
+    (
+        "파일에서 표 가져오기 (CSV·엑셀)…",
+        "Import a table from a file (CSV, Excel)…",
+    ),
+    ("표", "Table"),
+    ("표 {r}행 × {c}열", "Table, {r} rows × {c} columns"),
+    ("표 모양", "Table layout"),
+    ("표 파일", "Table files"),
+    ("표:", "Table:"),
+    (
+        "표로 만들 칸이 없습니다.",
+        "There are no cells to make a table from.",
+    ),
+    (
+        "표를 «{title}» 노드의 프롬프트 끝에 붙였습니다.",
+        "Added the table to the end of the prompt of «{title}».",
+    ),
+    (
+        "표를 가져오지 못했습니다: {e}",
+        "Could not import the table: {e}",
+    ),
+    (
+        "표를 가져왔습니다: {name} ({r}행 × {c}열)",
+        "Imported a table: {name} ({r} rows × {c} columns)",
+    ),
+    (
+        "표를 새 노드의 프롬프트로 넣었습니다. 지시를 덧붙여 실행하세요.",
+        "Put the table into a new node's prompt. Add your instructions and run it.",
+    ),
+    (
+        "표를 저장하지 못했습니다: {e}",
+        "Could not save the table: {e}",
+    ),
+    (
+        "표를 파일로 저장했습니다: {name}",
+        "Saved the table to a file: {name}",
+    ),
+    (
+        "합친 칸이 걸쳐 있어 옮길 수 없습니다.",
+        "Merged cells reach across it, so it cannot be moved.",
+    ),
+    (
+        "합친 칸이 있는 행은 정렬할 수 없습니다.",
+        "Rows with merged cells cannot be sorted.",
+    ),
+    ("행 {n}개 삭제", "Delete {n} rows"),
+    ("행·열 옮기기", "Move row or column"),
+    ("행을 아래로", "Move row down"),
+    ("행을 위로", "Move row up"),
+    (
+        "칸 하나에는 {n}자까지 들어갑니다. 넘는 글은 잘랐습니다.",
+        "A cell holds up to {n} characters. The rest was cut.",
+    ),
+    (
+        "캔버스 이미지를 이미 저장하는 중입니다.",
+        "A canvas picture is already being saved.",
+    ),
+    ("캔버스를 찍는 중…", "Taking a picture of the canvas…"),
+    (
+        "캔버스 이미지를 저장했습니다: {name} ({w}×{h})",
+        "Canvas picture saved: {name} ({w}×{h})",
+    ),
+    (
+        "캔버스 이미지 저장 실패: {e}",
+        "Could not save the canvas picture: {e}",
+    ),
+    (
+        "캔버스가 보이지 않아 찍을 수 없습니다.",
+        "The canvas is not showing, so no picture can be taken.",
+    ),
+    (
+        "캔버스를 찍지 못했습니다. 창을 최소화하지 않은 채로 다시 해 보세요.",
+        "Could not take a picture of the canvas. Try again with the window not minimized.",
+    ),
+    ("캔버스 이미지를 저장하는 중…", "Saving the canvas picture…"),
+    ("캔버스를 이미지로 저장", "Save canvas as picture"),
+    ("보이는 화면 그대로", "As shown"),
+    ("전체가 보이게 맞춰서", "Fitted to show everything"),
+    ("캔버스 이미지 저장", "Save canvas picture"),
+    ("전체 캔버스 이미지 저장", "Save whole canvas picture"),
+    (
+        "보이는 캔버스를 그대로 PNG로 · 확대 바·미니맵은 빼고",
+        "The canvas as shown, as a PNG · without the zoom bar and minimap",
+    ),
+    (
+        "노드·메모·표가 모두 보이게 맞춘 뒤 찍고, 보던 화면으로 돌아옵니다",
+        "Fits every node, note and table into view, takes the picture, then goes back to your view",
+    ),
+    (
+        "보이는 곳에 바탕 없는 글 · 캔버스 우클릭으로도",
+        "Text with no paper where you are looking · also from the canvas right-click menu",
+    ),
+    (
+        "보이는 곳에 3×3 표 · 크기는 캔버스 우클릭에서 고르기",
+        "A 3×3 table where you are looking · pick its size from the canvas right-click menu",
+    ),
+    ("여기에 텍스트 추가", "Add text here"),
+    ("여기에 표 추가", "Add a table here"),
+    ("텍스트 추가", "Add text"),
+    ("표 추가", "Add table"),
+    (
+        "텍스트를 추가했습니다. 바로 입력하세요.",
+        "Text added. Type away.",
+    ),
+    (
+        "텍스트를 추가했습니다. 확대하면 입력할 수 있습니다.",
+        "Text added. Zoom in to type in it.",
+    ),
+    (
+        "표를 추가했습니다. 칸을 눌러 입력하고, Tab으로 다음 칸으로 갑니다.",
+        "Table added. Click a cell to type in it; Tab goes to the next cell.",
+    ),
+    (
+        "표를 추가했습니다. 확대하면 입력할 수 있습니다.",
+        "Table added. Zoom in to type in it.",
+    ),
+    ("텍스트를 입력하세요", "Type text"),
+    (
+        "드래그: 이동 · 우클릭: 서식·복제·삭제",
+        "Drag: move · Right-click: format, duplicate, delete",
+    ),
+    (
+        "드래그: 이동 · 우클릭: 행·열·복사·삭제",
+        "Drag: move · Right-click: rows, columns, copy, delete",
+    ),
+    ("텍스트 복제", "Duplicate text"),
+    ("텍스트 삭제", "Delete text"),
+    ("텍스트를 삭제했습니다.", "Text deleted."),
+    ("텍스트를 복사했습니다.", "Text copied."),
+    ("위에 행 추가", "Insert row above"),
+    ("아래에 행 추가", "Insert row below"),
+    ("왼쪽에 열 추가", "Insert column left"),
+    ("오른쪽에 열 추가", "Insert column right"),
+    ("행 삭제", "Delete row"),
+    ("열 삭제", "Delete column"),
+    ("표 복사 (엑셀용)", "Copy table (for Excel)"),
+    ("Markdown 표로 복사", "Copy as Markdown table"),
+    ("표 복제", "Duplicate table"),
+    ("표 삭제", "Delete table"),
+    ("표를 삭제했습니다.", "Table deleted."),
+    (
+        "표를 복사했습니다. 엑셀에 붙여 넣을 수 있습니다.",
+        "Table copied. You can paste it into Excel.",
+    ),
+    (
+        "표를 Markdown으로 복사했습니다.",
+        "Table copied as Markdown.",
+    ),
+    (
+        "붙여 넣었습니다: {r}행 × {c}열",
+        "Pasted: {r} rows × {c} columns",
+    ),
+    (
+        "표는 {r}행 × {c}열까지입니다.",
+        "A table holds up to {r} rows × {c} columns.",
+    ),
+    ("표 {c}열 × {r}행", "Table: {c} columns × {r} rows"),
+    ("크기를 고르세요", "Pick a size"),
+    ("여기에 이미지 추가", "Add a picture here"),
+    ("이미지 추가", "Add picture"),
+    (
+        "파일에서 고르기 · 캡처한 화면은 캔버스에서 Ctrl+V",
+        "Pick a file · paste a screenshot on the canvas with Ctrl+V",
+    ),
+    (
+        "이미지를 추가했습니다. 끌어서 옮기고, 모서리를 끌어 크기를 바꾸세요.",
+        "Picture added. Drag it to move it, and drag its corner to resize it.",
+    ),
+    (
+        "이미지를 넣지 못했습니다: {e}",
+        "Could not add the picture: {e}",
+    ),
+    (
+        "파일이 너무 큽니다 (64MB까지)",
+        "The file is too large (64 MB at most)",
+    ),
+    (
+        "그림 파일이 아닙니다 (PNG·JPG·GIF·WebP·BMP)",
+        "Not a picture file (PNG, JPG, GIF, WebP, BMP)",
+    ),
+    (
+        "그림이 너무 큽니다 (한 변 16,384px까지)",
+        "The picture is too large (16,384 px per side at most)",
+    ),
+    ("이미지를 바꿨습니다.", "Picture replaced."),
+    ("이미지 바꾸기", "Replace picture"),
+    ("원래 비율로", "Original proportions"),
+    ("이미지 복제", "Duplicate picture"),
+    ("이미지 삭제", "Delete picture"),
+    ("이미지를 삭제했습니다.", "Picture deleted."),
+    ("이미지를 찾을 수 없습니다", "Picture not found"),
     ("다시 실행", "Redo"),
     ("100% 보기", "Zoom to 100%"),
     ("미니맵 보기", "Show minimap"),
@@ -2474,7 +3295,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("디스코드 웹훅", "Discord webhook"),
     ("웹훅 주소", "Webhook URL"),
     ("왓츠앱 Cloud API", "WhatsApp Cloud API"),
-    ("토큰", "Token"),
     ("발신 번호 ID", "Sender number ID"),
     ("수신 번호", "Recipient number"),
     (
@@ -2523,7 +3343,6 @@ const EN_TABLE: &[(&str, &str)] = &[
         "Moves the canvas to this node",
     ),
     ("한 번 더 눌러 삭제", "Press again to delete"),
-    ("모델 기본값", "Default model"),
     ("입력", "Inputs"),
     ("연결된 입력이 없습니다", "No inputs connected"),
     ("연결 끊기", "Disconnect"),
@@ -2543,7 +3362,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("AI 일괄", "AI for all"),
     ("바꿀 AI 선택", "Choose AI"),
     ("정렬", "Align"),
-    ("그룹으로 묶기", "Group"),
     ("온도", "Temperature"),
     ("최대 토큰", "Max tokens"),
     ("추론 깊이", "Reasoning"),
@@ -2916,7 +3734,11 @@ const EN_TABLE: &[(&str, &str)] = &[
         "Click: unlink · right-click: menu",
     ),
     ("클릭: 노드로 이동", "Click: go to node"),
-    ("연결 끊기", "Unlink"),
+    // 12-19 i18n-core: the second meanings of keys that had two English values (the first
+    // entry won, so these never showed).
+    ("연결선 끊기", "Unlink"),
+    ("기본 모델로", "Default model"),
+    ("인증 토큰", "Token"),
     ("양방향으로 만들기", "Make bidirectional"),
     ("단방향으로 되돌리기", "Back to one-way"),
     ("단방향으로 되돌렸습니다.", "Reverted to one-way link."),
@@ -3235,7 +4057,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("보기", "Preview"),
     ("삭제 확인", "Confirm delete"),
     ("한 번 더 누르면 삭제됩니다.", "Press again to delete."),
-    ("대기", "Idle"),
     ("완료", "Done"),
     ("오류", "Error"),
     ("실행 중…", "Running…"),
@@ -3306,6 +4127,24 @@ const EN_TABLE: &[(&str, &str)] = &[
     (
         "노드 '{title}' 받아 적는 중… ({engine})",
         "Node '{title}' transcribing… ({engine})",
+    ),
+    // 12-19 voice
+    ("올리는 중", "uploading"),
+    ("받아 적는 중", "transcribing"),
+    ("동기 처리 중", "processing in one request"),
+    ("{m}분 {s}초", "{m}m {s}s"),
+    ("{h}시간 {m}분", "{h}h {m}m"),
+    (
+        "{name}: {engine} 작업 {job}의 결과를 받지 못했습니다 — {e}",
+        "{name}: could not get the result of {engine} job {job} — {e}",
+    ),
+    (
+        "연결된 오디오 노드 '{title}'에 소리 파일이 없습니다 — 그 노드를 먼저 실행하세요",
+        "The linked audio node '{title}' has no sound file — run that node first",
+    ),
+    (
+        "{name}: 이 WAV 형식(코드 {code})은 나눌 수 없습니다 — 25MB 이하로 줄이거나 RTZR·CLOVA·Gemini 엔진을 쓰세요",
+        "{name}: this WAV format (code {code}) cannot be split — make it 25 MB or smaller, or use the RTZR, CLOVA or Gemini engine",
     ),
     ("녹음으로 문서 만들기", "Document from a recording"),
     (
@@ -3394,7 +4233,6 @@ const EN_TABLE: &[(&str, &str)] = &[
         "선택한 노드는 실행할 게 없습니다 (OFF·빈 프롬프트·실행 중 제외).",
         "Nothing runnable in the selection (OFF, empty or busy nodes excluded).",
     ),
-    ("선택 실행", "Selected run"),
     (
         "선택 실행 완료. 전체 결과 버튼으로 모아보세요.",
         "Selected run complete. See All results.",
@@ -4092,7 +4930,7 @@ const EN_TABLE: &[(&str, &str)] = &[
         "앞 노드들부터 이 노드까지 실행합니다",
         "Runs the nodes before this one, then this one",
     ),
-    ("건너뜀", "Skip"),
+    ("건너뛰기", "Skip"),
     ("답한 입력만으로 실행", "Run on the inputs that answered"),
     (
         "실패 내용까지 받아 실행",
@@ -4513,10 +5351,6 @@ const EN_TABLE: &[(&str, &str)] = &[
         "e.g. what budget did last quarter's meeting set?",
     ),
     (
-        "참고 자료(번호가 붙은 문서 조각)만 근거로 답하고, 쓴 자료의 번호를 [1]처럼 붙이세요. 자료에 없는 내용이면 없다고 말하세요.",
-        "Answer only from the reference material (numbered document passages) and cite the numbers you used, like [1]. If the material does not say, say so.",
-    ),
-    (
         "지식 묶음 '{name}' 색인 완료: 파일 {f}개 · 조각 {c}개 · 건너뜀 {s}개",
         "Knowledge base '{name}' indexed: {f} files · {c} chunks · {s} skipped",
     ),
@@ -4693,6 +5527,24 @@ const EN_TABLE: &[(&str, &str)] = &[
     ),
     (" (지금)", " (now)"),
     ("그 판 → 지금", "That version → now"),
+    // 12-19 documents
+    (
+        "프롬프트 +{plus}줄 −{minus}줄",
+        "Prompt +{plus} −{minus} lines",
+    ),
+    ("시스템 지시", "System instructions"),
+    ("연결선", "Links"),
+    ("켬", "On"),
+    ("끔", "Off"),
+    ("세부 설정", "Other settings"),
+    (
+        "[문서가 너무 커서 앞 {n}MB만 읽었습니다]",
+        "[The document is too large: only the first {n} MB was read]",
+    ),
+    (
+        "읽지 못했던 저장 파일을 따로 보관하고 자동 저장을 다시 켰습니다: {path}",
+        "Set the unreadable save file aside and turned autosave back on: {path}",
+    ),
     (
         "실행에 영향을 주는 차이가 없습니다.",
         "Nothing that changes a run differs.",
@@ -5477,6 +6329,16 @@ fn en(key: &str) -> Option<&'static str> {
     MAP.get(key).copied()
 }
 
+/// Every Korean key of the tables that starts with `prefix`: checks that must know a message
+/// in every language are built from its keys (the failure marks of `node::fail_mark`).
+pub(crate) fn keys_starting_with(prefix: &str) -> impl Iterator<Item = &'static str> + '_ {
+    EN_TABLE
+        .iter()
+        .chain(EN_RUNTIME)
+        .map(|&(key, _)| key)
+        .filter(move |key| key.starts_with(prefix))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5512,6 +6374,27 @@ mod tests {
         assert_eq!(
             en("3번 노드 'A': 반복 프롬프트에 {{item}}이 없습니다."),
             "Node 3 'A': the repeat prompt has no {{item}}."
+        );
+    }
+
+    /// I9: a name the person gave (quoted in the Korean source) stays as they wrote it in
+    /// every language, also in the 12 that quote with „“, «», “” or 「」.
+    #[test]
+    fn a_quoted_name_is_not_translated_in_any_language() {
+        // "요약" is also a key (Summarize): the node's title must not become that word.
+        for lang in Lang::ALL {
+            let out = translated(lang, "2번 노드 '요약': 순환 연결을 끊었습니다.");
+            let head = (lang != Lang::Ko)
+                .then(|| lookup(lang, "{}번 노드 '{}'"))
+                .flatten()
+                .unwrap_or("{}번 노드 '{}'")
+                .replacen("{}", "2", 1)
+                .replacen("{}", "요약", 1);
+            assert!(out.starts_with(&head), "{}: {out}", lang.code());
+        }
+        assert_eq!(
+            translated(Lang::Ru, "노드 '요약' 실행 실패."),
+            "«요약»: сбой."
         );
     }
 
@@ -5559,19 +6442,49 @@ mod tests {
         assert_eq!(translated(Lang::En, "서버가 보낸 글"), "서버가 보낸 글");
     }
 
-    /// Korean string literals in `src` that are the message of `Err(…)`, `format!(…)`,
-    /// `ok_or(…)` or `ok_or_else(|| …)`, outside comments and the test module, with their
-    /// line numbers. Escapes are read as Rust does (a `\` line break drops the indent).
-    fn message_literals(src: &str) -> Vec<(String, usize)> {
-        let end = [
-            "\n#[cfg(test)]\nmod tests",
-            "\n#[cfg(test)]\npub(crate) mod tests",
-        ]
-        .iter()
-        .filter_map(|m| src.find(m))
-        .min()
-        .unwrap_or(src.len());
-        let src = &src[..end];
+    /// `src` with its `#[cfg(test)]` items blanked (their lines kept, so line numbers hold):
+    /// an item runs to its closing line at the attribute's indent, or is one line ending
+    /// in `;`.
+    fn without_test_items(src: &str) -> String {
+        let lines: Vec<&str> = src.split('\n').collect();
+        let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+        let mut i = 0;
+        while i < lines.len() {
+            let line = lines[i];
+            if line.trim() != "#[cfg(test)]" {
+                out.push(line);
+                i += 1;
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            out.push("");
+            i += 1;
+            let one_line = lines.get(i).is_some_and(|l| l.trim_end().ends_with(';'));
+            while !one_line && i < lines.len() {
+                let l = lines[i];
+                let closes = l.len() - l.trim_start().len() == indent
+                    && matches!(l.trim(), "}" | "};" | "]" | "];" | ")" | ");");
+                out.push("");
+                i += 1;
+                if closes {
+                    break;
+                }
+            }
+            if one_line {
+                out.push("");
+                i += 1;
+            }
+        }
+        out.join("\n")
+    }
+
+    /// Korean string literals in `src` that are a message: of `Err(…)`, `format!(…)`,
+    /// `write!(f, …)`, `ok_or(…)`, a closure (`|| …`, `|_| …`, `|e| …`) or an error's
+    /// variant (`JobError::Other(…)`), outside comments and `#[cfg(test)]` items, with
+    /// their line numbers and whether they are a format string (its `{{` is one brace at
+    /// run time). Escapes are read as Rust does (a `\` line break drops the indent).
+    fn message_literals(src: &str) -> Vec<(String, usize, bool)> {
+        let src = &without_test_items(src);
         let b = src.as_bytes();
         let mut out = Vec::new();
         let mut i = 0;
@@ -5625,39 +6538,146 @@ mod tests {
                 continue;
             }
             let before = src[..start].trim_end();
-            if ["Err(", "format!(", "ok_or(", "||"]
+            let format = ["format!(", "write!(f,"]
                 .iter()
-                .any(|opener| before.ends_with(opener))
+                .any(|opener| before.ends_with(opener));
+            // `JobError::Other(`, `crate::llm::LlmError::Transport(`: an error's variant.
+            let variant = before.strip_suffix('(').is_some_and(|b| {
+                b.rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+                    .next()
+                    .is_some_and(|path| path.contains("Error::"))
+            });
+            if format
+                || variant
+                || ["Err(", "ok_or(", "||", "map_err(|_|", "map_err(|e|"]
+                    .iter()
+                    .any(|opener| before.ends_with(opener))
             {
-                out.push((text, src[..start].matches('\n').count() + 1));
+                out.push((text, src[..start].matches('\n').count() + 1, format));
             }
         }
         out
     }
 
-    /// The messages of the modules whose errors are shown in the UI through `translated`
-    /// (knowledge bases, evaluation datasets) each have an English entry: without one an
-    /// English user read Korean. Static and exact: a new message without an entry fails here.
+    /// The text `message` shows at run time with every value a plain `x`: a format
+    /// string's `{{` is one brace and its `{…}` a value.
+    fn filled(message: &str, format: bool) -> String {
+        if !format {
+            return message.to_string();
+        }
+        let mut out = String::new();
+        let mut rest = message;
+        while let Some(at) = rest.find(['{', '}']) {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at..];
+            if tail.starts_with("{{") || tail.starts_with("}}") {
+                out.push_str(&tail[..1]);
+                rest = &tail[2..];
+            } else if let Some(close) = tail.strip_prefix('{').and_then(|t| t.find('}')) {
+                out.push('x');
+                rest = &tail[close + 2..];
+            } else {
+                out.push_str(&tail[..1]);
+                rest = &tail[1..];
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// The source files the app is built from: every `src/*.rs` but the test-only modules
+    /// (`#[cfg(test)] mod qc;` in main.rs).
+    fn app_sources() -> Vec<(String, String)> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let read = |name: &str| {
+            std::fs::read_to_string(dir.join(name))
+                .unwrap()
+                .replace("\r\n", "\n")
+        };
+        let main = read("main.rs");
+        let test_only: Vec<String> = main
+            .split("#[cfg(test)]\nmod ")
+            .skip(1)
+            .filter_map(|rest| rest.split_once(';').map(|(m, _)| format!("{m}.rs")))
+            .collect();
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".rs") && !test_only.contains(n))
+            .collect();
+        names.sort();
+        names
+            .into_iter()
+            .map(|n| {
+                let text = read(&n);
+                (n, text)
+            })
+            .collect()
+    }
+
+    /// Every Korean message of every source file reads in English through `translated`,
+    /// the way job errors (`JobError::display`), statuses and notices reach the screen:
+    /// a message without an entry showed Korean in all 33 other languages (100-odd job
+    /// errors did, the scan read four files). Static and exact: a new message without an
+    /// entry fails here.
     #[test]
     fn korean_messages_shown_through_translation_have_english() {
-        const FILES: &[&str] = &["knowledge.rs", "evals.rs", "kbapp.rs", "suiteapp.rs"];
         // Text written for a model, not shown to a person.
-        const FOR_THE_MODEL: &[&str] = &["[{}] {} · {}–{}줄 · {:.2}\n{}"];
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        const FOR_THE_MODEL: &[&str] = &[
+            "[{}] {} · {}–{}줄 · {:.2}\n{}",
+            "\n\n[첨부 파일이 잘렸습니다: 전체 {total}자 중 앞 {room}자만 포함]",
+            "[이 스킬의 다음 절은 길이 한도로 빠졌습니다: {}]\n",
+        ];
+        // Not a message: text read back as it is (an attached workbook's sheet marker, a
+        // transcript's speaker labels), the characters a figure may hold, and (by their
+        // start, below) the XML of a generated file and the demo model's answer.
+        const NOT_A_MESSAGE: &[&str] = &[
+            "[시트 {name}]\n",
+            "화자 {n}: {t}",
+            " .,%+-−~$₩€£¥원만억천개명건배회x×()",
+        ];
+        let not_a_message = |m: &str| {
+            NOT_A_MESSAGE.contains(&m)
+                || m.starts_with('<')
+                || m.starts_with("{XML_HEAD}")
+                || m.starts_with("[개별 출력]")
+        };
+        // Other branches' items (12-19): a transcript job's progress (voice) and the lines
+        // of a version comparison (documents) are to go through `t` where they are made.
+        const MADE_IN_PLACE: &[&str] = &[
+            "{name} · Gnani · 올리는 중",
+            "{name} · Gemini · 올리는 중",
+            "{name} · Gemini · 받아 적는 중",
+            "{name} · RTZR · 올리는 중",
+            "{name} · CLOVA · 올리는 중",
+            "{name} · CLOVA · 동기 처리 중",
+            "{sec}초",
+            "{m}분 {sec}초",
+            "{h}시간 {m}분",
+            "~ '{}' → '{}': 제목",
+            "~ '{name}': 모드 {} → {}",
+            "~ '{name}': 프롬프트 +{plus}줄 −{minus}줄",
+            "~ '{name}': 시스템 지시",
+            "~ '{name}': 연결",
+            "~ '{name}': 세부 설정",
+        ];
         let mut missing = Vec::new();
         let mut seen = 0;
-        for file in FILES {
-            let text = std::fs::read_to_string(dir.join(file))
-                .unwrap()
-                .replace("\r\n", "\n");
-            for (message, line) in message_literals(&text) {
+        for (file, text) in app_sources() {
+            for (message, line, format) in message_literals(&text) {
                 seen += 1;
-                if en(&message).is_none() && !FOR_THE_MODEL.contains(&message.as_str()) {
+                let exempt = FOR_THE_MODEL.contains(&message.as_str())
+                    || MADE_IN_PLACE.contains(&message.as_str())
+                    || not_a_message(&message);
+                let english = translated(Lang::En, &filled(&message, format));
+                let korean_left = english.chars().any(|c| ('가'..='힣').contains(&c));
+                if korean_left && !exempt {
                     missing.push(format!("{file}:{line}: {message}"));
                 }
             }
         }
-        assert!(seen >= 20, "the scan found only {seen} messages");
+        assert!(seen >= 300, "the scan found only {seen} messages");
         assert!(missing.is_empty(), "영어 번역이 없는 메시지: {missing:#?}");
         // A filled-in message reads in English around its values.
         assert_eq!(
@@ -5673,8 +6693,63 @@ mod tests {
     #[test]
     fn the_message_scan_reads_rust_strings() {
         let src = "fn a() {\n    // Err(\"주석\")\n    let q = '\"';\n    return Err(\"첫째\".into());\n    x.ok_or_else(|| format!(\"둘째 {e}\"));\n    y.map(|_| \"셋째\");\n    Err(\"이어진 \\\n        글\")\n}\n";
-        let found: Vec<String> = message_literals(src).into_iter().map(|(m, _)| m).collect();
+        let found: Vec<String> = message_literals(src)
+            .into_iter()
+            .map(|(m, _, _)| m)
+            .collect();
         assert_eq!(found, ["첫째", "둘째 {e}", "이어진 글"]);
+        // An error's variant, a `map_err` closure and a `Display`; a test item is skipped,
+        // the code after it is read.
+        let src = "fn b() {\n    JobError::Other(\"넷째\".into());\n    r.map_err(|_| \"다섯째\");\n    write!(f, \"여섯째 {{x}} {e}\")\n}\n#[cfg(test)]\nfn fake(\n    a: u8,\n) -> R {\n    Err(\"시험\".into())\n}\n#[cfg(test)]\nuse x::y;\nfn c() {\n    crate::llm::LlmError::Transport(\"일곱째\".into());\n}\n";
+        let found: Vec<(String, usize, bool)> = message_literals(src);
+        let words: Vec<&str> = found.iter().map(|(m, _, _)| m.as_str()).collect();
+        assert_eq!(words, ["넷째", "다섯째", "여섯째 {{x}} {e}", "일곱째"]);
+        assert_eq!(found[3].1, 15, "line numbers hold past a skipped item");
+        assert!(found[2].2 && !found[0].2);
+        assert_eq!(filled(&found[2].0, true), "여섯째 {x} x");
+        assert_eq!(
+            filled("{{env:…}}가 닫히지 않았습니다", false),
+            "{{env:…}}가 닫히지 않았습니다"
+        );
+    }
+
+    /// A message made of known parts reads in English: a name or a service before its
+    /// error, a detail after it.
+    #[test]
+    fn a_known_message_after_a_name_or_before_a_detail_translates() {
+        let en = |s: &str| translated(Lang::En, s);
+        assert_eq!(
+            en("a.wav: 녹음에 소리가 없습니다 (ERROR_AUDIO_EMPTY x)"),
+            "a.wav: The recording has no sound (ERROR_AUDIO_EMPTY x)"
+        );
+        assert_eq!(
+            en("RTZR 사용량 한도를 넘었습니다 ({\"code\":\"A0001\"})"),
+            "The RTZR usage limit was exceeded ({\"code\":\"A0001\"})"
+        );
+        assert_eq!(
+            en("notes.txt: 파일이 너무 큽니다"),
+            "notes.txt: The file is too large"
+        );
+        // Problems joined one per line (a crawl that read no page).
+        assert_eq!(
+            en("내부 주소라서 건너뜀: http://10.0.0.1/\nrobots.txt가 막은 페이지: http://x/"),
+            "Skipped, an internal address: http://10.0.0.1/\nPage blocked by robots.txt: http://x/"
+        );
+        // An app hint before the server's body, as a job error shows it.
+        let shown = crate::run::JobError::ApiStatus(
+            429,
+            "RTZR 사용량 한도를 넘었습니다 ({\"code\":\"A0001\"})".to_string(),
+        )
+        .display(Lang::En);
+        assert!(
+            shown.contains("The RTZR usage limit was exceeded ({"),
+            "{shown}"
+        );
+        // Unknown parts are left as they are.
+        assert_eq!(en("a: 모르는 말 (x)"), "a: 모르는 말 (x)");
+        let de = translated(Lang::De, "a.wav: 녹음에 소리가 없습니다 (x)");
+        assert!(de.starts_with("a.wav: ") && de.ends_with(" (x)"), "{de}");
+        assert!(!de.chars().any(|c| ('가'..='힣').contains(&c)), "{de}");
     }
 
     #[test]
@@ -5727,6 +6802,17 @@ mod tests {
         assert_eq!(lang(0x041A), Lang::Hr);
         assert_eq!(lang(0x0C1A), Lang::Sr);
         assert_eq!(lang(0x0439), Lang::En, "Hindi is not offered");
+        // I12: the neutral Traditional Chinese is Traditional; Bosnian goes by its letters.
+        assert_eq!(lang(0x7C04), Lang::ZhTw);
+        assert_eq!(lang(0x0004), Lang::ZhCn);
+        assert_eq!(lang(0x141A), Lang::Hr, "Bosnian (Latin)");
+        assert_eq!(lang(0x781A), Lang::Hr, "Bosnian");
+        assert_eq!(lang(0x201A), Lang::Sr, "Bosnian (Cyrillic)");
+        assert_eq!(Lang::from_locale("bs-BA"), Lang::Hr);
+        assert_eq!(Lang::from_locale("bs-Cyrl-BA"), Lang::Sr);
+        // Serbian in Latin letters stays Serbian: the language, which its readers read in
+        // both scripts, over the letters.
+        assert_eq!(lang(0x241A), Lang::Sr, "Serbian (Latin, Serbia)");
     }
 
     /// Settings saved before (as "ko"/"en") still read, and every language round-trips.
@@ -5805,6 +6891,102 @@ mod tests {
         }
     }
 
+    /// D1, D3: the words a node reads (`group:`, `columns:` of the data analysis, a field
+    /// type such as `(number)`) stay verbatim in every language: typed as translated
+    /// (`grupp:`, `(tal)`), the analysis silently left the grouping out.
+    #[test]
+    fn every_language_keeps_the_grammar_words() {
+        let grammar = regex::Regex::new(
+            r"(?:^|[\s(·—–])((?:group by|group|columns|column):)|\w (\((?:number|integer|int|boolean|bool|list|array|string|text)\)):",
+        )
+        .unwrap();
+        let words = |text: &str| -> Vec<String> {
+            grammar
+                .captures_iter(text)
+                .filter_map(|c| c.get(1).or(c.get(2)).map(|m| m.as_str().to_string()))
+                .collect()
+        };
+        let mut checked = 0;
+        let mut problems = Vec::new();
+        for (ko, en) in all_keys() {
+            let want = words(en);
+            if want.is_empty() {
+                continue;
+            }
+            checked += 1;
+            for lang in Lang::ALL {
+                let Some(text) = locale(lang).and_then(|table| table.get(ko)) else {
+                    continue;
+                };
+                let lost: Vec<&String> =
+                    want.iter().filter(|w| !text.contains(w.as_str())).collect();
+                if !lost.is_empty() {
+                    problems.push(format!("{}: {lost:?} in {text}", lang.code()));
+                }
+            }
+        }
+        assert!(checked >= 5, "only {checked} keys hold grammar words");
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// D2: a piece joined to the text before or after it (" · 입력 {n}개…") keeps the
+    /// separator the English has, so it is not glued to its neighbour. Chinese and Japanese
+    /// may open with a bracket instead of the space (their own typography, D5).
+    #[test]
+    fn fragments_keep_their_separators() {
+        fn lead(s: &str) -> &str {
+            let rest = s.trim_start();
+            let rest = rest
+                .strip_prefix(['·', '•', '—', '–', '|'])
+                .map_or(rest, str::trim_start);
+            &s[..s.len() - rest.len()]
+        }
+        fn trail(s: &str) -> &str {
+            let rest = s.trim_end();
+            let rest = rest
+                .strip_suffix(['·', '•', '—', '–', '|'])
+                .map_or(rest, str::trim_end);
+            &s[rest.len()..]
+        }
+        let mut problems = Vec::new();
+        for (ko, en) in all_keys() {
+            if lead(en).is_empty() && trail(en).is_empty() {
+                continue;
+            }
+            for lang in Lang::ALL {
+                let Some(text) = locale(lang).and_then(|table| table.get(ko)) else {
+                    continue;
+                };
+                let bracket = matches!(lang, Lang::Ja | Lang::ZhCn | Lang::ZhTw)
+                    && lead(en) == " "
+                    && lead(text).is_empty()
+                    && text.starts_with(['（', '「', '【', '(']);
+                if (lead(text) != lead(en) && !bracket) || trail(text) != trail(en) {
+                    problems.push(format!("{}: {en:?} -> {text:?}", lang.code()));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// D4: a Korean key has one English meaning. The first entry wins, so a second
+    /// ("대기" Idle beside Wait, "토큰" Token beside Tokens) was never shown.
+    #[test]
+    fn no_key_has_two_english_meanings() {
+        let mut first: HashMap<&str, &str> = HashMap::new();
+        let mut twice = Vec::new();
+        for &(ko, en) in EN_TABLE.iter().chain(EN_RUNTIME) {
+            match first.get(ko) {
+                Some(&seen) if seen != en => twice.push(format!("{ko}: {seen:?} / {en:?}")),
+                Some(_) => {}
+                None => {
+                    first.insert(ko, en);
+                }
+            }
+        }
+        assert!(twice.is_empty(), "{twice:#?}");
+    }
+
     /// A language looks its keys up in its own table, fills templates with its own words,
     /// and falls back to English, then Korean, for a key it lacks.
     #[test]
@@ -5851,6 +7033,40 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(crate::store::backup_path(&path));
         assert_eq!(again.config.lang, Lang::Ko);
+    }
+
+    /// I10: a save file that cannot be read keeps no language either: an English system
+    /// starts in English (it started in Korean), its notice and samples too.
+    #[test]
+    fn an_unreadable_save_starts_in_the_system_language() {
+        let path = crate::store::store_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_file(crate::store::backup_path(&path));
+        std::fs::write(&path, "{\"nodes\":[{\"broken").unwrap();
+        FAKE_LOCALE.with(|f| *f.borrow_mut() = Some("en-US".into()));
+        let ctx = eframe::egui::Context::default();
+        let app = crate::state::App::new(&eframe::CreationContext::_new_kittest(ctx));
+        FAKE_LOCALE.with(|f| *f.borrow_mut() = None);
+        let dir = path.parent().unwrap();
+        let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(&stem) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        assert_eq!(app.config.lang, Lang::En);
+        assert!(
+            !app.status.chars().any(|c| ('가'..='힣').contains(&c)),
+            "{}",
+            app.status
+        );
+        assert!(
+            app.nodes
+                .iter()
+                .any(|n| n.title == t(Lang::En, "아이디어 1")),
+            "samples in English"
+        );
     }
 
     #[test]

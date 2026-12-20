@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::i18n::{Lang, t};
 use crate::liveai::{Origin, Source};
-use crate::node::{NodeMode, PromptNode};
+use crate::node::{FailMark, NodeMode, PromptNode};
 use crate::web::SearchHit;
 
 /// How long a search answer or a page is reused.
@@ -564,23 +564,22 @@ fn previous(node: &PromptNode) -> Option<&str> {
         .filter(|p| !p.trim().is_empty() && *p != node.output)
 }
 
-/// The marks a failed result starts with, in both languages (nodes write `[error] `, the
-/// live AI shows `[Error]`).
-const ERROR_MARKS: [&str; 3] = ["[오류]", "[error]", "[Error]"];
-const SKIP_MARKS: [&str; 3] = ["[건너뜀]", "[skipped]", "[Skipped]"];
+/// The marks a failed result starts with, in every UI language (`node::fail_mark`; a result
+/// keeps the language it was written in).
+const ERROR_MARKS: &[FailMark] = &[FailMark::Error];
+const SKIP_MARKS: &[FailMark] = &[FailMark::Skipped];
 
-fn starts_with_any(text: &str, marks: &[&str]) -> bool {
-    let t = text.trim_start();
-    marks.iter().any(|m| t.starts_with(m))
+fn starts_with_any(text: &str, marks: &[FailMark]) -> bool {
+    crate::node::fail_mark(text.trim_start()).is_some_and(|m| marks.contains(&m))
 }
 
 /// Whether a result is an error or a skip notice (the menu offers a diagnosis).
 pub(crate) fn is_error_output(text: &str) -> bool {
-    starts_with_any(text, &ERROR_MARKS) || starts_with_any(text, &SKIP_MARKS)
+    starts_with_any(text, ERROR_MARKS) || starts_with_any(text, SKIP_MARKS)
 }
 
 /// Marks of a result a person stopped: rejected at an approval, or cancelled.
-const STOP_MARKS: [&str; 4] = ["[거절됨]", "[rejected]", "[취소됨]", "[cancelled]"];
+const STOP_MARKS: &[FailMark] = &[FailMark::Rejected, FailMark::Cancelled];
 
 /// Ids up the inputs of `id` that ended it: an error, or a person's rejection or cancel,
 /// nearest first. Only skipped nodes are walked through: a node that answered stands
@@ -600,12 +599,12 @@ fn failed_above(id: usize, nodes: &[PromptNode]) -> Vec<usize> {
             }
             match nodes.iter().find(|n| n.id == i) {
                 Some(up)
-                    if starts_with_any(&up.output, &ERROR_MARKS)
-                        || starts_with_any(&up.output, &STOP_MARKS) =>
+                    if starts_with_any(&up.output, ERROR_MARKS)
+                        || starts_with_any(&up.output, STOP_MARKS) =>
                 {
                     out.push(i)
                 }
-                Some(up) if starts_with_any(&up.output, &SKIP_MARKS) => todo.push(i),
+                Some(up) if starts_with_any(&up.output, SKIP_MARKS) => todo.push(i),
                 _ => {}
             }
         }
@@ -616,10 +615,46 @@ fn failed_above(id: usize, nodes: &[PromptNode]) -> Vec<usize> {
 /// A skip the run's own spending or token limit caused (no node above failed).
 fn limit_skip(text: &str) -> bool {
     let t = text.trim_start();
-    starts_with_any(t, &SKIP_MARKS)
-        && ["비용 상한", "토큰 상한", "spending limit", "token limit"]
+    starts_with_any(t, SKIP_MARKS)
+        && (["비용 상한", "토큰 상한", "spending limit", "token limit"]
             .iter()
             .any(|w| t.contains(w))
+            || says_app(
+                t,
+                &[
+                    "[건너뜀] 이번 실행의 비용 상한(${cap})에 닿았습니다 (사용 ${spent}).",
+                    "[건너뜀] 이번 실행의 토큰 상한({cap})에 닿았습니다 (사용 {spent}).",
+                ],
+            ))
+}
+
+/// Whether `out` holds one of the app's own messages (`keys`), in any UI language: an
+/// error keeps the language the app was in when it was written, so rules that knew only
+/// the Korean and English words never fired in the other 32. A message with holes is
+/// known by its longest fixed piece.
+fn says_app(out: &str, keys: &[&'static str]) -> bool {
+    keys.iter().any(|&key| {
+        Lang::ALL.iter().any(|&lang| {
+            let piece = fixed_piece(t(lang, key));
+            piece.chars().count() >= 2 && out.contains(piece)
+        })
+    })
+}
+
+/// The longest part of a message outside its `{holes}`.
+fn fixed_piece(text: &str) -> &str {
+    let mut best = "";
+    for (i, part) in text.split('{').enumerate() {
+        let fixed = match part.split_once('}') {
+            Some((_, after)) if i > 0 => after,
+            _ => part,
+        };
+        let fixed = fixed.trim_matches(|c: char| c.is_whitespace() || c == ':' || c == '：');
+        if fixed.chars().count() > best.chars().count() {
+            best = fixed;
+        }
+    }
+    best
 }
 
 /// What the app can tell about a failed or skipped node without a model: the cause where a
@@ -646,7 +681,7 @@ pub(crate) fn diagnose(id: usize, nodes: &[PromptNode], model: &str, lang: Lang)
         ),
     ];
     let out = node.output.trim_start();
-    if starts_with_any(out, &SKIP_MARKS) {
+    if starts_with_any(out, SKIP_MARKS) {
         if limit_skip(out) {
             facts.push(
                 t(
@@ -669,7 +704,7 @@ pub(crate) fn diagnose(id: usize, nodes: &[PromptNode], model: &str, lang: Lang)
         }
         for r in roots {
             let up = nodes.iter().find(|n| n.id == r).expect("found above");
-            if starts_with_any(&up.output, &STOP_MARKS) {
+            if starts_with_any(&up.output, STOP_MARKS) {
                 facts.push(
                     t(
                         lang,
@@ -728,10 +763,10 @@ fn root_rules(node: &PromptNode, nodes: &[PromptNode], lang: Lang) -> Vec<String
     let out = &node.output;
     let mut facts = Vec::new();
     if node.mode == NodeMode::MemoryRead
-        && says(
+        && (says(
             out,
             &["기억에 그런 것이 없습니다", "Nothing like that in memory"],
-        )
+        ) || says_app(out, &["기억에 그런 것이 없습니다: {spec}"]))
     {
         let key = node.prompt.trim();
         let writers: Vec<&PromptNode> = nodes
@@ -763,7 +798,19 @@ fn root_rules(node: &PromptNode, nodes: &[PromptNode], lang: Lang) -> Vec<String
             .to_string(),
         );
     }
-    if out.contains("max_tokens") || out.contains("출력 한도") {
+    if out.contains("max_tokens")
+        || out.contains("출력 한도")
+        || says_app(
+            out,
+            &[
+                "출력 한도에 닿아 도구 호출이 잘렸습니다. 최대 토큰을 늘리세요",
+                "출력 한도에 닿아 답이 비었습니다. 최대 토큰을 늘리거나 추론을 끄세요",
+                "출력 한도(max_tokens)에 닿아 답이 비었습니다. 최대 토큰을 늘리세요",
+                "출력 한도에 닿아 답이 비었습니다. 추론도 한도를 씁니다 — 최대 토큰을 늘리거나 추론 강도를 낮추세요",
+                "출력 한도에 닿아 JSON이 완성되지 않았습니다. 최대 토큰을 늘리거나 추론 강도를 낮추세요",
+            ],
+        )
+    {
         facts.push(t(lang, "출력 한도에 닿아 답이 비었습니다: 생각(추론)에 한도를 다 썼습니다. 최대 토큰을 늘리거나(예: 32000) 노력(effort)을 낮추세요. 앱은 이미 한 번 낮은 노력으로 다시 물었습니다.").to_string());
         if let Some(u) = node.last_usage {
             facts.push(
@@ -773,7 +820,18 @@ fn root_rules(node: &PromptNode, nodes: &[PromptNode], lang: Lang) -> Vec<String
             );
         }
     }
-    if says(out, &["API 키", "API key"]) || status_code(out, &["401", "403"]) {
+    if says(out, &["API 키", "API key"])
+        || says_app(
+            out,
+            &[
+                "API 키가 없습니다. 설정에서 키를 입력하세요.",
+                "API 키가 없습니다. 설정에서 키를 입력하거나 환경 변수를 지정하세요",
+                "{} API 키가 없습니다. 설정 > AI에서 공급자 DeepSeek의 키를 입력하거나 {} 환경 변수를 지정하세요",
+                "{} API 키가 없습니다. 설정 > AI > 웹 검색에서 입력하거나 {} 환경 변수를 지정하세요",
+            ],
+        )
+        || status_code(out, &["401", "403"])
+    {
         facts.push(
             t(
                 lang,
@@ -802,10 +860,22 @@ fn root_rules(node: &PromptNode, nodes: &[PromptNode], lang: Lang) -> Vec<String
             .to_string(),
         );
     }
-    if says(out, &["파일 노드가 쓸 폴더", "file node folder"]) {
+    if says(out, &["파일 노드가 쓸 폴더", "file node folder"])
+        || says_app(out, &["설정에서 파일 노드가 쓸 폴더를 먼저 고르세요"])
+    {
         facts.push(t(lang, "설정 > 실행에서 파일 노드가 쓸 폴더를 고르세요.").to_string());
     }
-    if says(out, &["시간 초과", "timed out", "Timed out"]) {
+    if says(out, &["시간 초과", "timed out", "Timed out"])
+        || says_app(
+            out,
+            &[
+                "제한 시간 초과. 다시 실행하세요.",
+                "요청 시간이 초과되었습니다",
+                "MCP 응답 시간 초과",
+                "도구 호출 시간 초과.",
+            ],
+        )
+    {
         facts.push(
             t(
                 lang,
@@ -1100,6 +1170,76 @@ mod tests {
             let facts = diagnose(1, &[node(1, NodeMode::Normal, "q", &[], out)], "m", ko);
             assert_eq!(has(&facts, "키 문제"), key, "{out}: {facts:#?}");
             assert_eq!(has(&facts, "요청 한도(429)"), rate, "{out}: {facts:#?}");
+        }
+    }
+
+    /// I5: an error written in any of the 34 languages (as the run writes it) is offered a
+    /// diagnosis and gets its rule, whatever language the app reads it in now.
+    #[test]
+    fn diagnosis_reads_errors_written_in_every_language() {
+        use crate::run::JobError;
+        let has = |facts: &[String], part: &str| facts.iter().any(|f| f.contains(part));
+        let ko = Lang::Ko;
+        for lang in Lang::ALL {
+            let error = |e: String| {
+                t(lang, "[오류] {e}{hint}")
+                    .replace("{e}", &e)
+                    .replace("{hint}", "")
+            };
+            let cases: [(NodeMode, String, &str); 5] = [
+                (
+                    NodeMode::MemoryRead,
+                    error(t(lang, "기억에 그런 것이 없습니다: {spec}").replace("{spec}", "plan")),
+                    "기억이 없으면 빈 채로 계속",
+                ),
+                (
+                    NodeMode::Normal,
+                    error(JobError::MissingKey.display(lang)),
+                    "키 문제",
+                ),
+                (
+                    NodeMode::Normal,
+                    error(crate::i18n::translated(
+                        lang,
+                        "설정에서 파일 노드가 쓸 폴더를 먼저 고르세요",
+                    )),
+                    "파일 노드가 쓸 폴더를 고르세요",
+                ),
+                (
+                    NodeMode::Normal,
+                    error(JobError::Timeout.display(lang)),
+                    "시간 초과입니다",
+                ),
+                (
+                    NodeMode::Normal,
+                    error(crate::i18n::translated(
+                        lang,
+                        "출력 한도에 닿아 답이 비었습니다. 최대 토큰을 늘리거나 추론을 끄세요",
+                    )),
+                    "출력 한도에 닿아 답이 비었습니다: 생각",
+                ),
+            ];
+            for (mode, out, rule) in cases {
+                assert!(
+                    is_error_output(&out),
+                    "{}: no diagnosis offered: {out}",
+                    lang.code()
+                );
+                let facts = diagnose(1, &[node(1, mode, "plan", &[], &out)], "m", ko);
+                assert!(has(&facts, rule), "{}: {out}: {facts:#?}", lang.code());
+            }
+            let limit = t(
+                lang,
+                "[건너뜀] 이번 실행의 비용 상한(${cap})에 닿았습니다 (사용 ${spent}).",
+            )
+            .replace("{cap}", "1.00")
+            .replace("{spent}", "1.20");
+            let facts = diagnose(1, &[node(1, NodeMode::Normal, "q", &[], &limit)], "m", ko);
+            assert!(
+                has(&facts, "비용·토큰 상한에 닿아"),
+                "{}: {limit}: {facts:#?}",
+                lang.code()
+            );
         }
     }
 

@@ -100,13 +100,113 @@ pub(crate) fn panel_width(ctx: &egui::Context, salt: &str) -> Option<f32> {
         .map(|s| s.outer_rect.width())
 }
 
+/// Where a side page keeps the width the person chose and the width it was drawn at, beside
+/// egui's own panel state (persisted with it).
+pub(crate) fn chosen_width_id(ctx: &egui::Context, salt: &str) -> egui::Id {
+    panel_id(ctx, salt).with("chosen")
+}
+
+/// The width the person chose for a side page (`start` before any), whether drawn or not.
+pub(crate) fn chosen_width(ctx: &egui::Context, salt: &str, start: f32) -> f32 {
+    let key = chosen_width_id(ctx, salt);
+    let kept: Option<[f32; 2]> = ctx.data_mut(|d| d.get_persisted(key));
+    kept.map(|[chosen, _]| chosen)
+        .or_else(|| panel_width(ctx, salt))
+        .unwrap_or(start)
+}
+
+/// Sets the width a side page is drawn at this frame where egui reads it, and returns the
+/// person's choice: what its edge was dragged to, or less while it gives way (`least` to
+/// `widest`). egui keeps only the drawn width, so a page squeezed on a small window stayed
+/// squeezed after the window grew again (340 came back as 180). A drawn width that changed
+/// since last frame (a drag of the edge) becomes the choice.
+pub(crate) fn fit_page(
+    ctx: &egui::Context,
+    salt: &str,
+    left: bool,
+    start: f32,
+    least: f32,
+    widest: f32,
+) -> f32 {
+    let id = panel_id(ctx, salt);
+    let key = chosen_width_id(ctx, salt);
+    let state = egui::containers::panel::PanelState::load(ctx, id);
+    let kept: Option<[f32; 2]> = ctx.data_mut(|d| d.get_persisted(key));
+    let widest = widest.max(least);
+    let chosen = match (state.map(|s| s.outer_rect.width()), kept) {
+        (Some(w), Some([chosen, drawn])) if (w - drawn).abs() < 0.5 => chosen,
+        (Some(w), _) => w.clamp(least, widest),
+        (None, Some([chosen, _])) => chosen,
+        (None, None) => start,
+    };
+    let width = chosen.clamp(least, widest);
+    if let Some(mut s) = state
+        && (s.outer_rect.width() - width).abs() >= 0.5
+    {
+        if left {
+            s.outer_rect.max.x = s.outer_rect.min.x + width;
+        } else {
+            s.outer_rect.min.x = s.outer_rect.max.x - width;
+        }
+        ctx.data_mut(|d| d.insert_persisted(id, s));
+    }
+    chosen
+}
+
+/// Remembers the choice beside the width the page was drawn at this frame (see `fit_page`).
+pub(crate) fn keep_choice(ctx: &egui::Context, salt: &str, chosen: f32) {
+    let key = chosen_width_id(ctx, salt);
+    if let Some(drawn) = panel_width(ctx, salt) {
+        ctx.data_mut(|d| d.insert_persisted(key, [chosen, drawn]));
+    }
+}
+
+/// The least window, in points: room for the two rails, both pages at their least and
+/// `CANVAS_ROOM` between them.
+pub(crate) const MIN_WINDOW: egui::Vec2 = egui::vec2(800.0, 500.0);
+
+/// Keeps the window's least size in points as the interface size changes. The least size is
+/// set once in pixels, and points grow with the size setting: at 160% the 800 px window was
+/// 500 points, less than the two rails and pages (the canvas was 0 to 1 point wide). Never
+/// below the 800×500 pixels it starts with, nor past the screen.
+pub(crate) fn keep_min_window(ctx: &egui::Context) {
+    let zoom = ctx.zoom_factor();
+    let id = egui::Id::unique("min-window-zoom");
+    if ctx.data(|d| d.get_temp::<f32>(id)) == Some(zoom) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, zoom));
+    let mut least = MIN_WINDOW / zoom.min(1.0);
+    if let Some(screen) = ctx.input(|i| i.viewport().monitor_size) {
+        least = least.min(screen * 0.9);
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(least));
+}
+
 impl App {
     /// The right rail and the open page.
     pub(crate) fn render_results(&mut self, root: &mut egui::Ui) {
         let ctx = &root.ctx().clone();
         let pal = palette(self.config.theme);
+        keep_min_window(ctx);
+        self.keep_side_layout(ctx);
         self.follow_selection();
         self.render_right_rail(root);
+        let shown = self.results_open.then_some(self.results_tab);
+        // Back on the results with one node picked, the list opens at its row (as the old
+        // "all results" tab did). A row asked for while the list was not drawn (F8 on the
+        // node page) is let go: kept, the list jumped there whenever it came back.
+        if shown == Some(RightPage::Results) && self.right_page_shown != shown {
+            self.scroll_results_to = (self.selected.len() == 1)
+                .then(|| self.selected.iter().next().copied())
+                .flatten();
+        } else if shown != Some(RightPage::Results) {
+            self.scroll_results_to = None;
+        }
+        self.right_page_shown = shown;
+        if shown == Some(RightPage::Ai) || self.live_ai.window {
+            self.ai_seen_upto = self.ai_seen_upto.max(self.ai_newest());
+        }
         if !self.results_open {
             // A folded page leaves no click targets on top of the cards.
             self.result_row_rects.clear();
@@ -120,10 +220,19 @@ impl App {
         let (_, widest) = page_widths(ctx.content_rect().width(), left_now, 0.0);
         let mut results_clip = None;
         self.drag_results_edge(ctx);
+        let least = *RESULTS_WIDTH.start();
+        let chosen = fit_page(
+            ctx,
+            RESULTS_PANEL_ID,
+            false,
+            RESULTS_START_WIDTH,
+            least,
+            widest,
+        );
         let results = egui::Panel::right(RESULTS_PANEL_ID)
             .resizable(false)
-            .default_size(RESULTS_START_WIDTH.min(widest))
-            .size_range(*RESULTS_WIDTH.start()..=widest)
+            .default_size(chosen.clamp(least, widest.max(least)))
+            .size_range(least..=widest)
             .frame(hud_panel_frame(pal.result, pal.faint))
             .show(root, |ui| {
                 // A child does not grow its parent: a wide row (an agent's tools, a running
@@ -142,6 +251,7 @@ impl App {
                     RightPage::Share => self.share_page(ui, &pal),
                 }
             });
+        keep_choice(ctx, RESULTS_PANEL_ID, chosen);
         if self.results_tab != RightPage::Results {
             self.result_row_rects.clear();
         }
@@ -165,8 +275,56 @@ impl App {
             self.results_tab = RightPage::Node;
         }
         self.results_tab_for = picked;
-        if self.selected.is_empty() && self.results_tab == RightPage::Node {
+        // Letting go of the selection leaves the node page. Opened on the rail with nothing
+        // selected, it stays and says how to pick one (it turned back to the results at once).
+        if self.selected.is_empty()
+            && self.right_had_selection
+            && self.results_tab == RightPage::Node
+        {
             self.results_tab = RightPage::Results;
+        }
+        self.right_had_selection = !self.selected.is_empty();
+    }
+
+    /// The id after the newest AI answer: answers below it have been seen.
+    pub(crate) fn ai_newest(&self) -> u64 {
+        self.live_ai
+            .answers
+            .iter()
+            .map(|a| a.id + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The left and right pages as the person left them, kept across starts with the panel
+    /// widths (the menu page was the person's layout, but a start always opened "run").
+    pub(crate) fn keep_side_layout(&self, ctx: &egui::Context) {
+        let menu = self
+            .menu_page
+            .and_then(|p| crate::menupage::MenuPage::ALL.iter().position(|q| *q == p))
+            .map_or(u8::MAX, |i| i as u8);
+        let right = RightPage::ALL
+            .iter()
+            .position(|p| *p == self.results_tab)
+            .unwrap_or(0) as u8;
+        let layout = [menu, u8::from(self.results_open), right];
+        let id = egui::Id::unique("side-layout");
+        if ctx.data_mut(|d| d.get_persisted::<[u8; 3]>(id)) != Some(layout) {
+            ctx.data_mut(|d| d.insert_persisted(id, layout));
+        }
+    }
+
+    /// Takes up the layout `keep_side_layout` kept (at start).
+    pub(crate) fn restore_side_layout(&mut self, ctx: &egui::Context) {
+        let Some([menu, open, right]) =
+            ctx.data_mut(|d| d.get_persisted::<[u8; 3]>(egui::Id::unique("side-layout")))
+        else {
+            return;
+        };
+        self.menu_page = crate::menupage::MenuPage::ALL.get(menu as usize).copied();
+        self.results_open = open != 0;
+        if let Some(page) = RightPage::ALL.get(right as usize) {
+            self.results_tab = *page;
         }
     }
 
@@ -182,6 +340,8 @@ impl App {
         });
         let running = !self.pending.is_empty();
         let ai_busy = self.live_ai.job.is_some();
+        // An answer that came while neither the AI page nor its window was open.
+        let ai_new = self.ai_newest() > self.ai_seen_upto;
         let rail = egui::Panel::right(RIGHT_RAIL_ID)
             .resizable(false)
             .exact_size(RIGHT_RAIL_W)
@@ -197,7 +357,7 @@ impl App {
                     let badge = match page {
                         RightPage::Results if failed => Some(err_ink()),
                         RightPage::Results if running => Some(pal.accent),
-                        RightPage::Ai if ai_busy => Some(pal.accent),
+                        RightPage::Ai if ai_busy || ai_new => Some(pal.accent),
                         _ => None,
                     };
                     let dim = page == RightPage::Node && self.selected.is_empty();
@@ -280,11 +440,16 @@ impl App {
                 let at = pos2(icon.right() + 3.0, icon.top() + 1.0);
                 painter.circle_filled(at, 5.0, if open { on_fill(pal.accent) } else { dot });
             }
+            focus_ring(ui, &resp, rect, 10);
         }
         let mut tip = page.hint(lang).to_string();
         let keys = self.keys.map.keys_of(crate::commands::Cmd::Right(page));
         if let Some(key) = keys.first() {
             tip = format!("{tip} · {}", key.shown());
+        }
+        if page == RightPage::Ai && !self.live_ai.answers.is_empty() {
+            let n = self.live_ai.answers.len().to_string();
+            tip = format!("{tip}\n{}", t(lang, "AI 답 {n}개").replace("{n}", &n));
         }
         if open {
             let fold = t(lang, "다시 누르면 페이지를 접습니다 (Ctrl+R)");
@@ -385,10 +550,34 @@ impl App {
                 }
             }
         });
+        // The AI's answers on the first page too, as the old panel had them: they came with
+        // no word anywhere but the AI page.
+        let ai_busy = self.live_ai.job.is_some();
+        if ai_busy || !self.live_ai.answers.is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ai_busy {
+                    ui.spinner();
+                    ui.label(subtle(t(lang, "AI 분석 중…")));
+                } else {
+                    let n = self.live_ai.answers.len().to_string();
+                    ui.label(subtle(t(lang, "AI 답 {n}개").replace("{n}", &n)));
+                }
+                let label = if self.live_ai.window {
+                    t(lang, "AI 결과 창 앞으로")
+                } else {
+                    t(lang, "AI 결과 창 열기")
+                };
+                if ui.small_button(label).clicked() {
+                    self.live_ai.open_window();
+                }
+            });
+        }
         ui.add_space(6.0);
         let filter = self.results_filter;
         let mut row_rects: Vec<(usize, [f32; 4])> = Vec::new();
         let mut heights: Vec<(usize, f32)> = Vec::new();
+        let mut target_listed = false;
         egui::ScrollArea::vertical()
             .id_salt("results-panel-scroll")
             .auto_shrink([false, false])
@@ -420,7 +609,9 @@ impl App {
                     });
                 }
                 let view = ui.clip_rect().expand(200.0);
+                let gap = ui.spacing().item_spacing.y;
                 for node in listed {
+                    target_listed |= self.scroll_results_to == Some(node.id);
                     // Out of sight with a known height: its space only. The row to scroll to
                     // is always laid out.
                     let top = ui.cursor().min.y;
@@ -428,7 +619,10 @@ impl App {
                         && let Some(h) = self.result_heights.get(&node.id).copied()
                         && (top + h < view.min.y || top > view.max.y)
                     {
-                        ui.allocate_space(vec2(ui.available_width(), h));
+                        // The height measured includes the gap the space is given after
+                        // it: allocated whole, each row skipped was a gap taller and the
+                        // list shifted while scrolling.
+                        ui.allocate_space(vec2(ui.available_width(), (h - gap).max(0.0)));
                         heights.push((node.id, h));
                         continue;
                     }
@@ -526,8 +720,18 @@ impl App {
                     heights.push((node.id, (ui.cursor().min.y - top).max(1.0)));
                 }
             });
-        self.result_heights.clear();
+        // Rows the filter hides keep their height: cleared, "all" after "failed" laid out
+        // every row in one frame. Only rows of nodes gone are dropped.
         self.result_heights.extend(heights);
+        if self.result_heights.len() > self.nodes.len() {
+            let ids: std::collections::HashSet<usize> = self.nodes.iter().map(|n| n.id).collect();
+            self.result_heights.retain(|id, _| ids.contains(id));
+        }
+        // A row the list does not show cannot be scrolled to: kept, the list jumped there
+        // once the filter showed it.
+        if !target_listed {
+            self.scroll_results_to = None;
+        }
         self.result_row_rects.clear();
         self.result_row_rects.extend(row_rects);
     }
@@ -535,8 +739,13 @@ impl App {
     /// The selected node's settings and its output; a hint while nothing is selected.
     fn node_page(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let lang = self.config.lang;
+        // Its own scroll, one per node: it shared the results list's, so a node picked after
+        // scrolling the list opened far down its editor, and the list lost its place.
+        let one = (self.selected.len() == 1)
+            .then(|| self.selected.iter().next().copied())
+            .flatten();
         egui::ScrollArea::vertical()
-            .id_salt("results-panel-scroll")
+            .id_salt(("right-node-scroll", one))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if self.selected.is_empty() {
@@ -552,15 +761,19 @@ impl App {
                     return;
                 }
                 self.render_inspector(ui);
-                egui::Frame::new()
-                    .fill(pal.window)
-                    .stroke(Stroke::new(1.0, mix(pal.faint, pal.accent, 0.15)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        self.selected_output(ui);
-                    });
+                // One node's output; several selected have none to show (an empty box was
+                // left under the shared editor).
+                if one.is_some() {
+                    egui::Frame::new()
+                        .fill(pal.window)
+                        .stroke(Stroke::new(1.0, mix(pal.faint, pal.accent, 0.15)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            self.selected_output(ui);
+                        });
+                }
             });
     }
 
@@ -705,7 +918,10 @@ impl App {
                             ctx.copy_text(combined_results(&self.nodes));
                             self.status = t(lang, "전체 결과를 복사했습니다.").to_string();
                         }
-                        Some(1) => self.show_combined_zoom = true,
+                        Some(1) => {
+                            self.show_combined_zoom = true;
+                            crate::winreg::Win::CombinedZoom.raise(&ctx);
+                        }
                         Some(_) => {
                             self.raise_results_window = self.show_results_window;
                             self.show_results_window = true;

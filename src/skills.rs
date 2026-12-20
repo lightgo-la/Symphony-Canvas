@@ -610,10 +610,10 @@ pub fn discover(roots: &[(PathBuf, Origin)]) -> (Vec<Skill>, Vec<String>) {
             let skill = load_skill(&dir, origin.clone());
             if let Some(first) = skills.iter().find(|s| s.name == skill.name) {
                 notes.push(format!(
-                    "'{}' 이름이 겹칩니다: {} 것을 쓰고 {}은(는) 무시합니다",
-                    skill.name,
-                    first.location(),
-                    skill.location()
+                    "'{name}' 이름이 겹칩니다: {kept} 것을 쓰고 {skipped}은(는) 무시합니다",
+                    name = skill.name,
+                    kept = first.location(),
+                    skipped = skill.location()
                 ));
                 continue;
             }

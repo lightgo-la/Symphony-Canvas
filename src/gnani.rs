@@ -679,7 +679,10 @@ pub fn transcribe(
             })?;
             let v = speech::json_of(held, &secrets)?;
             if v["success"] == false {
-                return Err(JobError::Other(speech::error_text(&v.to_string())));
+                return Err(JobError::Other(speech::error_line(
+                    &v.to_string(),
+                    &secrets,
+                )));
             }
             Ok(Heard {
                 text: v["transcript"].as_str().unwrap_or("").trim().to_string(),
@@ -716,7 +719,10 @@ fn batch(
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let ext = speech::extension(&path.display().to_string());
     let config = batch_config(cfg, ctx.diarize, &ctx.keywords);
-    (ctx.progress)(format!("{name} · Gnani · 올리는 중"));
+    (ctx.progress)(format!(
+        "{name} · Gnani · {}",
+        crate::i18n::t(ctx.lang, "올리는 중")
+    ));
     let created = if presigned {
         let body = serde_json::json!({
             "config": config,
@@ -752,7 +758,9 @@ fn batch(
         })
         .ok_or_else(|| JobError::Parse("Gnani가 작업 번호(job_id)를 주지 않았습니다".to_string()))?
         .to_string();
-    // From here a stop also stops the job on Gnani's side.
+    // From here the job is Gnani's (and billed): a stop, or giving up on it, also stops it
+    // on Gnani's side, and a failure carries its number.
+    let state = std::cell::Cell::new(JobState::Running);
     let result = run_job(
         ctx,
         t,
@@ -762,12 +770,15 @@ fn batch(
         &job,
         presigned.then_some(&created),
         path,
+        &state,
     );
-    if matches!(result, Err(JobError::Cancelled | JobError::Timeout)) {
-        let reason = if matches!(result, Err(JobError::Cancelled)) {
-            "cancelled by user"
-        } else {
-            "timed out in Symphony Canvas"
+    if let Err(e) = &result
+        && state.get() == JobState::Running
+    {
+        let reason = match e {
+            JobError::Cancelled => "cancelled by user",
+            JobError::Timeout => "timed out in Symphony Canvas",
+            _ => "gave up in Symphony Canvas",
         };
         let quick = Try {
             gate: t.gate,
@@ -788,7 +799,22 @@ fn batch(
                 .json(&body))
         });
     }
-    result
+    match result {
+        // Gnani's own word on a failed job says it all.
+        Err(e) if state.get() == JobState::Failed => Err(e),
+        other => other.map_err(|e| speech::after_accept(e, &name, "Gnani", &job)),
+    }
+}
+
+/// Where a batch job stands, as far as this app saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobState {
+    /// It may still run (and bill) on Gnani's side.
+    Running,
+    /// It finished; the transcript is there to fetch.
+    Done,
+    /// Gnani said it failed or was cancelled.
+    Failed,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -801,6 +827,7 @@ fn run_job(
     job: &str,
     upload: Option<&serde_json::Value>,
     path: &Path,
+    state: &std::cell::Cell<JobState>,
 ) -> Result<Heard, JobError> {
     let name = speech::file_label(path);
     if let Some(created) = upload {
@@ -826,13 +853,15 @@ fn run_job(
             .post(format!("{base}/stt/v3/batch/jobs/{job}/start"))
             .header("X-API-Key-ID", key))
     })?;
+    // A status check is small: one that hangs is asked again, not waited on for as long
+    // as the upload could take.
+    let poller = crate::http::api_client(Duration::from_secs(120)).map_err(JobError::Network)?;
     loop {
-        let held = speech::send(t, &mut || {
-            Ok(client
+        let v = speech::poll(t, &mut || {
+            Ok(poller
                 .get(format!("{base}/stt/v3/batch/jobs/{job}"))
                 .header("X-API-Key-ID", key))
         })?;
-        let v = speech::json_of(held, t.secrets)?;
         let status = v["status"].as_str().unwrap_or("").to_string();
         let p = &v["progress"];
         let percent = p["percent"].as_f64().or_else(|| {
@@ -844,8 +873,12 @@ fn run_job(
             None => format!("{name} · Gnani · {status}"),
         });
         match status.as_str() {
-            "COMPLETED" | "PARTIAL_FAILURE" => break,
+            "COMPLETED" | "PARTIAL_FAILURE" => {
+                state.set(JobState::Done);
+                break;
+            }
             "FAILED" | "START_FAILED" | "CANCELLED" => {
+                state.set(JobState::Failed);
                 let why = v["cancel_reason"]
                     .as_str()
                     .or_else(|| v["error_message"].as_str())
@@ -863,14 +896,13 @@ fn run_job(
             _ => speech::pause(ctx.pace.poll_gnani, ctx.deadline, ctx.stop)?,
         }
     }
-    let held = speech::send(t, &mut || {
-        Ok(client
+    let files = speech::poll(t, &mut || {
+        Ok(poller
             .get(format!(
                 "{base}/stt/v3/batch/jobs/{job}/files?status=COMPLETED"
             ))
             .header("X-API-Key-ID", key))
     })?;
-    let files = speech::json_of(held, t.secrets)?;
     let done: Vec<&serde_json::Value> = files["data"]
         .as_array()
         .map(|a| {
@@ -894,8 +926,7 @@ fn run_job(
         final_codes: &[],
         ..*t
     };
-    let held = speech::send(&get, &mut || Ok(plain.get(url)))?;
-    let doc = speech::json_of(held, t.secrets)?;
+    let doc = speech::poll(&get, &mut || Ok(plain.get(url)))?;
     let segments = doc["segments"]
         .as_array()
         .into_iter()

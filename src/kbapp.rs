@@ -31,8 +31,19 @@ pub(crate) struct KbJob {
     pub building: bool,
 }
 
-/// Default instructions of a knowledge answer node.
+/// Default instructions of a knowledge answer node (in Korean on a Korean screen).
 pub(crate) const ANSWER_SYSTEM: &str = "참고 자료(번호가 붙은 문서 조각)만 근거로 답하고, 쓴 자료의 번호를 [1]처럼 붙이세요. 자료에 없는 내용이면 없다고 말하세요.";
+
+/// The default instructions for the screen's language, as the mode presets
+/// (`Lang::instruction`): they were translated into each language while the presets went
+/// in Korean.
+pub(crate) fn answer_system(lang: crate::i18n::Lang) -> String {
+    lang.instruction(
+        ANSWER_SYSTEM,
+        "Answer only from the reference material (the numbered document passages), and mark the passages you use like [1]. Say so when the material does not hold the answer.",
+        true,
+    )
+}
 
 impl App {
     /// The base at `i` was renamed from `old` (its field was left): the name is kept
@@ -303,7 +314,7 @@ impl App {
             context.extend(node.context.iter().cloned());
             crate::run::push_feedback(&node, &mut context);
             let system = if node.system.trim().is_empty() {
-                t(lang, ANSWER_SYSTEM).to_string()
+                answer_system(lang)
             } else {
                 node.system.clone()
             };

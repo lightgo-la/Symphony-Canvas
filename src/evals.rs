@@ -382,10 +382,12 @@ pub fn dir(doc_id: &str, suite: &str) -> Option<PathBuf> {
             })
             .collect()
     };
+    // The document's folder as every history folder names it: "save as" copies it and
+    // start-up pruning keeps the current one by that name.
     Some(
         store
             .with_file_name(format!("{stem}-evals"))
-            .join(safe(doc_id))
+            .join(crate::versions::safe_id(doc_id)?)
             .join(safe(suite)),
     )
 }

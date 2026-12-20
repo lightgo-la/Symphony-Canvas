@@ -40,9 +40,16 @@ pub struct Ctx<'a> {
     pub keywords: Vec<String>,
     /// Values never to show in an error.
     pub secrets: Vec<String>,
+    /// The UI's language, for the progress lines.
+    pub lang: crate::i18n::Lang,
 }
 
 impl Ctx<'_> {
+    /// A progress word in the UI's language.
+    fn word(&self, key: &'static str) -> &'static str {
+        crate::i18n::t(self.lang, key)
+    }
+
     pub fn secrets_with(&self, key: &str) -> Vec<String> {
         let mut s = self.secrets.clone();
         if !key.trim().is_empty() {
@@ -178,8 +185,6 @@ fn openai(
         .map_err(|e| JobError::Other(format!("{name}: 파일을 찾지 못했습니다 ({e})")))?
         .len();
     let secrets = ctx.secrets_with(key);
-    let client = crate::http::api_client(speech::upload_time(OPENAI_MAX_BYTES))
-        .map_err(JobError::Network)?;
     let url = format!("{base}/v1/audio/transcriptions");
     let model = if model.trim().is_empty() {
         "gpt-transcribe"
@@ -190,41 +195,57 @@ fn openai(
     let wav = (ext == "wav")
         .then(|| speech::wav_info_file(path).ok())
         .flatten();
-    // (piece bytes or None for the whole file, its length in seconds when known)
-    let pieces: Vec<(Option<Vec<u8>>, Option<f64>)> = if size <= OPENAI_MAX_BYTES {
+    // (a piece's header and sample bytes, or None for the whole file; its length in
+    // seconds when known). Pieces are read from the file as each one is sent.
+    type Piece = (Option<(speech::WavInfo, u64, u64)>, Option<f64>);
+    let pieces: Vec<Piece> = if size <= OPENAI_MAX_BYTES {
         vec![(None, wav.map(|i| i.seconds()))]
     } else if let Some(info) = wav {
+        if !speech::splits(&info) {
+            let code = info.format;
+            return Err(JobError::Other(format!(
+                "{name}: 이 WAV 형식(코드 {code})은 나눌 수 없습니다 — 25MB 이하로 줄이거나 RTZR·CLOVA·Gemini 엔진을 쓰세요"
+            )));
+        }
         speech::wav_pieces(&info, OPENAI_PIECE_BYTES)
             .into_iter()
             .map(|(at, n)| {
                 let secs = n as f64 / (f64::from(info.rate) * f64::from(info.block_align));
-                speech::read_wav_piece(path, &info, at, n)
-                    .map(|b| (Some(b), Some(secs)))
-                    .map_err(|e| JobError::Other(format!("{name}: {e}")))
+                (Some((info, at, n)), Some(secs))
             })
-            .collect::<Result<_, _>>()?
+            .collect()
     } else {
         return Err(JobError::Other(format!(
             "{name}: OpenAI는 25MB까지 받습니다 — WAV가 아닌 긴 녹음은 RTZR·CLOVA·Gemini 엔진을 쓰세요"
         )));
     };
+    // Each request waits for its transcript too: the longest piece's answer time on top.
+    let longest = pieces
+        .iter()
+        .try_fold(0.0_f64, |m, (_, s)| s.map(|s| m.max(s)));
+    let client = crate::http::api_client(
+        speech::upload_time(OPENAI_MAX_BYTES) + speech::answer_time(longest),
+    )
+    .map_err(JobError::Network)?;
     let mut texts = Vec::new();
     let mut seconds = 0.0;
     let mut all_known = true;
-    for (i, (bytes, secs)) in pieces.iter().enumerate() {
+    for (i, (piece, secs)) in pieces.iter().enumerate() {
         (ctx.progress)(if pieces.len() > 1 {
             format!("{name} · OpenAI · {}/{}", i + 1, pieces.len())
         } else {
             format!("{name} · OpenAI")
         });
         let t = ctx.try_with(None, &secrets, &["insufficient_quota"]);
-        let held = speech::send(&t, &mut || {
-            let mut mp = match bytes {
-                Some(b) => speech::Multipart::new().bytes(
+        let sent = speech::send(&t, &mut || {
+            let mut mp = match piece {
+                Some((info, at, n)) => speech::Multipart::new().wav_piece(
                     "file",
                     &format!("part{}.wav", i + 1),
-                    "audio/wav",
-                    b.clone(),
+                    info,
+                    path,
+                    *at,
+                    *n,
                 ),
                 None => speech::Multipart::new().file("file", path, speech::mime_of(&ext), 0, size),
             };
@@ -238,8 +259,24 @@ fn openai(
                 .bearer_auth(key)
                 .header("content-type", ctype)
                 .body(body))
-        })?;
-        let v = speech::json_of(held, &secrets)?;
+        })
+        .and_then(|held| speech::json_of(held, &secrets));
+        let v = match sent {
+            Ok(v) => v,
+            // The pieces before it were billed: their minutes stay on the card.
+            Err(e) if i > 0 => {
+                let priced = model == "gpt-transcribe" && all_known;
+                return Err(JobError::SpentPriced(
+                    Box::new(e),
+                    Usage {
+                        calls: i as u64,
+                        ..Usage::default()
+                    },
+                    priced.then(|| seconds / 60.0 * OPENAI_USD_PER_MIN),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
         texts.push(v["text"].as_str().unwrap_or("").trim().to_string());
         let used = (v["usage"]["type"] == "duration")
             .then(|| v["usage"]["seconds"].as_f64())
@@ -338,7 +375,9 @@ fn gemini(
         .len();
     let secrets = ctx.secrets_with(key);
     let t = ctx.try_with(None, &secrets, &[]);
-    let client = crate::http::api_client(speech::upload_time(size).max(Duration::from_secs(600)))
+    let seconds = speech::wav_info_file(path).ok().map(|i| i.seconds());
+    // The transcript request waits for the whole transcript (up to 65,536 tokens).
+    let client = crate::http::api_client(speech::upload_time(size) + speech::answer_time(seconds))
         .map_err(JobError::Network)?;
     let mut uploaded: Option<String> = None;
     let part = if size.div_ceil(3) * 4 + 64 * 1024 <= GEMINI_INLINE_BYTES {
@@ -347,7 +386,7 @@ fn gemini(
             .map_err(|e| JobError::Other(format!("{name}: 파일을 읽지 못했습니다 ({e})")))?;
         serde_json::json!({"inlineData": {"mimeType": mime, "data": crate::llm::base64(&bytes)}})
     } else {
-        (ctx.progress)(format!("{name} · Gemini · 올리는 중"));
+        (ctx.progress)(format!("{name} · Gemini · {}", ctx.word("올리는 중")));
         let meta = serde_json::json!({"file": {"display_name": name}});
         let held = speech::send(&t, &mut || {
             Ok(client
@@ -401,7 +440,7 @@ fn gemini(
         "store": false,
         "generationConfig": {"maxOutputTokens": 65_536},
     });
-    (ctx.progress)(format!("{name} · Gemini · 받아 적는 중"));
+    (ctx.progress)(format!("{name} · Gemini · {}", ctx.word("받아 적는 중")));
     let answer = speech::send(&t, &mut || {
         Ok(client.post(&url).header("x-goog-api-key", key).json(&body))
     })
@@ -456,13 +495,39 @@ fn gemini(
             usage,
         ));
     }
+    let cost = usage
+        .as_ref()
+        .and_then(|used| gemini_cost(model, used, u, chrono::Utc::now()));
     Ok(Heard {
         text: text.trim().to_string(),
-        seconds: speech::wav_info_file(path).ok().map(|i| i.seconds()),
+        seconds,
         usage,
+        cost,
         cut,
         ..Heard::default()
     })
+}
+
+/// What a transcript cost: the audio part of the prompt at the model's audio price where it
+/// has its own (priced as text, Gemini 3.1 Flash-Lite's audio cost half its price). The
+/// audio part is what `promptTokensDetails` says; without it, all the input not served
+/// from the cache (the instruction is a few dozen tokens), which errs on the dear side.
+pub fn gemini_cost(
+    model: &str,
+    used: &Usage,
+    meta: &serde_json::Value,
+    at: chrono::DateTime<chrono::Utc>,
+) -> Option<f64> {
+    let details = meta["promptTokensDetails"].as_array();
+    let audio = match details {
+        Some(d) => d
+            .iter()
+            .filter(|p| p["modality"] == "AUDIO")
+            .filter_map(|p| p["tokenCount"].as_u64())
+            .sum(),
+        None => used.input,
+    };
+    crate::pricing::cost_with_audio(model, used, audio, at)
 }
 
 fn wait_file_active(
@@ -486,12 +551,11 @@ fn wait_file_active(
             _ => {}
         }
         speech::pause(ctx.pace.poll_gemini, ctx.deadline, ctx.stop)?;
-        let held = speech::send(t, &mut || {
+        let v = speech::poll(t, &mut || {
             Ok(client
                 .get(format!("{base}/v1beta/{name}"))
                 .header("x-goog-api-key", key))
         })?;
-        let v = speech::json_of(held, t.secrets)?;
         state = Some(v["state"].as_str().unwrap_or("ACTIVE").to_string());
     }
 }
@@ -627,7 +691,7 @@ fn rtzr(ctx: &Ctx<'_>, cfg: &speech::RtzrConfig, path: &Path) -> Result<Heard, J
     secrets.push(secret.to_string());
     let config = rtzr_config(cfg, ctx.diarize, &ctx.language, &ctx.keywords).to_string();
     let client = crate::http::api_client(speech::upload_time(size)).map_err(JobError::Network)?;
-    (ctx.progress)(format!("{name} · RTZR · 올리는 중"));
+    (ctx.progress)(format!("{name} · RTZR · {}", ctx.word("올리는 중")));
     let mut renew = false;
     let job = loop {
         let t = ctx.try_with(None, &secrets, &["A0001"]);
@@ -666,18 +730,38 @@ fn rtzr(ctx: &Ctx<'_>, cfg: &speech::RtzrConfig, path: &Path) -> Result<Heard, J
             }
         }
     };
-    let (job, token, all) = job;
-    let t = ctx.try_with(None, &all, &["A0001"]);
+    let (job, mut token, mut all) = job;
+    // From here the job is RTZR's (and billed): nothing below uploads it again.
+    let lost = |e: JobError| speech::after_accept(e, &name, "RTZR", &job);
+    // A status check is small: one that hangs is asked again, not waited on for as long
+    // as the upload could take.
+    let poller = crate::http::api_client(Duration::from_secs(120)).map_err(JobError::Network)?;
     let started = Instant::now();
+    let mut renewed = false;
     loop {
-        speech::pause(ctx.pace.poll_rtzr, ctx.deadline, ctx.stop)?;
-        let held = speech::send(&t, &mut || {
-            Ok(client
+        speech::pause(ctx.pace.poll_rtzr, ctx.deadline, ctx.stop).map_err(|s| lost(s.into()))?;
+        let t = ctx.try_with(None, &all, &["A0001"]);
+        let checked = speech::poll(&t, &mut || {
+            Ok(poller
                 .get(format!("{base}/v1/transcribe/{job}"))
                 .bearer_auth(&token))
-        })
-        .map_err(rtzr_error)?;
-        let v = speech::json_of(held, &all)?;
+        });
+        let v = match checked {
+            Ok(v) => {
+                renewed = false;
+                v
+            }
+            // The token ran out while the job ran (a token lives six hours and is reused
+            // until half an hour before its end; a job can take hours): a fresh one.
+            Err(JobError::ApiStatus(401, _)) if !renewed => {
+                renewed = true;
+                let auth = ctx.try_with(None, &secrets, &["A0001"]);
+                token = rtzr_token(&auth, &base, id, secret, true).map_err(lost)?;
+                all.push(token.clone());
+                continue;
+            }
+            Err(e) => return Err(lost(rtzr_error(e))),
+        };
         match v["status"].as_str().unwrap_or("") {
             "completed" => {
                 let utter = v["results"]["utterances"]
@@ -711,22 +795,19 @@ fn rtzr(ctx: &Ctx<'_>, cfg: &speech::RtzrConfig, path: &Path) -> Result<Heard, J
                 });
             }
             "failed" => {
-                return Err(JobError::Other(speech::scrub(
-                    &format!(
-                        "{name}: RTZR 인식 실패 ({})",
-                        speech::error_text(&v["error"].to_string())
-                    ),
-                    &all,
+                return Err(JobError::Other(format!(
+                    "{name}: RTZR 인식 실패 ({})",
+                    speech::error_line(&v["error"].to_string(), &all)
                 )));
             }
             other => (ctx.progress)(format!(
                 "{name} · RTZR · {} · {}",
                 if other.is_empty() {
-                    "transcribing"
+                    ctx.word("받아 적는 중")
                 } else {
                     other
                 },
-                speech::duration_text(started.elapsed().as_secs_f64())
+                speech::duration_text(ctx.lang, started.elapsed().as_secs_f64())
             )),
         }
     }
@@ -895,7 +976,7 @@ fn clova(ctx: &Ctx<'_>, cfg: &speech::ClovaConfig, path: &Path) -> Result<Heard,
             Err(e) => Err(e),
         }
     };
-    (ctx.progress)(format!("{name} · CLOVA · 올리는 중"));
+    (ctx.progress)(format!("{name} · CLOVA · {}", ctx.word("올리는 중")));
     let first = upload("async", speech::upload_time(size));
     let refused_async = match &first {
         Err(JobError::ApiStatus(400, m)) => wants_callback(m),
@@ -913,7 +994,7 @@ fn clova(ctx: &Ctx<'_>, cfg: &speech::ClovaConfig, path: &Path) -> Result<Heard,
                 "{name}: CLOVA가 콜백 없는 비동기 처리를 받지 않아 동기 처리로 바꾸려 했지만, 2시간이 넘는 녹음은 동기 처리할 수 없습니다 — 녹음을 나누어 올리세요"
             )));
         }
-        (ctx.progress)(format!("{name} · CLOVA · 동기 처리 중"));
+        (ctx.progress)(format!("{name} · CLOVA · {}", ctx.word("동기 처리 중")));
         let left = ctx.deadline.saturating_duration_since(Instant::now());
         upload("sync", left.max(Duration::from_secs(60)))?
     } else {
@@ -941,15 +1022,17 @@ fn clova(ctx: &Ctx<'_>, cfg: &speech::ClovaConfig, path: &Path) -> Result<Heard,
         ));
     }
     let client = crate::http::api_client(Duration::from_secs(120)).map_err(JobError::Network)?;
+    // From here the job is CLOVA's (and billed): nothing below uploads it again.
+    let lost = |e: JobError| speech::after_accept(e, &name, "CLOVA", &token);
     let started = Instant::now();
     loop {
-        speech::pause(ctx.pace.poll_clova, ctx.deadline, ctx.stop)?;
-        let held = speech::send(&t, &mut || {
+        speech::pause(ctx.pace.poll_clova, ctx.deadline, ctx.stop).map_err(|s| lost(s.into()))?;
+        let v = speech::poll(&t, &mut || {
             Ok(client
                 .get(format!("{invoke}/recognizer/{token}"))
                 .header("X-CLOVASPEECH-API-KEY", secret))
-        })?;
-        let v = speech::json_of(held, &secrets)?;
+        })
+        .map_err(lost)?;
         let result = v["result"].as_str().unwrap_or("");
         match result {
             "COMPLETED" => return Ok(clova_heard(&v)),
@@ -960,7 +1043,7 @@ fn clova(ctx: &Ctx<'_>, cfg: &speech::ClovaConfig, path: &Path) -> Result<Heard,
                 } else {
                     result
                 },
-                speech::duration_text(started.elapsed().as_secs_f64())
+                speech::duration_text(ctx.lang, started.elapsed().as_secs_f64())
             )),
             other => {
                 let msg = v["message"].as_str().unwrap_or("");
@@ -992,6 +1075,8 @@ pub struct SttJob {
     pub pace: Pace,
     pub gate: &'static Gate,
     pub limit: Duration,
+    /// The UI's language, for the progress lines.
+    pub lang: crate::i18n::Lang,
 }
 
 impl SttJob {
@@ -1075,12 +1160,10 @@ impl SttJob {
             language: self.speech.stt_language.clone(),
             keywords: self.keywords.clone(),
             secrets,
+            lang: self.lang,
         };
         let mut texts = Vec::new();
-        let mut usage: Option<Usage> = None;
-        let (mut cost, mut priced) = (0.0, true);
-        let (mut seconds, mut timed) = (0.0, true);
-        let mut cut = false;
+        let mut bill = Bill::default();
         for (i, file) in files.iter().enumerate() {
             let path = PathBuf::from(file);
             let name = speech::file_label(&path);
@@ -1088,23 +1171,12 @@ impl SttJob {
                 progress(format!("{}/{} · {name}", i + 1, files.len()));
             }
             // One recording that fails fails the node: minutes from part of a meeting would
-            // read as the whole of it.
+            // read as the whole of it. What the recordings before it cost stays billed.
             let heard = match self.one(&ctx, &path) {
                 Ok(h) => h,
-                Err(e) => return JobResult::Error(e),
+                Err(e) => return JobResult::Error(self.spent(e, bill)),
             };
-            if let Some(u) = &heard.usage {
-                usage.get_or_insert_with(Usage::default).add(u);
-            }
-            match heard.cost {
-                Some(c) => cost += c,
-                None => priced = false,
-            }
-            match heard.seconds {
-                Some(s) => seconds += s,
-                None => timed = false,
-            }
-            cut |= heard.cut;
+            bill.add(heard.usage.as_ref(), heard.cost, heard.seconds);
             let mut text = heard_text(&heard, self.diarize);
             if heard.cut {
                 text.push_str("\n\n[잘림] 출력 한도에 닿아 녹취가 여기서 끊겼습니다 — 녹음을 나누어 다시 실행하세요");
@@ -1112,50 +1184,123 @@ impl SttJob {
             texts.push((name, text));
         }
         if texts.iter().all(|(_, t)| t.trim().is_empty()) {
-            return JobResult::Error(JobError::Other(
+            let none = JobError::Other(
                 "인식된 말이 없습니다 (무음이거나 너무 짧은 녹음입니다)".to_string(),
-            ));
+            );
+            return JobResult::Error(self.spent(none, bill));
         }
         for (_, t) in texts.iter_mut().filter(|(_, t)| t.trim().is_empty()) {
             *t = "(인식된 말이 없습니다)".to_string();
         }
-        let _ = cut;
         let text = sections(&texts);
+        let (usage, cost) = self.charge(&bill);
+        let model = match self.engine {
+            SttEngine::Gemini => self.gemini_model.clone(),
+            SttEngine::OpenAi => self.speech.openai_model.clone(),
+            engine => engine.label().to_string(),
+        };
+        JobResult::Priced {
+            text,
+            usage,
+            model,
+            cost,
+        }
+    }
+
+    /// The usage and USD of what `bill` holds, as the card shows them.
+    fn charge(&self, bill: &Bill) -> (Option<Usage>, Option<f64>) {
+        let cost = (!bill.unpriced).then_some(bill.cost);
         match self.engine {
-            SttEngine::Gemini => JobResult::Llm {
-                text,
-                usage,
-                model: self.gemini_model.clone(),
-            },
-            SttEngine::OpenAi => JobResult::Priced {
-                text,
-                usage: usage.or(Some(Usage {
+            // Tokens, priced recording by recording (audio at its own price).
+            SttEngine::Gemini => (bill.usage, cost),
+            SttEngine::OpenAi => (
+                bill.usage.or(Some(Usage {
                     calls: 1,
                     ..Usage::default()
                 })),
-                model: self.speech.openai_model.clone(),
-                cost: priced.then_some(cost),
-            },
-            engine => {
+                cost,
+            ),
+            _ => {
                 // Billed in KRW or INR per hour, which the app's USD prices cannot hold: no
                 // price, and the length goes on the card. Not into the text — the next node
                 // (the minutes) would read a billing note as something said in the meeting.
-                let audio_ms = if timed && seconds > 0.0 {
-                    (seconds * 1000.0).round() as u64
+                let audio_ms = if !bill.untimed && bill.seconds > 0.0 {
+                    (bill.seconds * 1000.0).round() as u64
                 } else {
                     0
                 };
-                JobResult::Priced {
-                    text,
-                    usage: Some(Usage {
+                (
+                    Some(Usage {
                         calls: 1,
                         audio_ms,
                         ..Usage::default()
                     }),
-                    model: engine.label().to_string(),
-                    cost: None,
-                }
+                    None,
+                )
             }
+        }
+    }
+
+    /// `e` with what was billed before it (earlier recordings, the pieces of this one that
+    /// went through, a Gemini answer cut empty): a failure part way used to drop it, so the
+    /// card and the run's budget showed nothing for minutes already paid.
+    fn spent(&self, e: JobError, mut bill: Bill) -> JobError {
+        let e = match e {
+            JobError::SpentPriced(inner, used, cost) => {
+                bill.add(Some(&used), cost, None);
+                *inner
+            }
+            // A Gemini answer cut empty: its tokens were billed at the speech model's price
+            // (the run would price them at the node's own model).
+            JobError::NoAnswer(msg, Some(used)) => {
+                let cost = crate::pricing::cost_with_audio(
+                    self.gemini_model.trim().trim_start_matches("models/"),
+                    &used,
+                    used.input,
+                    chrono::Utc::now(),
+                );
+                bill.add(Some(&used), cost, None);
+                JobError::NoAnswer(msg, None)
+            }
+            other => other,
+        };
+        if !bill.billed {
+            return e;
+        }
+        match self.charge(&bill) {
+            (Some(used), cost) => JobError::SpentPriced(Box::new(e), used, cost),
+            (None, _) => e,
+        }
+    }
+}
+
+/// What the recordings heard so far were billed, added up.
+#[derive(Clone, Copy, Debug, Default)]
+struct Bill {
+    /// Something was billed (a recording, or a piece of one).
+    billed: bool,
+    usage: Option<Usage>,
+    cost: f64,
+    /// A part had no USD price.
+    unpriced: bool,
+    seconds: f64,
+    /// A part's length was not known.
+    untimed: bool,
+}
+
+impl Bill {
+    fn add(&mut self, usage: Option<&Usage>, cost: Option<f64>, seconds: Option<f64>) {
+        self.billed = true;
+        if let Some(u) = usage {
+            self.usage.get_or_insert_with(Usage::default).add(u);
+        }
+        match cost {
+            Some(c) => self.cost += c,
+            None => self.unpriced = true,
+        }
+        match seconds {
+            Some(s) => self.seconds += s,
+            None => self.untimed = true,
         }
     }
 }
@@ -1166,6 +1311,16 @@ pub const TRANSCRIBE_LIMIT: Duration = Duration::from_secs(6 * 3600);
 
 /// The minutes prompt of the "녹음으로 문서 만들기" template.
 pub const MINUTES_PROMPT: &str = "앞 노드의 녹취록으로 회의록을 작성하세요. 녹취록에 없는 내용은 지어내지 말고, 알 수 없으면 '확인 필요'라고 쓰세요.\n\n# 제목\n# 참석자 (녹취록에서 알 수 있는 경우만)\n# 요약 (3~5줄)\n# 결정 사항\n# 할 일 (담당자 · 기한)\n# 남은 질문\n\n'화자 N'이 누구인지 녹취록에서 드러나면 이름으로 바꾸고, 아니면 '화자 N'으로 두세요.";
+/// The minutes prompt the template writes into its node, for the screen's language
+/// (`Lang::instruction`): the Korean above on a Korean screen. The transcript labels its
+/// speakers '화자 N' in every language.
+pub(crate) fn minutes_prompt(lang: crate::i18n::Lang) -> String {
+    lang.instruction(
+        MINUTES_PROMPT,
+        "Write meeting minutes from the previous node's transcript. Do not make up anything the transcript does not hold; where it cannot tell, write 'to be confirmed'.\n\n# Title\n# Attendees (only those the transcript shows)\n# Summary (3-5 lines)\n# Decisions\n# Action items (owner · due date)\n# Open questions\n\nWhere the transcript shows who '화자 N' (speaker N) is, use the name; otherwise keep '화자 N'.",
+        true,
+    )
+}
 /// Where the template saves the minutes (the system output node's sentence).
 pub const MINUTES_TARGET: &str = "문서 폴더에 회의록을 워드로 저장해줘";
 
@@ -1210,6 +1365,9 @@ impl crate::state::App {
         use crate::store::Provider;
         let mut speech = self.config.speech.clone();
         speech.gnani.sanitize();
+        // An empty address box shows the default as its hint: it means the default.
+        speech.gnani.base_url = speech::base_or(&speech.gnani.base_url, speech::GNANI_BASE).into();
+        speech.rtzr.base_url = speech::base_or(&speech.rtzr.base_url, speech::RTZR_BASE).into();
         let gemini_model = if speech.gemini_model.trim().is_empty() {
             self.config.model_for(Provider::Gemini)
         } else {
@@ -1229,7 +1387,104 @@ impl crate::state::App {
             pace: Pace::for_app(),
             gate: speech::gnani_gate(),
             limit: TRANSCRIBE_LIMIT,
+            lang: self.config.lang,
         }
+    }
+
+    /// The first linked audio node (on, and delivering) that has no sound file this node
+    /// may read: it has not run, or its file is gone or is not this app's own. Skipped
+    /// without a word, the transcript of the other recordings read as the whole.
+    pub(crate) fn transcribe_missing(&self, node: &crate::node::PromptNode) -> Option<String> {
+        node.inputs
+            .iter()
+            .filter_map(|id| self.nodes.iter().find(|n| n.id == *id))
+            .filter(|src| {
+                src.mode == crate::node::NodeMode::Audio && src.enabled && node.delivers(src)
+            })
+            .find(|src| {
+                !src.audio_path
+                    .as_deref()
+                    .is_some_and(|p| crate::media::is_own_media(p) && Path::new(p).is_file())
+            })
+            .map(|src| src.title.clone())
+    }
+
+    /// A speech node's share of a batch's estimate (`estimate_run`), from its engine and
+    /// the lengths its WAV headers give: OpenAI priced by the minute, Gemini by the token
+    /// (32 a second of audio); RTZR, CLOVA and Gnani bill in KRW or INR and stay unpriced,
+    /// as a model without a known price does. `past`: output per call in earlier runs.
+    pub(crate) fn speech_guess(
+        &self,
+        node: &crate::node::PromptNode,
+        past: Option<u64>,
+    ) -> crate::estimate::NodeGuess {
+        let mut guess = crate::estimate::NodeGuess {
+            id: node.id,
+            model: SttEngine::Gnani.label().to_string(),
+            calls: 1,
+            input: 0,
+            output: 0,
+            counted: false,
+            // No output tokens are guessed for a service that bills by length.
+            from_records: true,
+            usd: None,
+        };
+        if node.mode != crate::node::NodeMode::Transcribe {
+            return guess;
+        }
+        let job = self.stt_job(node);
+        let files = self.transcribe_sources(node);
+        let total: Option<f64> = files.iter().try_fold(0.0, |sum, f| {
+            speech::wav_info_file(Path::new(f))
+                .ok()
+                .map(|i| sum + i.seconds())
+        });
+        guess.calls = files.len().max(1) as u64;
+        match job.engine {
+            SttEngine::OpenAi => {
+                let model = job.speech.openai_model.trim();
+                guess.model = model.to_string();
+                if model.is_empty() || model == "gpt-transcribe" {
+                    guess.usd = total.map(|s| s / 60.0 * OPENAI_USD_PER_MIN);
+                }
+            }
+            SttEngine::Gemini => {
+                let model = job.gemini_model.trim().trim_start_matches("models/");
+                guess.model = model.to_string();
+                // A transcript runs to about 4 tokens a second of speech.
+                guess.output = match (past, total) {
+                    (Some(p), _) => p * guess.calls,
+                    (None, Some(s)) => ((s * 4.0).ceil() as u64).max(crate::estimate::OUTPUT_GUESS),
+                    (None, None) => crate::estimate::OUTPUT_GUESS * guess.calls,
+                };
+                guess.from_records = past.is_some();
+                if let Some(s) = total {
+                    guess.input = (s * 32.0).ceil() as u64;
+                    let used = Usage {
+                        calls: guess.calls,
+                        input: guess.input,
+                        output: guess.output,
+                        ..Usage::default()
+                    };
+                    guess.usd = crate::pricing::cost_with_audio(
+                        model,
+                        &used,
+                        guess.input,
+                        chrono::Utc::now(),
+                    );
+                }
+            }
+            engine => guess.model = engine.label().to_string(),
+        }
+        guess
+    }
+
+    /// Gnani's speech settings as an audio node uses them.
+    pub(crate) fn gnani_tts_config(&self) -> speech::GnaniSpeech {
+        let mut cfg = self.config.speech.gnani.clone();
+        cfg.sanitize();
+        cfg.base_url = speech::base_or(&cfg.base_url, speech::GNANI_BASE).into();
+        cfg
     }
 
     /// Runs a transcribe node. Its progress shows on the card while it runs.
@@ -1244,6 +1499,11 @@ impl crate::state::App {
             return;
         };
         let files = self.transcribe_sources(&node);
+        let missing = self.transcribe_missing(&node).map(|title| {
+            format!(
+                "연결된 오디오 노드 '{title}'에 소리 파일이 없습니다 — 그 노드를 먼저 실행하세요"
+            )
+        });
         let job = self.stt_job(&node);
         let engine = job.engine;
         let live = Arc::new(std::sync::Mutex::new(String::new()));
@@ -1260,6 +1520,9 @@ impl crate::state::App {
                 }
                 let _ = ptx.send(format!("{title}: {msg}"));
             };
+            if let Some(missing) = missing {
+                return JobResult::Error(JobError::Other(missing));
+            }
             job.run(&files, &|| worker_cancel.load(Ordering::Relaxed), &progress)
         });
         self.pending.insert(
@@ -1297,8 +1560,7 @@ impl crate::state::App {
         );
         let text = parts.join("\n");
         let key = self.speech_key(crate::store::Provider::Gnani);
-        let mut cfg = self.config.speech.gnani.clone();
-        cfg.sanitize();
+        let cfg = self.gnani_tts_config();
         let stem = format!(
             "node_{}_{}_{}",
             node_id,
@@ -1387,7 +1649,7 @@ impl crate::state::App {
         let mut minutes = PromptNode::new(
             first + 1,
             t(lang, "회의록 정리").to_string(),
-            MINUTES_PROMPT.to_string(),
+            minutes_prompt(lang),
             true,
             [pos[0] + 380.0, pos[1]],
         );
@@ -1439,6 +1701,7 @@ mod tests {
             pace: Pace::FAST,
             gate: Box::leak(Box::new(Gate::new(Duration::from_millis(5)))),
             limit: Duration::from_secs(20),
+            lang: crate::i18n::Lang::Ko,
         }
     }
 
@@ -1769,10 +2032,19 @@ mod tests {
         j.gemini_endpoint = format!("{}/v1beta/models/{{model}}:generateContent", fake.base);
         j.diarize = true;
         match j.run(&[small], &|| false, &|_| {}) {
-            JobResult::Llm { text, usage, model } => {
+            JobResult::Priced {
+                text,
+                usage,
+                model,
+                cost,
+            } => {
                 assert!(text.contains("[잘림]"), "a cut answer says so: {text}");
-                assert_eq!(usage.unwrap().input, 3200);
+                let usage = usage.unwrap();
+                assert_eq!(usage.input, 3200);
                 assert_eq!(model, "gemini-3.8-flash");
+                // 3.8 Flash prices audio as text.
+                let text_price = crate::pricing::cost(&model, &usage, chrono::Utc::now());
+                assert!((cost.unwrap() - text_price.unwrap()).abs() < 1e-12);
             }
             other => panic!("{}", text_of(other)),
         }
@@ -2335,6 +2607,25 @@ mod tests {
         remove_saved(path);
     }
 
+    /// I3: the template's minutes prompt is in the screen's language rule: Korean on a
+    /// Korean screen, else English that names the language to write the minutes in.
+    #[test]
+    fn the_minutes_prompt_follows_the_screen_language() {
+        for (lang, want) in [
+            (crate::i18n::Lang::Ko, MINUTES_PROMPT.to_string()),
+            (crate::i18n::Lang::Ja, minutes_prompt(crate::i18n::Lang::Ja)),
+        ] {
+            let mut app = new_app();
+            app.config.lang = lang;
+            let [_, minutes, _] = app.add_recording_doc_template(None);
+            let prompt = &app.nodes.iter().find(|n| n.id == minutes).unwrap().prompt;
+            assert_eq!(*prompt, want);
+        }
+        let ja = minutes_prompt(crate::i18n::Lang::Ja);
+        assert!(ja.starts_with("Write meeting minutes") && ja.ends_with("Answer in Japanese."));
+        assert!(!ja.contains("작성하세요"), "{ja}");
+    }
+
     /// A canvas from a file is held before it uploads anything, and the file's paths and
     /// speech credentials never come in with it.
     #[test]
@@ -2484,5 +2775,706 @@ mod tests {
                 .all(|r| r.header("x-api-key-id") == Some("APP-GNANI-KEY"))
         );
         let _ = std::fs::remove_file(&audio);
+    }
+
+    fn count(fake: &Fake, method: &str, path: &str) -> usize {
+        fake.requests()
+            .iter()
+            .filter(|r| r.method == method && r.path == path)
+            .count()
+    }
+
+    fn error_of(r: JobResult) -> JobError {
+        match r {
+            JobResult::Error(e) => e,
+            other => panic!("not a failure: {}", text_of(other)),
+        }
+    }
+
+    fn rtzr_job(base: &str, id: &str) -> SttJob {
+        let mut j = job(SttEngine::Rtzr);
+        j.speech.rtzr.base_url = base.to_string();
+        j.speech.rtzr.client_id = id.to_string();
+        j.speech.rtzr.client_secret = "RTZR-SECRET-SPARE".into();
+        j
+    }
+
+    fn rtzr_token_reply() -> Reply {
+        Reply::json(
+            200,
+            json!({"access_token":"TOK-1","expire_at": chrono::Utc::now().timestamp() + 21_600}),
+        )
+    }
+
+    const RTZR_DONE: &str = r#"{"status":"completed","results":{"utterances":[{"start_at":0,"duration":1000,"msg":"안녕하세요","spk":0}]}}"#;
+
+    /// V15/V10: a rejected token is renewed once, on the upload (a branch no test went
+    /// through) and while the job runs (a token can run out during a long job).
+    #[test]
+    fn rtzr_renews_a_rejected_token_on_upload_and_while_polling() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let dir = TempDir::new("rtzr_renew");
+        let file = dir.file("call.wav", &wav(8_000, 1.0));
+        let issued = std::sync::Arc::new(AtomicUsize::new(0));
+        let polls = std::sync::Arc::new(AtomicUsize::new(0));
+        let (i2, p2) = (issued.clone(), polls.clone());
+        let fake = Fake::start(move |r| {
+            // The service takes only the token it gave out last.
+            let current = format!("Bearer TOK-{}", i2.load(SeqCst));
+            let fresh = r.header("authorization") == Some(current.as_str());
+            match (r.method.as_str(), r.path.as_str()) {
+                ("POST", "/v1/authenticate") => {
+                    let n = i2.fetch_add(1, SeqCst) + 1;
+                    Reply::json(
+                        200,
+                        json!({"access_token": format!("TOK-{n}"),
+                               "expire_at": chrono::Utc::now().timestamp() + 21_600}),
+                    )
+                }
+                // The first token was revoked before the upload.
+                ("POST", "/v1/transcribe") if fresh && i2.load(SeqCst) >= 2 => {
+                    Reply::json(200, json!({"id":"tr-r"}))
+                }
+                ("POST", "/v1/transcribe") => {
+                    Reply::json(401, json!({"code":"H0002","msg":"invalid token"}))
+                }
+                // The second runs out while the job runs.
+                ("GET", "/v1/transcribe/tr-r") if p2.fetch_add(1, SeqCst) == 0 || !fresh => {
+                    Reply::json(401, json!({"code":"H0002","msg":"token expired"}))
+                }
+                ("GET", "/v1/transcribe/tr-r") => {
+                    Reply::bytes(200, "application/json", RTZR_DONE.into())
+                }
+                _ => Reply::json(404, json!({})),
+            }
+        });
+        let j = rtzr_job(&fake.base, "RTZR-ID-RENEW");
+        let (out, ..) = heard_of(j.run(&[file], &|| false, &|_| {}));
+        assert_eq!(out, "안녕하세요");
+        assert_eq!(
+            count(&fake, "POST", "/v1/authenticate"),
+            3,
+            "{:?}",
+            fake.paths()
+        );
+        assert_eq!(
+            count(&fake, "POST", "/v1/transcribe"),
+            2,
+            "{:?}",
+            fake.paths()
+        );
+        assert_eq!(
+            count(&fake, "GET", "/v1/transcribe/tr-r"),
+            2,
+            "{:?}",
+            fake.paths()
+        );
+    }
+
+    /// V1/V2/V15: once RTZR has the recording, rate limits (more than the send retries,
+    /// and a Retry-After over their cap), a 5xx, a 200 that is not JSON and a dropped
+    /// connection are all waited out on the same job: the recording goes up once.
+    #[test]
+    fn rtzr_polling_rides_out_limits_and_server_trouble_without_uploading_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let dir = TempDir::new("rtzr_poll_trouble");
+        let file = dir.file("call.wav", &wav(8_000, 1.0));
+        let polls = std::sync::Arc::new(AtomicUsize::new(0));
+        let p2 = polls.clone();
+        let fake = Fake::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("POST", "/v1/authenticate") => rtzr_token_reply(),
+            ("POST", "/v1/transcribe") => Reply::json(200, json!({"id":"tr-p"})),
+            ("GET", "/v1/transcribe/tr-p") => match p2.fetch_add(1, SeqCst) {
+                0..=3 => Reply::json(429, json!({"code":"E429","msg":"slow down"})),
+                // Over FAST's retry cap of 2 s: the send retries gave up on this.
+                4 => Reply::json(429, json!({"msg":"slow down"})).with("retry-after", "3"),
+                5 => Reply::json(503, json!({"msg":"busy"})),
+                6 => Reply::bytes(200, "text/html", b"<html>gateway</html>".to_vec()),
+                7 => Reply::dropped(),
+                _ => Reply::bytes(200, "application/json", RTZR_DONE.into()),
+            },
+            _ => Reply::json(404, json!({})),
+        });
+        let j = rtzr_job(&fake.base, "RTZR-ID-POLL");
+        let started = Instant::now();
+        let (out, audio_ms, _) = heard_of(j.run(&[file], &|| false, &|_| {}));
+        assert_eq!(out, "안녕하세요");
+        assert_eq!(audio_ms, 1_000);
+        assert_eq!(count(&fake, "POST", "/v1/transcribe"), 1, "uploaded again");
+        assert_eq!(polls.load(SeqCst), 9);
+        assert!(
+            started.elapsed() >= Duration::from_secs(3),
+            "the Retry-After was not kept"
+        );
+    }
+
+    /// V2: a job that keeps failing to answer is given up with its number in the error,
+    /// and the failure is not one the node tries again (that would upload it again).
+    #[test]
+    fn rtzr_gives_up_on_a_job_with_its_number() {
+        let dir = TempDir::new("rtzr_give_up");
+        let file = dir.file("call.wav", &wav(8_000, 1.0));
+        let fake = Fake::start(|r| match (r.method.as_str(), r.path.as_str()) {
+            ("POST", "/v1/authenticate") => rtzr_token_reply(),
+            ("POST", "/v1/transcribe") => Reply::json(200, json!({"id":"tr-9"})),
+            ("GET", "/v1/transcribe/tr-9") => Reply::json(502, json!({"msg":"bad gateway"})),
+            _ => Reply::json(404, json!({})),
+        });
+        let j = rtzr_job(&fake.base, "RTZR-ID-GIVEUP");
+        let e = error_of(j.run(&[file], &|| false, &|_| {}));
+        let m = e.display(crate::i18n::Lang::Ko);
+        assert!(m.contains("tr-9") && m.contains("502"), "{m}");
+        assert!(!e.is_retryable(), "{m}");
+        let en = e.display(crate::i18n::Lang::En);
+        assert!(
+            en.starts_with(
+                "call.wav: could not get the result of RTZR job tr-9 — Server error 502"
+            ),
+            "{en}"
+        );
+        assert_eq!(count(&fake, "POST", "/v1/transcribe"), 1);
+        assert_eq!(
+            count(&fake, "GET", "/v1/transcribe/tr-9"),
+            1 + Pace::FAST.poll_failures as usize
+        );
+    }
+
+    /// V12: a secret across the 300-character cut of an error is still hidden.
+    #[test]
+    fn a_failed_job_hides_a_secret_across_the_cut() {
+        let dir = TempDir::new("rtzr_cut_secret");
+        let file = dir.file("call.wav", &wav(8_000, 1.0));
+        let fake = Fake::start(|r| match (r.method.as_str(), r.path.as_str()) {
+            ("POST", "/v1/authenticate") => rtzr_token_reply(),
+            ("POST", "/v1/transcribe") => Reply::json(200, json!({"id":"tr-c"})),
+            // "E9: " and 290 more characters: the secret starts 6 before the cut.
+            ("GET", "/v1/transcribe/tr-c") => Reply::json(
+                200,
+                json!({"status":"failed","error":{"code":"E9",
+                       "message": format!("{}RTZR-SECRET-SPARE", "x".repeat(290))}}),
+            ),
+            _ => Reply::json(404, json!({})),
+        });
+        let j = rtzr_job(&fake.base, "RTZR-ID-CUT");
+        let m = error_of(j.run(&[file], &|| false, &|_| {})).display(crate::i18n::Lang::Ko);
+        assert!(m.contains("E9: xxx") && !m.contains("RTZR-S"), "{m}");
+    }
+
+    /// I6: the progress lines of a run read in the UI's language.
+    #[test]
+    fn progress_reads_in_the_ui_language() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let dir = TempDir::new("rtzr_progress_en");
+        let file = dir.file("call.wav", &wav(8_000, 1.0));
+        let polls = std::sync::Arc::new(AtomicUsize::new(0));
+        let p2 = polls.clone();
+        let fake = Fake::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("POST", "/v1/authenticate") => rtzr_token_reply(),
+            ("POST", "/v1/transcribe") => Reply::json(200, json!({"id":"tr-en"})),
+            ("GET", "/v1/transcribe/tr-en") if p2.fetch_add(1, SeqCst) == 0 => {
+                Reply::json(200, json!({"id":"tr-en"}))
+            }
+            ("GET", "/v1/transcribe/tr-en") => {
+                Reply::bytes(200, "application/json", RTZR_DONE.into())
+            }
+            _ => Reply::json(404, json!({})),
+        });
+        let mut j = rtzr_job(&fake.base, "RTZR-ID-EN");
+        j.lang = crate::i18n::Lang::En;
+        let seen = Mutex::new(Vec::new());
+        text_of(j.run(&[file], &|| false, &|m| seen.lock().unwrap().push(m)));
+        let seen = seen.into_inner().unwrap();
+        assert!(
+            seen.iter().any(|m| m.ends_with("RTZR · uploading")),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter().any(|m| m.contains("RTZR · transcribing · 0s")),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .all(|m| !m.chars().any(|c| ('가'..='힣').contains(&c))),
+            "{seen:?}"
+        );
+    }
+
+    /// The progress lines of an English run of `j` on `file` (none with Korean in it).
+    fn english_progress(mut j: SttJob, file: &str) -> Vec<String> {
+        j.lang = crate::i18n::Lang::En;
+        let seen = Mutex::new(Vec::new());
+        text_of(j.run(&[file.to_string()], &|| false, &|m| {
+            seen.lock().unwrap().push(m)
+        }));
+        let seen = seen.into_inner().unwrap();
+        assert!(
+            seen.iter()
+                .all(|m| !m.chars().any(|c| ('가'..='힣').contains(&c))),
+            "{seen:?}"
+        );
+        seen
+    }
+
+    /// I6: Gnani, CLOVA (async and sync) and Gemini (inline and through the Files API)
+    /// report their progress in the UI's language too.
+    #[test]
+    fn every_engine_reports_progress_in_the_ui_language() {
+        let has = |seen: &[String], s: &str| {
+            assert!(seen.iter().any(|m| m.contains(s)), "{s}: {seen:?}");
+        };
+        let dir = TempDir::new("progress_en_all");
+        // Gnani batch.
+        let long = dir.file("long.wav", &wav(8_000, 40.0));
+        let gnani = Fake::start(|r| {
+            let me = r.header("host").unwrap_or("").to_string();
+            match (r.method.as_str(), r.path.as_str()) {
+                ("POST", "/stt/v3/batch/jobs") => Reply::json(201, json!({"job_id":"jp"})),
+                ("POST", "/stt/v3/batch/jobs/jp/start") => Reply::json(202, json!({})),
+                ("GET", "/stt/v3/batch/jobs/jp") => Reply::json(200, json!({"status":"COMPLETED"})),
+                ("GET", "/stt/v3/batch/jobs/jp/files?status=COMPLETED") => Reply::json(
+                    200,
+                    json!({"data":[{"original_path":"long.wav","status":"COMPLETED",
+                                    "transcript_url":format!("http://{me}/t/1")}]}),
+                ),
+                ("GET", "/t/1") => Reply::json(200, json!({"full_transcript":"hello"})),
+                _ => Reply::json(404, json!({})),
+            }
+        });
+        let mut j = job(SttEngine::Gnani);
+        j.speech.gnani.base_url = gnani.base.clone();
+        has(&english_progress(j, &long), "Gnani · uploading");
+        // CLOVA: async and polled, then a server that wants a callback for async: sync.
+        let short = dir.file("short.wav", &wav(8_000, 2.0));
+        let done = json!({"result":"COMPLETED","text":"hello","segments":[]});
+        let clova = |refuse: bool| {
+            let done = done.clone();
+            let polls = std::sync::atomic::AtomicUsize::new(0);
+            Fake::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+                ("POST", "/c/recognizer/upload") => {
+                    let params: serde_json::Value =
+                        serde_json::from_str(&r.part("params").unwrap_or_default())
+                            .unwrap_or_default();
+                    match (params["completion"].as_str(), refuse) {
+                        (Some("sync"), _) => Reply::json(200, done.clone()),
+                        (_, true) => Reply::json(
+                            400,
+                            json!({"result":"ERROR_REQUEST_PARAMETER","message":"callback is required for async"}),
+                        ),
+                        _ => Reply::json(200, json!({"token":"tk","result":"SUCCEEDED"})),
+                    }
+                }
+                ("GET", "/c/recognizer/tk") => {
+                    if polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        Reply::json(200, json!({"result":"PROCESSING"}))
+                    } else {
+                        Reply::json(200, done.clone())
+                    }
+                }
+                _ => Reply::json(404, json!({})),
+            })
+        };
+        for refuse in [false, true] {
+            let fake = clova(refuse);
+            let mut j = job(SttEngine::Clova);
+            j.speech.clova.invoke_url = format!("{}/c", fake.base);
+            j.speech.clova.secret_key = "CLOVA-SECRET".into();
+            let seen = english_progress(j, &short);
+            has(&seen, "CLOVA · uploading");
+            if refuse {
+                has(&seen, "CLOVA · processing in one request");
+            } else {
+                has(&seen, "CLOVA · PROCESSING · 0s");
+            }
+        }
+        // Gemini: inline, and over 20 MB through the Files API.
+        let big = dir.file("big.wav", &wav(48_000, 220.0));
+        let gemini = Fake::start(|r| {
+            let me = r.header("host").unwrap_or("").to_string();
+            match (r.method.as_str(), r.path.as_str()) {
+                ("POST", "/upload/v1beta/files") => Reply::json(200, json!({}))
+                    .with("x-goog-upload-url", &format!("http://{me}/up/s")),
+                ("POST", "/up/s") => Reply::json(
+                    200,
+                    json!({"file":{"name":"files/f","uri":"https://g/files/f","state":"ACTIVE"}}),
+                ),
+                ("DELETE", "/v1beta/files/f") => Reply::json(200, json!({})),
+                (_, p) if p.contains(":generateContent") => Reply::json(
+                    200,
+                    json!({"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}]}),
+                ),
+                _ => Reply::json(404, json!({})),
+            }
+        });
+        for file in [&short, &big] {
+            let mut j = job(SttEngine::Gemini);
+            j.gemini_endpoint = format!("{}/v1beta/models/{{model}}:generateContent", gemini.base);
+            let seen = english_progress(j, file);
+            has(&seen, "Gemini · transcribing");
+            if file == &big {
+                has(&seen, "Gemini · uploading");
+            }
+        }
+    }
+
+    /// V12: Gnani's short route can answer 200 with success:false; a key it echoes stays
+    /// out of the error.
+    #[test]
+    fn gnani_rest_failure_keeps_the_key_out() {
+        let dir = TempDir::new("gnani_rest_fail");
+        let file = dir.file("short.wav", &wav(8_000, 2.0));
+        let fake = Fake::start(|r| match r.path.as_str() {
+            "/stt/v3" => Reply::json(
+                200,
+                json!({"success":false,"error":{"type":"INVALID_KEY",
+                       "message":"key GNANI-K is not valid"}}),
+            ),
+            _ => Reply::json(404, json!({})),
+        });
+        let mut j = job(SttEngine::Gnani);
+        j.speech.gnani.base_url = fake.base.clone();
+        let m = error_of(j.run(&[file], &|| false, &|_| {})).display(crate::i18n::Lang::Ko);
+        assert!(m.contains("INVALID_KEY") && !m.contains("GNANI-K"), "{m}");
+    }
+
+    /// V2: a Gnani job given up on (its status keeps failing) is cancelled on Gnani's side,
+    /// so it stops billing, and its number goes into the error.
+    #[test]
+    fn gnani_gives_up_on_a_job_with_a_cancel_and_its_number() {
+        let dir = TempDir::new("gnani_give_up");
+        let file = dir.file("long.wav", &wav(8_000, 40.0));
+        let fake = Fake::start(|r| match (r.method.as_str(), r.path.as_str()) {
+            ("POST", "/stt/v3/batch/jobs") => {
+                Reply::json(201, json!({"job_id":"job-g","status":"CREATED"}))
+            }
+            ("POST", "/stt/v3/batch/jobs/job-g/start") => {
+                Reply::json(202, json!({"status":"STARTING"}))
+            }
+            ("GET", "/stt/v3/batch/jobs/job-g") => Reply::json(500, json!({"detail":"down"})),
+            ("POST", "/stt/v3/batch/jobs/job-g/cancel") => {
+                Reply::json(200, json!({"status":"CANCELLING"}))
+            }
+            _ => Reply::json(404, json!({})),
+        });
+        let mut j = job(SttEngine::Gnani);
+        j.speech.gnani.base_url = fake.base.clone();
+        let e = error_of(j.run(&[file], &|| false, &|_| {}));
+        let m = e.display(crate::i18n::Lang::Ko);
+        assert!(m.contains("job-g"), "{m}");
+        assert!(!e.is_retryable(), "{m}");
+        let cancel = fake
+            .requests()
+            .into_iter()
+            .find(|r| r.path.ends_with("/cancel"))
+            .expect("no cancel sent");
+        assert_eq!(cancel.json()["reason"], "gave up in Symphony Canvas");
+        assert_eq!(count(&fake, "POST", "/stt/v3/batch/jobs"), 1);
+        assert_eq!(
+            count(&fake, "GET", "/stt/v3/batch/jobs/job-g"),
+            1 + Pace::FAST.poll_failures as usize
+        );
+    }
+
+    /// V1: a rate limit does not earn a speech-to-text node the extra tries a model node
+    /// gets: each try uploaded every recording again, and was billed again.
+    #[test]
+    fn a_rate_limit_never_tries_a_speech_node_again() {
+        let mut app = new_app();
+        app.add_node("받아 적기".into(), String::new(), true);
+        let id = app.nodes[0].id;
+        app.nodes[0].mode = NodeMode::Transcribe;
+        let limited = JobError::Throttled(429, "slow down".into(), 3);
+        assert!(!app.schedule_retry(id, &limited), "tried again");
+        // A model node still is.
+        app.nodes[0].mode = NodeMode::Normal;
+        assert!(app.schedule_retry(id, &limited));
+    }
+
+    /// V6: the OpenAI pieces that went through before one failed stay billed.
+    #[test]
+    fn openai_keeps_the_cost_of_the_pieces_before_a_failure() {
+        let dir = TempDir::new("openai_spent");
+        let long = dir.file("long.wav", &wav(16_000, 840.0));
+        let fake = Fake::start(|r| {
+            let n = r.part_bytes("file").map_or(0, |b| b.len());
+            if (n as u64) < OPENAI_PIECE_BYTES / 2 {
+                return Reply::json(400, json!({"error":{"message":"bad piece"}}));
+            }
+            Reply::json(
+                200,
+                json!({"text":"앞부분","usage":{"type":"duration","seconds":600.0}}),
+            )
+        });
+        let mut j = job(SttEngine::OpenAi);
+        j.openai_endpoint = format!("{}/v1/responses", fake.base);
+        match error_of(j.run(&[long], &|| false, &|_| {})) {
+            JobError::SpentPriced(inner, used, cost) => {
+                assert!(inner.display(crate::i18n::Lang::Ko).contains("bad piece"));
+                assert_eq!(used.calls, 1);
+                // Ten minutes at $0.0045.
+                assert!((cost.unwrap() - 0.045).abs() < 1e-9, "{cost:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fake.requests().len(), 2);
+    }
+
+    /// V6: a second recording that fails keeps the length of the first on the card.
+    #[test]
+    fn rtzr_keeps_the_length_of_the_recordings_before_a_failure() {
+        let dir = TempDir::new("rtzr_spent");
+        let a = dir.file("a.wav", &wav(8_000, 1.0));
+        let b = dir.file("b.wav", &wav(8_000, 1.0));
+        let uploads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let u2 = uploads.clone();
+        let fake = Fake::start(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("POST", "/v1/authenticate") => rtzr_token_reply(),
+            ("POST", "/v1/transcribe") => {
+                if u2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Reply::json(200, json!({"id":"tr-a"}))
+                } else {
+                    Reply::json(400, json!({"code":"H0001","msg":"bad format"}))
+                }
+            }
+            ("GET", "/v1/transcribe/tr-a") => {
+                Reply::bytes(200, "application/json", RTZR_DONE.into())
+            }
+            _ => Reply::json(404, json!({})),
+        });
+        let j = rtzr_job(&fake.base, "RTZR-ID-SPENT");
+        match error_of(j.run(&[a, b], &|| false, &|_| {})) {
+            JobError::SpentPriced(inner, used, cost) => {
+                let m = inner.display(crate::i18n::Lang::Ko);
+                assert!(m.contains("형식"), "{m}");
+                assert_eq!(used.audio_ms, 1_000);
+                assert_eq!(cost, None, "billed in KRW");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// V4: each OpenAI piece is read from the file as it is sent, not all of them first
+    /// (a 4 GB WAV was read into memory whole).
+    #[test]
+    fn openai_reads_each_piece_as_it_sends_it() {
+        let dir = TempDir::new("openai_lazy");
+        let long = dir.file("long.wav", &wav(16_000, 840.0));
+        let path = long.clone();
+        // The second piece's samples start right after the first piece's 24 MB.
+        let second = 44 + (OPENAI_PIECE_BYTES - 44);
+        let fake = Fake::start(move |r| {
+            let piece = r.part_bytes("file").unwrap_or_default();
+            if piece.len() as u64 > OPENAI_PIECE_BYTES / 2 {
+                // While the first is in, the file changes where the second piece is.
+                use std::io::{Seek, SeekFrom, Write};
+                let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                f.seek(SeekFrom::Start(second + 100)).unwrap();
+                f.write_all(b"ZZZZ").unwrap();
+            }
+            Reply::json(200, json!({"text":"조각"}))
+        });
+        let mut j = job(SttEngine::OpenAi);
+        j.openai_endpoint = format!("{}/v1/responses", fake.base);
+        text_of(j.run(&[long], &|| false, &|_| {}));
+        let reqs = fake.requests();
+        assert_eq!(reqs.len(), 2);
+        let tail = reqs[1].part_bytes("file").unwrap();
+        assert_eq!(
+            &tail[44 + 100..44 + 104],
+            b"ZZZZ",
+            "read before it was sent"
+        );
+    }
+
+    /// A WAVE_FORMAT_EXTENSIBLE file: 24-bit stereo, `data` bytes of samples, its real
+    /// format code in the SubFormat GUID.
+    fn extensible_wav(data: usize, sub_format: u16) -> Vec<u8> {
+        let (channels, bits, rate) = (2u16, 24u16, 48_000u32);
+        let align = channels * bits / 8;
+        let mut v = Vec::with_capacity(68 + data);
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&((60 + data) as u32).to_le_bytes());
+        v.extend_from_slice(b"WAVEfmt ");
+        v.extend_from_slice(&40u32.to_le_bytes());
+        v.extend_from_slice(&speech::WAVE_EXTENSIBLE.to_le_bytes());
+        v.extend_from_slice(&channels.to_le_bytes());
+        v.extend_from_slice(&rate.to_le_bytes());
+        v.extend_from_slice(&(rate * u32::from(align)).to_le_bytes());
+        v.extend_from_slice(&align.to_le_bytes());
+        v.extend_from_slice(&bits.to_le_bytes());
+        v.extend_from_slice(&22u16.to_le_bytes());
+        v.extend_from_slice(&bits.to_le_bytes());
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&sub_format.to_le_bytes());
+        v.extend_from_slice(&[
+            0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+        ]);
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&(data as u32).to_le_bytes());
+        v.resize(v.len() + data, 0x11);
+        v
+    }
+
+    /// V9: a 24-bit stereo WAVE_FORMAT_EXTENSIBLE file over 25 MB goes in pieces whose
+    /// headers say what the samples are; a compressed one is refused before sending.
+    #[test]
+    fn openai_splits_extensible_wavs_and_refuses_compressed_ones() {
+        let dir = TempDir::new("openai_extensible");
+        // A whole number of 6-byte frames, over 25 MB.
+        let data = 27_262_974;
+        let pcm = dir.file("studio.wav", &extensible_wav(data, 1));
+        let fake = Fake::start(|_| Reply::json(200, json!({"text":"조각"})));
+        let mut j = job(SttEngine::OpenAi);
+        j.openai_endpoint = format!("{}/v1/responses", fake.base);
+        text_of(j.run(&[pcm], &|| false, &|_| {}));
+        let reqs = fake.requests();
+        assert_eq!(reqs.len(), 2);
+        let mut total = 0;
+        for r in &reqs {
+            let b = r.part_bytes("file").unwrap();
+            let info = speech::wav_info_bytes(&b).unwrap();
+            assert_eq!(
+                (
+                    info.format,
+                    info.channels,
+                    info.bits,
+                    info.block_align,
+                    info.rate
+                ),
+                (1, 2, 24, 6, 48_000)
+            );
+            assert_eq!(info.data_len % 6, 0);
+            assert_eq!(info.data_len, b.len() as u64 - 44);
+            total += info.data_len;
+        }
+        assert_eq!(total, data as u64);
+        // ADPCM: its pieces would need fields a plain header leaves out.
+        let adpcm = dir.file("adpcm.wav", &extensible_wav(data, 2));
+        let e = error_of(j.run(&[adpcm], &|| false, &|_| {}));
+        let m = e.display(crate::i18n::Lang::Ko);
+        assert!(m.contains("코드 2"), "{m}");
+        let en = e.display(crate::i18n::Lang::En);
+        assert!(
+            en.contains("this WAV format (code 2) cannot be split"),
+            "{en}"
+        );
+        assert_eq!(fake.requests().len(), 2, "sent anyway");
+    }
+
+    /// V13: Gemini 3.1 Flash-Lite's audio tokens are priced at its audio rate.
+    #[test]
+    fn gemini_prices_audio_tokens_at_the_audio_rate() {
+        let dir = TempDir::new("gemini_audio_rate");
+        let small = dir.file("s.wav", &wav(8_000, 1.0));
+        let fake = Fake::start(|r| {
+            if !r.path.contains(":generateContent") {
+                return Reply::json(404, json!({}));
+            }
+            Reply::json(
+                200,
+                json!({"candidates":[{"content":{"parts":[{"text":"안녕하세요"}]},"finishReason":"STOP"}],
+                       "usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":100,
+                         "promptTokensDetails":[{"modality":"AUDIO","tokenCount":960},
+                                                {"modality":"TEXT","tokenCount":40}]}}),
+            )
+        });
+        let mut j = job(SttEngine::Gemini);
+        j.gemini_model = "gemini-3.1-flash-lite".into();
+        j.gemini_endpoint = format!("{}/v1beta/models/{{model}}:generateContent", fake.base);
+        match j.run(&[small], &|| false, &|_| {}) {
+            JobResult::Priced { cost, model, .. } => {
+                assert_eq!(model, "gemini-3.1-flash-lite");
+                // 40 text tokens at $0.25, 960 audio tokens at $0.50 and 100 out at $1.50
+                // a million: $0.00001 + $0.00048 + $0.00015.
+                assert!((cost.unwrap() - 0.00064).abs() < 1e-12, "{cost:?}");
+            }
+            other => panic!("{}", text_of(other)),
+        }
+    }
+
+    /// V14: an address box left empty means the address it shows as its hint.
+    #[test]
+    fn an_empty_address_box_means_the_address_it_shows() {
+        let mut app = new_app();
+        app.config.speech.rtzr.base_url = "  ".into();
+        app.config.speech.gnani.base_url = String::new();
+        app.add_node("받아 적기".into(), String::new(), true);
+        app.nodes[0].mode = NodeMode::Transcribe;
+        let j = app.stt_job(&app.nodes[0]);
+        assert_eq!(j.speech.rtzr.base_url, speech::RTZR_BASE);
+        assert_eq!(j.speech.gnani.base_url, speech::GNANI_BASE);
+        assert_eq!(app.gnani_tts_config().base_url, speech::GNANI_BASE);
+        // A typed one is kept.
+        app.config.speech.rtzr.base_url = "http://127.0.0.1:9".into();
+        assert_eq!(
+            app.stt_job(&app.nodes[0]).speech.rtzr.base_url,
+            "http://127.0.0.1:9"
+        );
+    }
+
+    /// V11: a linked audio node with no sound file fails the transcript before anything
+    /// is uploaded (it was left out without a word, the rest read as the whole).
+    #[test]
+    fn a_linked_audio_node_without_its_sound_stops_the_transcript() {
+        let fake = services(SttEngine::Rtzr);
+        let dir = TempDir::new("missing_audio");
+        let wav_path = dir.file("회의.wav", &wav(8_000, 1.0));
+        let mut app = new_app();
+        set_engine(&mut app, SttEngine::Rtzr, &fake.base);
+        app.add_node("읽기".into(), "안녕하세요".into(), true);
+        app.nodes[0].mode = NodeMode::Audio;
+        app.add_node("받아 적기".into(), String::new(), true);
+        app.nodes[1].mode = NodeMode::Transcribe;
+        app.nodes[1].add_input(1);
+        app.attach_files(2, vec![wav_path]);
+        app.spawn_generate(2);
+        until_done(&mut app, 2);
+        assert!(
+            app.nodes[1]
+                .output
+                .contains("'읽기'에 소리 파일이 없습니다"),
+            "{}",
+            app.nodes[1].output
+        );
+        assert!(
+            fake.requests().iter().all(|r| r.path != "/v1/transcribe"),
+            "{:?}",
+            fake.paths()
+        );
+    }
+
+    /// V3: a paid transcript is in the batch estimate: OpenAI by the minute, Gemini by
+    /// its tokens, RTZR (billed in KRW) without a price, as an unpriced model is.
+    #[test]
+    fn the_estimate_counts_paid_transcripts() {
+        let dir = TempDir::new("estimate_stt");
+        let wav_path = dir.file("회의.wav", &wav(8_000, 120.0));
+        let mut app = new_app();
+        app.add_node("받아 적기".into(), String::new(), true);
+        let id = app.nodes[0].id;
+        app.nodes[0].mode = NodeMode::Transcribe;
+        app.attach_files(id, vec![wav_path]);
+        let guess = |app: &App| {
+            app.estimate_run(&[id])
+                .nodes
+                .into_iter()
+                .find(|g| g.id == id)
+                .expect("not in the estimate")
+        };
+        app.config.speech.stt_engine = SttEngine::OpenAi;
+        // Two minutes at $0.0045.
+        assert!((guess(&app).usd.unwrap() - 0.009).abs() < 1e-9);
+        app.config.speech.stt_engine = SttEngine::Rtzr;
+        assert_eq!(guess(&app).usd, None);
+        app.config.speech.stt_engine = SttEngine::Gemini;
+        app.config.speech.gemini_model = "gemini-3.1-flash-lite".into();
+        let g = guess(&app);
+        assert_eq!(g.input, 3_840, "32 tokens a second");
+        // Audio in at $0.50 a million (not text's $0.25), the guessed output at $1.50.
+        let want = (3_840.0 * 0.50 + g.output as f64 * 1.50) / 1e6;
+        assert!(
+            (g.usd.unwrap() - want).abs() < 1e-12,
+            "{:?} vs {want}",
+            g.usd
+        );
     }
 }

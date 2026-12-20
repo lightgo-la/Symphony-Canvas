@@ -63,12 +63,26 @@ pub fn facebook_url() -> &'static str {
     "https://www.facebook.com/"
 }
 
+/// The longest link a share button opens. Windows hands a link to the browser through the
+/// shell (`ShellExecute`), whose URL limit is about 2,048 characters
+/// (`INTERNET_MAX_URL_LENGTH` is 2,083): links of 4,000 may not open at all.
+pub const MAX_LINK: usize = 2000;
+
+/// `base` with as much of `text`, percent-encoded and in whole characters, as keeps the
+/// link within `MAX_LINK`.
+fn capped_link(base: &str, text: &str) -> String {
+    format!(
+        "{base}{}",
+        truncate_encoded(text, MAX_LINK.saturating_sub(base.len()))
+    )
+}
+
 /// Threads post-intent URL. Capped by encoded length too: 1500 Hangul chars encode to
 /// ~13,500 bytes, past what browsers and the share endpoint take in a URL.
 pub fn threads_url(text: &str) -> String {
-    format!(
-        "https://www.threads.com/intent/post?text={}",
-        truncate_encoded(&truncate_chars(text, 1500), 4000)
+    capped_link(
+        "https://www.threads.com/intent/post?text=",
+        &truncate_chars(text, 1500),
     )
 }
 
@@ -103,20 +117,18 @@ fn x_post(text: &str) -> String {
     out
 }
 
-/// X's post composer with the text in it.
+/// X's post composer with the text in it. A post of Thai or Devanagari text (one each to X,
+/// nine bytes encoded) is longer than a link takes: it is cut to `MAX_LINK` as well.
 pub fn x_url(text: &str) -> String {
-    format!(
-        "https://x.com/intent/tweet?text={}",
-        percent_encode(&x_post(text))
-    )
+    capped_link("https://x.com/intent/tweet?text=", &x_post(text))
 }
 
 /// LinkedIn's post composer with the start of the text in it. Not a documented link, so the
 /// text is on the clipboard as well.
 pub fn linkedin_url(text: &str) -> String {
-    format!(
-        "https://www.linkedin.com/feed/?shareActive=true&text={}",
-        truncate_encoded(&truncate_chars(text, 3000), 4000)
+    capped_link(
+        "https://www.linkedin.com/feed/?shareActive=true&text=",
+        &truncate_chars(text, 3000),
     )
 }
 
@@ -248,12 +260,44 @@ mod tests {
             "https://www.linkedin.com/feed/?shareActive=true&text=%EA%B0%80%20b"
         );
         let long = linkedin_url(&"가".repeat(5000));
-        assert!(long.len() < 4100);
+        assert!(long.len() <= MAX_LINK, "{}", long.len());
         assert_eq!(
             (long.len() - linkedin_url("").len()) % 9,
             0,
             "half a character"
         );
+    }
+
+    /// C11: no share link passes what Windows opens (about 2,048 characters): LinkedIn and
+    /// Threads took up to 4,000 encoded bytes, X up to 2,500 for a post in Thai.
+    #[test]
+    fn every_share_link_opens_on_windows() {
+        let texts = [
+            "가".repeat(5000),
+            "ก".repeat(5000),
+            "अ".repeat(5000),
+            "😀".repeat(5000),
+            "Ж".repeat(5000),
+            "a b ".repeat(5000),
+        ];
+        for text in &texts {
+            for (name, url) in [
+                ("x", x_url(text)),
+                ("linkedin", linkedin_url(text)),
+                ("threads", threads_url(text)),
+            ] {
+                assert!(url.len() <= MAX_LINK, "{name}: {}", url.len());
+                // Cut at whole characters; a long text still fills most of the room (an X
+                // post is shorter anyway).
+                assert!(
+                    name == "x" || url.len() > MAX_LINK / 2,
+                    "{name}: {}",
+                    url.len()
+                );
+                let q = url.split_once("text=").unwrap().1;
+                assert!(!q.ends_with('%') && q.as_bytes()[q.len().saturating_sub(2)] != b'%');
+            }
+        }
     }
 
     #[test]
@@ -270,7 +314,11 @@ mod tests {
         assert!(threads_url("hi").starts_with("https://"));
         let long = threads_url(&"가".repeat(1500));
         let q = long.split_once("text=").unwrap().1;
-        assert!(q.len() <= 4000 && q.len().is_multiple_of(9), "{}", q.len());
+        assert!(
+            long.len() <= MAX_LINK && q.len().is_multiple_of(9),
+            "{}",
+            long.len()
+        );
         assert!(instagram_url().starts_with("https://"));
     }
 

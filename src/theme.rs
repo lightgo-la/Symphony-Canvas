@@ -83,246 +83,42 @@ impl Theme {
     ];
 
     pub fn label(&self, lang: crate::i18n::Lang) -> &'static str {
-        let ko = matches!(lang, crate::i18n::Lang::Ko);
+        use crate::i18n::t;
         match self {
-            Self::Light => {
-                if ko {
-                    "라이트"
-                } else {
-                    "Light"
-                }
-            }
-            Self::Dark => {
-                if ko {
-                    "다크"
-                } else {
-                    "Dark"
-                }
-            }
-            Self::Midnight => {
-                if ko {
-                    "미드나이트"
-                } else {
-                    "Midnight"
-                }
-            }
-            Self::MetaBlue => {
-                if ko {
-                    "메타 블루"
-                } else {
-                    "Meta Blue"
-                }
-            }
-            Self::Ocean => {
-                if ko {
-                    "오션"
-                } else {
-                    "Ocean"
-                }
-            }
-            Self::Forest => {
-                if ko {
-                    "포레스트"
-                } else {
-                    "Forest"
-                }
-            }
-            Self::Sunset => {
-                if ko {
-                    "선셋"
-                } else {
-                    "Sunset"
-                }
-            }
-            Self::Sakura => {
-                if ko {
-                    "사쿠라"
-                } else {
-                    "Sakura"
-                }
-            }
-            Self::Lavender => {
-                if ko {
-                    "라벤더"
-                } else {
-                    "Lavender"
-                }
-            }
-            Self::Mint => {
-                if ko {
-                    "민트"
-                } else {
-                    "Mint"
-                }
-            }
-            Self::Sand => {
-                if ko {
-                    "샌드"
-                } else {
-                    "Sand"
-                }
-            }
-            Self::Paper => {
-                if ko {
-                    "페이퍼"
-                } else {
-                    "Paper"
-                }
-            }
-            Self::Slate => {
-                if ko {
-                    "슬레이트"
-                } else {
-                    "Slate"
-                }
-            }
-            Self::Crimson => {
-                if ko {
-                    "크림슨"
-                } else {
-                    "Crimson"
-                }
-            }
-            Self::Emerald => {
-                if ko {
-                    "에메랄드"
-                } else {
-                    "Emerald"
-                }
-            }
-            Self::Gold => {
-                if ko {
-                    "골드"
-                } else {
-                    "Gold"
-                }
-            }
-            Self::Grape => {
-                if ko {
-                    "그레이프"
-                } else {
-                    "Grape"
-                }
-            }
-            Self::Coffee => {
-                if ko {
-                    "커피"
-                } else {
-                    "Coffee"
-                }
-            }
-            Self::Arctic => {
-                if ko {
-                    "아크틱"
-                } else {
-                    "Arctic"
-                }
-            }
-            Self::Coral => {
-                if ko {
-                    "코랄"
-                } else {
-                    "Coral"
-                }
-            }
-            Self::Mono => {
-                if ko {
-                    "모노"
-                } else {
-                    "Mono"
-                }
-            }
-            Self::Contrast => {
-                if ko {
-                    "고대비"
-                } else {
-                    "High Contrast"
-                }
-            }
-            Self::Rose => {
-                if ko {
-                    "로즈"
-                } else {
-                    "Rose"
-                }
-            }
-            Self::Sky => {
-                if ko {
-                    "스카이"
-                } else {
-                    "Sky"
-                }
-            }
-            Self::Meadow => {
-                if ko {
-                    "메도우"
-                } else {
-                    "Meadow"
-                }
-            }
-            Self::Peach => {
-                if ko {
-                    "피치"
-                } else {
-                    "Peach"
-                }
-            }
-            Self::Teal => {
-                if ko {
-                    "틸"
-                } else {
-                    "Teal"
-                }
-            }
-            Self::Indigo => {
-                if ko {
-                    "인디고"
-                } else {
-                    "Indigo"
-                }
-            }
-            Self::Olive => {
-                if ko {
-                    "올리브"
-                } else {
-                    "Olive"
-                }
-            }
-            Self::Plum => {
-                if ko {
-                    "플럼"
-                } else {
-                    "Plum"
-                }
-            }
-            Self::Ivory => {
-                if ko {
-                    "아이보리"
-                } else {
-                    "Ivory"
-                }
-            }
-            Self::Dusk => {
-                if ko {
-                    "더스크"
-                } else {
-                    "Dusk"
-                }
-            }
-            Self::Storm => {
-                if ko {
-                    "스톰"
-                } else {
-                    "Storm"
-                }
-            }
-            Self::Charcoal => {
-                if ko {
-                    "차콜"
-                } else {
-                    "Charcoal"
-                }
-            }
+            Self::Light => t(lang, "라이트"),
+            Self::Dark => t(lang, "다크"),
+            Self::Midnight => t(lang, "미드나이트"),
+            Self::MetaBlue => t(lang, "메타 블루"),
+            Self::Ocean => t(lang, "오션"),
+            Self::Forest => t(lang, "포레스트"),
+            Self::Sunset => t(lang, "선셋"),
+            Self::Sakura => t(lang, "사쿠라"),
+            Self::Lavender => t(lang, "라벤더"),
+            Self::Mint => t(lang, "민트"),
+            Self::Sand => t(lang, "샌드"),
+            Self::Paper => t(lang, "페이퍼"),
+            Self::Slate => t(lang, "슬레이트"),
+            Self::Crimson => t(lang, "크림슨"),
+            Self::Emerald => t(lang, "에메랄드"),
+            Self::Gold => t(lang, "골드"),
+            Self::Grape => t(lang, "그레이프"),
+            Self::Coffee => t(lang, "커피"),
+            Self::Arctic => t(lang, "아크틱"),
+            Self::Coral => t(lang, "코랄"),
+            Self::Mono => t(lang, "모노"),
+            Self::Contrast => t(lang, "고대비"),
+            Self::Rose => t(lang, "로즈"),
+            Self::Sky => t(lang, "스카이"),
+            Self::Meadow => t(lang, "메도우"),
+            Self::Peach => t(lang, "피치"),
+            Self::Teal => t(lang, "틸"),
+            Self::Indigo => t(lang, "인디고"),
+            Self::Olive => t(lang, "올리브"),
+            Self::Plum => t(lang, "플럼"),
+            Self::Ivory => t(lang, "아이보리"),
+            Self::Dusk => t(lang, "더스크"),
+            Self::Storm => t(lang, "스톰"),
+            Self::Charcoal => t(lang, "차콜"),
         }
     }
 }
@@ -1442,6 +1238,37 @@ mod tests {
             assert!(!th.label(crate::i18n::Lang::Ko).is_empty());
             assert!(!th.label(crate::i18n::Lang::En).is_empty());
         }
+    }
+
+    /// I8: the theme picker reads in every language (the names were Korean, else English),
+    /// with 34 different names in each.
+    #[test]
+    fn theme_names_read_in_every_language() {
+        use crate::i18n::Lang;
+        for lang in Lang::ALL {
+            let names: std::collections::HashSet<&str> =
+                Theme::ALL.iter().map(|th| th.label(lang)).collect();
+            assert_eq!(names.len(), 34, "{lang:?}: two themes share a name");
+            if lang != Lang::Ko {
+                for name in &names {
+                    assert!(
+                        !name.chars().any(|c| ('가'..='힣').contains(&c)),
+                        "{lang:?}: {name}"
+                    );
+                }
+            }
+        }
+        let own = |lang: Lang| {
+            Theme::ALL
+                .iter()
+                .filter(|th| th.label(lang) != th.label(Lang::En))
+                .count()
+        };
+        assert!(
+            own(Lang::Ja) >= 30 && own(Lang::Ru) >= 30,
+            "names left in English"
+        );
+        assert_eq!(Theme::Contrast.label(Lang::En), "High Contrast");
     }
 
     #[test]

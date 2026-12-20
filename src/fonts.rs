@@ -37,7 +37,15 @@ pub(crate) fn font_chain(lang: crate::i18n::Lang) -> Vec<(String, String, FontDa
     if let Some((label, bytes)) = find_system_font() {
         chain.push(("app-korean".to_string(), label, bytes));
     }
+    // A Japanese or Traditional Chinese UI's own font may draw the list's Chinese already:
+    // then the Chinese font, some 20 MB, is not read for it.
+    let han_missing = Lang::ALL
+        .iter()
+        .flat_map(|l| l.label().chars())
+        .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+        .any(|c| !chain_has(&chain, c));
     if lang != Lang::ZhCn
+        && han_missing
         && let Some((label, bytes)) = find_cjk_font(Lang::ZhCn, false)
     {
         chain.push(("app-han".to_string(), label, bytes));
@@ -46,6 +54,17 @@ pub(crate) fn font_chain(lang: crate::i18n::Lang) -> Vec<(String, String, FontDa
         chain.push(("app-latin".to_string(), label, bytes));
     }
     chain
+}
+
+/// Whether a font of `chain` draws `c`.
+fn chain_has(chain: &[(String, String, FontData)], c: char) -> bool {
+    use skrifa::MetadataProvider as _;
+    chain.iter().any(|(_, _, font)| {
+        skrifa::FontRef::from_index(font.bytes(), font.index)
+            .ok()
+            .and_then(|face| face.charmap().map(c))
+            .is_some_and(|glyph| glyph.to_u32() != 0)
+    })
 }
 
 /// Installs `font_chain(lang)` with a bold face of the same kind. Returns the first font's
@@ -88,9 +107,15 @@ pub(crate) fn definitions(lang: crate::i18n::Lang) -> (FontDefinitions, String) 
     let mut fonts = FontDefinitions::default();
     let chain = font_chain(lang);
     let latin_first = chain.first().is_some_and(|(key, ..)| key == "app-latin");
-    let name = chain
-        .first()
-        .map_or_else(|| "기본".to_string(), |(_, label, _)| label.clone());
+    // A Korean or English UI is drawn in the Korean font: without it (no Malgun Gothic) the
+    // chain started with the Chinese or Latin font, which have no Hangul, and the notice
+    // that the default font is in use never came.
+    let main = if matches!(lang, crate::i18n::Lang::Ko | crate::i18n::Lang::En) {
+        chain.iter().find(|(key, ..)| key == "app-korean")
+    } else {
+        chain.first()
+    };
+    let name = main.map_or_else(|| "기본".to_string(), |(_, label, _)| label.clone());
     for (i, (key, _, font)) in chain.into_iter().enumerate() {
         fonts.font_data.insert(key.clone(), font.into());
         fonts
@@ -229,12 +254,8 @@ fn linux_korean(bold: bool) -> Option<(String, FontData)> {
     let dirs = crate::memofont::font_dirs();
     LINUX_FONTS.iter().find_map(|(label, regular, heavy)| {
         dirs.iter().find_map(|dir| {
-            let bytes = std::fs::read(dir.join(regular)).ok()?;
-            let bytes = if bold {
-                std::fs::read(dir.join(heavy)).ok()?
-            } else {
-                bytes
-            };
+            let file = font_file(&dir.join(if bold { heavy } else { regular }))?;
+            let bytes: &[u8] = &file;
             let count = match skrifa::raw::FileRef::new(&bytes).ok()? {
                 skrifa::raw::FileRef::Collection(faces) => faces.len(),
                 skrifa::raw::FileRef::Font(_) => 1,
@@ -254,27 +275,52 @@ fn linux_korean(bold: bool) -> Option<(String, FontData)> {
                 .filter(hangul)
                 .find(korean)
                 .or_else(|| (0..count).find(hangul))?;
-            let mut font = FontData::from_owned(bytes);
-            font.index = index;
-            Some((label.to_string(), font))
+            Some((label.to_string(), FontData::from_blob(file.clone(), index)))
         })
     })
 }
 
+/// A font file's bytes, shared. While a chain (the UI's, a PNG's) holds a file, the next
+/// chain gets the same bytes: each language change and each PNG read every file of its
+/// chain again, tens of MB on the UI thread. A file no chain holds any more is let go, so
+/// only the current chain's fonts stay in memory.
+fn font_file(path: &std::path::Path) -> Option<std::sync::Arc<Vec<u8>>> {
+    use std::sync::{Arc, Weak};
+    type Files = std::collections::HashMap<std::path::PathBuf, Weak<Vec<u8>>>;
+    static FILES: std::sync::LazyLock<std::sync::Mutex<Files>> =
+        std::sync::LazyLock::new(Default::default);
+    #[cfg(test)]
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| tests::HIDDEN.with_borrow(|hidden| hidden.contains(&n)))
+    {
+        return None;
+    }
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(bytes) = files.get(path).and_then(Weak::upgrade) {
+        return Some(bytes);
+    }
+    let bytes = Arc::new(std::fs::read(path).ok().filter(|b| !b.is_empty())?);
+    files.retain(|_, held| held.strong_count() > 0);
+    files.insert(path.to_path_buf(), Arc::downgrade(&bytes));
+    Some(bytes)
+}
+
 /// The face of a font file to use: in a collection, the first face whose family name starts
 /// with `family` and has `probe`, else the first face with `probe`, else the first face.
-fn pick_face(bytes: Vec<u8>, family: &str, probe: char) -> FontData {
+fn pick_face(file: std::sync::Arc<Vec<u8>>, family: &str, probe: char) -> FontData {
     use skrifa::MetadataProvider as _;
-    let count = match skrifa::raw::FileRef::new(&bytes) {
+    let bytes: &[u8] = &file;
+    let count = match skrifa::raw::FileRef::new(bytes) {
         Ok(skrifa::raw::FileRef::Collection(faces)) => faces.len(),
         _ => 1,
     };
     let has = |i: &u32| {
-        skrifa::FontRef::from_index(&bytes, *i)
-            .is_ok_and(|face| face.charmap().map(probe).is_some())
+        skrifa::FontRef::from_index(bytes, *i).is_ok_and(|face| face.charmap().map(probe).is_some())
     };
     let named = |i: &u32| {
-        skrifa::FontRef::from_index(&bytes, *i).is_ok_and(|face| {
+        skrifa::FontRef::from_index(bytes, *i).is_ok_and(|face| {
             face.localized_strings(skrifa::string::StringId::FAMILY_NAME)
                 .any(|name| name.to_string().starts_with(family))
         })
@@ -284,9 +330,7 @@ fn pick_face(bytes: Vec<u8>, family: &str, probe: char) -> FontData {
         .find(named)
         .or_else(|| (0..count).find(has))
         .unwrap_or(0);
-    let mut font = FontData::from_owned(bytes);
-    font.index = index;
-    font
+    FontData::from_blob(file.clone(), index)
 }
 
 /// The first of `files` (below a font folder of the system) that reads, as (label, font).
@@ -294,9 +338,7 @@ fn first_font(files: &[(&str, &str)], family: &str, probe: char) -> Option<(Stri
     let dirs = crate::memofont::font_dirs();
     files.iter().find_map(|(label, file)| {
         dirs.iter().find_map(|dir| {
-            let bytes = std::fs::read(dir.join(file))
-                .ok()
-                .filter(|b| !b.is_empty())?;
+            let bytes = font_file(&dir.join(file))?;
             Some((label.to_string(), pick_face(bytes, family, probe)))
         })
     })
@@ -426,7 +468,7 @@ fn find_bold_font() -> Option<FontData> {
         let path = std::path::Path::new(&windir)
             .join("Fonts")
             .join("malgunbd.ttf");
-        std::fs::read(path).ok().map(FontData::from_owned)
+        font_file(&path).map(|bytes| FontData::from_blob(bytes, 0))
     }
     #[cfg(target_os = "macos")]
     {
@@ -495,19 +537,62 @@ fn find_system_font() -> Option<(String, FontData)> {
         }
         list
     };
-    for (label, path) in candidates {
-        if let Ok(bytes) = std::fs::read(&path)
-            && !bytes.is_empty()
-        {
-            return Some((label, FontData::from_owned(bytes)));
-        }
-    }
-    None
+    candidates
+        .into_iter()
+        .find_map(|(label, path)| Some((label, FontData::from_blob(font_file(&path)?, 0))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    std::thread_local! {
+        /// Font files this test thread's system does not have.
+        pub(super) static HIDDEN: std::cell::RefCell<Vec<&'static str>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// I11: a chain built while another holds the same file shares its bytes (a language
+    /// change, a PNG) instead of reading the file again.
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_font_file_is_read_once_while_a_chain_holds_it() {
+        use crate::i18n::Lang;
+        let ptr = |defs: &FontDefinitions, key: &str| defs.font_data[key].bytes().as_ptr();
+        let (ui, _) = definitions(Lang::Ko);
+        let (png, _) = definitions(Lang::Ko);
+        let (ja, _) = definitions(Lang::Ja);
+        for key in ["app-korean", "app-korean-bold", "app-latin"] {
+            assert_eq!(ptr(&ui, key), ptr(&png, key), "{key} read again");
+        }
+        assert_eq!(ptr(&ui, "app-korean"), ptr(&ja, "app-korean"));
+        // Microsoft JhengHei draws the language list's "简体中文" too: no second Chinese font
+        // (YaHei, some 20 MB) is read for a Traditional Chinese UI.
+        let keys: Vec<String> = font_chain(Lang::ZhTw)
+            .into_iter()
+            .map(|(k, ..)| k)
+            .collect();
+        assert!(!keys.contains(&"app-han".to_string()), "{keys:?}");
+    }
+
+    /// I13: without Malgun Gothic a Korean or English UI says it is on the default font
+    /// (the Chinese or Latin font that came first has no Hangul).
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_missing_korean_font_is_noticed() {
+        use crate::i18n::Lang;
+        assert_eq!(definitions(Lang::Ko).1, "맑은고딕");
+        HIDDEN.with_borrow_mut(|h| h.push("malgun.ttf"));
+        let (ko, en, de) = (
+            definitions(Lang::Ko).1,
+            definitions(Lang::En).1,
+            definitions(Lang::De).1,
+        );
+        HIDDEN.with_borrow_mut(Vec::clear);
+        assert_eq!((ko.as_str(), en.as_str()), ("기본", "기본"));
+        // A UI drawn in its own font is not on the default one.
+        assert_eq!(de, "Segoe UI");
+    }
 
     fn covered(fonts: &[(String, Vec<u8>, u32)], c: char) -> bool {
         use skrifa::MetadataProvider as _;

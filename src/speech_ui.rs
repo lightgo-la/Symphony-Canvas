@@ -181,7 +181,11 @@ impl App {
                 let r = &mut self.config.speech.rtzr;
                 ui.horizontal(|ui| {
                     ui.label(t(lang, "주소:"));
-                    ui.add(egui::TextEdit::singleline(&mut r.base_url).desired_width(260.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut r.base_url)
+                            .desired_width(260.0)
+                            .hint_text(speech::RTZR_BASE),
+                    );
                 });
                 ui.horizontal(|ui| {
                     ui.label("client_id");

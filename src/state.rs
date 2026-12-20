@@ -32,6 +32,9 @@ struct CanvasClip {
 
 pub(crate) use crate::node::AlignOp;
 
+/// A canvas picture being written: its file name and size in pixels, or the error.
+pub(crate) type CanvasSave = std::sync::mpsc::Receiver<Result<(String, [u32; 2]), String>>;
+
 /// The right-click menu of a text field: which field, where, and what it allows.
 /// A value worked out from disk or from the whole canvas, kept for a moment. The windows
 /// that show one (versions, suites, knowledge bases) read and parsed it every frame: up to
@@ -224,6 +227,27 @@ impl SnapNodes {
         SnapNodes { nodes: kept, texts }
     }
 
+    /// Whether `nodes` are these cards, outputs and all.
+    pub(crate) fn same_cards(&self, nodes: &mut [PromptNode]) -> bool {
+        if self.nodes.len() != nodes.len() {
+            return false;
+        }
+        let cards = self.nodes.iter().zip(&self.texts);
+        cards
+            .zip(nodes.iter_mut())
+            .all(|((old, (output, earlier)), node)| {
+                if node.output != **output || node.prev_output.as_deref() != earlier.as_deref() {
+                    return false;
+                }
+                let out = std::mem::take(&mut node.output);
+                let prev_out = node.prev_output.take();
+                let same = **old == *node;
+                node.output = out;
+                node.prev_output = prev_out;
+                same
+            })
+    }
+
     /// The cards as they were, texts back in place.
     pub(crate) fn into_nodes(self) -> Vec<PromptNode> {
         self.nodes
@@ -264,7 +288,7 @@ pub(crate) enum BatchScope {
 }
 
 /// The tabs of the settings window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SettingsTab {
     /// Provider, model, API key, presets.
     Model,
@@ -485,6 +509,8 @@ pub struct App {
     pub(crate) save_gen: u64,
     /// Node thumbnail texture cache: id -> (path, handle).
     pub(crate) node_textures: crate::nodeimage::NodeImages,
+    /// Picture notes' textures, by note id (decoded sharper than a card's).
+    pub(crate) note_textures: crate::nodeimage::NodeImages,
     /// Expanded context blocks: (node id, block idx).
     pub(crate) open_ctx: std::collections::HashSet<(usize, usize)>,
     /// Set of node ids showing their previous output.
@@ -536,6 +562,26 @@ pub struct App {
     pub(crate) shortcuts_open: bool,
     /// The results being saved as a picture: whether its end was cut, or the error.
     pub(crate) image_save: Option<std::sync::mpsc::Receiver<Result<bool, String>>>,
+    /// The canvas being pictured for a file (`canvasshot`), and the picture being written:
+    /// the file's name and size, or the error.
+    pub(crate) canvas_shot: Option<crate::canvasshot::CanvasShot>,
+    pub(crate) canvas_save: Option<CanvasSave>,
+    /// This frame is the one pictured: the canvas's overlays are left out of it.
+    pub(crate) shooting: bool,
+    /// Zoomed far out, the note being typed in, drawn large enough to read (`note_on_screen`).
+    pub(crate) note_lens: Option<usize>,
+    /// Cells picked in a table (Shift+click or Shift+drag, or the cell left with Esc):
+    /// Delete empties them, Ctrl+C and Ctrl+X copy them, Ctrl+V pastes there.
+    pub(crate) table_sel: Option<TableSel>,
+    /// Tables whose rows grow to their words the next frame they are drawn (a font made
+    /// bigger, a line added, a paste): only drawing knows how wide the words are.
+    pub(crate) table_fit: Vec<usize>,
+    /// Tables whose columns are made as wide as their words the next frame they are drawn
+    /// (a table from a file or an AI answer).
+    pub(crate) table_fit_cols: Vec<usize>,
+    /// A letter typed on picked cells began the cell being typed in: the words typed on
+    /// in it are the same undo step, not one of their own.
+    pub(crate) table_typed: bool,
     /// The keys in force and the keyboard's own screens (palette, leader key, card letters).
     pub(crate) keys: crate::keyui::KeyUi,
     /// Third-party open-source and embedded font notices window.
@@ -552,6 +598,12 @@ pub struct App {
     pub(crate) results_tab_for: Option<usize>,
     /// The node row the results list scrolls to on its next frame.
     pub(crate) scroll_results_to: Option<usize>,
+    /// The right page drawn last frame (`None`: folded), to tell when the results come back.
+    pub(crate) right_page_shown: Option<crate::rightpage::RightPage>,
+    /// Something was selected last frame: letting go of it leaves the node page.
+    pub(crate) right_had_selection: bool,
+    /// AI answers with an id below this were seen (on the AI page or in its window).
+    pub(crate) ai_seen_upto: u64,
     /// Which rows the results list shows (all, failed, running).
     pub(crate) results_filter: crate::cards::ResultsFilter,
     /// Each result row's height last drawn: a row out of sight takes its space without
@@ -746,6 +798,10 @@ pub struct App {
     pub(crate) runctl: crate::runctl::RunCtl,
     /// A just-added note whose text takes the keyboard.
     pub(crate) note_focus: Option<usize>,
+    /// The table cell being typed in: note id, row, column.
+    pub(crate) note_cell: Option<(usize, usize, usize)>,
+    /// The cell above takes the keyboard on its next frame (just picked, or moved to).
+    pub(crate) note_cell_focus: bool,
     /// The note whose font and size bar is showing (it was being typed in).
     pub(crate) note_bar: Option<usize>,
     /// The memo the "text format" window edits, when it is open.
@@ -843,6 +899,7 @@ impl App {
             autosave_cards: None,
             save_gen: 0,
             node_textures: Default::default(),
+            note_textures: crate::nodeimage::NodeImages::with_side(crate::nodeimage::CANVAS_SIDE),
             open_ctx: std::collections::HashSet::new(),
             prev_open: std::collections::HashSet::new(),
             confirm_clear: None,
@@ -868,6 +925,14 @@ impl App {
             hot_link: None,
             shortcuts_open: false,
             image_save: None,
+            canvas_shot: None,
+            canvas_save: None,
+            shooting: false,
+            note_lens: None,
+            table_sel: None,
+            table_fit: Vec::new(),
+            table_fit_cols: Vec::new(),
+            table_typed: false,
             keys: crate::keyui::KeyUi::default(),
             notices_open: false,
             notices_filter: String::new(),
@@ -877,6 +942,9 @@ impl App {
             right_rail_left: f32::INFINITY,
             results_tab_for: None,
             scroll_results_to: None,
+            right_page_shown: None,
+            right_had_selection: false,
+            ai_seen_upto: 0,
             results_filter: crate::cards::ResultsFilter::All,
             result_heights: HashMap::new(),
             blueprint_row_heights: HashMap::new(),
@@ -985,6 +1053,8 @@ impl App {
             seen: Seen::default(),
             runctl: Default::default(),
             note_focus: None,
+            note_cell: None,
+            note_cell_focus: false,
             note_bar: None,
             memo_format: None,
             memo_fonts: Default::default(),
@@ -1023,7 +1093,7 @@ impl App {
         };
         // First run (nothing saved yet): the system's language, before the samples are made
         // in it. A saved configuration keeps the language it has.
-        if store_path().is_some_and(|p| !p.exists()) {
+        if store_path().is_none_or(|p| !p.exists()) {
             app.config.lang = crate::i18n::Lang::of_system();
         }
         // Samples (and their autosave) only where they replace nothing: with the save file
@@ -1049,6 +1119,9 @@ impl App {
         // After restore: the saved theme must style egui's widgets too, not only the custom-painted parts.
         crate::theme::apply_meta_theme(&cc.egui_ctx, app.config.theme);
         app.applied_theme = Some(app.config.theme);
+        // The pages as the person left them; the answers already there count as seen.
+        app.restore_side_layout(&cc.egui_ctx);
+        app.ai_seen_upto = app.ai_newest();
         app
     }
     // ── Persistence ──────────────────────────────────────────────
@@ -1094,6 +1167,10 @@ impl App {
         let (doc, from_backup) = match crate::store::load_checked(&path) {
             Ok(loaded) => (loaded.doc, loaded.main_failed),
             Err(e) => {
+                // No saved configuration to keep: the system's language, as on a first run
+                // (a damaged file started an English Windows in Korean).
+                self.config.lang = crate::i18n::Lang::of_system();
+                let lang = self.config.lang;
                 // Unreadable (not just missing): set it aside before the samples' autosave replaces it.
                 if let Some(aside) = crate::store::quarantine(&path) {
                     self.status = t(
@@ -1136,12 +1213,19 @@ impl App {
         self.next_id = doc.next_id.max(1);
         self.groups = doc.groups.clone();
         self.notes = doc.notes.clone();
+        crate::node::clean_note_images(&mut self.notes);
+        crate::node::clean_note_tables(&mut self.notes);
+        self.note_cell = None;
+        self.table_sel = None;
         self.vars = doc.vars.clone();
         self.untrusted = doc.untrusted;
         self.extras = doc.extras;
         let answers = std::mem::take(&mut self.extras.ai_answers);
-        self.live_ai.load(answers, self.untrusted);
-        if self.extras.doc_id.is_empty() {
+        // The app's own copy: the answers a file brought were made outside text when it
+        // was opened. Made so again at every start, the canvas's own answers on a canvas
+        // not yet trusted lost their fingerprint and question each time.
+        self.live_ai.load(answers, false);
+        if crate::versions::safe_id(&self.extras.doc_id).is_none() {
             self.extras.doc_id = crate::versions::new_doc_id();
         }
         self.config = doc.config;
@@ -1438,14 +1522,44 @@ impl App {
     }
 
     pub(crate) fn save_now(&mut self) -> bool {
+        let resumed = self.retry_blocked_save();
         if let Some(why) = &self.autosave_blocked {
             self.status = why.clone();
             return false;
         }
         match store_path() {
-            Some(path) => self.save_now_to(&path),
+            Some(path) => {
+                let saved = self.save_now_to(&path);
+                if saved && let Some(note) = resumed {
+                    self.status = note;
+                }
+                saved
+            }
             None => true,
         }
+    }
+
+    /// Autosave stopped over a save file it could neither read nor set aside: on a save
+    /// or an open (not every autosave: setting aside copies the whole file) it tries again.
+    /// Once the file is set aside, or gone, the app's copy is written again; nothing undid
+    /// the stop before, and every change of the session was lost on exit. Returns what to
+    /// tell when it went on.
+    fn retry_blocked_save(&mut self) -> Option<String> {
+        self.autosave_blocked.as_ref()?;
+        let path = store_path()?;
+        if !path.exists() {
+            self.autosave_blocked = None;
+            return None;
+        }
+        let aside = crate::store::quarantine(&path)?;
+        self.autosave_blocked = None;
+        Some(
+            t(
+                self.config.lang,
+                "읽지 못했던 저장 파일을 따로 보관하고 자동 저장을 다시 켰습니다: {path}",
+            )
+            .replace("{path}", &aside.display().to_string()),
+        )
     }
 
     /// The canvas as its document file gets it: no keys or tokens, and what opening the
@@ -1530,6 +1644,43 @@ impl App {
         Some([ms, meta.len()])
     }
 
+    /// Document files remembered as this app's own.
+    const OWN_DOCS_KEPT: usize = 50;
+
+    /// `path` is a document file this app wrote, unchanged since (same time and length).
+    pub(crate) fn is_own_doc(&self, path: &std::path::Path) -> bool {
+        let name = path.display().to_string();
+        Self::file_stamp(path).is_some_and(|now| {
+            self.config
+                .own_docs
+                .iter()
+                .any(|(p, stamp)| *p == name && *stamp == now)
+        })
+    }
+
+    /// Remembers the document file just written at `path` as this app's own (`own`), or
+    /// forgets it (it holds what another file brought).
+    fn note_own_doc(&mut self, path: &std::path::Path, own: bool) {
+        let name = path.display().to_string();
+        self.config.own_docs.retain(|(p, _)| *p != name);
+        if let (true, Some(stamp)) = (own, self.config.doc_stamp) {
+            self.config.own_docs.insert(0, (name, stamp));
+            self.config.own_docs.truncate(Self::OWN_DOCS_KEPT);
+        }
+    }
+
+    /// Saving the document file puts back a card picture that opening it dropped (a path
+    /// the opened file named, not one picked here).
+    fn writes_back_held_pictures(&self) -> bool {
+        self.config.doc_held.nodes.iter().any(|h| {
+            h.image_path.is_some()
+                && self
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == h.id && n.image_path.is_none())
+        })
+    }
+
     /// The canvas's document file is not as this canvas last read or wrote it. A file
     /// that is gone is not "changed": saving puts it back.
     pub(crate) fn doc_changed_elsewhere(&self, path: &std::path::Path) -> bool {
@@ -1571,17 +1722,28 @@ impl App {
         if forked {
             self.extras.doc_id = crate::versions::new_doc_id();
         }
+        // A picture opening dropped goes back into the file as it was: such a file is not
+        // all this app's own.
+        let own = !self.writes_back_held_pictures();
         match save_to(path, &self.document_for_file()) {
             Ok(()) => {
                 if forked && !old_id.is_empty() {
                     crate::versions::fork_history(&old_id, &self.extras.doc_id);
                 }
+                crate::versions::note_file(&self.extras.doc_id, path);
                 self.config.doc_stamp = Self::file_stamp(path);
+                self.note_own_doc(path, own);
                 self.overwrite_confirm = None;
                 self.doc_dirty = false;
                 let saved = t(lang, "저장했습니다: {name}").replace("{name}", &doc_name(path));
+                let blocked = self.autosave_blocked.is_some();
                 if self.save_now() {
-                    self.status = saved;
+                    self.status = if blocked {
+                        // The note that autosave is back on.
+                        format!("{saved} · {}", self.status)
+                    } else {
+                        saved
+                    };
                 } else {
                     // The document is written; the app's own copy is not (it keeps the file
                     // to come back to): say both, and let the autosave try again.
@@ -1614,15 +1776,16 @@ impl App {
     /// Opens the save file at the given path into the canvas. Returns true on success.
     /// The file-menu button, Ctrl+O, and tests pick the path.
     pub(crate) fn open_from_path(&mut self, path: &std::path::Path) -> bool {
+        // A file this app wrote and nobody changed since: the person's own document.
+        let own = self.is_own_doc(path);
         match load_from(path) {
             Ok(doc) => {
-                let held = crate::store::DocHeld::of(
-                    &doc,
-                    crate::media::is_own_media,
-                    crate::media::is_own_media,
-                );
+                let held = crate::store::DocHeld::of(&doc, crate::media::is_own_media, |p| {
+                    own || crate::media::is_own_media(p)
+                });
                 self.keep_replaced_canvas();
-                self.apply_doc(doc);
+                self.apply_doc_as(doc, own);
+                crate::versions::note_file(&self.extras.doc_id, path);
                 // Ctrl+S now writes back to this file. The app's copy is saved right away so
                 // the change mark starts clean.
                 self.set_doc_file(DocFile {
@@ -1631,9 +1794,16 @@ impl App {
                     held,
                     stamp: Self::file_stamp(path),
                 });
+                let blocked = self.autosave_blocked.is_some();
                 self.save_now();
                 let lang = self.config.lang;
-                self.status = t(lang, "저장된 파일을 열었습니다.").to_string();
+                let opened = t(lang, "저장된 파일을 열었습니다.");
+                self.status = if blocked && self.autosave_blocked.is_none() {
+                    // The note that autosave is back on.
+                    format!("{opened} · {}", self.status)
+                } else {
+                    opened.to_string()
+                };
                 true
             }
             Err(e) => {
@@ -1654,8 +1824,12 @@ impl App {
         }
         let dir = crate::store::replaced_dir()?;
         let doc = self.snapshot();
+        // The kept file is where the document is now: its history is not of a document gone.
+        let history = crate::versions::dir(&doc.extras.doc_id);
         Some(std::thread::spawn(move || {
-            let _ = crate::store::keep_replaced(&dir, &doc);
+            if let (Ok(kept), Some(history)) = (crate::store::keep_replaced(&dir, &doc), history) {
+                crate::versions::note_file_at(&history, &kept);
+            }
         }))
     }
 
@@ -1784,6 +1958,8 @@ impl App {
         self.nodes.clear();
         self.groups.clear();
         self.notes.clear();
+        self.note_cell = None;
+        self.table_sel = None;
         self.vars.clear();
         self.untrusted = false;
         self.extras = crate::versions::DocExtras {
@@ -1822,6 +1998,7 @@ impl App {
         self.open_ctx.clear();
         self.prev_open.clear();
         self.node_textures.clear();
+        self.note_textures.clear();
         self.search.clear();
         self.link_add_open.clear();
         self.tool_menu_for = None;
@@ -2070,6 +2247,21 @@ impl App {
     pub(crate) fn undo(&mut self) {
         let lang = self.config.lang;
         self.focus_snap = None;
+        // A step that would put back what is already there is passed over: typing in a table
+        // cell left one behind when the cell's own Ctrl+Z took the words back, and the next
+        // Ctrl+Z said "undone" and changed nothing.
+        while let Some(top) = self.undo.last() {
+            let same = !top.doc_swap
+                && top.notes == self.notes
+                && top.groups == self.groups
+                && (!top.with_vars || top.vars == self.vars)
+                && top.untrusted == self.untrusted;
+            let same = same && top.nodes.same_cards(&mut self.nodes);
+            if !same {
+                break;
+            }
+            self.undo.pop();
+        }
         if let Some(snap) = self.undo.pop() {
             self.redo.push(UndoSnap {
                 nodes: SnapNodes::of(&mut self.nodes, self.redo.last().map(|s| &s.nodes)),
@@ -2265,6 +2457,12 @@ impl App {
         self.note_bar = None;
         self.memo_format = None;
         self.node_textures.clear();
+        self.note_textures.clear();
+        // The results list's filter, row heights and row to scroll to were the outgoing
+        // document's: "failed only" stayed on for the next one.
+        self.results_filter = crate::cards::ResultsFilter::All;
+        self.result_heights.clear();
+        self.scroll_results_to = None;
     }
 
     /// The card whose output port a press at `p` grabs. Ports are drawn under cards and notes,
@@ -2420,8 +2618,16 @@ impl App {
     /// Everything that can send data or run code stays local: provider, endpoint, model, keys,
     /// alarm webhooks, the start schedule, and MCP server commands. Imported node schedules
     /// are switched off and media paths outside this app's media folder are dropped,
-    /// so nothing in the file runs or opens without a click.
+    /// so nothing in the file runs or opens without a click. Tests open a file this way, as
+    /// someone else's; the app through `open_from_path`.
+    #[cfg(test)]
     pub(crate) fn apply_doc(&mut self, doc: StoredDoc) {
+        self.apply_doc_as(doc, false);
+    }
+
+    /// `apply_doc`; `own`: the file is one this app wrote, unchanged since (`is_own_doc`),
+    /// so the card pictures the person picked stay (dropped, every reopening lost them).
+    pub(crate) fn apply_doc_as(&mut self, doc: StoredDoc, own: bool) {
         self.push_undo();
         let file = self.doc_file();
         if let Some(snap) = self.undo.last_mut() {
@@ -2446,11 +2652,13 @@ impl App {
                 node.audio_path = None;
             }
             // As audio: with "see images" a picture is sent to the model, so a path the file
-            // names on this PC (or a share) is not kept; the app's own media is.
-            if node
-                .image_path
-                .as_deref()
-                .is_some_and(|p| !crate::media::is_own_media(p))
+            // names on this PC (or a share) is not kept; the app's own media is, and the
+            // pictures of a document this app wrote.
+            if !own
+                && node
+                    .image_path
+                    .as_deref()
+                    .is_some_and(|p| !crate::media::is_own_media(p))
             {
                 node.image_path = None;
             }
@@ -2460,6 +2668,10 @@ impl App {
         self.next_id = doc.next_id.max(1);
         self.groups = doc.groups.clone();
         self.notes = doc.notes.clone();
+        crate::node::clean_note_images(&mut self.notes);
+        crate::node::clean_note_tables(&mut self.notes);
+        self.note_cell = None;
+        self.table_sel = None;
         self.vars = doc.vars.clone();
         // The file's lineage: its versions and suites go on under the same id.
         self.extras = doc.extras.clone();
@@ -2468,7 +2680,8 @@ impl App {
         for item in self.extras.memory.iter_mut() {
             item.outside = true;
         }
-        if self.extras.doc_id.is_empty() {
+        // An id with nothing to name a folder by had no history to go on with.
+        if crate::versions::safe_id(&self.extras.doc_id).is_none() {
             self.extras.doc_id = crate::versions::new_doc_id();
         }
         // Listed by what the file may set, so a setting added later stays local by default.
@@ -2504,6 +2717,8 @@ impl App {
     pub(crate) fn purge_stale_textures(&mut self) {
         let live: std::collections::HashSet<usize> = self.nodes.iter().map(|n| n.id).collect();
         self.node_textures.retain_ids(|id| live.contains(id));
+        let notes: std::collections::HashSet<usize> = self.notes.iter().map(|n| n.id).collect();
+        self.note_textures.retain_ids(|id| notes.contains(id));
     }
 
     /// Converts unix seconds into a relative time like "N minutes ago".
@@ -3012,17 +3227,196 @@ impl App {
             size: [220.0, 150.0],
             color: colors[(id - 1) % colors.len()],
             style: Default::default(),
+            image: None,
+            text_box: false,
+            table: None,
         });
-        self.status = if self.zoom < crate::node::LAYOUT_ZOOM_FLOOR {
-            // Zoomed far out a note shows no text box: nothing to type into yet.
-            t(lang, "메모지를 추가했습니다. 확대하면 입력할 수 있습니다.").to_string()
-        } else {
-            self.note_focus = Some(id);
-            self.note_focus_wait = 0;
-            t(lang, "메모지를 추가했습니다. 바로 입력하세요.").to_string()
-        };
+        // Zoomed far out it is typed in in the lens (`note_on_screen`).
+        self.note_focus = Some(id);
+        self.note_focus_wait = 0;
+        self.status = t(lang, "메모지를 추가했습니다. 바로 입력하세요.").to_string();
         self.mark_dirty();
         id
+    }
+
+    /// Adds a text box at canvas point `at` (else the view center), ready for typing: words
+    /// on the canvas itself, larger than a note's.
+    pub(crate) fn add_text_box(&mut self, at: Option<[f32; 2]>) -> usize {
+        let lang = self.config.lang;
+        self.push_undo();
+        let id = self.notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        let pos = at.unwrap_or_else(|| self.to_canvas(self.zoom_center()));
+        self.notes.push(crate::node::CanvasNote {
+            id,
+            text: String::new(),
+            pos,
+            size: crate::node::TEXT_BOX_SIZE,
+            color: crate::node::NOTE_COLORS[0],
+            style: crate::node::MemoStyle {
+                size: Some(crate::node::TEXT_BOX_TEXT),
+                ..Default::default()
+            },
+            image: None,
+            text_box: true,
+            table: None,
+        });
+        self.note_focus = Some(id);
+        self.note_focus_wait = 0;
+        self.status = t(lang, "텍스트를 추가했습니다. 바로 입력하세요.").to_string();
+        self.mark_dirty();
+        id
+    }
+
+    /// Adds an empty table, `cols` by `rows`, its top left at canvas point `at` (else
+    /// centered in the view), its first cell ready for typing.
+    pub(crate) fn add_table_note(
+        &mut self,
+        at: Option<[f32; 2]>,
+        cols: usize,
+        rows: usize,
+    ) -> usize {
+        use crate::node::{NOTE_HEAD, NOTE_MIN, NoteTable, TABLE_PAD, TABLE_ROW_H};
+        let lang = self.config.lang;
+        self.push_undo();
+        let id = self.notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        let table = NoteTable::new(cols, rows);
+        let (cols, rows) = (table.cols(), table.rows.len());
+        let size = [
+            (cols as f32 * 96.0 + 2.0 * TABLE_PAD).max(NOTE_MIN[0]),
+            (NOTE_HEAD + rows as f32 * TABLE_ROW_H + 1.5 * TABLE_PAD).max(NOTE_MIN[1]),
+        ];
+        let pos = at.unwrap_or_else(|| {
+            let c = self.to_canvas(self.zoom_center());
+            [c[0] - size[0] / 2.0, c[1] - size[1] / 2.0]
+        });
+        self.notes.push(crate::node::CanvasNote {
+            id,
+            text: String::new(),
+            pos,
+            size,
+            color: crate::node::IMAGE_FRAME,
+            style: Default::default(),
+            image: None,
+            text_box: false,
+            table: Some(table),
+        });
+        self.note_cell = Some((id, 0, 0));
+        self.note_cell_focus = true;
+        self.status = t(
+            lang,
+            "표를 추가했습니다. 칸을 눌러 입력하고, Tab으로 다음 칸으로 갑니다.",
+        )
+        .to_string();
+        self.mark_dirty();
+        id
+    }
+
+    /// Adds a picture note from a picture file: its top left at canvas point `at`, else
+    /// centered in the view. The app keeps its own copy (`canvasimage`).
+    pub(crate) fn add_image_note(
+        &mut self,
+        src: &std::path::Path,
+        at: Option<[f32; 2]>,
+    ) -> Option<usize> {
+        let kept = crate::canvasimage::keep_file(src);
+        self.place_image_note(kept, at)
+    }
+
+    /// A picture pasted with Ctrl+V (a screenshot), its top left at `at`.
+    pub(crate) fn paste_image_note(
+        &mut self,
+        img: &egui::ColorImage,
+        at: Option<[f32; 2]>,
+    ) -> Option<usize> {
+        let kept = crate::canvasimage::keep_pixels(img);
+        self.place_image_note(kept, at)
+    }
+
+    fn place_image_note(
+        &mut self,
+        kept: Result<crate::canvasimage::Kept, crate::canvasimage::KeepError>,
+        at: Option<[f32; 2]>,
+    ) -> Option<usize> {
+        let lang = self.config.lang;
+        let kept = match kept {
+            Ok(kept) => kept,
+            Err(e) => {
+                self.status = e.message(lang);
+                return None;
+            }
+        };
+        self.push_undo();
+        let id = self.notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        let size = crate::node::image_note_size(kept.w, kept.h, None);
+        let pos = at.unwrap_or_else(|| {
+            let c = self.to_canvas(self.zoom_center());
+            [c[0] - size[0] / 2.0, c[1] - size[1] / 2.0]
+        });
+        self.notes.push(crate::node::CanvasNote {
+            id,
+            text: String::new(),
+            pos,
+            size,
+            color: crate::node::IMAGE_FRAME,
+            style: Default::default(),
+            image: Some(kept.path.display().to_string()),
+            text_box: false,
+            table: None,
+        });
+        // A deleted note's picture under the same id is not this one.
+        self.note_textures.remove(&id);
+        self.status = t(
+            lang,
+            "이미지를 추가했습니다. 끌어서 옮기고, 모서리를 끌어 크기를 바꾸세요.",
+        )
+        .to_string();
+        self.mark_dirty();
+        Some(id)
+    }
+
+    /// Replaces a picture note's picture. The width stays; the height follows the new
+    /// picture's shape.
+    pub(crate) fn set_note_image(&mut self, id: usize, src: &std::path::Path) {
+        let lang = self.config.lang;
+        // Deleted while the dialog was open.
+        if !self.notes.iter().any(|n| n.id == id && n.is_image()) {
+            return;
+        }
+        let kept = match crate::canvasimage::keep_file(src) {
+            Ok(kept) => kept,
+            Err(e) => {
+                self.status = e.message(lang);
+                return;
+            }
+        };
+        self.push_undo();
+        if let Some(n) = self.notes.iter_mut().find(|n| n.id == id) {
+            n.image = Some(kept.path.display().to_string());
+            n.size = crate::node::image_note_size(kept.w, kept.h, Some(n.size[0]));
+        }
+        self.note_textures.remove(&id);
+        self.status = t(lang, "이미지를 바꿨습니다.").to_string();
+        self.mark_dirty();
+    }
+
+    /// Gives a picture note its picture's shape again (`w`×`h` pixels), keeping its width.
+    pub(crate) fn fit_note_to_image(&mut self, id: usize, w: u32, h: u32) {
+        let Some(size) = self
+            .notes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| crate::node::image_note_size(w, h, Some(n.size[0])))
+        else {
+            return;
+        };
+        if self.notes.iter().any(|n| n.id == id && n.size == size) {
+            return;
+        }
+        self.push_undo();
+        if let Some(n) = self.notes.iter_mut().find(|n| n.id == id) {
+            n.size = size;
+        }
+        self.mark_dirty();
     }
 
     /// Node ids whose card sits inside the group frame.
@@ -3272,7 +3666,7 @@ impl App {
     /// Disables the mutual item when the reverse direction would close a long cycle.
     pub(crate) fn link_menu_items(&self, src: usize, dst: usize, lang: Lang) -> Vec<LinkMenuRow> {
         let mut rows = vec![LinkMenuRow::Item(LinkMenuItem {
-            label: t(lang, "연결 끊기").to_string(),
+            label: t(lang, "연결선 끊기").to_string(),
             enabled: true,
             tip: None,
             action: LinkMenuAction::Unlink { src, dst },
@@ -3434,8 +3828,11 @@ impl App {
                 self.confirm_multi_delete = None;
             } else {
                 self.confirm_multi_delete = Some((ids, Instant::now()));
+                // The key it has now, which may not be Delete any more.
+                let key = self.key_name_of(crate::commands::Cmd::Delete);
                 self.status = t(lang, "선택 {n}개를 지우려면 Delete를 한 번 더 누르세요.")
-                    .replace("{n}", &self.selected.len().to_string());
+                    .replace("{n}", &self.selected.len().to_string())
+                    .replace("Delete", key.as_deref().unwrap_or("Delete"));
             }
         }
     }
@@ -3547,6 +3944,33 @@ pub(crate) fn doc_name(path: &std::path::Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// Cells picked in table note `id`: from corner `a` (where the pick began) to `b`, as
+/// (row, column).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TableSel {
+    pub(crate) id: usize,
+    pub(crate) a: [usize; 2],
+    pub(crate) b: [usize; 2],
+}
+
+/// A row or column a table note's menu adds or takes out, by the cell it was opened on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableOp {
+    RowAbove,
+    RowBelow,
+    ColLeft,
+    ColRight,
+    DelRow,
+    DelCol,
+}
+
+/// What a table at its size limit says.
+pub(crate) fn t_max(lang: crate::i18n::Lang) -> String {
+    t(lang, "표는 {r}행 × {c}열까지입니다.")
+        .replace("{r}", &crate::node::TABLE_MAX_ROWS.to_string())
+        .replace("{c}", &crate::node::TABLE_MAX_COLS.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3627,6 +4051,185 @@ mod tests {
         let clip = serde_json::json!({"symphony_canvas": 1, "nodes": [doc.nodes[0]]});
         assert!(app.paste_text(&clip.to_string(), None));
         assert_eq!(app.nodes.last().unwrap().image_path, None);
+        // F1: through the file menu, a document file this app wrote keeps its pictures
+        // (repro_1219_f1); one changed elsewhere since is someone else's again, and so is
+        // one saved with a picture opening dropped put back into it.
+        let dir = crate::store::TestDir::new("pc_own_doc_pictures");
+        let file = dir.path().join("doc.json");
+        let picture = dir.path().join("logo.png");
+        std::fs::write(&picture, b"png").unwrap();
+        let picture = picture.display().to_string();
+        app.nodes[0].image_path = Some(picture.clone());
+        assert!(app.save_document_to(&file), "{}", app.status);
+        assert!(app.open_from_path(&file), "{}", app.status);
+        assert_eq!(app.nodes[0].image_path.as_deref(), Some(picture.as_str()));
+        let mut other = crate::store::load_from(&file).unwrap();
+        other.nodes[0].title = "changed elsewhere".to_string();
+        crate::store::save_to(&file, &other).unwrap();
+        assert!(app.open_from_path(&file), "{}", app.status);
+        assert_eq!(
+            app.nodes[0].image_path, None,
+            "a file changed elsewhere kept a picture path"
+        );
+        assert!(app.save_document_to(&file), "{}", app.status);
+        assert!(
+            crate::store::load_from(&file).unwrap().nodes[0]
+                .image_path
+                .is_some(),
+            "setup: the dropped picture is written back"
+        );
+        assert!(app.open_from_path(&file), "{}", app.status);
+        assert_eq!(
+            app.nodes[0].image_path, None,
+            "saving made another file's picture path the app's own"
+        );
+    }
+
+    /// F4: saving and opening a document note its file in the document's history folder,
+    /// so start-up pruning keeps the history of a document whose file is still there.
+    #[test]
+    fn saving_and_opening_note_the_documents_file() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.add_node("A".to_string(), "a".to_string(), true);
+        let dir = crate::store::TestDir::new("pc_noted_files");
+        let (a, b) = (dir.path().join("a.json"), dir.path().join("b.json"));
+        assert!(app.save_document_to(&a), "{}", app.status);
+        std::fs::copy(&a, &b).unwrap();
+        // Opened by a copy with an empty canvas: no replaced canvas is kept meanwhile.
+        let (mut other, _frame) = headless_app(&ctx);
+        assert!(other.nodes.is_empty() && other.notes.is_empty(), "setup");
+        assert!(other.open_from_path(&b), "{}", other.status);
+        assert_eq!(
+            other.extras.doc_id, app.extras.doc_id,
+            "setup: one document"
+        );
+        let noted = std::fs::read_to_string(
+            crate::versions::dir(&app.extras.doc_id)
+                .unwrap()
+                .join("files.txt"),
+        )
+        .unwrap_or_default();
+        for f in [&a, &b] {
+            assert!(noted.contains(&f.display().to_string()), "{f:?}: {noted}");
+        }
+    }
+
+    /// F15: autosave stopped over a save file it could neither read nor set aside starts
+    /// again at the next save once the file can be set aside (nothing undid the stop, and
+    /// the session's changes were lost on exit); while it still cannot, it stays stopped.
+    #[test]
+    fn a_save_turns_a_stopped_autosave_back_on() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.add_node("A".to_string(), "a".to_string(), true);
+        let store = crate::store::store_path().unwrap();
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(&store, b"{ not a save file").unwrap();
+        app.autosave_blocked = Some("blocked".to_string());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Not to be read by anyone else: it cannot be set aside.
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&store)
+                .unwrap();
+            assert!(!app.save_now(), "saved over a file it could not set aside");
+            assert!(app.autosave_blocked.is_some());
+            drop(held);
+        }
+        assert!(app.save_now(), "{}", app.status);
+        assert!(app.autosave_blocked.is_none(), "{}", app.status);
+        let back = crate::store::load_from(&store).expect("the app's copy was not written");
+        assert_eq!(back.nodes.len(), 1);
+        let stem = store.file_stem().unwrap().to_string_lossy().to_string();
+        let aside = std::fs::read_dir(store.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{stem}.unreadable-"))
+            })
+            .expect("the unreadable file was not kept");
+        assert_eq!(std::fs::read(aside.path()).unwrap(), b"{ not a save file");
+    }
+
+    /// F13: the app's own AI answers on a canvas not yet trusted keep their fingerprint
+    /// and question over a restart: a file's answers are made outside text when it is
+    /// opened, and were made so again at every start.
+    #[test]
+    fn a_restart_keeps_the_answers_of_an_untrusted_canvas() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.add_node("A".to_string(), "a".to_string(), true);
+        app.untrusted = true;
+        let answer = crate::liveai::Answer {
+            id: 1,
+            kind: crate::liveai::Kind::Summary,
+            subject: "A".to_string(),
+            text: "답".to_string(),
+            error: None,
+            sources: Vec::new(),
+            web: crate::liveai::WebUse::Off,
+            model: "m".to_string(),
+            usage: None,
+            secs: 1.0,
+            asked: "질문".to_string(),
+            fp: 42,
+            subject_outside: false,
+            pinned: false,
+            follow: Some(crate::liveai::Follow {
+                earlier: "앞 답".to_string(),
+                question: "왜?".to_string(),
+            }),
+            before: None,
+            cites: Default::default(),
+        };
+        app.live_ai.load(vec![answer], false);
+        assert!(app.save_now(), "{}", app.status);
+        let (mut back, _frame) = headless_app(&ctx);
+        assert!(back.restore(), "{}", back.status);
+        assert!(back.untrusted, "setup: the canvas is still not trusted");
+        let a = &back.live_ai.saved()[0];
+        assert_eq!(a.fp, 42, "the fingerprint was dropped");
+        assert_eq!(a.asked, "질문");
+        assert!(a.follow.is_some(), "the follow-up question was dropped");
+    }
+
+    /// F10: a version saved before 12-12 left error paths out; put back, its links came
+    /// back as normal ones. It keeps the error paths the canvas has now.
+    #[test]
+    fn restoring_an_old_version_keeps_the_error_paths() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.add_node("A".to_string(), "a".to_string(), true);
+        app.add_node("B".to_string(), "b".to_string(), true);
+        app.nodes[1].inputs = vec![1];
+        app.nodes[1].error_inputs = vec![1];
+        let hash = app.save_version().expect("version saved");
+        // The file as it was written before 12-12.
+        let path = crate::versions::dir(&app.doc_id())
+            .unwrap()
+            .join(format!("{hash}.json"));
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("error_paths");
+        for n in v["nodes"].as_array_mut().unwrap() {
+            n.as_object_mut().unwrap().remove("error_inputs");
+        }
+        std::fs::write(&path, v.to_string()).unwrap();
+        app.nodes[1].prompt = "changed".to_string();
+        app.restore_version(&hash);
+        assert_eq!(app.nodes[1].prompt, "b", "setup: the version came back");
+        assert_eq!(app.nodes[1].inputs, vec![1]);
+        assert_eq!(
+            app.nodes[1].error_inputs,
+            vec![1],
+            "the error path became a link"
+        );
     }
 
     /// Putting a version back keeps what the person decided since: a "trust inputs" they
@@ -3715,10 +4318,17 @@ mod tests {
         let app = App::new(&cc);
         assert_eq!(app.nodes.len(), 1, "the backup was not loaded");
         assert!(app.status.contains("백업"), "said nothing: {}", app.status);
+        // This thread's files only: the folder is shared, and the other tests' files set
+        // aside were taken away under them.
+        let stem = path.file_stem().unwrap().to_string_lossy().to_string();
         let aside: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains("unreadable"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{stem}.unreadable-"))
+            })
             .collect();
         assert!(!aside.is_empty(), "the unreadable file was not set aside");
         for e in aside {

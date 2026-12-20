@@ -147,14 +147,10 @@ impl Kind {
         }
     }
 
-    /// The task, in English (models follow it best), with the headings in the reply language.
+    /// The task, in English (models follow it best), with the headings in the reply language
+    /// (through `t`, so every language gets its own; "근거" and "요약" are other words'
+    /// keys, so the basis, the report's summary and the verdict's summary have their own).
     fn task(self, lang: Lang) -> String {
-        let h = |ko: &str, en: &str| -> String {
-            match lang {
-                Lang::Ko => ko.to_string(),
-                _ => en.to_string(),
-            }
-        };
         match self {
             Kind::Summary => format!(
                 "Summarize the result.\n\
@@ -162,12 +158,12 @@ impl Kind {
                  ## {}: 3-7 bullet points, keeping the numbers, dates and names that matter.\n\
                  ## {}: the result's main factual claims checked against the sources, one per \
                  line, each marked {} / {} / {} with the source numbers.",
-                h("결론", "Conclusion"),
-                h("핵심 요점", "Key points"),
-                h("사실 확인", "Fact check"),
-                h("맞음", "confirmed"),
-                h("다름 ⚠", "contradicted ⚠"),
-                h("확인 불가", "unverified"),
+                t(lang, "결론"),
+                t(lang, "핵심 요점"),
+                t(lang, "사실 확인"),
+                t(lang, "맞음"),
+                t(lang, "다름 ⚠"),
+                t(lang, "확인 불가"),
             ),
             Kind::Insight => format!(
                 "Find the insights a careful analyst would take from the result: patterns, \
@@ -177,14 +173,14 @@ impl Kind {
                  result, or [n]) and '{}:' {}/{}/{}.\n\
                  ## {}: bullet points.\n\
                  ## {}: what to check next, as questions.",
-                h("인사이트", "Insights"),
-                h("근거", "Basis"),
-                h("확신도", "Confidence"),
-                h("높음", "high"),
-                h("중간", "medium"),
-                h("낮음", "low"),
-                h("위험과 기회", "Risks and opportunities"),
-                h("더 알아볼 것", "To look into"),
+                t(lang, "인사이트"),
+                t(lang, "판단 근거"),
+                t(lang, "확신도"),
+                t(lang, "높음"),
+                t(lang, "중간"),
+                t(lang, "낮음"),
+                t(lang, "위험과 기회"),
+                t(lang, "더 알아볼 것"),
             ),
             Kind::Remark => format!(
                 "Add an expert's remarks to the result, as a reviewer who knows the field: what \
@@ -194,10 +190,10 @@ impl Kind {
                  ## {}: claims of the result that the sources contradict or update, with [n]; \
                  say so when there are none.\n\
                  ## {}: 3-5 concrete actions.",
-                h("덧붙일 점", "Remarks"),
-                h("빠진 관점", "Missing viewpoints"),
-                h("사실 확인", "Fact check"),
-                h("다음 단계", "Next steps"),
+                t(lang, "덧붙일 점"),
+                t(lang, "빠진 관점"),
+                t(lang, "사실 확인"),
+                t(lang, "다음 단계"),
             ),
             Kind::Report => format!(
                 "Write a report to share with people who never saw the canvas, from the result. \
@@ -210,12 +206,12 @@ impl Kind {
                  ## {}: bullet points.\n\
                  ## {}: numbered, concrete, each with its reason.\n\
                  ## {}: claims the sources contradict ⚠ or could not confirm.",
-                h("요약", "Executive summary"),
-                h("주요 결과", "Findings"),
-                h("핵심 수치", "Key figures"),
-                h("위험과 과제", "Risks and issues"),
-                h("권고 사항", "Recommendations"),
-                h("확인이 필요한 점", "To be confirmed"),
+                t(lang, "핵심 요약"),
+                t(lang, "주요 결과"),
+                t(lang, "핵심 수치"),
+                t(lang, "위험과 과제"),
+                t(lang, "권고 사항"),
+                t(lang, "확인이 필요한 점"),
             ),
             Kind::FactCheck => format!(
                 "Judge each claim listed in the claims block against the sources given for it \
@@ -223,14 +219,14 @@ impl Kind {
                  ## {}: a Markdown table | # | {} | {} | {} | with one row per claim; the verdict \
                  is {} / {} / {}; the basis quotes or names the sources as [n].\n\
                  ## {}: two or three sentences on how far the result can be trusted.",
-                h("사실 확인 표", "Fact-check table"),
-                h("주장", "Claim"),
-                h("판정", "Verdict"),
-                h("근거", "Basis"),
-                h("맞음", "confirmed"),
-                h("다름 ⚠", "contradicted ⚠"),
-                h("확인 불가", "unverified"),
-                h("요약", "Summary"),
+                t(lang, "사실 확인 표"),
+                t(lang, "주장"),
+                t(lang, "판정"),
+                t(lang, "판단 근거"),
+                t(lang, "맞음"),
+                t(lang, "다름 ⚠"),
+                t(lang, "확인 불가"),
+                t(lang, "총평"),
             ),
             Kind::CrossCheck => format!(
                 "Two AIs answered the same task on the result (answer:A, answer:B). Compare them \
@@ -239,9 +235,9 @@ impl Kind {
                  ## {}: each point where they differ, which one the sources or the result support \
                  better and why ([n]).\n\
                  ## {}: the best answer, combining what holds up.",
-                h("같은 점", "Where they agree"),
-                h("다른 점", "Where they differ"),
-                h("종합", "Combined answer"),
+                t(lang, "같은 점"),
+                t(lang, "다른 점"),
+                t(lang, "종합"),
             ),
             Kind::Diagnose => format!(
                 "The result is a failed or skipped node of an AI workflow. The facts the app \
@@ -250,9 +246,9 @@ impl Kind {
                  ## {}: why it failed, naming the node.\n\
                  ## {}: numbered steps, naming the setting or node to change.\n\
                  ## {}: what to check before running again.",
-                h("원인", "Cause"),
-                h("고치는 방법", "How to fix it"),
-                h("다시 실행 전 확인", "Before running again"),
+                t(lang, "원인"),
+                t(lang, "고치는 방법"),
+                t(lang, "다시 실행 전 확인"),
             ),
             Kind::Changes => format!(
                 "The result lists, per node, the lines that went (- ) and came (+ ) since the \
@@ -261,9 +257,9 @@ impl Kind {
                  ## {}: bullet points, by node.\n\
                  ## {}: what the changes mean for the work.\n\
                  ## {}: changes that look wrong or need a look.",
-                h("달라진 점", "What changed"),
-                h("영향", "What it means"),
-                h("확인할 것", "To check"),
+                t(lang, "달라진 점"),
+                t(lang, "영향"),
+                t(lang, "확인할 것"),
             ),
             // Lines continued with `\n\` as the other kinds: written out over plain lines,
             // the indent went to the model and its `## {answer}` read as a code block.
@@ -274,8 +270,8 @@ impl Kind {
                  headings only when the answer needs them.\n\
                  ## {}: the answer.\n\
                  ## {}: the basis, as [n] or (result).",
-                h("답", "Answer"),
-                h("근거", "Basis"),
+                t(lang, "답"),
+                t(lang, "판단 근거"),
             ),
         }
     }
@@ -1155,15 +1151,29 @@ pub(crate) fn scrub_query(query: &str) -> String {
         LazyLock::new(|| regex::Regex::new(r"[A-Za-z0-9_\-+/=]{24,}").expect("word pattern"));
     let mut q = query.to_string();
     for p in PRIVATE.iter() {
-        q = p.replace_all(&q, " ").into_owned();
+        q = p
+            .replace_all(&q, |c: &regex::Captures<'_>| {
+                // Years in a row ("2023 2024 2025 2026") are what a search is about, not
+                // a card written in groups of four.
+                let years = c[0].split(' ').all(|g| {
+                    g.len() == 4 && g.parse::<u32>().is_ok_and(|y| (1900..=2099).contains(&y))
+                });
+                if years {
+                    c[0].to_string()
+                } else {
+                    " ".to_string()
+                }
+            })
+            .into_owned();
     }
-    // A long word of letters and digits mixed is a key or a token, not a search word.
+    // A long word of letters and digits mixed is a key or a token, not a search word; a
+    // model's name is not ("claude-3-5-sonnet-20241022").
     q = WORD
         .replace_all(&q, |c: &regex::Captures<'_>| {
             let w = &c[0];
             let digits = w.chars().any(|ch| ch.is_ascii_digit());
             let letters = w.chars().any(|ch| ch.is_ascii_alphabetic());
-            if digits && letters {
+            if digits && letters && !is_model_name(w) {
                 " ".to_string()
             } else {
                 w.to_string()
@@ -1171,6 +1181,32 @@ pub(crate) fn scrub_query(query: &str) -> String {
         })
         .into_owned();
     q.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A model's name, as the providers write them: its parts between dashes, one of them a
+/// family name. A key or a token has no such part.
+fn is_model_name(word: &str) -> bool {
+    const FAMILIES: &[&str] = &[
+        "claude",
+        "gpt",
+        "gemini",
+        "gemma",
+        "llama",
+        "mistral",
+        "mixtral",
+        "codestral",
+        "qwen",
+        "deepseek",
+        "grok",
+        "sonnet",
+        "opus",
+        "haiku",
+        "command",
+        "phi",
+        "falcon",
+    ];
+    word.split('-')
+        .any(|part| FAMILIES.contains(&part.to_ascii_lowercase().as_str()))
 }
 
 /// The queries as they may go out: scrubbed (`scrub_query`), the empty ones dropped; the
@@ -1707,6 +1743,7 @@ fn run(
         SYSTEM.to_string(),
     );
     req.web_search = g.native;
+    req.lang = lang;
     if kind == Kind::CrossCheck {
         let Some((second, second_model)) = g.second else {
             return Done::failed("교차 확인할 두 번째 AI가 없습니다");
@@ -3156,7 +3193,7 @@ impl App {
                 (Some(r), MadeAs::Word) => crate::reportview::report_docx(r),
                 (Some(r), MadeAs::Pdf) => crate::reportview::report_pdf(r),
                 (Some(r), MadeAs::Page) => Ok(crate::reportview::report_html(r).into_bytes()),
-                _ => crate::filegen::render_as_text(&path, &text, &title),
+                _ => crate::filegen::render_as_text(lang, &path, &text, &title),
             };
             let written = made
                 .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))
@@ -5218,6 +5255,22 @@ mod tests {
             follow.contains("\n## Answer: the answer.\n## Basis:"),
             "{follow}"
         );
+        // I8: the headings are in the reply language for every language, not Korean or
+        // else English ("## Conclusion" in a German answer).
+        for kind in kinds {
+            for lang in Lang::ALL.into_iter().filter(|l| *l != Lang::Ko) {
+                let task = kind.task(lang);
+                assert!(
+                    !task.chars().any(|c| ('가'..='힣').contains(&c)),
+                    "{kind:?} {lang:?}: {task}"
+                );
+            }
+        }
+        let de = Kind::Summary.task(Lang::De);
+        assert!(!de.contains("## Conclusion:"), "{de}");
+        assert!(de.contains(&format!("## {}:", crate::i18n::t(Lang::De, "결론"))));
+        let ko = Kind::FollowUp.task(Lang::Ko);
+        assert!(ko.contains("\n## 답: the answer.\n## 판단 근거:"), "{ko}");
     }
 
     /// Repro 2026-12-12: lists, ranges and full-width brackets were not read as cited
@@ -5233,6 +5286,23 @@ mod tests {
         assert_eq!(check_cites("[2–3] 【1，4】", 4), Cites::default());
         // A range far wider than any list of sources names its two ends only.
         assert_eq!(check_cites("[1-900]", 2).unknown, vec![900]);
+    }
+
+    /// F14: years in a row and a model's name are what a search is about: the scrub took
+    /// them for a card number and a key.
+    #[test]
+    fn a_search_keeps_years_and_model_names() {
+        assert_eq!(
+            scrub_query("매출 2023 2024 2025 2026 비교"),
+            "매출 2023 2024 2025 2026 비교"
+        );
+        assert_eq!(
+            scrub_query("claude-3-5-sonnet-20241022 gpt-4o-2024-08-06 가격"),
+            "claude-3-5-sonnet-20241022 gpt-4o-2024-08-06 가격"
+        );
+        // A card and a key still go.
+        assert_eq!(scrub_query("카드 4111 1111 1111 1111 끝"), "카드 끝");
+        assert_eq!(scrub_query("키 a1b2c3d4e5f6g7h8i9j0k1l2m3 끝"), "키 끝");
     }
 
     /// Repro 2026-12-12: the fallback query sent the result's first line (an e-mail, a

@@ -97,7 +97,7 @@ impl App {
             });
         }
         for note in &self.skill_notes {
-            ui.label(subtle(note));
+            ui.label(subtle(crate::i18n::translated(lang, note)));
         }
         let armed = self
             .upload_armed
@@ -308,8 +308,10 @@ impl App {
             );
             ui.add_space(4.0);
             ui.separator();
-            // Scrolls so content is not clipped on small screens.
+            // Scrolls so content is not clipped on small screens; each tab keeps its own place
+            // (they shared one, so a tab opened as far down as the last one was scrolled).
             egui::ScrollArea::vertical()
+                .id_salt(("settings-tab-scroll", self.settings_tab))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     self.settings_tab_body(ui, self.settings_tab, ctx);
@@ -1405,7 +1407,7 @@ impl App {
         });
         ui.checkbox(&mut a.wa_on, t(lang, "왓츠앱 Cloud API"));
         ui.horizontal_wrapped(|ui| {
-            ui.label(t(lang, "토큰"));
+            ui.label(t(lang, "인증 토큰"));
             ui.add(
                 egui::TextEdit::singleline(&mut a.wa_token)
                     .password(true)
@@ -1551,7 +1553,7 @@ impl App {
                     )),
             );
             if self.new_srv_cmd.trim().starts_with("http") {
-                ui.label(t(lang, "토큰"));
+                ui.label(t(lang, "인증 토큰"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_srv_auth)
                         .password(true)
@@ -1751,6 +1753,8 @@ impl App {
         .subtitle(&title)
         .size(440.0, 340.0)
         .min_size(340.0, 220.0)
+        // A long tool description or arguments grew it past the screen, its buttons below.
+        .scroll()
         .show(ctx, &mut open, |ui| {
             let connected = self.mcp.connected_names();
             if connected.is_empty() {

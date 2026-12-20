@@ -11,6 +11,8 @@ mod app;
 mod askui;
 mod attach;
 mod blueprint;
+mod canvasimage;
+mod canvasshot;
 mod cards;
 mod commands;
 mod copytext;
@@ -70,6 +72,7 @@ mod subcanvas;
 mod suiteapp;
 mod symbols;
 mod sysout;
+mod tables;
 #[cfg(test)]
 mod teststubs;
 mod theme;
@@ -150,8 +153,8 @@ fn main() -> eframe::Result<()> {
     install_crash_log();
     // One copy per save file (checked after the PDF reader above, which is this exe run as
     // a child while the app is open): a second copy shows the first and leaves.
-    let _instance = match store::store_path().map(|p| instance::lock_name(&p)) {
-        Some(name) => match instance::acquire(&name) {
+    let _instance = match store::store_path() {
+        Some(store) => match instance::acquire_for(&store) {
             instance::Start::First(lock) => Some(lock),
             instance::Start::AlreadyRunning => {
                 if !instance::show_other_copy() {
@@ -173,7 +176,7 @@ fn main() -> eframe::Result<()> {
         viewport: viewport
             .with_inner_size([1360.0, 840.0])
             .with_maximized(true)
-            .with_min_inner_size([800.0, 500.0])
+            .with_min_inner_size(rightpage::MIN_WINDOW)
             .with_icon(app_icon()),
         persist_window: true,
         ..Default::default()

@@ -59,7 +59,7 @@ impl App {
         if let Some(step) = self.undo.last_mut() {
             step.with_vars = true;
         }
-        let mut cards = version.cards();
+        let mut cards = version.cards_over(&self.nodes);
         for c in cards.iter_mut() {
             if let Some(now) = self.nodes.iter().find(|n| n.id == c.id) {
                 // A version has no results: the card keeps all of its own, its image and
@@ -588,7 +588,7 @@ impl App {
                         .seen
                         .version_diff
                         .get(h, Duration::from_secs(1), || {
-                            crate::versions::diff(&v.cards(), &self.nodes)
+                            crate::versions::diff(&v.cards_over(&self.nodes), &self.nodes, lang)
                         });
                     // The action before the list: under sixty lines it fell off the screen.
                     if v.hash != now && ui.button(t(lang, "이 판으로 되돌리기")).clicked() {

@@ -628,6 +628,13 @@ fn name_stem(word: &str) -> &str {
 fn format_of(word: &str) -> Option<&'static str> {
     let word = word.to_lowercase();
     let mut stems = vec![word.as_str(), without_particle(&word)];
+    // A case ending other languages join with a mark: "PDF-ként", "pdf:nä", "PDF'ye",
+    // "Word-" (in "Word- ja PDF-tiedostona").
+    if let Some((stem, _)) = word.split_once(['-', ':', '\'', '’'])
+        && !stem.is_empty()
+    {
+        stems.push(stem);
+    }
     for suffix in ["파일", "문서", "형식", "포맷"] {
         let last = *stems.last().unwrap();
         // "한글파일" is a name in the table, so the whole word is tried before the suffix goes.
@@ -651,10 +658,60 @@ fn is_verb(word: &str) -> bool {
     VERB.is_match(word)
 }
 
+/// The word for "save" in every UI language ("speichern", "enregistrer"), from the app's own
+/// translations: a sentence in the language the person reads the app in.
+fn is_save_word(word: &str) -> bool {
+    static WORDS: LazyLock<Vec<String>> = LazyLock::new(|| {
+        crate::i18n::Lang::ALL
+            .iter()
+            .map(|&lang| crate::i18n::t(lang, "저장").to_lowercase())
+            .filter(|w| !w.contains(char::is_whitespace))
+            .collect()
+    });
+    let word = word.trim_end_matches(['.', ',', '!', '?']).to_lowercase();
+    WORDS.contains(&word)
+}
+
+/// Chinese, Japanese: scripts that put no spaces between words.
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
+}
+
+/// The words of a sentence. Latin letters inside Chinese or Japanese are a word of their own
+/// ("WordとPDFで" says Word and PDF); a word with a slash is a path and stays whole.
+fn sentence_words(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for word in text.split_whitespace() {
+        if word.contains(['/', '\\']) {
+            out.push(word);
+            continue;
+        }
+        let mut start = 0;
+        let mut prev: Option<bool> = None;
+        for (i, c) in word.char_indices() {
+            let kind = if c.is_ascii_alphanumeric() {
+                Some(true)
+            } else if is_cjk(c) {
+                Some(false)
+            } else {
+                None
+            };
+            if prev.is_some() && kind.is_some() && prev != kind {
+                out.push(&word[start..i]);
+                start = i;
+            }
+            prev = kind;
+        }
+        out.push(&word[start..]);
+    }
+    out
+}
+
 /// Whether a line is a sentence rather than a path. A word holding a slash or a dot is
 /// part of a path, so `바탕화면/저장본.md` stays one.
 fn is_sentence(line: &str) -> bool {
-    if line.contains(['"', '“', '「', '『']) {
+    // Quotes of every language the app speaks: „…“, «…», »…«, ”…”, ‘…’, 「…」.
+    if line.contains(['"', '“', '「', '『', '„', '«', '»', '”', '‘']) {
         return true;
     }
     let first = line.split_whitespace().next().unwrap_or("").to_lowercase();
@@ -662,7 +719,12 @@ fn is_sentence(line: &str) -> bool {
     {
         return true;
     }
-    line.split_whitespace().any(|word| {
+    // "save" in the UI's languages, where they put it: first, or last ("… speichern").
+    let last = line.split_whitespace().next_back().unwrap_or("");
+    if line.contains(' ') && (is_save_word(&first) || is_save_word(last)) {
+        return true;
+    }
+    sentence_words(line).into_iter().any(|word| {
         let word = word.trim_end_matches(['.', ',', '!', '?']);
         if word.contains(['/', '\\', '.']) {
             return false;
@@ -729,8 +791,10 @@ fn split_extension(word: &str) -> Option<(&str, &str)> {
 /// The locations a sentence asks for, as a path the node would accept.
 fn sentence_locations(line: &str, title: &str) -> Vec<String> {
     static QUOTED: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#""([^"]+)"|'([^']+)'|“([^”]+)”|‘([^’]+)’|「([^」]+)」|『([^』]+)』"#)
-            .unwrap()
+        regex::Regex::new(
+            r#""([^"]+)"|'([^']+)'|“([^”]+)”|‘([^’]+)’|「([^」]+)」|『([^』]+)』|„([^“”]+)[“”]|«\s*([^»]+?)\s*»|»([^«]+)«|”([^”]+)”"#,
+        )
+        .unwrap()
     });
     let mut rest = line.to_string();
     let mut name: Option<String> = None;
@@ -756,8 +820,8 @@ fn sentence_locations(line: &str, title: &str) -> Vec<String> {
         }
         rest = rest.replace(&found[0], " ");
     }
-    let words: Vec<&str> = rest
-        .split_whitespace()
+    let words: Vec<&str> = sentence_words(&rest)
+        .into_iter()
         .map(|w| w.trim_end_matches([',', '!', '?']).trim_end_matches('.'))
         .filter(|w| !w.is_empty())
         .collect();
@@ -790,6 +854,7 @@ fn sentence_locations(line: &str, title: &str) -> Vec<String> {
             }
             name = Some(stem.to_string());
         } else if !is_verb(word)
+            && !is_save_word(word)
             && !FILLERS.contains(&word.to_lowercase().as_str())
             && !FILLERS.contains(&without_particle(word).to_lowercase().as_str())
         {
@@ -869,7 +934,12 @@ pub fn own_media(text: &str) -> Option<PathBuf> {
 
 /// Saves `text` in the form each file's name asks for. Stops at the first failure and says
 /// what was already saved.
-pub fn save_all(paths: &[PathBuf], text: &str, title: &str) -> Result<String, String> {
+pub fn save_all(
+    lang: crate::i18n::Lang,
+    paths: &[PathBuf],
+    text: &str,
+    title: &str,
+) -> Result<String, String> {
     let media = own_media(text);
     let mut written: Vec<String> = Vec::new();
     for path in paths {
@@ -877,11 +947,13 @@ pub fn save_all(paths: &[PathBuf], text: &str, title: &str) -> Result<String, St
             Some(source) => copy_media(source, path),
             // Laid out by the app: a model's HTML, SVG or XHTML kept as written ran its
             // scripts when opened, and what the model wrote may come from a web page.
-            None => crate::filegen::render_as_text(path, text, title)
+            None => crate::filegen::render_as_text(lang, path, text, title)
                 .and_then(|bytes| write(path, &bytes)),
         };
         match made {
-            Ok(done) => written.push(format!("[저장됨] {done}")),
+            Ok(done) => {
+                written.push(crate::i18n::t(lang, "[저장됨] {path}").replace("{path}", &done))
+            }
             Err(e) if written.is_empty() => return Err(e),
             Err(e) => return Err(format!("{e}\n{}", written.join("\n"))),
         }
@@ -1135,7 +1207,13 @@ mod tests {
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
         for (name, text) in [("a.html", page), ("b.xhtml", page), ("c.svg", svg)] {
             let path = root.join(name);
-            save_all(std::slice::from_ref(&path), text, "제목").unwrap();
+            save_all(
+                crate::i18n::Lang::Ko,
+                std::slice::from_ref(&path),
+                text,
+                "제목",
+            )
+            .unwrap();
             let saved = std::fs::read_to_string(&path).unwrap();
             assert!(!saved.contains("<script"), "{name}: {saved}");
             assert!(
@@ -1308,6 +1386,72 @@ mod tests {
         );
     }
 
+    /// I2: the example the node shows, in every UI language, saves the file it names as
+    /// Word and PDF, and sentences in other languages are sentences.
+    #[test]
+    fn the_example_and_sentences_work_in_every_language() {
+        use crate::i18n::{Lang, t};
+        for lang in Lang::ALL {
+            let hint = t(lang, "예: 바탕화면에 회의록을 워드와 PDF로 저장해줘");
+            let words: Vec<&str> = hint.split_whitespace().collect();
+            // As typed after the "e.g." that leads it ("z. B.", "p. ej.").
+            let works = (0..words.len().min(4)).any(|skip| {
+                let got = locations(&words[skip..].join(" "), "노드");
+                let names: Vec<&str> = got
+                    .iter()
+                    .filter_map(|l| l.strip_prefix(r"바탕화면\"))
+                    .filter_map(|l| l.rsplit_once('.'))
+                    .map(|(name, _)| name)
+                    .collect();
+                let exts: Vec<&str> = got
+                    .iter()
+                    .filter_map(|l| l.rsplit_once('.'))
+                    .map(|(_, e)| e)
+                    .collect();
+                // Word and PDF on the desktop, under one short name (the quoted one), not
+                // the words around it.
+                exts == ["docx", "pdf"]
+                    && names.len() == 2
+                    && names[0] == names[1]
+                    && names[0].split_whitespace().count() <= 2
+            });
+            assert!(works, "{}: {hint}", lang.code());
+        }
+        for (line, want) in [
+            // Quotes of other languages name the file.
+            (
+                "Datei „Bericht“ als PDF speichern",
+                vec![r"바탕화면\Bericht.pdf"],
+            ),
+            (
+                "le fichier « rapport » en pdf",
+                vec![r"바탕화면\rapport.pdf"],
+            ),
+            ("gem »rapport« som pdf", vec![r"바탕화면\rapport.pdf"]),
+            ("spara ”rapport” som pdf", vec![r"바탕화면\rapport.pdf"]),
+            // A case ending after a mark, and Latin words inside Japanese.
+            (
+                "mentsd a „jelentés” fájlt PDF-ként",
+                vec![r"바탕화면\jelentés.pdf"],
+            ),
+            (
+                "「議事録」をWordとPDFで保存",
+                vec![r"바탕화면\議事録.docx", r"바탕화면\議事録.pdf"],
+            ),
+            // "Save" in the person's language, first or last, makes a sentence.
+            (
+                "Bericht als PDF speichern",
+                vec![r"바탕화면\Bericht als.pdf"],
+            ),
+            (
+                "guardar informe como pdf",
+                vec![r"바탕화면\informe como.pdf"],
+            ),
+        ] {
+            assert_eq!(locations(line, "노드"), want, "{line}");
+        }
+    }
+
     #[test]
     fn paths_stay_paths() {
         for line in [
@@ -1317,6 +1461,9 @@ mod tests {
             "문서/보고서 초안.txt",
             r"D:\저장 폴더\워드로.txt",
             "엑셀",
+            // A word that is "save" somewhere, inside a path with spaces.
+            "my gem file.txt",
+            r"D:\報告AI\a.docx",
         ] {
             assert_eq!(locations(line, "노드"), vec![line], "{line}");
         }
@@ -1355,7 +1502,13 @@ mod tests {
         let root = stand_in("documents").join("save_all");
         cleanup(&root);
         let (docx, txt) = (root.join("a.docx"), root.join("a.txt"));
-        let done = save_all(&[docx.clone(), txt.clone()], "# 글", "제목").unwrap();
+        let done = save_all(
+            crate::i18n::Lang::Ko,
+            &[docx.clone(), txt.clone()],
+            "# 글",
+            "제목",
+        )
+        .unwrap();
         assert_eq!(
             done,
             format!("[저장됨] {}\n[저장됨] {}", docx.display(), txt.display())
@@ -1365,7 +1518,13 @@ mod tests {
         // The second fails: the first is still reported.
         let bad = root.join("없는").join("a.txt");
         std::fs::write(root.join("없는"), "a file where a folder must go").unwrap();
-        let err = save_all(&[root.join("b.txt"), bad], "글", "제목").unwrap_err();
+        let err = save_all(
+            crate::i18n::Lang::Ko,
+            &[root.join("b.txt"), bad],
+            "글",
+            "제목",
+        )
+        .unwrap_err();
         assert!(err.contains("저장 실패") && err.contains("b.txt"), "{err}");
         cleanup(&root);
     }
@@ -1382,6 +1541,7 @@ mod tests {
         .unwrap();
         let wanted = root.join("그림.txt");
         let done = save_all(
+            crate::i18n::Lang::Ko,
             std::slice::from_ref(&wanted),
             &source.display().to_string(),
             "제목",
@@ -1397,7 +1557,13 @@ mod tests {
         std::fs::write(&secret, "비밀").unwrap();
         let copy = root.join("out.txt");
         let text = secret.display().to_string();
-        save_all(std::slice::from_ref(&copy), &text, "제목").unwrap();
+        save_all(
+            crate::i18n::Lang::Ko,
+            std::slice::from_ref(&copy),
+            &text,
+            "제목",
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), text);
         let _ = std::fs::remove_file(&source);
         cleanup(&root);

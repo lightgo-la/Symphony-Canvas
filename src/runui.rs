@@ -332,9 +332,45 @@ impl App {
         )));
     }
 
-    /// The run menu's extras: run the failed ones again, run records, run variables.
-    pub(crate) fn run_menu_extras(&mut self, ui: &mut egui::Ui) {
+    /// What waits on the run page for an answer: a run the cost cap held back, a canvas from
+    /// elsewhere to trust. The rail marks the page while there is any.
+    pub(crate) fn run_alerts(&self) -> Vec<&'static str> {
         let lang = self.config.lang;
+        let mut alerts = Vec::new();
+        if self.runctl.blocked.is_some() {
+            alerts.push(t(lang, "예상 비용이 상한을 넘어 멈춘 실행이 있습니다"));
+        }
+        if self.untrusted {
+            alerts.push(t(lang, "다른 곳에서 온 캔버스"));
+        }
+        alerts
+    }
+
+    /// The questions of `run_alerts`, with their buttons, at the top of the run page: at its
+    /// foot they were out of sight below the schedule.
+    pub(crate) fn run_alert_rows(&mut self, ui: &mut egui::Ui) {
+        let lang = self.config.lang;
+        if self.runctl.blocked.is_some() {
+            ui.label(
+                egui::RichText::new(t(lang, "예상 비용이 상한을 넘어 멈춘 실행이 있습니다"))
+                    .color(crate::theme::warn_ink(ui)),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(t(lang, "그래도 실행"))
+                    .on_hover_text(t(
+                        lang,
+                        "멈춘 실행을 시작합니다. 실행 중에 상한에 닿으면 남은 유료 노드는 여전히 건너뜁니다",
+                    ))
+                    .clicked()
+                {
+                    self.run_anyway();
+                }
+                if ui.button(t(lang, "취소")).clicked() {
+                    self.runctl.blocked = None;
+                }
+            });
+        }
         if self.untrusted {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -355,6 +391,11 @@ impl App {
                 }
             });
         }
+    }
+
+    /// The run menu's extras: run the failed ones again, run records, run variables.
+    pub(crate) fn run_menu_extras(&mut self, ui: &mut egui::Ui) {
+        let lang = self.config.lang;
         let failed = self.runctl.last_batch.as_ref().map_or(0, |b| {
             b.failed
                 .iter()
@@ -378,27 +419,6 @@ impl App {
             }
         }
         self.poll_estimate();
-        if self.runctl.blocked.is_some() {
-            ui.label(
-                egui::RichText::new(t(lang, "예상 비용이 상한을 넘어 멈춘 실행이 있습니다"))
-                    .color(crate::theme::warn_ink(ui)),
-            );
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button(t(lang, "그래도 실행"))
-                    .on_hover_text(t(
-                        lang,
-                        "멈춘 실행을 시작합니다. 실행 중에 상한에 닿으면 남은 유료 노드는 여전히 건너뜁니다",
-                    ))
-                    .clicked()
-                {
-                    self.run_anyway();
-                }
-                if ui.button(t(lang, "취소")).clicked() {
-                    self.runctl.blocked = None;
-                }
-            });
-        }
         // Short enough for the narrowest menu: the "50%" was what got cut off.
         if crate::theme::side_button(ui, !running, t(lang, "▶ 할인 실행 −50%"))
             .on_hover_text(t(
@@ -586,6 +606,8 @@ impl App {
         .subtitle(t(lang, "프롬프트의 {{var.이름}}을 실행할 때 채웁니다"))
         .size(460.0, 320.0)
         .min_size(340.0, 220.0)
+        // Many variables grew it past the screen, "add" and its other buttons below.
+        .scroll()
         .show(ctx, &mut open, |ui| {
                 ui.label(subtle(t(
                     lang,

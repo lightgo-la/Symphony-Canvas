@@ -390,6 +390,490 @@ fn check_invariants(seed: u64, nodes: &[PromptNode], ids: &[usize], fails: &mut 
     }
 }
 
+// ---- Tables, text boxes and the canvas picture (12-20) ----
+
+const CELLS: [&str; 14] = [
+    "",
+    "매출",
+    "1,234",
+    "-12.5",
+    "=SUM(A1:A3)",
+    "@멘션",
+    "say \"hi\"",
+    "a|b",
+    "🎨 이모지",
+    "  앞뒤 공백",
+    "두\n줄",
+    "탭\t셀",
+    "제어\u{7}글자",
+    "Q3 2026",
+];
+
+/// A cell as the table keeps it (what `NoteTable::paste` and `clean` promise): its lines
+/// kept (a CR, alone or before a LF, one line break), a tab a space, other control
+/// characters out, each line without the spaces it ends in, no empty lines at the end.
+fn kept(cell: &str) -> String {
+    let mut chars: Vec<char> = Vec::new();
+    let mut it = cell.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\r' => {
+                if it.peek() == Some(&'\n') {
+                    it.next();
+                }
+                chars.push('\n');
+            }
+            '\t' => chars.push(' '),
+            '\n' => chars.push('\n'),
+            c if c.is_control() => {}
+            c => chars.push(c),
+        }
+    }
+    let one: String = chars
+        .into_iter()
+        .take(crate::node::TABLE_CELL_MAX)
+        .collect();
+    let lines: Vec<&str> = one.split('\n').map(str::trim_end).collect();
+    let mut out = lines.join("\n");
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+/// A range as a spreadsheet copies it: quoted cells where needed, every row ended.
+fn as_clipboard(cells: &[Vec<String>]) -> String {
+    let mut out = String::new();
+    for row in cells {
+        let line: Vec<String> = row
+            .iter()
+            .map(|c| {
+                if c.contains(['\t', '\n', '"']) {
+                    format!("\"{}\"", c.replace('"', "\"\""))
+                } else {
+                    c.clone()
+                }
+            })
+            .collect();
+        out.push_str(&line.join("\t"));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// What must hold for a table at any time.
+fn table_ok(seed: u64, what: &str, t: &crate::node::NoteTable, fails: &mut Vec<String>) {
+    use crate::node::{TABLE_CELL_MAX, TABLE_MAX_COLS, TABLE_MAX_ROWS};
+    let (rows, cols) = (t.rows.len(), t.cols());
+    if rows == 0 || rows > TABLE_MAX_ROWS || cols == 0 || cols > TABLE_MAX_COLS {
+        fails.push(format!("seed {seed} {what}: 표 크기 {rows}×{cols}"));
+        return;
+    }
+    if t.rows.iter().any(|r| r.len() != cols) {
+        fails.push(format!("seed {seed} {what}: 행 길이가 들쭉날쭉"));
+    }
+    if t.rows
+        .iter()
+        .flatten()
+        .any(|c| c.chars().count() > TABLE_CELL_MAX || c.contains(['\r', '\t']))
+    {
+        fails.push(format!("seed {seed} {what}: 칸 내용이 규칙을 벗어남"));
+    }
+    let sum: f32 = t.shares().iter().sum();
+    if t.shares().len() != cols || (sum - 1.0).abs() > 1e-3 {
+        fails.push(format!("seed {seed} {what}: 열 너비 합 {sum}"));
+    }
+}
+
+/// One table scenario as people use a table: make one from the canvas menu, type a header
+/// and values, paste a range copied from a spreadsheet, add and take out rows and columns
+/// from the cell menu, copy it out for a spreadsheet and as Markdown, save and open the
+/// canvas; or open a file someone edited by hand. Then a picture of the canvas. Empty means
+/// pass.
+pub fn eval_table(seed: u64) -> Vec<String> {
+    use crate::node::{CanvasNote, NoteTable, TABLE_MAX_COLS, TABLE_MAX_ROWS, parse_tsv};
+    let mut rng = Rng((seed ^ 0x7AB1E).wrapping_mul(0x9E3779B97F4A7C15) | 1);
+    let mut fails = Vec::new();
+    let pick = |rng: &mut Rng| -> String {
+        if rng.below(60) == 0 {
+            "길".repeat(1995 + rng.below(20))
+        } else {
+            CELLS[rng.below(CELLS.len())].to_string()
+        }
+    };
+
+    let mut t = if rng.below(5) == 0 {
+        // A file edited by hand, or written by another version.
+        // Mostly small; one in eight past the limits.
+        let big = rng.below(8) == 0;
+        let rows = rng.below(if big { 230 } else { 12 });
+        let most_cols = if big { 32 } else { 8 };
+        let mut t = NoteTable {
+            rows: (0..rows)
+                .map(|_| (0..rng.below(most_cols)).map(|_| pick(&mut rng)).collect())
+                .collect(),
+            widths: (0..rng.below(30))
+                .map(|_| [f32::NAN, -1.0, 0.0, 0.5, 2.0, f32::INFINITY][rng.below(6)])
+                .collect(),
+            heights: (0..rng.below(14))
+                .map(|_| [f32::NAN, -1.0, 0.0, 0.5, 2.0, f32::INFINITY][rng.below(6)])
+                .collect(),
+            merges: (0..rng.below(4))
+                .map(|_| crate::node::CellMerge {
+                    r: rng.below(14),
+                    c: rng.below(10),
+                    rows: rng.below(4),
+                    cols: rng.below(4),
+                })
+                .collect(),
+            fills: (0..rng.below(4))
+                .map(|_| crate::node::CellFill {
+                    r: rng.below(14),
+                    c: rng.below(10),
+                    rgb: [200, 220, 255],
+                })
+                .collect(),
+            ..NoteTable::default()
+        };
+        t.clean();
+        let mut again = t.clone();
+        again.clean();
+        if again != t {
+            fails.push(format!("seed {seed}: 정리한 표를 다시 정리하니 바뀜"));
+        }
+        t
+    } else {
+        // The canvas menu's size picker: up to 8×8, the palette 3×3; a bad size is clamped.
+        let cols = [0, 1, 2, 3, 3, 5, 8, 30][rng.below(8)];
+        let rows = [0, 1, 2, 3, 3, 6, 8, 250][rng.below(8)];
+        let t = NoteTable::new(cols, rows);
+        if (t.cols(), t.rows.len())
+            != (cols.clamp(1, TABLE_MAX_COLS), rows.clamp(1, TABLE_MAX_ROWS))
+        {
+            fails.push(format!(
+                "seed {seed}: {cols}×{rows} 표가 {}×{}",
+                t.cols(),
+                t.rows.len()
+            ));
+        }
+        t
+    };
+    table_ok(seed, "시작", &t, &mut fails);
+
+    let ops = 5 + rng.below(25);
+    for step in 0..ops {
+        let what = format!("단계 {step}");
+        let (rows, cols) = (t.rows.len(), t.cols());
+        match rng.below(10) {
+            // Typing into a cell.
+            0..=2 => {
+                let (r, c) = (rng.below(rows), rng.below(cols));
+                t.rows[r][c] = kept(&pick(&mut rng));
+            }
+            // A range pasted from a spreadsheet into a cell.
+            3 | 4 => {
+                let most_h = if rng.below(10) == 0 { 40 } else { 4 };
+                let most_w = if rng.below(10) == 0 { 30 } else { 4 };
+                let (h, w) = (1 + rng.below(most_h), 1 + rng.below(most_w));
+                let range: Vec<Vec<String>> = (0..h)
+                    .map(|_| (0..w).map(|_| pick(&mut rng)).collect())
+                    .collect();
+                let cells = parse_tsv(&as_clipboard(&range));
+                if cells != range {
+                    fails.push(format!(
+                        "seed {seed} {what}: 엑셀 범위를 읽으니 {}행 (원래 {h})",
+                        cells.len()
+                    ));
+                }
+                let (r, c) = (rng.below(rows + 1), rng.below(cols + 1));
+                let before = t.clone();
+                let cut = t.paste(r, c, &cells);
+                // Cut: rows or columns past the limits, or a cell's words past its limit.
+                // A line break, a control character or a space at the end is not words.
+                let too_long = range.iter().flatten().any(|x| {
+                    x.chars()
+                        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
+                        .count()
+                        > crate::node::TABLE_CELL_MAX
+                });
+                let want_cut = r + h > TABLE_MAX_ROWS || c + w > TABLE_MAX_COLS || too_long;
+                if cut != want_cut {
+                    fails.push(format!(
+                        "seed {seed} {what}: 붙여넣기 '잘림' 보고 {cut}, 실제 {want_cut}"
+                    ));
+                }
+                for (i, line) in cells.iter().enumerate() {
+                    for (j, x) in line.iter().enumerate() {
+                        if let Some(got) = t.rows.get(r + i).and_then(|row| row.get(c + j))
+                            && *got != kept(x)
+                        {
+                            fails.push(format!(
+                                "seed {seed} {what}: 붙인 칸 ({},{})",
+                                r + i,
+                                c + j
+                            ));
+                        }
+                    }
+                }
+                for (i, row) in before.rows.iter().enumerate() {
+                    for (j, x) in row.iter().enumerate() {
+                        let inside = i >= r && i < r + h && j >= c && j < c + w;
+                        if !inside && t.rows[i][j] != *x {
+                            fails.push(format!("seed {seed} {what}: 범위 밖 칸 ({i},{j})가 바뀜"));
+                        }
+                    }
+                }
+            }
+            // The cell menu: rows and columns beside the cell.
+            5..=7 => {
+                let shares = t.shares();
+                let (r, c) = (rng.below(rows), rng.below(cols));
+                let (changed, ratio_kept) = match rng.below(6) {
+                    0 => (t.insert_row(r), true),
+                    1 => (t.insert_row(r + 1), true),
+                    2 => {
+                        let ok = t.insert_col(c);
+                        // The old columns keep their widths to each other.
+                        let mut s = t.shares();
+                        if ok {
+                            s.remove(c);
+                        }
+                        (ok, ratios_match(&shares, &s))
+                    }
+                    3 => {
+                        let ok = t.insert_col(c + 1);
+                        let mut s = t.shares();
+                        if ok {
+                            s.remove(c + 1);
+                        }
+                        (ok, ratios_match(&shares, &s))
+                    }
+                    4 => (t.remove_row(r), true),
+                    _ => {
+                        let ok = t.remove_col(c);
+                        let mut old = shares.clone();
+                        if ok {
+                            old.remove(c);
+                        }
+                        (ok, ratios_match(&old, &t.shares()))
+                    }
+                };
+                if !ratio_kept {
+                    fails.push(format!("seed {seed} {what}: 남은 열의 너비 비율이 바뀜"));
+                }
+                let (r2, c2) = (t.rows.len(), t.cols());
+                if changed == ((r2, c2) == (rows, cols)) {
+                    fails.push(format!("seed {seed} {what}: 행·열 변경 결과가 보고와 다름"));
+                }
+            }
+            // Copied out for a spreadsheet, pasted back into a new table.
+            8 => {
+                let back = parse_tsv(&t.to_tsv());
+                let want: Vec<Vec<String>> = t
+                    .rows
+                    .iter()
+                    .map(|r| r.iter().map(|c| crate::filegen::safe_cell(c)).collect())
+                    .collect();
+                if back != want {
+                    fails.push(format!(
+                        "seed {seed} {what}: 엑셀용 복사→붙여넣기 {}×{} → {}×{}",
+                        cols,
+                        rows,
+                        back.first().map_or(0, Vec::len),
+                        back.len()
+                    ));
+                }
+                let mut fresh = NoteTable::new(1, 1);
+                fresh.paste(0, 0, &back);
+                if fresh.rows.len() != rows || fresh.cols() != cols {
+                    fails.push(format!("seed {seed} {what}: 새 표에 붙이니 크기가 다름"));
+                }
+            }
+            // Copied as Markdown: a header, a rule, then a line per row, every cell in place.
+            _ => {
+                let md = t.to_markdown();
+                let lines: Vec<&str> = md.lines().collect();
+                if lines.len() != rows + 1 {
+                    fails.push(format!(
+                        "seed {seed} {what}: Markdown {}줄 (행 {rows})",
+                        lines.len()
+                    ));
+                }
+                for (i, line) in lines.iter().enumerate() {
+                    if i == 1 {
+                        continue;
+                    }
+                    let unescaped = line.replace("\\|", "");
+                    if !line.starts_with("| ")
+                        || !line.ends_with(" |")
+                        || unescaped.matches('|').count() != cols + 1
+                    {
+                        fails.push(format!(
+                            "seed {seed} {what}: Markdown {i}번째 줄 칸 수가 다름"
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        table_ok(seed, &what, &t, &mut fails);
+    }
+
+    // Saved in the canvas file and opened again: the same table, words for search.
+    let note = CanvasNote {
+        id: 1,
+        text: String::new(),
+        pos: [0.0, 0.0],
+        size: [300.0, 200.0],
+        color: [255, 255, 255],
+        style: Default::default(),
+        image: None,
+        text_box: false,
+        table: Some(t.clone()),
+    };
+    match serde_json::to_string(&note).and_then(|j| serde_json::from_str::<CanvasNote>(&j)) {
+        Ok(back) if back == note => {}
+        Ok(_) => fails.push(format!("seed {seed}: 저장 후 다시 연 표가 다름")),
+        Err(e) => fails.push(format!("seed {seed}: 표 저장 실패 {e}")),
+    }
+    let words = note.words();
+    if t.rows
+        .iter()
+        .flatten()
+        .any(|c| !c.trim().is_empty() && !words.contains(c.as_str()))
+    {
+        fails.push(format!("seed {seed}: 검색어에 빠진 칸"));
+    }
+
+    // A text box: its words are what was typed, and it saves as a text box.
+    let typed = pick(&mut rng);
+    let text_box = CanvasNote {
+        text: typed.clone(),
+        text_box: true,
+        table: None,
+        ..note.clone()
+    };
+    if text_box.words() != typed || !text_box.is_text_box() || text_box.is_table() {
+        fails.push(format!("seed {seed}: 텍스트 상자 글/종류가 다름"));
+    }
+
+    canvas_picture(seed, &mut rng, &mut fails);
+    fails
+}
+
+/// Whether `b` keeps the proportions of `a` (both shares of a width).
+fn ratios_match(a: &[f32], b: &[f32]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return a.len() == b.len();
+    }
+    let (sa, sb): (f32, f32) = (a.iter().sum(), b.iter().sum());
+    a.iter().zip(b).all(|(x, y)| (x / sa - y / sb).abs() < 1e-3)
+}
+
+/// A picture of the canvas: the window's picture at some screen scale, cut to where the
+/// canvas was; the file it goes to.
+fn canvas_picture(seed: u64, rng: &mut Rng, fails: &mut Vec<String>) {
+    use crate::canvasshot::{canvas_part, picture_path, write_picture};
+    let ppp = [1.0_f32, 1.25, 1.5, 1.75, 2.0, 0.75][rng.below(6)];
+    let [w, h] = [1 + rng.below(320), 1 + rng.below(240)];
+    let pixel =
+        |x: usize, y: usize| eframe::egui::Color32::from_rgb((x % 251) as u8, (y % 241) as u8, 7);
+    let mut image = eframe::egui::ColorImage::filled([w, h], eframe::egui::Color32::BLACK);
+    for y in 0..h {
+        for x in 0..w {
+            image.pixels[y * w + x] = pixel(x, y);
+        }
+    }
+    // Where the canvas was, in points: inside, across an edge, empty, or not a number.
+    let v = |rng: &mut Rng, max: usize| -> f32 {
+        match rng.below(12) {
+            0 => f32::NAN,
+            1 => -50.0,
+            2 => max as f32 * 3.0,
+            _ => rng.below(max + 1) as f32 / ppp,
+        }
+    };
+    let (x0, x1, y0, y1) = (v(rng, w), v(rng, w), v(rng, h), v(rng, h));
+    let rect = eframe::egui::Rect::from_min_max(
+        eframe::egui::pos2(x0.min(x1), y0.min(y1)),
+        eframe::egui::pos2(x0.max(x1), y0.max(y1)),
+    );
+    let px = |p: f32, max: usize| ((p * ppp).round().max(0.0) as usize).min(max);
+    match canvas_part(&image, rect, ppp) {
+        Some(part) => {
+            let (ax, ay) = (px(rect.min.x, w), px(rect.min.y, h));
+            let want = [px(rect.max.x, w) - ax, px(rect.max.y, h) - ay];
+            if part.size != want {
+                fails.push(format!(
+                    "seed {seed}: 캔버스 부분 {:?} (기대 {want:?})",
+                    part.size
+                ));
+            } else {
+                for (i, (x, y)) in [
+                    (0, 0),
+                    (want[0] - 1, want[1] - 1),
+                    (want[0] / 2, want[1] / 2),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if part.pixels[y * want[0] + x] != pixel(ax + x, ay + y) {
+                        fails.push(format!("seed {seed}: 캔버스 부분 점 {i}이 창의 다른 곳"));
+                    }
+                }
+            }
+        }
+        None => {
+            let empty = !rect.min.x.is_finite()
+                || !rect.min.y.is_finite()
+                || !rect.max.x.is_finite()
+                || !rect.max.y.is_finite()
+                || px(rect.max.x, w) <= px(rect.min.x, w)
+                || px(rect.max.y, h) <= px(rect.min.y, h);
+            if !empty {
+                fails.push(format!("seed {seed}: 보이는 캔버스인데 찍지 못함 {rect:?}"));
+            }
+        }
+    }
+    // The file chosen: always a picture file.
+    let names = [
+        "회의",
+        "보고서.PNG",
+        "v1.2",
+        "그림.jpeg",
+        "a.txt",
+        "캔버스.jpg",
+        ".png",
+    ];
+    let name = names[rng.below(names.len())];
+    let path = picture_path(std::path::Path::new(name));
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !["png", "jpg", "jpeg"].contains(&ext.as_str()) {
+        fails.push(format!("seed {seed}: {name} → {path:?}는 그림 파일이 아님"));
+    }
+    // Written and read back now and then (a file each time is slow).
+    if seed.is_multiple_of(100) {
+        let dir = crate::store::TestDir::new("qa-canvas-picture");
+        let file = dir.path().join(if seed.is_multiple_of(200) {
+            "c.png"
+        } else {
+            "c.jpg"
+        });
+        match write_picture(&image, &file).and_then(|size| {
+            image::open(&file)
+                .map(|img| (size, img.width(), img.height()))
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(([sw, sh], rw, rh)) if [sw, sh] == [w as u32, h as u32] && (rw, rh) == (sw, sh) => {}
+            other => fails.push(format!("seed {seed}: 그림 파일 {other:?}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +893,30 @@ mod tests {
         assert!(
             bad == 0,
             "사용성 평가 실패 {bad}건:\n{}",
+            samples.join("\n")
+        );
+    }
+
+    /// 10,000 table, text box and canvas picture scenarios (12-20).
+    #[test]
+    fn usability_ten_thousand_table_scenarios() {
+        let mut bad = 0_usize;
+        let mut samples: Vec<String> = Vec::new();
+        let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+        for seed in 0..10_000_u64 {
+            for f in eval_table(seed) {
+                bad += 1;
+                let kind = f.split_once(": ").map_or(f.as_str(), |(_, k)| k);
+                let kind: String = kind.chars().take_while(|c| !c.is_ascii_digit()).collect();
+                *kinds.entry(kind).or_default() += 1;
+                if samples.len() < 20 {
+                    samples.push(f);
+                }
+            }
+        }
+        assert!(
+            bad == 0,
+            "표·텍스트·캔버스 이미지 평가 실패 {bad}건\n종류: {kinds:?}\n{}",
             samples.join("\n")
         );
     }

@@ -67,9 +67,11 @@ impl JobError {
                 t(lang, "네트워크 오류: {e}").replace("{e}", &translated(lang, e))
             }
             JobError::ApiStatus(code, body) | JobError::Throttled(code, body, _) => {
+                // The body is the server's, or the app's hint before it ("RTZR 사용량 한도를
+                // 넘었습니다 (…)"), which reads in the screen's language.
                 t(lang, "서버 오류 {code}: {body}")
                     .replace("{code}", &code.to_string())
-                    .replace("{body}", &shorten(body, 200))
+                    .replace("{body}", &shorten(&translated(lang, body), 200))
             }
             JobError::Rejected => t(lang, "사람이 거절했습니다.").to_string(),
             JobError::Parse(e) => {
@@ -345,6 +347,7 @@ fn add_attachments(
 /// and direct inputs, computed here, go in ahead of the model's call. With no question the
 /// model is asked for an overview (providers refuse an empty prompt).
 pub(crate) fn add_data_analysis(
+    lang: Lang,
     req: &mut LlmRequest,
     data: &Option<(String, Vec<crate::exec::InputDoc>)>,
     files: &[String],
@@ -352,17 +355,26 @@ pub(crate) fn add_data_analysis(
     let Some((spec, inputs)) = data else {
         return Ok(());
     };
-    let report = crate::dataprof::analyze(spec, files, inputs).map_err(JobError::Other)?;
+    let report = crate::dataprof::analyze(lang, spec, files, inputs).map_err(JobError::Other)?;
     req.context.push(ContextBlock::new("data:analysis", report));
     if req.prompt.trim().is_empty() {
-        req.prompt = DATA_OVERVIEW.to_string();
+        req.prompt = data_overview(lang);
     }
     Ok(())
 }
 
-/// What a data answer node with no question asks.
+/// What a data answer node with no question asks (in Korean on a Korean screen).
 pub(crate) const DATA_OVERVIEW: &str =
     "이 데이터의 핵심 특징, 눈에 띄는 점, 더 살펴볼 것을 정리하세요.";
+
+/// The overview question for the screen's language (`Lang::instruction`).
+pub(crate) fn data_overview(lang: Lang) -> String {
+    lang.instruction(
+        DATA_OVERVIEW,
+        "Sum up this data's key features, what stands out and what to look into next.",
+        true,
+    )
+}
 
 /// What a data answer node computes on (its prompt and direct inputs); none for others.
 pub(crate) fn data_job(
@@ -1075,13 +1087,18 @@ pub(crate) fn run_map(
 /// system output will write (none for an approval node).
 pub(crate) type PendingApproval = (mpsc::Sender<JobResult>, String, Vec<std::path::PathBuf>);
 
-fn save_system_output(paths: &[std::path::PathBuf], text: &str, title: &str) -> JobResult {
+fn save_system_output(
+    lang: Lang,
+    paths: &[std::path::PathBuf],
+    text: &str,
+    title: &str,
+) -> JobResult {
     if text.trim().is_empty() {
         return JobResult::Error(JobError::Other(
             "저장할 입력이 없습니다. 앞 노드를 연결하고 먼저 실행하세요".to_string(),
         ));
     }
-    match crate::sysout::save_all(paths, text, title) {
+    match crate::sysout::save_all(lang, paths, text, title) {
         Ok(written) => JobResult::Text(written),
         Err(e) => JobResult::Error(JobError::Other(e)),
     }
@@ -1134,6 +1151,8 @@ pub(crate) struct LocalCtx {
     pub(crate) alarm: crate::alarm::AlarmConfig,
     /// Run variables an HTTP node fills itself (escaped per part of the request).
     pub(crate) vars: Vec<crate::store::RunVar>,
+    /// The screen's language, for the words a step writes into its output.
+    pub(crate) lang: Lang,
 }
 
 impl LocalCtx {
@@ -1144,6 +1163,7 @@ impl LocalCtx {
             timeout,
             alarm: cfg.alarm.clone(),
             vars: Vec::new(),
+            lang: cfg.lang,
         }
     }
 }
@@ -1189,7 +1209,7 @@ pub(crate) fn run_local(
             }
             done(
                 crate::exec::write_file(&ctx.file_dir, spec.lines().next().unwrap_or(""), &content)
-                    .map(|path| format!("[저장됨] {path}")),
+                    .map(|path| t(ctx.lang, "[저장됨] {path}").replace("{path}", &path)),
             )
         }
         NodeMode::Http => {
@@ -1218,12 +1238,19 @@ pub(crate) fn run_local(
                 Err(e) => return JobResult::Error(JobError::Other(e)),
             };
             done(
-                crate::alarm::send_all(&ctx.alarm, &crate::alarm::cap_text(&text, 3500))
-                    .map(|sent| format!("[보냄: {sent}]\n{text}")),
+                crate::alarm::send_all(&ctx.alarm, &crate::alarm::cap_text(&text, 3500)).map(
+                    |sent| {
+                        let sent = translated(ctx.lang, &sent);
+                        format!(
+                            "{}\n{text}",
+                            t(ctx.lang, "[보냄: {sent}]").replace("{sent}", &sent)
+                        )
+                    },
+                ),
             )
         }
         NodeMode::Regex => done(crate::exec::regex_apply(spec, &crate::exec::joined(inputs))),
-        NodeMode::DataProfile => done(crate::dataprof::analyze(spec, files, inputs)),
+        NodeMode::DataProfile => done(crate::dataprof::analyze(ctx.lang, spec, files, inputs)),
         NodeMode::Wait => {
             let wait = match crate::exec::wait_duration(spec, chrono::Local::now()) {
                 Ok(d) => d,
@@ -1238,7 +1265,10 @@ pub(crate) fn run_local(
             }
             let text = crate::exec::joined(inputs);
             JobResult::Text(if text.trim().is_empty() {
-                format!("대기 완료 ({})", chrono::Local::now().format("%H:%M:%S"))
+                t(ctx.lang, "대기 완료 ({time})").replace(
+                    "{time}",
+                    &chrono::Local::now().format("%H:%M:%S").to_string(),
+                )
             } else {
                 text
             })
@@ -1555,10 +1585,16 @@ impl App {
                 &self.config.tavily_key,
                 &self.config.serper_key,
                 &self.config.mcp_serve_token,
+                // An alarm's token and webhook (the webhook's address is its key), and the
+                // MCP servers' logins: an echo of them is as much a leak as a key's.
+                &self.config.alarm.telegram_token,
+                &self.config.alarm.discord_webhook,
+                &self.config.alarm.wa_token,
             ]
             .into_iter()
             .cloned(),
         );
+        out.extend(self.servers.iter().map(|s| s.auth.clone()));
         out.extend(
             crate::otel::parse_headers(&self.config.otel_headers)
                 .into_iter()
@@ -1713,8 +1749,10 @@ impl App {
         }
         let fingerprint = self.node_fingerprint(node_id);
         self.runctl.caller_filled = caller.then_some(node_id);
+        self.runctl.prefilled = kept.is_some().then_some(node_id);
         self.spawn_node(node_id);
         self.runctl.caller_filled = None;
+        self.runctl.prefilled = None;
         if let Some(n) = self.nodes.iter_mut().find(|n| n.id == node_id) {
             if let Some((prompt, system)) = kept {
                 n.prompt = prompt;
@@ -1736,7 +1774,7 @@ impl App {
         }
     }
 
-    fn spawn_node(&mut self, node_id: usize) {
+    pub(crate) fn spawn_node(&mut self, node_id: usize) {
         let lang = self.config.lang;
         if self.pending.contains_key(&node_id) {
             return;
@@ -1840,7 +1878,7 @@ impl App {
         push_feedback(node, &mut context);
         // Falls back to the mode preset instructions when no custom system message exists.
         let system = if node.system.trim().is_empty() {
-            node.mode.system_preset().unwrap_or("").to_string()
+            node.mode.system_preset_in(lang).unwrap_or_default()
         } else {
             node.system.clone()
         };
@@ -1866,6 +1904,7 @@ impl App {
             .with_effort(node.effort.map(|e| e.key()))
             .with_images(images);
         req.web_search = node.mode == NodeMode::AiSearch;
+        req.lang = lang;
         // Extraction: the prompt is a field list, sent as a schema plus an instruction.
         let extract = node.mode == NodeMode::Extract;
         let schema = if extract {
@@ -1902,7 +1941,7 @@ impl App {
             if let Err(e) = add_attachments(&mut req, &files, cut_note, &ptx) {
                 return JobResult::Error(e);
             }
-            if let Err(e) = add_data_analysis(&mut req, &data, &files) {
+            if let Err(e) = add_data_analysis(lang, &mut req, &data, &files) {
                 return JobResult::Error(e);
             }
             let mut on_delta = |piece: &str| {
@@ -2005,7 +2044,7 @@ impl App {
         context.extend(node.context.iter().cloned());
         push_feedback(&node, &mut context);
         let system = prep.system(if node.system.trim().is_empty() {
-            node.mode.system_preset().unwrap_or("").to_string()
+            node.mode.system_preset_in(lang).unwrap_or_default()
         } else {
             node.system.clone()
         });
@@ -2037,7 +2076,7 @@ impl App {
             if let Err(e) = crate::attach::add_to(&mut req, &files) {
                 return JobResult::Error(JobError::Other(e));
             }
-            if let Err(e) = add_data_analysis(&mut req, &data, &files) {
+            if let Err(e) = add_data_analysis(lang, &mut req, &data, &files) {
                 return JobResult::Error(e);
             }
             let (out, files) = match client.generate_hosted(&req, &hosted) {
@@ -2046,7 +2085,8 @@ impl App {
             };
             let mut text = out.text;
             if !files.is_empty() {
-                text.push_str("\n\n[파일]");
+                text.push_str("\n\n");
+                text.push_str(t(lang, "[파일]"));
                 for id in files {
                     if worker_cancel.load(Ordering::Relaxed) {
                         return JobResult::Error(JobError::Cancelled);
@@ -2119,7 +2159,7 @@ impl App {
         let model_name = self.node_model(&node);
         self.note_model(model_name.clone());
         let req = LlmRequest::new(
-            crate::exec::judge_prompt(&node.prompt, inputs.len()),
+            crate::exec::judge_prompt(lang, &node.prompt, inputs.len()),
             context,
             model_name,
         )
@@ -2699,8 +2739,13 @@ impl App {
     /// release, so the two can never be built differently.
     fn held_snapshot(&self, node: &PromptNode) -> (String, String, String) {
         let vars = self.active_vars();
-        let fill =
-            |text: &str| crate::runctl::fill_vars(text, &vars).unwrap_or_else(|_| text.to_string());
+        let filled = self.runctl.prefilled == Some(node.id);
+        let fill = |text: &str| {
+            if filled {
+                return text.to_string();
+            }
+            crate::runctl::fill_vars(text, &vars).unwrap_or_else(|_| text.to_string())
+        };
         (
             fill(&node.prompt),
             fill(&node.system),
@@ -2795,7 +2840,7 @@ impl App {
                 .map(|n| n.title.clone())
                 .unwrap_or_default();
             std::thread::spawn(move || {
-                let _ = tx.send(save_system_output(&target, &text, &title));
+                let _ = tx.send(save_system_output(lang, &target, &text, &title));
             });
             return;
         }
@@ -3091,7 +3136,7 @@ impl App {
                 }
                 let title = node.title.clone();
                 Box::new(move || match target {
-                    Ok(paths) => save_system_output(&paths, &content, &title),
+                    Ok(paths) => save_system_output(lang, &paths, &content, &title),
                     Err(e) => JobResult::Error(JobError::Other(e)),
                 })
             }
@@ -3254,7 +3299,7 @@ impl App {
                 context.extend(node.context.iter().cloned());
                 push_feedback(&node, &mut context);
                 let system = if node.system.trim().is_empty() {
-                    node.mode.system_preset().unwrap_or("").to_string()
+                    node.mode.system_preset_in(lang).unwrap_or_default()
                 } else {
                     node.system.clone()
                 };
@@ -3430,10 +3475,13 @@ impl App {
                     let skills = if used.is_empty() {
                         String::new()
                     } else {
-                        format!(" · 스킬 {}", used.join(", "))
+                        t(lang, " · 스킬 {names}").replace("{names}", &used.join(", "))
                     };
+                    let marker = t(lang, "[에이전트 {n}단계{skills}]")
+                        .replace("{n}", &done.steps.to_string())
+                        .replace("{skills}", &skills);
                     JobResult::Llm {
-                        text: format!("{}\n[에이전트 {}단계{skills}]", done.answer, done.steps),
+                        text: format!("{}\n{marker}", done.answer),
                         usage: done.usage,
                         model: req.model.clone(),
                     }
@@ -3855,7 +3903,7 @@ impl App {
             .replace("{skipped_off}", &skipped_off.to_string())
             .replace("{skipped_empty}", &skipped_empty.to_string());
         match scope {
-            BatchScope::Selected => msg = format!("{}: {msg}", t(lang, "선택 실행")),
+            BatchScope::Selected => msg = format!("{}: {msg}", t(lang, "선택한 노드 실행")),
             BatchScope::Compare => {
                 msg = t(lang, "AI 비교: {n}개 노드 실행 중").replace("{n}", &started.to_string())
             }
@@ -4705,7 +4753,11 @@ impl App {
         let used = self.runctl.attempts.get(&id).copied().unwrap_or(0);
         // A rate limit is no fault of the request: two more tries than for other errors.
         let throttled = e.retry_after().is_some();
-        let limit = node.retry_limit() + if throttled { THROTTLE_EXTRA_TRIES } else { 0 };
+        // Not for a node that acts: a try runs all of it again (a speech-to-text node
+        // uploaded, and paid for, every recording again). An agent's rate limit comes only
+        // from before any tool ran (`from_agent`), so trying it again does nothing twice.
+        let extra = throttled && (!node.has_side_effects() || node.mode == NodeMode::Agent);
+        let limit = node.retry_limit() + if extra { THROTTLE_EXTRA_TRIES } else { 0 };
         if !e.is_retryable() || used >= limit {
             return false;
         }
@@ -5040,7 +5092,8 @@ impl App {
                 .into_iter()
                 .map(holds)
                 .sum();
-            let paid = node.mode.calls_provider() && self.node_provider(node).bills();
+            let speech = node.bills_speech();
+            let paid = (node.mode.calls_provider() && self.node_provider(node).bills()) || speech;
             // Answered already: a resumed node in a batch handed in, or one "run only what
             // changed" will reuse.
             let free = self.runctl.reattach.contains_key(&id)
@@ -5054,6 +5107,12 @@ impl App {
                 let now_holds = rough_tokens(&node.output);
                 let passes = if node.mode.is_local() { given } else { 0 };
                 hands_on.insert(id, now_holds.max(passes));
+                continue;
+            }
+            if speech {
+                let guess = self.speech_guess(node, past_output(&records, id, &node.title));
+                hands_on.insert(id, rough_tokens(&node.output).max(guess.output));
+                est.nodes.push(guess);
                 continue;
             }
             let calls = if node.mode == NodeMode::Map {
@@ -5109,13 +5168,16 @@ impl App {
             let Some(node) = self.nodes.iter().find(|n| n.id == guess.id) else {
                 continue;
             };
-            if self.node_provider(node) != Provider::Claude {
+            // A speech node's guess is not a Claude prompt, whatever the node's provider.
+            if node.bills_speech() || self.node_provider(node) != Provider::Claude {
                 continue;
             }
             let mut context = ancestor_context(node, &self.nodes);
             context.extend(node.context.iter().cloned());
             let system = if node.system.trim().is_empty() {
-                node.mode.system_preset().unwrap_or("").to_string()
+                node.mode
+                    .system_preset_in(self.config.lang)
+                    .unwrap_or_default()
             } else {
                 node.system.clone()
             };
@@ -5365,7 +5427,7 @@ impl App {
         context.extend(node.context.iter().cloned());
         push_feedback(node, &mut context);
         let system = if node.system.trim().is_empty() {
-            node.mode.system_preset().unwrap_or("").to_string()
+            node.mode.system_preset_in(lang).unwrap_or_default()
         } else {
             node.system.clone()
         };
@@ -5521,9 +5583,11 @@ impl App {
     /// nothing here, and a spent budget skipped them (and the steps after them).
     fn over_budget(&self, id: usize) -> Option<String> {
         let node = self.nodes.iter().find(|n| n.id == id)?;
-        // Images and speech are made without a key or a bill (see `media`).
-        let spends =
-            node.mode.calls_provider() && !matches!(node.mode, NodeMode::Image | NodeMode::Audio);
+        // Images and Windows speech are made without a key or a bill (see `media`); speech
+        // sent to a paid service is billed (`bills_speech`).
+        let spends = (node.mode.calls_provider()
+            && !matches!(node.mode, NodeMode::Image | NodeMode::Audio))
+            || node.bills_speech();
         if !spends {
             return None;
         }
@@ -6022,7 +6086,8 @@ impl App {
                     | JobResult::Llm { text: sent, .. }
                     | JobResult::Priced { text: sent, .. },
                 ) => {
-                    self.alarm_status = t(lang, "알람 전송됨: {sent}").replace("{sent}", &sent);
+                    self.alarm_status =
+                        t(lang, "알람 전송됨: {sent}").replace("{sent}", &translated(lang, &sent));
                 }
                 Ok(JobResult::Error(e)) => {
                     self.alarm_status = t(lang, "알람 실패: {e}").replace("{e}", &e.display(lang));
@@ -6315,8 +6380,12 @@ impl App {
             kind,
             JobKind::Generate | JobKind::Exec | JobKind::Media { .. }
         ) {
+            // The trace goes to a collector: hidden as the card's error is.
             let error = match &result {
-                JobResult::Error(e) => Some(e.display(lang)),
+                JobResult::Error(e) => Some(crate::exec::mask_secrets(
+                    &e.display(lang),
+                    &self.known_secrets(),
+                )),
                 _ => None,
             };
             self.trace_node(id, llm_model, metered.map(|(u, _)| u), elapsed, error);
@@ -6327,6 +6396,18 @@ impl App {
             (JobKind::Generate | JobKind::Exec, JobResult::Text(text)) => {
                 self.end_attempts(id, true);
                 let vars = self.active_vars();
+                // A map's failed items and a sub-canvas's inner errors are in its text:
+                // hidden as a node's own error is.
+                let inner_errors = self
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .is_some_and(|n| matches!(n.mode, NodeMode::Map | NodeMode::SubCanvas));
+                let text = if inner_errors {
+                    crate::exec::mask_secrets(&text, &self.known_secrets())
+                } else {
+                    text
+                };
                 if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
                     if node.mode == NodeMode::Branch {
                         // The rules as the job read them, with this run's values in: read
@@ -8419,6 +8500,145 @@ mod tests {
         }
     }
 
+    /// F5: a run variable whose value holds `{{var.…}}` was filled twice for the hold and
+    /// once for the release: approved, the node was held again every time.
+    #[test]
+    fn approved_node_with_a_variable_naming_another_is_not_held_again() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+        app.add_node("crawl".to_string(), "https://example.org".to_string(), true);
+        app.nodes[0].mode = NodeMode::WebCrawl;
+        app.nodes[0].output = "외부 글".to_string();
+        // A notification with no channel set: it fails, and sends nothing.
+        app.add_node("알림".to_string(), "{{var.a}}".to_string(), true);
+        app.nodes[1].mode = NodeMode::Notify;
+        app.nodes[1].auto_retries = Some(0);
+        app.nodes[1].inputs = vec![1];
+        app.vars = vec![
+            crate::store::RunVar {
+                name: "a".to_string(),
+                value: "{{var.b}}".to_string(),
+            },
+            crate::store::RunVar {
+                name: "b".to_string(),
+                value: "y".to_string(),
+            },
+        ];
+        app.config.outside_text_gate = true;
+        app.spawn_generate(2);
+        assert!(
+            matches!(
+                app.runctl.held.get(&2),
+                Some(crate::runctl::Hold::Outside(_))
+            ),
+            "setup: not held"
+        );
+        app.decide_approval(2, true);
+        let held_again = app.runctl.held.get(&2).cloned();
+        let waits = app.approvals.contains_key(&2);
+        app.cancel_all();
+        assert!(
+            held_again.is_none() && !waits,
+            "approved but held again: {held_again:?}"
+        );
+    }
+
+    /// F7: an alarm's token and webhook and an MCP server's login are hidden like a key:
+    /// in a node's error, in a map's text (its items' errors), and in the trace sent to a
+    /// collector (it got the error as it was).
+    #[test]
+    fn alarm_and_mcp_secrets_are_hidden_in_errors_texts_and_traces() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            if let Some(Ok(mut s)) = listener.incoming().next() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = s.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if String::from_utf8_lossy(&buf).contains("f7-probe") {
+                        break;
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&buf).to_string());
+                let _ = std::io::Write::write_all(
+                    &mut s,
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
+                );
+            }
+        });
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+        app.config.alarm.telegram_token = "tg-secret-1219".to_string();
+        app.config.alarm.discord_webhook =
+            "https://discord.example/api/webhooks/9/hook-secret-1219".to_string();
+        app.config.alarm.wa_token = "wa-secret-1219".to_string();
+        app.servers = vec![crate::mcp::McpServerConfig {
+            name: "m".to_string(),
+            command: "https://mcp.invalid/x".to_string(),
+            args: Vec::new(),
+            auth: "mcp-secret-1219".to_string(),
+        }];
+        app.add_node("map".to_string(), "p".to_string(), true);
+        app.nodes[0].mode = NodeMode::Map;
+        app.add_node("f7-probe".to_string(), "p".to_string(), true);
+        app.nodes[1].mode = NodeMode::Python;
+        app.nodes[1].auto_retries = Some(0);
+        let finish = |app: &mut App, id: usize, result: JobResult| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(result).unwrap();
+            let mut job = PendingJob::simple(rx, Duration::from_secs(60));
+            job.kind = JobKind::Exec;
+            app.pending.insert(id, job);
+            app.poll_jobs();
+            assert!(!app.pending.contains_key(&id), "setup: not taken");
+        };
+        finish(
+            &mut app,
+            1,
+            JobResult::Text("### 1\n[오류] tg-secret-1219 wa-secret-1219\n\n### 2\n답".to_string()),
+        );
+        let map = app.nodes[0].output.clone();
+        // A sub-canvas's text holds its inner nodes' errors the same way.
+        app.add_node("sub".to_string(), "p".to_string(), true);
+        app.nodes[2].mode = NodeMode::SubCanvas;
+        finish(
+            &mut app,
+            3,
+            JobResult::Text("안쪽 노드 [오류] wa-secret-1219".to_string()),
+        );
+        let sub = app.nodes[2].output.clone();
+        // The trace of the next one only.
+        app.config.otel_endpoint = url;
+        finish(
+            &mut app,
+            2,
+            JobResult::Error(JobError::Other(
+                "401 https://discord.example/api/webhooks/9/hook-secret-1219 mcp-secret-1219"
+                    .to_string(),
+            )),
+        );
+        let error = app.nodes[1].output.clone();
+        let sent = rx.recv_timeout(Duration::from_secs(10)).unwrap_or_default();
+        assert!(map.contains("### 2"), "setup: {map}");
+        assert!(sub.contains("안쪽 노드"), "setup: {sub}");
+        assert!(sent.contains("f7-probe"), "setup: no trace: {sent}");
+        for (what, text) in [
+            ("map", &map),
+            ("sub-canvas", &sub),
+            ("error", &error),
+            ("trace", &sent),
+        ] {
+            assert!(!text.contains("secret-1219"), "{what}: {text}");
+        }
+    }
+
     /// R2: the discount batch takes only nodes that are one plain model call; a knowledge
     /// answer (its retrieval would be skipped) and every other mode stay out.
     #[test]
@@ -8566,10 +8786,17 @@ mod tests {
             (NodeMode::WebCrawl, false),
             (NodeMode::Image, false),
             (NodeMode::Template, false),
+            // Uploads recordings to a service that bills for them.
+            (NodeMode::Transcribe, true),
+            // Windows voices cost nothing.
+            (NodeMode::Audio, false),
         ] {
             app.nodes[0].mode = mode;
             assert_eq!(app.over_budget(1).is_some(), spends, "{mode:?}");
         }
+        // An audio node read by Gnani is billed.
+        app.nodes[0].tts_engine = crate::speech::TtsEngine::Gnani;
+        assert!(app.over_budget(1).is_some(), "Gnani speech");
         app.batch = BatchState::Idle;
     }
 
@@ -8713,6 +8940,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             alarm: Default::default(),
             vars: Vec::new(),
+            lang: Lang::Ko,
         };
         let got = run_local(
             NodeMode::Http,
@@ -8729,6 +8957,58 @@ mod tests {
         let shown = e.display(Lang::En);
         assert!(!shown.contains("T1212-SECRET"), "{shown}");
         assert!(shown.contains("***"), "{shown}");
+    }
+
+    /// I7: the words a local step writes into its output follow the screen's language
+    /// ("[저장됨]", "대기 완료" were Korean whatever the screen).
+    #[test]
+    fn a_local_steps_output_words_follow_the_screen_language() {
+        let dir = std::env::temp_dir().join(format!("sc-local-words-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = |lang| LocalCtx {
+            file_dir: dir.clone(),
+            allow_private: false,
+            timeout: Duration::from_secs(1),
+            alarm: Default::default(),
+            vars: Vec::new(),
+            lang,
+        };
+        let input = [crate::exec::InputDoc {
+            title: "a".into(),
+            text: "hello".into(),
+        }];
+        let run = |mode, spec: &str, inputs: &[crate::exec::InputDoc], lang| match run_local(
+            mode,
+            spec,
+            inputs,
+            &[],
+            &ctx(lang),
+            &AtomicBool::new(false),
+        ) {
+            JobResult::Text(t) => t,
+            _ => panic!("{mode:?} failed"),
+        };
+        let saved = run(NodeMode::FileWrite, "out.txt", &input, Lang::En);
+        assert!(saved.starts_with("[Saved] "), "{saved}");
+        let ko = run(NodeMode::FileWrite, "out2.txt", &input, Lang::Ko);
+        assert!(ko.starts_with("[저장됨] "), "{ko}");
+        let waited = run(NodeMode::Wait, "0", &[], Lang::En);
+        assert!(waited.starts_with("Done waiting ("), "{waited}");
+        let de = run(NodeMode::Wait, "0", &[], Lang::De);
+        let word = t(Lang::De, "대기 완료 ({time})");
+        assert!(de.starts_with(word.split("{time}").next().unwrap()), "{de}");
+        let profile = run(
+            NodeMode::DataProfile,
+            "",
+            &[crate::exec::InputDoc {
+                title: "t".into(),
+                text: "x,y\n1,2\n3,4\n".into(),
+            }],
+            Lang::En,
+        );
+        assert!(profile.starts_with("## Data analysis: t\n"), "{profile}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// R14: a node's error output never shows a stored provider key.

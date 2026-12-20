@@ -539,6 +539,7 @@ fn run_agent_text(
                 ctx
             },
             model: req.model.clone(),
+            lang: req.lang,
             documents: Vec::new(),
             temperature: req.temperature,
             max_tokens: req.max_tokens,

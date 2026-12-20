@@ -1736,7 +1736,7 @@ SECTION 3. COMPLETE THIRD-PARTY RUST CRATE INVENTORY (258 PACKAGES)
   Notice:  Copyright 2019 Fontations Developers
   Notice:  Copyright (c) 2019 Fontations Developers
 
-* form_urlencoded v1.2.2
+* form_urlencoded v1.2.3
   License: MIT OR Apache-2.0
   Source:  https://github.com/servo/rust-url
   Notice:  Copyright (c) 2013-2016 The rust-url developers
@@ -2108,7 +2108,7 @@ SECTION 3. COMPLETE THIRD-PARTY RUST CRATE INVENTORY (258 PACKAGES)
   Source:  https://github.com/servo/rust-url/
   Notice:  Copyright (c) 2013-2025 The rust-url developers
 
-* pin-project-lite v0.2.17
+* pin-project-lite v0.2.19
   License: Apache-2.0 OR MIT
   Source:  https://github.com/taiki-e/pin-project-lite
 
@@ -2251,22 +2251,22 @@ SECTION 3. COMPLETE THIRD-PARTY RUST CRATE INVENTORY (258 PACKAGES)
   Source:  https://github.com/Voultapher/self_cell
   Notice:  Copyright (C) 1989, 1991 Free Software Foundation, Inc.,
 
-* serde v1.0.229
+* serde v1.0.230
   License: MIT OR Apache-2.0
   Source:  https://github.com/serde-rs/serde
   Authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 
-* serde_core v1.0.229
+* serde_core v1.0.230
   License: MIT OR Apache-2.0
   Source:  https://github.com/serde-rs/serde
   Authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 
-* serde_derive v1.0.229
+* serde_derive v1.0.230
   License: MIT OR Apache-2.0
   Source:  https://github.com/serde-rs/serde
   Authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 
-* serde_json v1.0.154
+* serde_json v1.0.157
   License: MIT OR Apache-2.0
   Source:  https://github.com/serde-rs/json
 
@@ -2495,7 +2495,7 @@ SECTION 3. COMPLETE THIRD-PARTY RUST CRATE INVENTORY (258 PACKAGES)
   Source:  https://github.com/briansmith/untrusted
   Notice:  Copyright 2015-2016 Brian Smith.
 
-* url v2.5.8
+* url v2.5.9
   License: MIT OR Apache-2.0
   Source:  https://github.com/servo/rust-url
   Notice:  Copyright (c) 2013-2025 The rust-url developers

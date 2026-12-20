@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-dca282.svg?logo=rust)](https://www.rust-lang.org/)
 [![GUI](https://img.shields.io/badge/GUI-egui_%2F_eframe_0.37-007ec6.svg)](https://github.com/emilk/egui)
 [![MCP](https://img.shields.io/badge/MCP-2026--07--28_Client_%26_Server-6e56cf.svg)](https://modelcontextprotocol.io/)
-[![Tests](https://img.shields.io/badge/Tests-1%2C233_Passing_%2B_40k_QC-2ea043.svg)](#-8-development--quality-assurance)
+[![Tests](https://img.shields.io/badge/Tests-1%2C502_Passing_%2B_60k_QC-2ea043.svg)](#-8-development--quality-assurance)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 > **A zero-lag, local-first Rust desktop canvas for orchestrating multi-provider LLM pipelines, bidirectional MCP agents, local RAG knowledge bases, dataset evaluation suites, and native Office/HWPX/PDF report generation — engineered to scale smoothly to 5,000+ nodes.**
@@ -22,6 +22,7 @@
 - **양방향 MCP & 에이전트 스킬 (`SKILL.md`):** 로컬(`stdio`) 및 원격(`Streamable HTTP`) MCP 서버 호출뿐 아니라 **캔버스 자체를 로컬 MCP 서버 및 웹훅(`/hook`)으로 노출**해 Claude Code 등 외부 에이전트에서 캔버스를 제어할 수 있습니다. SHA-256 매니페스트 승인 기반 `SKILL.md`, 스킬 A/B 벤치마크, 초안 자동 생성을 지원합니다.
 - **로컬 하이브리드 RAG·기억·실시간 팩트체크:** 내 문서 폴더(`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, 코드/텍스트)를 로컬 색인해 의미+키워드 결합 검색으로 답변하고, 결과물에 대해 웹 근거 기반 주장별 팩트체크·교차 검증·오류 진단을 수행합니다.
 - **네이티브 문서 생성 & 보안 신뢰 경계:** 마크다운/표 출력을 실제 **Word(`.docx`), Excel(`.xlsx`), PowerPoint(`.pptx`), 한글(`.hwpx`), PDF, HTML, RTF**로 바로 내보내며, 외부 입력 오염 추적(Taint Tracking) 승인 게이트와 OS 사용자별 키 암호화(Windows DPAPI · macOS 키체인 · Linux 키링)·프로세스 트리 격리를 기본 탑재했습니다.
+- **캔버스 메모·텍스트·표·그림:** 캔버스를 우클릭해 메모지·텍스트 상자·표·그림을 놓습니다(캡처는 `Ctrl+V`로 붙여넣기). 표는 작은 스프레드시트처럼 고칩니다: Shift로 범위 고르기, 엑셀과 복사·붙여넣기, 정렬·거르기, 칸 합치기·칸 색, 합계·평균 줄, 경계 두 번 클릭으로 열 너비 맞추기, CSV·엑셀 파일 저장·가져오기(숫자는 엑셀이 더할 수 있는 값으로). 표를 노드의 프롬프트로 보내거나 AI 답의 표를 캔버스에 놓을 수 있고, 크게 축소한 채로 눌러도 그 항목만 원래 크기로 떠서 바로 입력합니다. 캔버스 전체는 PNG 그림으로 저장합니다.
 - **아이콘 레일 화면과 34개 언어:** 왼쪽 레일(실행·파일·만들기·노드·편집·화면·설정)과 오른쪽 레일(결과·선택 노드·AI 분석·공유)이 기능을 카드·타일 페이지로 펼치고, 모든 기능 창이 같은 틀을 씁니다. 화면은 한국어·영어와 중국어(간체·번체)·일본어·스페인어·프랑스어·독일어·베트남어 등 34개 언어로 바꿀 수 있습니다(영어·한국어 외에는 기계 번역).
 - **지원 OS:** Windows 10/11 (64비트, x64·ARM64), macOS 11 이상 (Apple Silicon·Intel 공용), Linux 64비트: Ubuntu 22.04 이상, RHEL 9 이상(Rocky·AlmaLinux), Fedora 44 이상, Alpine 3.22 이상, Arch.
 - **라이선스:** `Apache-2.0` ([LICENSE](LICENSE), [NOTICE](NOTICE), 제3자 및 내장 폰트 고지 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) / 앱 내 **정보 → 오픈소스 라이선스 고지** 탑재).
@@ -46,6 +47,7 @@
 - **🛡️ Taint-Tracked Security & Accessibility:** **Windows DPAPI**, the **macOS Keychain** or the **Linux keyring** encrypts saved secrets per OS user (or keep keys strictly in volatile RAM); untrusted canvases and external web/file inputs are **taint-tracked** and pause for explicit human approval before any side-effect node (`Http`, `Notify`, `FileWrite`, `SystemWrite`, `Python`); child processes end with their whole tree (**Windows Job Objects**, process groups on macOS and Linux); **34 themes**, a **UI in 34 languages**, and **AccessKit** screen-reader support come built in.
 - **🧭 Icon Rails & Feature Pages:** A left rail (Run, File, Make, Node, Edit, View, Settings) and a right rail (Results, Selected node, AI analysis, Share) open each function as a page of cards and tiles beside the canvas; pressing the open icon again folds the page away. Every feature window shares one frame (painted icon header, weighted footer buttons, one Esc/close registry), and narrow windows give room to the canvas first.
 - **🖼️ Node Views, Symbols & Free Sizing:** Show a node as the whole card, its prompt only, a picture card, or a bare image without a frame. Every node kind has its own symbol; pick another of 36, use your own image, and write a caption under it. Nodes resize by their edges and corner at any zoom, with no upper limit.
+- **🗒️ Notes, Text Boxes, Tables & Pictures on the Canvas:** Right-click the canvas to place a sticky note, a text box, a table or a picture (paste a screenshot with `Ctrl+V`). Tables edit like a small spreadsheet: pick a range with Shift, copy and paste with Excel, sort and filter rows, join and colour cells, add a sum or average row, double-click a column edge to fit its words, and save to or open CSV and Excel files (numbers go in as values Excel adds up, shown as they were typed). A table can become a node's prompt, and the table in an AI answer can be placed on the canvas. Zoomed far out, a click on a note or table lifts it to full size to type in. The canvas itself saves as one PNG picture.
 - **⚡ Keyboard-Driven Canvas:** A searchable command palette, leader-key sequences, letter hints that jump to a card, and a shortcut editor to rebind commands.
 - **📤 Sharing & Image Export:** Share results to X and LinkedIn as well as by email or clipboard, and save the results as one PNG picture.
 - **🌐 34 UI Languages:** Korean, English, Simplified and Traditional Chinese, Japanese, Spanish, French, German, Portuguese, Russian, Italian, Turkish, Vietnamese, Indonesian, Malay, Polish, Ukrainian, Dutch, Filipino, Swahili, Romanian, Czech, Greek, Hungarian, Swedish, Uzbek, Azerbaijani, Danish, Finnish, Norwegian, Slovak, Bulgarian, Croatian and Serbian. The first run follows the system language; each language draws with a system font that has its script (Chinese and Japanese with their own Han shapes). Languages other than Korean and English are machine translations, checked for every key, placeholder and line break; corrections are welcome.
@@ -188,13 +190,13 @@ Press **`F1`** anytime in the app to open the complete shortcut reference, where
 | `L` / `Ctrl+G` | Chain-link selected nodes in order / Group selected nodes |
 | `F2` / `F8` | Rename selected node / Jump to next failed node |
 | `F` / `Ctrl+0` / `Ctrl+Wheel` | Fit selection (or whole canvas) / Reset zoom to 100% / Smooth cursor-anchored zoom |
-| `Ctrl+F` / `Ctrl+R` / `Ctrl+,` | Search nodes & memos / Toggle Live Results panel / Open Settings |
+| `Ctrl+F` / `Ctrl+R` / `Ctrl+,` | Search nodes, notes & table cells / Toggle Live Results panel / Open Settings |
 | `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+O` | Save / Save As / Open canvas JSON |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo (nodes, links, layout, sticky notes, formatting) |
 
 ---
 
-## 📁 7. Project Structure (73 Modules)
+## 📁 7. Project Structure (76 Modules)
 
 ```text
 src/
@@ -204,6 +206,9 @@ src/
 ├── state.rs         Application state, undo/redo stack, modal/overlay management
 ├── node.rs          Pure graph model, 49 NodeModes, cycle detection, topological sort
 ├── cards.rs         Immediate-mode canvas, node cards, ports, links, groups, minimap
+├── tables.rs        Table notes: rows & columns, picked cells, joins, sort & filter, totals, files
+├── canvasimage.rs   Pictures on the canvas, kept as the app's own copies named by content
+├── canvasshot.rs    The canvas saved as one picture, drawn without its overlays
 ├── menupage.rs      Left icon rail & feature pages (run, file, make, node, edit, view, settings)
 ├── rightpage.rs     Right icon rail & pages (results, selected node, AI analysis, share)
 ├── gui.rs           Shared painted icons, cards, tiles, rows & the feature-window shell
@@ -268,8 +273,8 @@ src/
 ├── theme.rs         34 built-in color themes & WCAG contrast helpers
 ├── i18n.rs          Korean-keyed UI dictionary, 34 languages (`src/locales/*.json`) & key verifier
 ├── zoom.rs          Cursor-anchored wheel-zoom & marquee selection math
-├── usability.rs     10,000-scenario randomized graph & state invariant test suite
-├── qc.rs            30,000-case randomized QC suites (blueprints, placements, UI frames)
+├── usability.rs     20,000-scenario randomized graph, table & state invariant test suites
+├── qc.rs            40,000-case randomized QC suites (blueprints, placements, UI frames, notes & tables)
 └── teststubs.rs     Headless stand-ins for file dialogs & browser launches during tests
 ```
 
@@ -277,12 +282,12 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **1,294 automated tests** (including **40,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **1,502 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (1,294 unit + usability + QC tests)
-cargo t -- qc_                           # Run 30k randomized QC suites only
+cargo t                                  # Full test suite (1,502 unit + usability + QC tests)
+cargo t -- qc_                           # Run 40k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 cargo run --profile fast                 # Release-optimized build without LTO for profiling

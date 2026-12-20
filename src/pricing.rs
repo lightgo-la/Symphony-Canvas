@@ -148,6 +148,27 @@ pub fn cost(model: &str, usage: &Usage, at: DateTime<Utc>) -> Option<f64> {
     Some(per_million / 1_000_000.0 + usage.searches as f64 * search_fee(model))
 }
 
+/// USD per million audio input tokens, for a model whose pricing page gives audio its own
+/// input price (checked 2026-12-19; Gemini 3.8/3.6 Flash, 3.5 Flash-Lite and 3.1 Pro
+/// price audio as text). None: audio costs what text costs.
+pub fn audio_input(model: &str, _at: DateTime<Utc>) -> Option<f64> {
+    match model.trim() {
+        "gemini-3.1-flash-lite" => Some(0.50),
+        _ => None,
+    }
+}
+
+/// `cost`, with `audio` of the input tokens not served from a cache at the model's audio
+/// price where it has one (a transcript priced audio as text: half of 3.1 Flash-Lite's).
+pub fn cost_with_audio(model: &str, usage: &Usage, audio: u64, at: DateTime<Utc>) -> Option<f64> {
+    let base = cost(model, usage, at)?;
+    let Some(per_million) = audio_input(model, at) else {
+        return Some(base);
+    };
+    let text = rate(model, usage.prompt() / usage.calls.max(1), at)?.input;
+    Some(base + audio.min(usage.input) as f64 * (per_million - text) / 1_000_000.0)
+}
+
 /// USD for one web search the provider runs itself: Claude's web search tool $10 per
 /// 1,000 searches; Gemini 3 grounding with Google Search $14 per 1,000 queries (its monthly
 /// free allowance is not counted, so this errs on the expensive side). Left out, a cheap
