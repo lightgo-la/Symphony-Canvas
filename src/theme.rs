@@ -999,19 +999,21 @@ thread_local! {
 
 /// Draws `f` with secondary text readable on `fill` (`None`: the theme's own). The theme's
 /// gray stays when it reads well enough there; else a softened `ink` (the text color picked
-/// for that fill), or `ink` itself when even that is too faint.
+/// for that fill), or `ink` itself when even that is too faint. The color chosen holds for
+/// all of `f`: the gray was read again inside, and a theme set in between (another test's,
+/// on its own thread) put an unchecked gray on the card.
 pub fn with_subtle_on<R>(fill: Option<(Color32, Color32)>, f: impl FnOnce() -> R) -> R {
-    let here = fill.and_then(|(fill, ink)| {
+    let here = fill.map(|(fill, ink)| {
         let base = theme_subtle();
         if contrast(base, fill) >= 4.5 {
-            return None;
+            return base;
         }
         let soft = mix(ink, fill, 0.3);
-        Some(if contrast(soft, fill) >= 4.5 {
+        if contrast(soft, fill) >= 4.5 {
             soft
         } else {
             ink
-        })
+        }
     });
     let before = SUBTLE_HERE.with(|c| c.replace(here));
     let out = f();
