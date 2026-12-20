@@ -1555,9 +1555,10 @@ impl<'a> Shell<'a> {
 }
 
 /// Opens a link, a file or a folder in the program the system has for it, without waiting
-/// for that program. `open::that` waited for its launcher: a `mailto:` link on a PC with no
-/// mail program held the whole window behind Windows' "How do you want to open this?" until
-/// it was closed. Tests start no program; `opened_in_test` gives what would have opened.
+/// for that program. `open::that` waited for its launcher on the UI thread: on a Windows
+/// Server with no mail program, PowerShell's `Start-Process` of a `mailto:` link never came
+/// back and the window froze with it. Tests start no program; `opened_in_test` gives what
+/// would have opened.
 pub(crate) fn open_external(target: impl AsRef<std::ffi::OsStr>) -> bool {
     #[cfg(test)]
     {
