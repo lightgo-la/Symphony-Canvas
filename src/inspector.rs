@@ -337,6 +337,10 @@ fn section(
     crate::cards::note_layout_fold(ui, ("insp-section", key));
 }
 
+/// Said on an image node (`run::make_media` sends them): no key and no setting names the
+/// service.
+pub(crate) const SENT_OUT: &str = "프롬프트와 입력 글의 앞 500자가 그림을 만드는 외부 서비스 Pollinations.ai로 나갑니다. 개인정보나 비밀은 넣지 마세요.";
+
 /// Mode, plus the numbers that only some modes have. True when anything changed.
 pub(crate) fn mode_fields(
     ui: &mut egui::Ui,
@@ -419,6 +423,9 @@ pub(crate) fn mode_fields(
         ));
     }
     crate::speech_ui::engine_fields(ui, lang, node, salt);
+    if node.mode == NodeMode::Image {
+        ui.label(subtle(t(lang, SENT_OUT)));
+    }
     engines != (node.tts_engine, node.stt_engine)
         || (
             node.mode,

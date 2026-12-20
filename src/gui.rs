@@ -1342,6 +1342,36 @@ pub(crate) fn toggle_chip(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// The Google Search suggestions an answer carries (`llm::suggestions_in`), as chips next to
+/// it, outside its scroll: Google asks that they stay in sight with the answer and open the
+/// results page at once. Draws nothing for any other answer.
+pub(crate) fn suggestion_chips(ui: &mut egui::Ui, lang: crate::i18n::Lang, output: &str) {
+    let found = crate::llm::suggestions_in(output);
+    if found.is_empty() {
+        return;
+    }
+    ui.label(subtle(crate::i18n::t(lang, "Google 검색 제안")));
+    ui.horizontal_wrapped(|ui| {
+        for (words, url) in found {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let text = ui
+                .painter()
+                .layout_no_wrap(words.to_string(), font, Color32::PLACEHOLDER);
+            let width = text.size().x + 2.0 * ui.spacing().button_padding.x;
+            // The next row when it does not fit here; cut only when a whole row is too short.
+            if width > ui.available_size_before_wrap().x {
+                ui.end_row();
+            }
+            let chip = egui::Button::new(words)
+                .corner_radius(CornerRadius::same(12))
+                .wrap_mode(egui::TextWrapMode::Truncate);
+            if ui.add(chip).on_hover_text(words).clicked() {
+                open_external(url);
+            }
+        }
+    });
+}
+
 /// A feature window, all built the same way: above the cards, inside the screen, with a
 /// header of an icon, a title and a line saying what it is for, and a close button.
 pub(crate) struct Shell<'a> {

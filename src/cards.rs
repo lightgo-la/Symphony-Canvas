@@ -5317,6 +5317,7 @@ impl App {
                     }
                 });
         });
+        crate::gui::suggestion_chips(ui, lang, &node.output);
         let mut open_big = false;
         let id = *id;
         ui.horizontal_wrapped(|ui| {
@@ -6844,7 +6845,7 @@ impl App {
                                         _ if !node.enabled => INK_SUB,
                                         Outcome::Error => crate::theme::err_ink(),
                                         Outcome::NotRun(_) => WAIT_AMBER,
-                                        _ => META_BLUE,
+                                        _ => COBALT,
                                     },
                                 ));
                                 result_title(ui, &node.title, 170.0);
@@ -6919,6 +6920,7 @@ impl App {
                                         menu_act = Some((Some(node.id), act));
                                     }
                                 });
+                                crate::gui::suggestion_chips(ui, lang, &node.output);
                             }
                             ui.separator();
                             heights.insert(id, (ui.cursor().min.y - top).max(1.0));
@@ -9324,6 +9326,7 @@ impl App {
                                 scroll_rects
                                     .push((node_id, [or_.min.x, or_.min.y, or_.max.x, or_.max.y]));
                             }
+                            crate::gui::suggestion_chips(ui, lang, &node.output);
                             // Previous-generation output view
                             if self.prev_open.contains(&node_id)
                                 && let Some(prev) = node.prev_output.clone() {

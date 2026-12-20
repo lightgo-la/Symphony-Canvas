@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-dca282.svg?logo=rust)](https://www.rust-lang.org/)
 [![GUI](https://img.shields.io/badge/GUI-egui_%2F_eframe_0.37-007ec6.svg)](https://github.com/emilk/egui)
 [![MCP](https://img.shields.io/badge/MCP-2026--07--28_Client_%26_Server-6e56cf.svg)](https://modelcontextprotocol.io/)
-[![Tests](https://img.shields.io/badge/Tests-1%2C503_Passing_%2B_60k_QC-2ea043.svg)](#-8-development--quality-assurance)
+[![Tests](https://img.shields.io/badge/Tests-1%2C509_Passing_%2B_60k_QC-2ea043.svg)](#-8-development--quality-assurance)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 > **A zero-lag, local-first Rust desktop canvas for orchestrating multi-provider LLM pipelines, bidirectional MCP agents, local RAG knowledge bases, dataset evaluation suites, and native Office/HWPX/PDF report generation — engineered to scale smoothly to 5,000+ nodes.**
@@ -93,7 +93,7 @@ flowchart LR
 
 | Category | Node Modes | Description |
 |---|---|---|
-| **Core & Multimodal (6)** | `Normal`, `Agent`, `Image`, `Audio`, `Transcribe`, `Python` | Direct LLM generation (with multimodal image/document attachments), multi-step MCP/Skill tool-calling agents, image generation, offline speech audio (`.wav`) through the voices installed in Windows or macOS, or eSpeak NG on Linux (or Gnani's voices), speech to text for attached recordings and audio nodes (RTZR, CLOVA Speech, OpenAI, Gemini, Gnani), and environment-sanitized Python execution (`INPUT` / `INPUTS`). |
+| **Core & Multimodal (6)** | `Normal`, `Agent`, `Image`, `Audio`, `Transcribe`, `Python` | Direct LLM generation (with multimodal image/document attachments), multi-step MCP/Skill tool-calling agents, image generation (through [Pollinations.ai](https://pollinations.ai): see *Services your text is sent to* below), offline speech audio (`.wav`) through the voices installed in Windows or macOS, or eSpeak NG on Linux (or Gnani's voices), speech to text for attached recordings and audio nodes (RTZR, CLOVA Speech, OpenAI, Gemini, Gnani), and environment-sanitized Python execution (`INPUT` / `INPUTS`). |
 | **Flow Control & Composition (7)** | `Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`, `Extract` | Rule/regex/JSON-threshold conditional routing, list/JSON-array fan-out (`{{item}}`), criteria scoring with automatic feedback retries & model escalation, human-in-the-loop edit/approval checkpoints, timed delays, nested saved-canvas execution, and schema-enforced JSON extraction. |
 | **Deterministic & Local Data (5)** | `DataProfile`, `DataAnswer`, `Template`, `Merge`, `Regex` | Zero-hallucination local statistical profiling of CSV/TSV/XLSX/JSON tables (distributions, outliers, correlations, group totals) with optional LLM interpretation, `{{placeholder}}` templating, titled section merging, and regex match/replace. |
 | **Files, System & Integrations (5)** | `FileRead`, `FileWrite`, `SystemWrite`, `Http`, `Notify` | Scoped workspace file I/O (never silently overwrites), user-approved native shell folder export (`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, `.html`, `.rtf`, `.csv`, `.json`, etc.), templated HTTP requests (`{{env:VAR}}` secrets), and Telegram/Discord/WhatsApp dispatches. |
@@ -115,7 +115,13 @@ flowchart LR
 | **Local (Ollama)** | `http://127.0.0.1:11434/api/chat` & `/api/embed` | **100% offline, free, keyless** local inference and local RAG embeddings. |
 | **Mock** | Built-in deterministic offline engine | Test graph topology, branching, blueprints, and evaluation suites instantly with zero network calls. |
 
-**Speech to text** (`Transcribe` node, **Settings → Speech**): **RTZR** (Return Zero, the default; Korean), **NAVER CLOVA Speech** (Korean), **OpenAI** (`gpt-transcribe`), **Gemini** (audio input) and **Gnani** (Indian languages and English). OpenAI and Gemini use the key already set for that provider; RTZR takes a client ID and secret, CLOVA Speech its invoke URL and secret key.
+**Speech to text** (`Transcribe` node, **Settings → Speech**): **RTZR** (Return Zero, the default; Korean), **NAVER CLOVA Speech** (Korean), **OpenAI** (`gpt-transcribe`), **Gemini** (audio input) and **Gnani** (Indian languages and English). OpenAI and Gemini use the key already set for that provider; RTZR takes a client ID and secret, CLOVA Speech its invoke URL and secret key. Upload recordings of other people only with their consent: recording or uploading a conversation without it is against the law in many countries.
+
+**Services your text is sent to:** Nothing leaves your PC until a node or a feature that uses an outside service runs.
+- **AI providers, speech engines and search APIs** get the prompts, attachments, recordings or searches you run with them, under your own key and their terms.
+- **Pollinations.ai** makes the pictures of `Image` nodes without a key: the first 500 characters of the prompt and its inputs go to it, with a request to keep them out of its public feed. Leave personal or secret information out, and check the service's terms and its models' licenses before using a picture commercially.
+- **DuckDuckGo** gets the searches when no search API is chosen.
+- Answers grounded with **Google Search** (Gemini) carry Google's Search suggestions, which must stay with the answer where you show it. Results from the **Brave Search API** are not cached.
 
 ---
 
@@ -282,11 +288,11 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **1,503 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **1,509 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (1,503 unit + usability + QC tests)
+cargo t                                  # Full test suite (1,509 unit + usability + QC tests)
 cargo t -- qc_                           # Run 40k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
@@ -303,4 +309,6 @@ Distributed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) an
 
 Third-party open-source Rust crate notices, dual-license elections, `MPL-2.0` source pointers, and embedded font licenses (`SIL Open Font License 1.1`, `Ubuntu Font Licence 1.0`, `MIT / Bitstream Vera`) are provided in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) and built directly into the application under **About → Third-Party Notices** (`정보 → 오픈소스 라이선스 고지`).
 
-*Trademark Notice: All third-party product names, logos, and brands (including Claude, Anthropic, OpenAI, Gemini, Google, DeepSeek, Meta, Llama, Ollama, Gnani.ai, Vachana, NAVER, CLOVA, RTZR, Return Zero, Microsoft, Hancom, Telegram, Discord, and WhatsApp) are property of their respective owners and are used solely to indicate interoperability. Symphony Canvas is an independent project and is not affiliated with, endorsed by, or sponsored by any of these organizations.*
+The app icon (the letter S with a treble clef) was generated with AI.
+
+*Trademark Notice: All third-party product names, logos, and brands (including Claude, Anthropic, OpenAI, Gemini, Google, DeepSeek, Meta, Llama, Ollama, Gnani.ai, Vachana, Evon, NAVER, CLOVA, RTZR, Return Zero, Pollinations.ai, Brave, Tavily, Serper, DuckDuckGo, Microsoft, Windows, Word, Excel, PowerPoint, Apple, macOS, Linux, Ubuntu, Python, GitHub, Hancom, Hanword, Telegram, Discord, WhatsApp, X, LinkedIn, Facebook, Instagram, and Threads) are property of their respective owners and are used solely to indicate interoperability. Symphony Canvas is an independent project and is not affiliated with, endorsed by, or sponsored by any of these organizations.*

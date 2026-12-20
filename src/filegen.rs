@@ -1314,6 +1314,7 @@ fn pptx(lang: Lang, text: &str, title: &str) -> Result<Vec<u8>, String> {
 
 // ── Hanword (HWPX) ──────────────────────────────────────────────
 
+/// Hancom's document format, a zip of XML (OWPML, KS X 6101).
 fn hwpx(text: &str) -> Result<Vec<u8>, String> {
     let hp = "xmlns:hp=\"http://www.hancom.co.kr/hwpml/2011/paragraph\"";
     let hs = "xmlns:hs=\"http://www.hancom.co.kr/hwpml/2011/section\"";

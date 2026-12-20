@@ -1853,7 +1853,7 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("라이트", "Light"),
     ("다크", "Dark"),
     ("미드나이트", "Midnight"),
-    ("메타 블루", "Meta Blue"),
+    ("코발트", "Cobalt"),
     ("오션", "Ocean"),
     ("선셋", "Sunset"),
     ("사쿠라", "Sakura"),
@@ -2646,6 +2646,14 @@ const EN_TABLE: &[(&str, &str)] = &[
         "Recordings are uploaded to the chosen company's servers. A canvas someone else made asks before uploading.",
     ),
     (
+        "다른 사람의 목소리가 담긴 녹음은 동의를 받은 것만 올리세요. 동의 없는 녹음은 여러 나라에서 불법입니다.",
+        "Upload recordings of other people only with their consent. Recording without it is against the law in many countries.",
+    ),
+    (
+        "프롬프트와 입력 글의 앞 500자가 그림을 만드는 외부 서비스 Pollinations.ai로 나갑니다. 개인정보나 비밀은 넣지 마세요.",
+        "The first 500 characters of the prompt and its inputs go to Pollinations.ai, the outside service that makes the picture. Leave out personal or secret information.",
+    ),
+    (
         "RTZR (리턴제로) — 한국어 특화",
         "RTZR (ReturnZero) — Korean first",
     ),
@@ -3225,6 +3233,7 @@ const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("AI 분석", "AI analysis"),
     ("출처", "Sources"),
+    ("Google 검색 제안", "Google Search suggestions"),
     (
         "웹 근거 사용 (인터넷 검색 RAG)",
         "Use web sources (internet search RAG)",

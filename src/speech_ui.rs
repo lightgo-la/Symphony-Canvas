@@ -9,6 +9,9 @@ use crate::store::{Provider, ProviderProfile};
 use crate::theme::{section_title, subtle};
 use eframe::egui;
 
+/// Said wherever a recording is picked to be sent: whose voices are in it.
+pub(crate) const CONSENT: &str = "다른 사람의 목소리가 담긴 녹음은 동의를 받은 것만 올리세요. 동의 없는 녹음은 여러 나라에서 불법입니다.";
+
 /// Gnani does not read or write Korean; said wherever a Gnani language is picked.
 const NO_KOREAN: &str = "Gnani.ai는 한국어를 지원하지 않습니다 (인도 언어와 en-IN만). 한국어 녹음은 RTZR·CLOVA·OpenAI·Gemini를 쓰세요.";
 
@@ -171,6 +174,7 @@ impl App {
             lang,
             "녹음은 고른 회사의 서버로 올라갑니다. 다른 사람이 만든 캔버스는 올리기 전에 묻습니다.",
         )));
+        ui.label(subtle(t(lang, CONSENT)));
         for (e, ok) in ready {
             ui.label(subtle(format!("{} — {}", e.label(), mark(ok))));
         }
@@ -354,7 +358,8 @@ pub(crate) fn engine_fields(
     let before = (node.tts_engine, node.stt_engine);
     match node.mode {
         NodeMode::Audio => {
-            ui.horizontal(|ui| {
+            // Wrapped: in some languages the two were wider than the side page.
+            ui.horizontal_wrapped(|ui| {
                 ui.label(t(lang, "음성 엔진:"));
                 egui::ComboBox::from_id_salt((salt, "tts-engine"))
                     .selected_text(match node.tts_engine {
@@ -375,7 +380,7 @@ pub(crate) fn engine_fields(
             }
         }
         NodeMode::Transcribe => {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(t(lang, "받아 적기 엔진:"));
                 egui::ComboBox::from_id_salt((salt, "stt-engine"))
                     .selected_text(node.stt_engine.map_or(t(lang, "설정 따름"), |e| e.label()))
@@ -389,6 +394,7 @@ pub(crate) fn engine_fields(
             if node.stt_engine.is_some_and(|e| !e.korean()) {
                 ui.label(subtle(t(lang, NO_KOREAN)));
             }
+            ui.label(subtle(t(lang, CONSENT)));
         }
         _ => {}
     }

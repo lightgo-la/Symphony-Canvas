@@ -970,8 +970,20 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-Apache PDFBox additional glyph mappings:
+pdf-extract's table of glyph names and their Unicode values (src/glyphnames.rs) says it was
+generated from three further lists:
+
+Apache PDFBox additional glyph mappings (additional.txt), https://github.com/apache/pdfbox
   Copyright The Apache Software Foundation. Licensed under Apache-2.0.
+
+TeX glyph list (texglyphlist.txt) of lcdf-typetools,
+https://github.com/kohler/lcdf-typetools
+  Copyright (c) 1997-2023 Eddie Kohler. The lcdf-typetools source code is under the GNU
+  General Public License, Version 2; the list itself states no license of its own.
+
+Extended glyph list (glyphlist-extended.txt) of htfgen,
+https://github.com/michal-h21/htfgen
+  By the htfgen authors. The repository states no license.
 
 --------------------------------------------------------------------------------
 2.7 dpi v0.1.2: rust-lang/libm code (MIT License)

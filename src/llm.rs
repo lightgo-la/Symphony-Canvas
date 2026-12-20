@@ -2192,6 +2192,88 @@ fn with_sources(lang: crate::i18n::Lang, text: String, sources: Vec<(String, Str
     }
 }
 
+/// Whether `url` is an address of Google's own: the page a Search suggestion opens.
+fn is_google_address(url: &str) -> bool {
+    url.starts_with("https://")
+        && !url.contains(char::is_whitespace)
+        && reqwest::Url::parse(url).is_ok_and(|u| {
+            u.host_str()
+                .is_some_and(|h| h == "google.com" || h.ends_with(".google.com"))
+        })
+}
+
+/// The Google Search suggestions of a grounded answer: what each says and the results page
+/// it opens. They come as a snippet of HTML (`searchEntryPoint.renderedContent`), whose
+/// links are read here, as this window draws no HTML; without one, the searches Google ran.
+fn google_suggestions(grounding: &serde_json::Value) -> Vec<(String, String)> {
+    static LINK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?is)<a\b[^>]*?\shref\s*=\s*"([^"]+)"[^>]*>(.*?)</a>"#)
+            .expect("a valid pattern")
+    });
+    let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let html = grounding["searchEntryPoint"]["renderedContent"]
+        .as_str()
+        .unwrap_or_default();
+    let mut found: Vec<(String, String)> = Vec::new();
+    for link in LINK.captures_iter(html) {
+        let url = crate::web::decode_entities(link[1].trim());
+        let words = one_line(&crate::web::html_to_text(&link[2]).0);
+        if !words.is_empty() && is_google_address(&url) && !found.iter().any(|f| f.0 == words) {
+            found.push((words, url));
+        }
+    }
+    if found.is_empty() {
+        let asked = grounding["webSearchQueries"].as_array();
+        for words in asked.into_iter().flatten().filter_map(|q| q.as_str()) {
+            let words = one_line(words);
+            if !words.is_empty() && !found.iter().any(|f| f.0 == words) {
+                let q = crate::share::percent_encode(&words);
+                found.push((words, format!("https://www.google.com/search?q={q}")));
+            }
+        }
+    }
+    found
+}
+
+/// The answer with its Google Search suggestions last. In the text, they stay with the
+/// answer wherever it is saved, copied or sent (Google's terms: a grounded answer is shown
+/// only together with them); `suggestions_in` reads them back for the chips.
+fn with_suggestions(
+    lang: crate::i18n::Lang,
+    text: String,
+    suggestions: &[(String, String)],
+) -> String {
+    if suggestions.is_empty() {
+        return text;
+    }
+    let lines: Vec<String> = suggestions
+        .iter()
+        .map(|(words, url)| format!("- {words} — {url}"))
+        .collect();
+    format!(
+        "{text}\n\n{}:\n{}",
+        crate::i18n::t(lang, "Google 검색 제안"),
+        lines.join("\n")
+    )
+}
+
+/// The Google Search suggestions at the end of an answer, as `with_suggestions` wrote them:
+/// what each says and its address. Only Google's own addresses count, so an answer cannot
+/// pass another site off as one.
+pub(crate) fn suggestions_in(output: &str) -> Vec<(&str, &str)> {
+    let mut found: Vec<(&str, &str)> = output
+        .trim_end()
+        .lines()
+        .rev()
+        .map_while(|line| {
+            let (words, url) = line.strip_prefix("- ")?.rsplit_once(" — ")?;
+            is_google_address(url).then_some((words, url))
+        })
+        .collect();
+    found.reverse();
+    found
+}
+
 /// Joins the text blocks (thinking and fallback marker blocks are skipped). A refusal is
 /// an HTTP 200 with `stop_reason: "refusal"`, so it is checked before reading content.
 /// `structured`: the request asked for JSON by a schema; cut at `max_tokens` its text is
@@ -3241,7 +3323,8 @@ struct GeminiCandidate {
     content: Option<GeminiContent>,
     #[serde(default)]
     finish_reason: Option<String>,
-    /// Google Search grounding: `groundingChunks[].web{uri,title}`.
+    /// Google Search grounding: `groundingChunks[].web{uri,title}`, the searches run
+    /// (`webSearchQueries`) and the suggestions to show (`searchEntryPoint`).
     #[serde(default)]
     grounding_metadata: Option<serde_json::Value>,
 }
@@ -3354,7 +3437,12 @@ fn parse_gemini(
                 )
             })
             .collect();
-        return Ok(with_sources(lang, text, sources));
+        let suggestions = first
+            .and_then(|c| c.grounding_metadata.as_ref())
+            .map(google_suggestions)
+            .unwrap_or_default();
+        let text = with_sources(lang, text, sources);
+        return Ok(with_suggestions(lang, text, &suggestions));
     }
     match first.and_then(|c| c.finish_reason.as_deref()) {
         // Thinking tokens count against maxOutputTokens, so a low limit can leave no answer.
@@ -3964,6 +4052,94 @@ mod tests {
                 .to_string()
                 .contains("내장 웹 검색")
         );
+    }
+
+    /// Google's terms: a grounded answer is shown with its Search suggestions. They follow
+    /// the sources, with Google's own addresses, and are read back from the saved text.
+    #[test]
+    fn a_gemini_search_answer_carries_googles_suggestions() {
+        use crate::i18n::Lang;
+        let answer = |meta: serde_json::Value, lang: Lang| {
+            let parsed: GeminiResponse = serde_json::from_value(serde_json::json!({
+                "candidates": [{
+                    "content": {"parts": [{"text": "답"}]},
+                    "groundingMetadata": meta
+                }]
+            }))
+            .unwrap();
+            parse_gemini(&parsed, false, lang).unwrap()
+        };
+        let redirect = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AZ_1-x";
+        let html = format!(
+            "<style>.chip {{ color: red }}</style><div class=\"container\"><div class=\"carousel\">\
+             <a class=\"chip\" href=\"{redirect}?a=1&amp;b=2\">서울 날씨 &amp; <b>미세\n먼지</b></a>\
+             <a class=\"chip\" href=\"{redirect}2\">내일 — 비</a>\
+             <a class=\"chip\" href=\"https://evil.example/google.com\">속임</a></div></div>"
+        );
+        let meta = serde_json::json!({
+            "groundingChunks": [{"web": {"uri": "https://g.example", "title": "G"}}],
+            "webSearchQueries": ["쓰지 않는 질의"],
+            "searchEntryPoint": {"renderedContent": html}
+        });
+        let text = answer(meta.clone(), Lang::Ko);
+        let first = format!("{redirect}?a=1&b=2");
+        let second = format!("{redirect}2");
+        assert_eq!(
+            text,
+            format!(
+                "답\n\n출처:\n1. G — https://g.example\n\nGoogle 검색 제안:\n\
+                 - 서울 날씨 & 미세 먼지 — {first}\n- 내일 — 비 — {second}"
+            )
+        );
+        let both = vec![
+            ("서울 날씨 & 미세 먼지", first.as_str()),
+            ("내일 — 비", second.as_str()),
+        ];
+        assert_eq!(suggestions_in(&text), both);
+        for lang in Lang::ALL {
+            assert_eq!(
+                suggestions_in(&answer(meta.clone(), lang)),
+                both,
+                "{lang:?}"
+            );
+        }
+        // No snippet: the searches Google ran, on its results page.
+        let text = answer(
+            serde_json::json!({"webSearchQueries": ["a b&c", "a b&c", " "]}),
+            Lang::En,
+        );
+        assert_eq!(
+            text,
+            "답\n\nGoogle Search suggestions:\n- a b&c — https://www.google.com/search?q=a%20b%26c"
+        );
+        assert_eq!(suggestions_in(&text).len(), 1);
+        // Nothing searched, nothing added.
+        assert_eq!(answer(serde_json::json!({}), Lang::Ko), "답");
+    }
+
+    /// Only Google's addresses at the very end of an answer are suggestions: a list of
+    /// links a model wrote, or a site dressed up as Google, gets no chip.
+    #[test]
+    fn only_googles_own_addresses_are_suggestions() {
+        for url in [
+            "https://evil.example/?x=.google.com",
+            "https://evil.example?.google.com/",
+            "https://google.com@evil.example/",
+            "https://evil.example\\.google.com/",
+            "https://notgoogle.com/search?q=a",
+            "http://www.google.com/search?q=a",
+            "https://google.com.evil.example/",
+            "javascript:alert(1)//.google.com",
+        ] {
+            assert!(!is_google_address(url), "{url}");
+            assert!(
+                suggestions_in(&format!("답\n\n- a — {url}")).is_empty(),
+                "{url}"
+            );
+        }
+        assert!(is_google_address("https://www.google.com/search?q=a"));
+        assert!(suggestions_in("- a — https://www.google.com/search?q=a\n뒤에 오는 글").is_empty());
+        assert!(suggestions_in("").is_empty() && suggestions_in("- 목록\n- 둘").is_empty());
     }
 
     /// A web search that pauses (`pause_turn`) is sent back and its answer continues; both

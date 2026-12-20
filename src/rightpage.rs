@@ -714,6 +714,7 @@ impl App {
                                         )));
                                     }
                                 });
+                                crate::gui::suggestion_chips(ui, lang, &node.output);
                             }
                         });
                     ui.add_space(6.0);

@@ -70,6 +70,12 @@ impl SearchProvider {
     pub fn needs_key(&self) -> bool {
         *self != Self::DuckDuckGo
     }
+
+    /// Whether its results may be kept for the next time the same is asked. Brave's terms
+    /// allow no storing or caching past the use they were fetched for.
+    pub fn may_keep_results(&self) -> bool {
+        *self != Self::Brave
+    }
 }
 
 /// One search result.
@@ -1316,7 +1322,7 @@ pub fn html_to_text(html: &str) -> (String, Vec<String>) {
     (text.trim().to_string(), links)
 }
 
-fn decode_entities(s: &str) -> String {
+pub(crate) fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }

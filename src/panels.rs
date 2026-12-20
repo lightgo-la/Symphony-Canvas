@@ -9,7 +9,7 @@ use crate::mcp::McpServerConfig;
 use crate::state::{App, SettingsTab};
 use crate::store::Provider;
 use crate::theme::{
-    META_BLUE, Theme, bold, output_frame, output_text, palette, section_title, subtle,
+    COBALT, Theme, bold, output_frame, output_text, palette, section_title, subtle,
     text_scroll_source, theme_button,
 };
 
@@ -1704,7 +1704,7 @@ impl App {
                         ui.label(
                             egui::RichText::new(format!("{}/{}", tool.server, tool.name))
                                 .strong()
-                                .color(META_BLUE),
+                                .color(COBALT),
                         );
                         if tool.destructive {
                             ui.label(
@@ -2352,6 +2352,9 @@ impl App {
                 self.output_window = None;
             }
         });
+        if let Some(n) = self.nodes.iter().find(|n| n.id == id) {
+            crate::gui::suggestion_chips(ui, lang, &n.output);
+        }
         ui.separator();
         let body = output_text(&output, self.config.text_size, self.config.text_mono);
         output_frame(ctx).show(ui, |ui| {
@@ -2456,6 +2459,8 @@ mod tests {
             "aws-lc-sys",
             "encoding_rs",
             "Adobe Glyph List",
+            "https://github.com/kohler/lcdf-typetools",
+            "https://github.com/michal-h21/htfgen",
             "UNICODE LICENSE V3",
             "Copyright 2011 Canonical Ltd.",
             "Copyright 2013 Google Inc.",

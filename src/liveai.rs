@@ -1936,8 +1936,14 @@ fn search_web(cfg: &crate::store::AppConfig, q: &str) -> Result<Vec<SearchHit>, 
                 Duration::from_secs(20),
             )
         },
-        |hits| !hits.is_empty(),
+        |hits| worth_keeping(cfg.search_provider, hits),
     )
+}
+
+/// Whether a search's answer is reused for a while: one that found something, from a search
+/// API whose terms let it be kept.
+fn worth_keeping(from: crate::web::SearchProvider, hits: &[SearchHit]) -> bool {
+    !hits.is_empty() && from.may_keep_results()
 }
 
 /// Tests never reach the network: one made-up hit per query.
@@ -3419,6 +3425,7 @@ impl App {
                         }
                     });
                     }
+                    crate::gui::suggestion_chips(ui, lang, &a.text);
                     ui.horizontal_wrapped(|ui| {
                         if a.error.is_none() {
                             if ui.small_button(t(lang, "복사")).clicked() {
@@ -3801,7 +3808,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
@@ -4977,7 +4984,27 @@ mod tests {
         );
     }
 
-    fn answer(sources: Vec<Source>, web: WebUse) -> Answer {
+    /// Brave's terms allow no keeping of its results; the others' are reused for a while,
+    /// and an empty answer never is.
+    #[test]
+    fn braves_results_are_not_kept() {
+        use crate::web::SearchProvider;
+        let hits = [SearchHit {
+            title: "제목".into(),
+            url: "https://a.example/".into(),
+            snippet: String::new(),
+        }];
+        for from in SearchProvider::ALL {
+            assert_eq!(
+                worth_keeping(from, &hits),
+                from != SearchProvider::Brave,
+                "{from:?}"
+            );
+            assert!(!worth_keeping(from, &[]), "{from:?}");
+        }
+    }
+
+    pub(crate) fn answer(sources: Vec<Source>, web: WebUse) -> Answer {
         Answer {
             id: 1,
             kind: Kind::Summary,

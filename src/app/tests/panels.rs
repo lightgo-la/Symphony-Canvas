@@ -896,3 +896,131 @@ fn the_ai_window_header_keeps_its_title_clear() {
         }
     }
 }
+
+/// Google's terms: a grounded answer is shown with its Search suggestions, for as long as
+/// it is on screen, and a click opens Google's results page at once. Every place an answer
+/// is read shows them: outside the answer's own scroll and whatever is cut from it, or right
+/// under it where the whole list scrolls. Other answers show none.
+#[test]
+fn google_suggestions_show_wherever_the_answer_is_read() {
+    let _tall = TallWindow::new();
+    let url = "https://www.google.com/search?q=a%20b";
+    let long = format!(
+        "{}\n\nGoogle 검색 제안:\n- 서울 날씨 — {url}\n- 내일 비 — {url}2",
+        "긴 답의 한 줄\n".repeat(400)
+    );
+    type Draw = fn(&mut App, &egui::Context, &mut eframe::Frame);
+    let places: [(&str, Draw); 6] = [
+        ("results list", |app, ctx, frame| {
+            app.results_open = true;
+            app.results_tab = RightPage::Results;
+            App::update(app, ctx, frame);
+        }),
+        ("node page", |app, ctx, frame| {
+            app.results_open = true;
+            app.selected.insert(app.nodes[0].id);
+            app.results_tab = RightPage::Node;
+            App::update(app, ctx, frame);
+        }),
+        ("card", |app, ctx, frame| {
+            app.results_open = false;
+            App::update(app, ctx, frame);
+        }),
+        ("output window", |app, ctx, _| {
+            app.output_window = Some(app.nodes[0].id);
+            crate::theme::central(ctx, |ui| app.render_output_window(ctx, ui));
+        }),
+        ("live results window", |app, ctx, _| {
+            crate::theme::central(ctx, |ui| app.render_results_window(ctx, ui));
+        }),
+        ("AI answer", |app, ctx, _| {
+            if app.live_ai.answers.is_empty() {
+                let mut a = crate::liveai::tests::answer(Vec::new(), crate::liveai::WebUse::Off);
+                a.text = std::mem::take(&mut app.nodes[0].output);
+                app.live_ai.answers.push(a);
+            }
+            crate::theme::central(ctx, |ui| app.render_live_ai_window(ctx, ui));
+        }),
+    ];
+    for (place, draw) in places {
+        // In a list the answer scrolls with its chips: one that fits.
+        let lists = ["results list", "live results window", "AI answer"];
+        let text = if lists.contains(&place) {
+            format!("답{}", &long[long.find("\n\nGoogle").unwrap()..])
+        } else {
+            long.clone()
+        };
+        for (output, wanted) in [(text, 1), ("- 서울 날씨 — https://evil.example/".into(), 0)]
+        {
+            let ctx = egui::Context::default();
+            let (mut app, mut frame) = headless_app(&ctx);
+            settle(&mut app, &mut frame, &ctx);
+            app.add_node("카드".to_string(), "p".to_string(), true);
+            // Clear of the menu; under the right page only its own row counts, not the card.
+            let aside = matches!(place, "results list" | "node page");
+            app.nodes[0].pos = [if aside { -6000.0 } else { 320.0 }, 60.0];
+            app.nodes[0].output = output;
+            let mut chip = Vec::new();
+            for _ in 0..4 {
+                chip = labels_at(&ctx, "서울 날씨", |ctx| draw(&mut app, ctx, &mut frame));
+            }
+            // In sight: the card set aside has its own.
+            chip.retain(|at| screen_rect().contains(*at));
+            assert_eq!(chip.len(), wanted, "{place}");
+            let Some(&at) = chip.first() else { continue };
+            crate::gui::opened_in_test();
+            left_click_in(&ctx, at, |ctx| draw(&mut app, ctx, &mut frame));
+            assert_eq!(crate::gui::opened_in_test(), [url], "{place}");
+        }
+    }
+}
+
+/// The node that sends its text to a service no setting names says so, and the one that
+/// sends a recording says whose consent it needs; other modes say neither.
+#[test]
+fn image_and_transcribe_nodes_say_what_leaves_and_whose_voice() {
+    use crate::i18n::{Lang, t};
+    use crate::node::NodeMode;
+    let _tall = TallWindow::new();
+    let ctx = egui::Context::default();
+    let (mut app, mut frame) = headless_app(&ctx);
+    inspector_on(&mut app, &mut frame, &ctx);
+    for mode in NodeMode::ALL {
+        app.nodes[0].mode = mode;
+        settle(&mut app, &mut frame, &ctx);
+        let said = |app: &mut App, frame: &mut eframe::Frame, part: &str| {
+            !labels_containing(&ctx, part, |ctx| App::update(app, ctx, frame)).is_empty()
+        };
+        assert_eq!(
+            said(&mut app, &mut frame, "Pollinations.ai"),
+            mode == NodeMode::Image,
+            "{mode:?}"
+        );
+        assert_eq!(
+            said(&mut app, &mut frame, "동의를 받은 것만"),
+            mode == NodeMode::Transcribe,
+            "{mode:?}"
+        );
+    }
+    // Whole in every language: the engine list beside its name pushed the page wider than
+    // its place, and the ends of the lines were cut.
+    for lang in Lang::ALL {
+        app.config.lang = lang;
+        for (mode, text) in [
+            (NodeMode::Image, crate::inspector::SENT_OUT),
+            (NodeMode::Transcribe, crate::speech_ui::CONSENT),
+        ] {
+            app.nodes[0].mode = mode;
+            app.nodes[0].pos = [-6000.0, 0.0];
+            settle(&mut app, &mut frame, &ctx);
+            let shown = rects_named(&mut app, &mut frame, &ctx, t(lang, text));
+            let rail = app.right_rail_left;
+            assert!(
+                shown
+                    .iter()
+                    .any(|r| r.left() >= app.central_rect.unwrap()[2] && r.right() <= rail),
+                "{lang:?} {mode:?}: {shown:?} past {rail}"
+            );
+        }
+    }
+}

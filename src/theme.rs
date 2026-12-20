@@ -10,7 +10,9 @@ pub enum Theme {
     Light,
     Dark,
     Midnight,
-    MetaBlue,
+    /// The value saved before the theme was renamed.
+    #[serde(rename = "metablue")]
+    Cobalt,
     Ocean,
     Forest,
     Sunset,
@@ -49,7 +51,7 @@ impl Theme {
         Theme::Light,
         Theme::Dark,
         Theme::Midnight,
-        Theme::MetaBlue,
+        Theme::Cobalt,
         Theme::Ocean,
         Theme::Forest,
         Theme::Sunset,
@@ -88,7 +90,7 @@ impl Theme {
             Self::Light => t(lang, "라이트"),
             Self::Dark => t(lang, "다크"),
             Self::Midnight => t(lang, "미드나이트"),
-            Self::MetaBlue => t(lang, "메타 블루"),
+            Self::Cobalt => t(lang, "코발트"),
             Self::Ocean => t(lang, "오션"),
             Self::Forest => t(lang, "포레스트"),
             Self::Sunset => t(lang, "선셋"),
@@ -181,7 +183,7 @@ pub fn palette(theme: Theme) -> Palette {
             faint: rgb(20, 38, 68),
             brand: rgb(140, 205, 255),
         },
-        Theme::MetaBlue => Palette {
+        Theme::Cobalt => Palette {
             dark: false,
             accent: rgb(0, 80, 200),
             accent_dark: rgb(0, 60, 160),
@@ -556,8 +558,8 @@ pub fn palette(theme: Theme) -> Palette {
     }
 }
 
-/// Meta Blue (button/link default).
-pub const META_BLUE: Color32 = rgb(0, 100, 224);
+/// Cobalt (button/link default).
+pub const COBALT: Color32 = rgb(0, 100, 224);
 /// Card border.
 pub const CARD_STROKE: Color32 = rgb(216, 225, 236);
 /// Dark navy text.
@@ -1239,6 +1241,24 @@ mod tests {
             assert_eq!(back, th);
             assert!(!th.label(crate::i18n::Lang::Ko).is_empty());
             assert!(!th.label(crate::i18n::Lang::En).is_empty());
+        }
+    }
+
+    /// No theme is named after a company, and a file saved with the old name opens with the
+    /// same theme (and is saved so that an older copy of the app reads it).
+    #[test]
+    fn the_blue_theme_lost_its_brand_name_and_kept_its_saved_value() {
+        let saved: Theme = serde_json::from_str("\"metablue\"").unwrap();
+        assert_eq!(saved, Theme::Cobalt);
+        assert_eq!(serde_json::to_string(&saved).unwrap(), "\"metablue\"");
+        for lang in crate::i18n::Lang::ALL {
+            for th in Theme::ALL {
+                let name = th.label(lang).to_lowercase();
+                assert!(
+                    !name.contains("meta") && !name.contains("메타") && !name.contains("メタ"),
+                    "{lang:?}: {name}"
+                );
+            }
         }
     }
 

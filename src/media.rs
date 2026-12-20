@@ -49,10 +49,11 @@ pub fn detect_lang(text: &str) -> &'static str {
 }
 
 /// Image-generation URL. `private=true` keeps the prompt (which carries the node's inputs)
-/// out of the service's public feed.
+/// out of the service's public feed. The picture comes as the service makes it: its mark, if
+/// it puts one, is not asked away.
 pub fn image_url(prompt: &str, seed: u32) -> String {
     format!(
-        "https://image.pollinations.ai/prompt/{}?width=1024&height=1024&nologo=true&private=true&seed={seed}",
+        "https://image.pollinations.ai/prompt/{}?width=1024&height=1024&private=true&seed={seed}",
         url_encode(prompt)
     )
 }
@@ -681,5 +682,7 @@ mod tests {
         assert!(u.contains("seed=7"));
         // Not listed in the service's public feed.
         assert!(u.contains("private=true"), "{u}");
+        // The service's mark is not asked away.
+        assert!(!u.contains("nologo"), "{u}");
     }
 }
