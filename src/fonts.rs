@@ -256,17 +256,17 @@ fn linux_korean(bold: bool) -> Option<(String, FontData)> {
         dirs.iter().find_map(|dir| {
             let file = font_file(&dir.join(if bold { heavy } else { regular }))?;
             let bytes: &[u8] = &file;
-            let count = match skrifa::raw::FileRef::new(&bytes).ok()? {
+            let count = match skrifa::raw::FileRef::new(bytes).ok()? {
                 skrifa::raw::FileRef::Collection(faces) => faces.len(),
                 skrifa::raw::FileRef::Font(_) => 1,
             };
             // The collection holds the same letters as Japan, Korea and China draw them.
             let hangul = |i: &u32| {
-                skrifa::FontRef::from_index(&bytes, *i)
+                skrifa::FontRef::from_index(bytes, *i)
                     .is_ok_and(|face| face.charmap().map('가').is_some())
             };
             let korean = |i: &u32| {
-                skrifa::FontRef::from_index(&bytes, *i).is_ok_and(|face| {
+                skrifa::FontRef::from_index(bytes, *i).is_ok_and(|face| {
                     face.localized_strings(skrifa::string::StringId::FAMILY_NAME)
                         .any(|name| name.to_string().starts_with("Noto Sans CJK KR"))
                 })

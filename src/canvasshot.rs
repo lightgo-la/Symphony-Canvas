@@ -311,7 +311,9 @@ mod tests {
 
     #[test]
     fn the_offered_name_is_the_canvas_and_the_time() {
-        let name = suggested_name(r"C:\work\분기 보고.json");
+        // The app's own kind of path: a Windows one has no folders on macOS or Linux.
+        let doc = std::path::Path::new("work").join("분기 보고.json");
+        let name = suggested_name(doc.to_str().unwrap());
         assert!(
             name.starts_with("분기 보고-") && name.ends_with(".png"),
             "{name}"
