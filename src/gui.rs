@@ -1554,6 +1554,34 @@ impl<'a> Shell<'a> {
     }
 }
 
+/// Opens a link, a file or a folder in the program the system has for it, without waiting
+/// for that program. `open::that` waited for its launcher: a `mailto:` link on a PC with no
+/// mail program held the whole window behind Windows' "How do you want to open this?" until
+/// it was closed. Tests start no program; `opened_in_test` gives what would have opened.
+pub(crate) fn open_external(target: impl AsRef<std::ffi::OsStr>) -> bool {
+    #[cfg(test)]
+    {
+        let target = target.as_ref().to_string_lossy().into_owned();
+        OPENED.with_borrow_mut(|opened| opened.push(target));
+        true
+    }
+    #[cfg(not(test))]
+    {
+        open::that_detached(target).is_ok()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What `open_external` was asked to open on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn opened_in_test() -> Vec<String> {
+    OPENED.with_borrow_mut(std::mem::take)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,8 +3,6 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-use crate::teststubs::open;
 use eframe::egui::{self, Color32, Id, Sense};
 
 use crate::filedialog::FileFor;
@@ -9207,7 +9205,7 @@ impl App {
                                 // Generated audio plays in the default player.
                                 if let Some(apath) = node.audio_path.clone()
                                     && ui.button(t(lang, "▶ 재생")).clicked() {
-                                        if open::that(&apath).is_ok() {
+                                        if crate::gui::open_external(&apath) {
                                             status_msg =
                                                 Some(t(lang, "오디오를 재생합니다.").to_string());
                                         } else {

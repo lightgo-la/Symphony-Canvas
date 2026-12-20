@@ -2,8 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-use crate::teststubs::open;
 use eframe::egui;
 
 use crate::i18n::{Lang, t};
@@ -81,7 +79,7 @@ impl App {
                 && ui.button(t(lang, "앱 스킬 폴더 열기")).clicked()
             {
                 let _ = std::fs::create_dir_all(&dir);
-                let _ = open::that(&dir);
+                crate::gui::open_external(&dir);
             }
         });
         for (i, d) in self.config.skill_dirs.iter().enumerate() {
@@ -501,7 +499,7 @@ impl App {
                 false,
             )
             .clicked()
-                && open::that(REPOSITORY).is_err()
+                && !crate::gui::open_external(REPOSITORY)
             {
                 self.status = t(lang, "브라우저를 열지 못했습니다.").to_string();
             }

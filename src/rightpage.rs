@@ -950,7 +950,7 @@ impl App {
                             t(lang, "Symphony Canvas 결과"),
                             &combined_results(&self.nodes),
                         );
-                        self.status = if open::that(&url).is_ok() {
+                        self.status = if crate::gui::open_external(&url) {
                             t(lang, "메일 앱을 열었습니다.")
                         } else {
                             t(lang, "메일 앱을 열지 못했습니다.")
@@ -1004,7 +1004,7 @@ impl App {
                         ui.add_space(3.0);
                         if action_row(ui, pal, Icon::Share, name, hint, false).clicked() {
                             let text = combined_results(&self.nodes);
-                            self.status = if open::that(url(&text)).is_ok() {
+                            self.status = if crate::gui::open_external(url(&text)) {
                                 done
                             } else {
                                 t(lang, "브라우저를 열지 못했습니다.")

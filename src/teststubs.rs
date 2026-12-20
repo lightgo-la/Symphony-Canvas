@@ -1,6 +1,7 @@
-//! Test builds only: native file dialogs and the system browser are stand-ins, so tests
-//! that click through the UI at random never block on a dialog or open a browser. A dialog
-//! answers as if the person cancelled it.
+//! Test builds only: native file dialogs are stand-ins, so tests that click through the UI
+//! at random never block on a dialog. A dialog answers as if the person cancelled it. Links,
+//! files and folders open through `gui::open_external`, which starts no program in a test
+//! (a stand-in here had to be imported by each file, and the share page's was not).
 
 pub mod rfd {
     use std::path::PathBuf;
@@ -44,11 +45,5 @@ pub mod rfd {
         pub fn save_file(self) -> Option<PathBuf> {
             None
         }
-    }
-}
-
-pub mod open {
-    pub fn that(_path: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
-        Ok(())
     }
 }

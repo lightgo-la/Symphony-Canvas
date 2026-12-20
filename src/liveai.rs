@@ -30,8 +30,6 @@ use crate::liveground::{self as ground, grams};
 use crate::llm::{ContextBlock, LlmClient, LlmError, LlmRequest, Usage};
 use crate::state::App;
 use crate::store::Provider;
-#[cfg(test)]
-use crate::teststubs::open;
 use crate::theme::{output_frame, subtle};
 use crate::web::SearchHit;
 
@@ -3655,7 +3653,7 @@ impl App {
                 ctx.copy_text(text.clone());
             }
             let url = crate::share::mailto_url(t(lang, "Symphony Canvas AI 결과"), &body);
-            self.status = match (open::that(&url).is_ok(), cut) {
+            self.status = match (crate::gui::open_external(&url), cut) {
                 (true, false) => t(lang, "메일 앱을 열었습니다.").to_string(),
                 (true, true) => t(
                     lang,

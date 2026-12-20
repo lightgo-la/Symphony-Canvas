@@ -13,9 +13,6 @@ use crate::mcp::{InputAnswer, InputAsk};
 use crate::state::App;
 use crate::theme::subtle;
 
-#[cfg(test)]
-use crate::teststubs::open;
-
 /// The questions waiting and the form being filled.
 pub(crate) struct Asks {
     pub tx: mpsc::Sender<InputAsk>,
@@ -216,7 +213,7 @@ impl App {
                             .add_enabled(web, egui::Button::new(t(lang, "페이지 열기")))
                             .clicked()
                         {
-                            let _ = open::that(url);
+                            crate::gui::open_external(url);
                         }
                         if ui.button(t(lang, "다 했습니다")).clicked() {
                             answer = Some(InputAnswer::Accept(serde_json::Value::Null));

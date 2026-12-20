@@ -3590,6 +3590,34 @@ pub(crate) mod tests {
         assert!(a.error.is_none() && !a.text.is_empty(), "{:?}", a.error);
     }
 
+    /// The share page's Mail and X rows hand their link to the system and go on: the window
+    /// waited for the launcher, and the UI QC froze on a runner with no mail program.
+    #[test]
+    fn share_rows_hand_the_link_over_without_waiting() {
+        let _tall = TallWindow::new();
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.add_node("a".to_string(), "p".to_string(), true);
+        app.nodes[0].output = "첫 결과".to_string();
+        app.results_open = true;
+        app.results_tab = crate::rightpage::RightPage::Share;
+        settle(&mut app, &mut frame, &ctx);
+        crate::gui::opened_in_test();
+        click_in_panel(&mut app, &mut frame, &ctx, "메일");
+        let opened = crate::gui::opened_in_test();
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        assert!(opened[0].starts_with("mailto:"), "{opened:?}");
+        assert!(
+            opened[0].contains("%EC%B2%AB"),
+            "the result is in the mail: {opened:?}"
+        );
+        assert_eq!(app.status, "메일 앱을 열었습니다.");
+        click_in_panel(&mut app, &mut frame, &ctx, "X");
+        let opened = crate::gui::opened_in_test();
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        assert!(opened[0].starts_with("https://"), "{opened:?}");
+    }
+
     /// One AI request at a time; a new document drops the old answers (and the request).
     #[test]
     fn live_ai_runs_one_at_a_time_and_forgets_the_old_document() {
