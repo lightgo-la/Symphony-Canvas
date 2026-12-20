@@ -375,8 +375,9 @@ impl App {
         self.edit_table(id, |t| {
             let n = t.cols();
             t.aligns.resize(n, CellAlign::Auto);
-            for c in cols[0]..=cols[1].min(n.saturating_sub(1)) {
-                t.aligns[c] = align;
+            let end = cols[1].min(n.saturating_sub(1));
+            if let Some(span) = t.aligns.get_mut(cols[0]..=end) {
+                span.fill(align);
             }
             if t.aligns.iter().all(|a| *a == CellAlign::Auto) {
                 t.aligns.clear();
