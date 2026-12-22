@@ -850,19 +850,6 @@ pub fn hud_button(ui: &mut egui::Ui, text: &str, fill: Color32) -> egui::Respons
     )
 }
 
-/// Full-width secondary button: the width of `hud_button`, lower and unfilled, for the
-/// variants of an action whose main form is a `hud_button`.
-pub fn side_button(
-    ui: &mut egui::Ui,
-    enabled: bool,
-    text: impl Into<egui::WidgetText>,
-) -> egui::Response {
-    ui.add_enabled_ui(enabled, |ui| {
-        ui.add_sized([ui.available_width(), 26.0], egui::Button::new(text))
-    })
-    .inner
-}
-
 /// Whether `fonts::install` registered a bold face. Never set in tests: their contexts may
 /// not have it, and an unbound font family panics.
 pub static BOLD_FACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -949,11 +936,6 @@ pub fn output_frame(ctx: &egui::Context) -> egui::Frame {
         .fill(ctx.global_style().visuals.code_bg_color)
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(8))
-}
-
-/// Brand title.
-pub fn brand_title(text: &str, color: Color32) -> RichText {
-    bold(RichText::new(text).size(TEXT_BRAND).color(legible(color)))
 }
 
 /// Section subtitle: above body text (15 px), not below it. Color comes from the theme.

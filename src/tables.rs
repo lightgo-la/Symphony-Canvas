@@ -646,7 +646,7 @@ impl App {
         };
         let bytes = match kind {
             TableFile::Csv => Ok(table.to_csv().into_bytes()),
-            TableFile::Xlsx => crate::filegen::xlsx_of_table(lang, &table),
+            TableFile::Xlsx => crate::filegen::xlsx_of_table(lang, &table, &self.file_design()),
         };
         let name = crate::attach::file_name(&path.to_string_lossy());
         self.status = match bytes.and_then(|b| std::fs::write(path, b).map_err(|e| e.to_string())) {

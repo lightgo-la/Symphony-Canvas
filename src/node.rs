@@ -223,6 +223,18 @@ pub struct PromptNode {
     /// Keeps one generation of pre-overwrite output.
     #[serde(default)]
     pub prev_output: Option<String>,
+    /// The output was corrected by hand (the AI's answer is the previous output) until the
+    /// node runs again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_edited: bool,
+    /// The output last corrected by hand, once a run took its place: the next run pushes it
+    /// out of `prev_output` too, and hours of corrections were gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_edit: Option<String>,
+    /// A save node's company form (Word or Excel, `formfill`): the file it saves is the
+    /// form filled in. A path on this PC: never shared, nor taken from a file from elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_file: Option<String>,
     /// Last completion time (unix seconds).
     #[serde(default)]
     pub last_done: Option<u64>,
@@ -336,6 +348,9 @@ impl PromptNode {
             last_usage: None,
             last_cost: None,
             prev_output: None,
+            output_edited: false,
+            kept_edit: None,
+            form_file: None,
             last_done: None,
             width_scale: default_width_scale(),
             height_scale: default_height_scale(),
@@ -418,6 +433,10 @@ impl PromptNode {
             last_usage: None,
             last_cost: None,
             prev_output: None,
+            output_edited: false,
+            kept_edit: None,
+            // A copy on this canvas saves into the same form; pasted text drops it.
+            form_file: self.form_file.clone(),
             last_done: None,
             width_scale: self.width_scale.max(MIN_SCALE),
             height_scale: self.height_scale.max(MIN_SCALE),
@@ -3268,6 +3287,14 @@ pub fn magnetic_snap(
     [ox, oy]
 }
 
+impl PromptNode {
+    /// Whether the answer it holds stopped at the model's output limit: it looks finished
+    /// and is not. One corrected by hand since is the person's.
+    pub fn answer_cut(&self) -> bool {
+        !self.output_edited && !self.output.is_empty() && self.last_usage.is_some_and(|u| u.cut > 0)
+    }
+}
+
 /// Preserves run artifacts. Undo/redo restores structure only and
 /// matches by id so fresh output, counts, and timestamps survive.
 /// Only results from runs that finished after the snapshot are carried over: undoing
@@ -3279,6 +3306,8 @@ pub fn restore_results(current: &[PromptNode], restored: &mut [PromptNode]) {
             if ran_since {
                 node.output = live.output.clone();
                 node.prev_output = live.prev_output.clone();
+                node.output_edited = live.output_edited;
+                node.kept_edit = live.kept_edit.clone();
                 node.run_count = live.run_count;
                 node.last_secs = live.last_secs;
                 node.last_done = live.last_done;

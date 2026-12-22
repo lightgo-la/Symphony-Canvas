@@ -1092,13 +1092,15 @@ fn save_system_output(
     paths: &[std::path::PathBuf],
     text: &str,
     title: &str,
+    design: &crate::reportdesign::Design,
+    form: Option<&str>,
 ) -> JobResult {
     if text.trim().is_empty() {
         return JobResult::Error(JobError::Other(
             "저장할 입력이 없습니다. 앞 노드를 연결하고 먼저 실행하세요".to_string(),
         ));
     }
-    match crate::sysout::save_all(lang, paths, text, title) {
+    match crate::sysout::save_all_form(lang, paths, text, title, design, form) {
         Ok(written) => JobResult::Text(written),
         Err(e) => JobResult::Error(JobError::Other(e)),
     }
@@ -1153,6 +1155,8 @@ pub(crate) struct LocalCtx {
     pub(crate) vars: Vec<crate::store::RunVar>,
     /// The screen's language, for the words a step writes into its output.
     pub(crate) lang: Lang,
+    /// A file node's company form and the report design for the tables it gets.
+    pub(crate) form: Option<(String, crate::reportdesign::Design)>,
 }
 
 impl LocalCtx {
@@ -1164,6 +1168,7 @@ impl LocalCtx {
             alarm: cfg.alarm.clone(),
             vars: Vec::new(),
             lang: cfg.lang,
+            form: None,
         }
     }
 }
@@ -1207,10 +1212,23 @@ pub(crate) fn run_local(
                     "저장할 입력이 없습니다. 앞 노드를 연결하고 먼저 실행하세요".to_string(),
                 ));
             }
-            done(
-                crate::exec::write_file(&ctx.file_dir, spec.lines().next().unwrap_or(""), &content)
-                    .map(|path| t(ctx.lang, "[저장됨] {path}").replace("{path}", &path)),
-            )
+            let rel = spec.lines().next().unwrap_or("");
+            let written = match &ctx.form {
+                Some((form, design))
+                    if crate::formfill::fills(form, std::path::Path::new(rel.trim())) =>
+                {
+                    crate::formfill::fill_file(form, &content, design)
+                        .and_then(|bytes| crate::exec::write_bytes(&ctx.file_dir, rel, &bytes))
+                }
+                Some((form, _)) => {
+                    let ext = format!(".{}", crate::formfill::made_extension(form));
+                    Err(format!(
+                        "양식({ext})에 맞는 저장 파일이 없습니다. 저장할 파일 이름을 {ext}로 쓰세요"
+                    ))
+                }
+                None => crate::exec::write_file(&ctx.file_dir, rel, &content),
+            };
+            done(written.map(|path| t(ctx.lang, "[저장됨] {path}").replace("{path}", &path)))
         }
         NodeMode::Http => {
             // The spec is filled before it is read, so a message quoting a line or the
@@ -1916,6 +1934,14 @@ impl App {
             req.prompt = crate::exec::extract_prompt(&node.prompt);
             req = req.with_schema(schema.clone());
         }
+        // The rest of a cut answer: the same request, what was written so far with it.
+        let from = (self.write_on_for.take() == Some(node_id)).then(|| node.output.clone());
+        if let Some(from) = &from {
+            let kept = crate::writeon::kept_part(from);
+            req.prompt.push_str(&crate::writeon::request(kept));
+            req.context
+                .push(ContextBlock::new("answer-so-far", kept.to_string()));
+        }
         let title = node.title.clone();
         let limit = self.node_timeout(node);
         let client_name = client.name().to_string();
@@ -1928,7 +1954,9 @@ impl App {
         self.note_model(model_name);
         // The answer streams into `live` for the card; cancel drops the connection.
         let live = Arc::new(std::sync::Mutex::new(String::new()));
-        self.streams.insert(node_id, Arc::clone(&live));
+        if from.is_none() {
+            self.streams.insert(node_id, Arc::clone(&live));
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let (ptx, prx) = mpsc::channel();
@@ -1972,6 +2000,11 @@ impl App {
                 other => other,
             }
         });
+        if let Some(from) = from {
+            let job = crate::writeon::WriteOn::new(rx, from, cancel, limit);
+            self.write_on.insert(node_id, job);
+            return;
+        }
         self.pending.insert(
             node_id,
             PendingJob {
@@ -2799,6 +2832,14 @@ impl App {
         }
     }
 
+    /// The report design the settings hold, for the files a run saves.
+    pub(crate) fn file_design(&self) -> crate::reportdesign::Design {
+        crate::reportdesign::current(
+            &self.config.report_design,
+            &crate::theme::palette(self.config.theme),
+        )
+    }
+
     /// A person's answer to an approval node: the (edited) text goes on, or a rejection
     /// fails the node so the nodes after it are skipped.
     pub(crate) fn decide_approval(&mut self, node_id: usize, approve: bool) {
@@ -2833,14 +2874,19 @@ impl App {
                 crate::sysout::approve_folder(&mut self.config.system_output_folders, path);
             }
             self.mark_dirty();
-            let title = self
-                .nodes
-                .iter()
-                .find(|n| n.id == node_id)
-                .map(|n| n.title.clone())
-                .unwrap_or_default();
+            let node = self.nodes.iter().find(|n| n.id == node_id);
+            let title = node.map(|n| n.title.clone()).unwrap_or_default();
+            let form = node.and_then(|n| n.form_file.clone());
+            let design = self.file_design();
             std::thread::spawn(move || {
-                let _ = tx.send(save_system_output(lang, &target, &text, &title));
+                let _ = tx.send(save_system_output(
+                    lang,
+                    &target,
+                    &text,
+                    &title,
+                    &design,
+                    form.as_deref(),
+                ));
             });
             return;
         }
@@ -3135,8 +3181,12 @@ impl App {
                     }
                 }
                 let title = node.title.clone();
+                let design = self.file_design();
+                let form = node.form_file.clone();
                 Box::new(move || match target {
-                    Ok(paths) => save_system_output(lang, &paths, &content, &title),
+                    Ok(paths) => {
+                        save_system_output(lang, &paths, &content, &title, &design, form.as_deref())
+                    }
                     Err(e) => JobResult::Error(JobError::Other(e)),
                 })
             }
@@ -3149,6 +3199,11 @@ impl App {
                 let mut ctx = LocalCtx::of(&self.config, timeout);
                 if mode == NodeMode::Http {
                     ctx.vars = self.active_vars();
+                }
+                if mode == NodeMode::FileWrite
+                    && let Some(form) = &node.form_file
+                {
+                    ctx.form = Some((form.clone(), self.file_design()));
                 }
                 let files = node.attachments.clone();
                 Box::new(move || run_local(mode, &spec, &inputs, &files, &ctx, &worker_cancel))
@@ -3811,11 +3866,18 @@ impl App {
         if !missing.is_empty() {
             self.key_missing = missing.clone();
             let names: Vec<&str> = missing.iter().map(|p| p.label(lang)).collect();
+            // Where the key goes: the header button this message named is gone.
+            let place = format!(
+                "{} → {}",
+                t(lang, "설정"),
+                crate::state::SettingsTab::Model.label(lang)
+            );
             self.status = t(
                 lang,
-                "API 키가 없어 실행하지 않았습니다: {names}. AI·키 설정에서 키를 넣으세요.",
+                "API 키가 없어 실행하지 않았습니다: {names}. {where}에서 키를 넣으세요.",
             )
-            .replace("{names}", &names.join(", "));
+            .replace("{names}", &names.join(", "))
+            .replace("{where}", &place);
             self.open_key_settings();
             return false;
         }
@@ -5337,15 +5399,17 @@ impl App {
             .find(|r| r.id == id && r.ok && r.key.as_ref() == Some(key))
             // Cut at the record's limit: not the whole answer.
             .filter(|r| r.output.chars().count() < crate::runctl::RECORD_OUTPUT_MAX)
-            .map(|r| r.output.clone());
+            .map(|r| (r.output.clone(), r.usage, r.cost));
         match hit {
-            Some(output) => {
+            Some((output, usage, cost)) => {
                 let node = self.nodes.iter_mut().find(|n| n.id == id)?;
                 Self::stash_output(node);
                 node.output = output;
                 node.reused = true;
-                node.last_usage = None;
-                node.last_cost = None;
+                // Of the run that made it, as a reused answer keeps its own: without it an
+                // answer cut off at the output limit looked whole. No sum counts it.
+                node.last_usage = usage;
+                node.last_cost = cost;
                 self.status =
                     t(lang, "노드 '{}': 녹화된 답을 다시 씁니다.").replace("{}", &node.title);
                 self.mark_dirty();
@@ -5924,12 +5988,12 @@ impl App {
             self.trace_id = None;
             let (ok_key, fail_key) = match scope {
                 BatchScope::All => (
-                    "전체 실행 완료. 전체 결과 버튼으로 모아보세요.",
-                    "전체 실행 완료 (실패 {failed}개). 전체 결과 버튼으로 모아보세요.",
+                    "전체 실행 완료. 오른쪽 '결과'에서 모아보세요.",
+                    "전체 실행 완료 (실패 {failed}개). 오른쪽 '결과'에서 모아보세요.",
                 ),
                 BatchScope::Selected => (
-                    "선택 실행 완료. 전체 결과 버튼으로 모아보세요.",
-                    "선택 실행 완료 (실패 {failed}개). 전체 결과 버튼으로 모아보세요.",
+                    "선택 실행 완료. 오른쪽 '결과'에서 모아보세요.",
+                    "선택 실행 완료 (실패 {failed}개). 오른쪽 '결과'에서 모아보세요.",
                 ),
                 BatchScope::Compare => (
                     "AI 비교 완료. 평가 노드에서 점수를 보세요.",
@@ -5957,6 +6021,35 @@ impl App {
                     t(lang, "재사용 {n}개")
                 }
                 .replace("{n}", &reused.to_string());
+                self.status = format!("{} · {note}", self.status);
+            }
+            // Answers cut off at the output limit look finished; corrections made by hand
+            // were replaced.
+            let cut = self
+                .nodes
+                .iter()
+                .filter(|n| n.answer_cut() && queue.contains(&n.id))
+                .count();
+            if cut > 0 {
+                let note = t(lang, "출력 한도에서 잘린 답 {n}개").replace("{n}", &cut.to_string());
+                self.status = format!("{} · {note}", self.status);
+            }
+            let replaced = self
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.kept_edit.is_some()
+                        && !n.output_edited
+                        && n.prev_output == n.kept_edit
+                        && queue.contains(&n.id)
+                })
+                .count();
+            if replaced > 0 {
+                let note = t(
+                    lang,
+                    "직접 고친 출력 {n}개가 새 답으로 바뀜 (카드에서 되돌리기)",
+                )
+                .replace("{n}", &replaced.to_string());
                 self.status = format!("{} · {note}", self.status);
             }
             if let Some(spent) = usage_summary(lang, &self.nodes, &queue) {
@@ -6105,6 +6198,7 @@ impl App {
             }
         }
         self.poll_skill_job();
+        self.poll_write_on();
         self.poll_live_ai();
         self.poll_mcp_skill_fetch();
         // Also polls the blueprint planning job.
@@ -6193,9 +6287,13 @@ impl App {
     /// Stashes one generation of output before overwriting and stamps the completion time.
     /// The usage of the stashed run goes with it: whatever replaces the output sets its own.
     pub(crate) fn stash_output(node: &mut PromptNode) {
+        if node.output_edited && !node.output.is_empty() {
+            node.kept_edit = Some(node.output.clone());
+        }
         if !node.output.is_empty() {
             node.prev_output = Some(std::mem::take(&mut node.output));
         }
+        node.output_edited = false;
         node.last_done = Some(crate::state::unix_now());
         node.last_usage = None;
         node.last_cost = None;
@@ -7742,6 +7840,12 @@ impl App {
             node.model = spec.model.clone();
             node.temperature = spec.temperature;
             node.max_tokens = spec.max_tokens;
+            if let Some(pass) = spec.pass_score {
+                node.pass_score = pass;
+            }
+            if let Some(tries) = spec.retries {
+                node.retries = tries;
+            }
             // A planned canvas runs first with no memory: a read of nothing goes on.
             node.memory_optional = spec.mode == NodeMode::MemoryRead;
             node.memo = spec.memo.clone();
@@ -7859,6 +7963,17 @@ impl App {
                 self.blueprint_status = t(lang, "불러오지 못했습니다: {e}").replace("{e}", &e);
             }
         }
+    }
+
+    /// Loads built-in plan `index` (`samples::BUILTIN`) into the blueprint preview, in the
+    /// screen's language, and opens the window on it.
+    pub(crate) fn load_sample(&mut self, index: usize) {
+        let lang = self.config.lang;
+        let Some(b) = crate::samples::BUILTIN.get(index) else {
+            return;
+        };
+        self.blueprint_open = true;
+        self.load_blueprint_json(t(lang, b.name), b.json(lang));
     }
 
     /// Saved plans, read from disk the first time they are needed.
@@ -8941,6 +9056,7 @@ mod tests {
             alarm: Default::default(),
             vars: Vec::new(),
             lang: Lang::Ko,
+            form: None,
         };
         let got = run_local(
             NodeMode::Http,
@@ -8973,6 +9089,7 @@ mod tests {
             alarm: Default::default(),
             vars: Vec::new(),
             lang,
+            form: None,
         };
         let input = [crate::exec::InputDoc {
             title: "a".into(),

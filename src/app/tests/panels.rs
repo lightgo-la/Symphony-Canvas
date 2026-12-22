@@ -237,7 +237,7 @@ fn a_field_focused_on_one_page_is_no_row_on_the_next() {
     settle(&mut app, &mut frame, &ctx);
     assert_eq!(app.search, "x", "the search box had no focus");
     let before = app.nodes.len();
-    for page in [MenuPage::Make, MenuPage::Settings] {
+    for page in [MenuPage::Node, MenuPage::Settings] {
         app.run_command(Cmd::Page(page), false);
         settle(&mut app, &mut frame, &ctx);
         let enter = |pressed| key_event(egui::Key::Enter, pressed, egui::Modifiers::NONE);
@@ -257,7 +257,7 @@ fn a_rail_button_with_the_focus_shows_it() {
     app.results_open = true;
     settle(&mut app, &mut frame, &ctx);
     for (name, left) in [
-        (MenuPage::Make.label(app.config.lang), true),
+        (MenuPage::File.label(app.config.lang), true),
         (RightPage::Share.label(app.config.lang), false),
     ] {
         ctx.enable_accesskit();

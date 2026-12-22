@@ -6,6 +6,7 @@
 
 use crate::i18n::t;
 use crate::llm::{ContextBlock, DocumentInput, ImageInput, LlmRequest, MAX_IMAGES};
+use crate::officeread::{unescape, xml_text};
 use regex::Regex;
 use std::io::Read;
 use std::path::Path;
@@ -17,13 +18,13 @@ pub const MAX_ATTACHMENTS: usize = 10;
 const MAX_FILE_CHARS: usize = 200_000;
 const MAX_TOTAL_CHARS: usize = 400_000;
 const MAX_TEXT_BYTES: u64 = 20 * 1024 * 1024;
-const MAX_OFFICE_BYTES: u64 = 50 * 1024 * 1024;
+pub(crate) const MAX_OFFICE_BYTES: u64 = 50 * 1024 * 1024;
 /// A zip entry can unpack far past its file size.
 const MAX_XML_BYTES: u64 = 64 * 1024 * 1024;
 /// All the XML of one document together (slides, sections, sheets). Each part had its own
 /// cap but not the sum: a small file of hundreds of packed 64 MB parts unpacked to many GB
 /// and the app ran out of memory.
-const MAX_TOTAL_XML_BYTES: usize = if cfg!(test) {
+pub(crate) const MAX_TOTAL_XML_BYTES: usize = if cfg!(test) {
     1024 * 1024
 } else {
     256 * 1024 * 1024
@@ -351,11 +352,33 @@ fn office_text(bytes: &[u8], format: Office) -> Result<String, String> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|_| "문서를 열지 못했습니다 (암호가 걸렸거나 손상된 파일)".to_string())?;
     match format {
-        Office::Word => Ok(xml_text(&entry(&mut zip, "word/document.xml")?)),
+        Office::Word => word_text(&mut zip, false),
         Office::Excel => excel_text(&mut zip),
         Office::Slides => numbered(&mut zip, "ppt/slides/slide", "슬라이드"),
         Office::Hangul => numbered(&mut zip, "Contents/section", "구역"),
     }
+}
+
+/// A Word document's text with its headings, lists, bold words and tables marked as
+/// Markdown: a file the app saved, read back after it was changed in Word.
+pub(crate) fn word_marked(bytes: &[u8]) -> Result<String, String> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|_| "문서를 열지 못했습니다 (암호가 걸렸거나 손상된 파일)".to_string())?;
+    word_text(&mut zip, true)
+}
+
+/// A Word document's text, its lists marked and its tables as tables; with `full`, its
+/// headings and bold words marked too.
+fn word_text(zip: &mut Zip<'_>, full: bool) -> Result<String, String> {
+    let mut unpacked = Budget::new(MAX_TOTAL_XML_BYTES);
+    let document = entry(zip, "word/document.xml")?;
+    unpacked.spend(document.len())?;
+    // A document of plain paragraphs has neither.
+    let styles = entry(zip, "word/styles.xml").unwrap_or_default();
+    let numbering = entry(zip, "word/numbering.xml").unwrap_or_default();
+    unpacked.spend(styles.len() + numbering.len())?;
+    let marks = crate::officeread::WordMarks::read(&styles, &numbering, full);
+    Ok(crate::officeread::marked_text(&document, &marks))
 }
 
 fn entry(zip: &mut Zip<'_>, name: &str) -> Result<String, String> {
@@ -396,62 +419,6 @@ fn numbered(zip: &mut Zip<'_>, prefix: &str, label: &str) -> Result<String, Stri
         out.push('\n');
     }
     Ok(out)
-}
-
-static TAG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"<(/?)(?:[A-Za-z0-9]+:)?([A-Za-z0-9]+)[^>]*?(/?)>").unwrap());
-
-/// The text of a word-processor or slide XML: `t` elements, paragraphs as lines.
-fn xml_text(xml: &str) -> String {
-    let mut out = String::new();
-    let mut in_text = false;
-    let mut at = 0;
-    for tag in TAG.captures_iter(xml) {
-        let whole = tag.get(0).expect("the whole match");
-        if in_text {
-            out.push_str(&unescape(&xml[at..whole.start()]));
-        }
-        at = whole.end();
-        let closing = &tag[1] == "/";
-        let empty = &tag[3] == "/";
-        match &tag[2] {
-            "t" => in_text = !closing && !empty,
-            "p" if closing || empty => out.push('\n'),
-            "tab" if !closing => out.push('\t'),
-            "br" | "lineBreak" if !closing => out.push('\n'),
-            _ => {}
-        }
-    }
-    out
-}
-
-fn unescape(text: &str) -> String {
-    if !text.contains('&') {
-        return text.to_string();
-    }
-    static ENTITY: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"&(#x[0-9A-Fa-f]+|#[0-9]+|[a-z]+);").unwrap());
-    ENTITY
-        .replace_all(text, |c: &regex::Captures<'_>| {
-            let body = &c[1];
-            let code = if let Some(hex) = body.strip_prefix("#x") {
-                u32::from_str_radix(hex, 16).ok()
-            } else if let Some(dec) = body.strip_prefix('#') {
-                dec.parse().ok()
-            } else {
-                None
-            };
-            match (code.and_then(char::from_u32), body) {
-                (Some(ch), _) => ch.to_string(),
-                (_, "amp") => "&".to_string(),
-                (_, "lt") => "<".to_string(),
-                (_, "gt") => ">".to_string(),
-                (_, "quot") => "\"".to_string(),
-                (_, "apos") => "'".to_string(),
-                _ => c[0].to_string(),
-            }
-        })
-        .into_owned()
 }
 
 /// The strings a workbook's cells point to. They count toward what the document unpacked
@@ -553,6 +520,59 @@ pub(crate) fn excel_table(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
     Ok(rows)
 }
 
+/// A workbook read back (R2): each sheet's name, whether it is the sheet of an answer's
+/// words (`filegen::WORDS_SHEET`), and its cells as their formats show them (`4,500`,
+/// `12%`, a date), not the bare values the sheet holds. Rows empty at the end are left out.
+#[allow(clippy::type_complexity)]
+pub(crate) fn excel_sheets(bytes: &[u8]) -> Result<Vec<(String, bool, Vec<Vec<String>>)>, String> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|_| "문서를 열지 못했습니다 (암호가 걸렸거나 손상된 파일)".to_string())?;
+    let zip = &mut zip;
+    let mut unpacked = Budget::new(MAX_TOTAL_XML_BYTES);
+    let shared = shared_strings(zip, &mut unpacked)?;
+    let workbook = entry(zip, "xl/workbook.xml")?;
+    let sheets = sheet_list(zip, &workbook);
+    let styles = entry(zip, "xl/styles.xml").ok();
+    let dates = styles.as_deref().map(date_styles).unwrap_or_default();
+    let shapes = styles.as_deref().map(number_shapes).unwrap_or_default();
+    let base_1904 = workbook.contains("date1904=\"1\"") || workbook.contains("date1904=\"true\"");
+    let mut room = Budget::new(MAX_OFFICE_TEXT);
+    let mut out = Vec::new();
+    for (i, (name, target)) in sheets.iter().enumerate() {
+        let Some(path) = sheet_part(i, target) else {
+            continue;
+        };
+        let Ok(xml) = entry(zip, &path) else {
+            continue;
+        };
+        unpacked.spend(xml.len())?;
+        let words = xml.contains(crate::filegen::WORDS_SHEET);
+        let (rows, all) = sheet_cells(&xml, &shared, &dates, Some(&shapes), base_1904, &mut room);
+        if !all {
+            return Err("파일이 너무 큽니다".to_string());
+        }
+        let mut rows: Vec<Vec<String>> = rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|c| c.replace("\r\n", "\n").replace('\r', "\n"))
+                    .collect()
+            })
+            .collect();
+        while rows
+            .last()
+            .is_some_and(|r| r.iter().all(|c| c.trim().is_empty()))
+        {
+            rows.pop();
+        }
+        out.push((name.clone(), words, rows));
+    }
+    if out.is_empty() {
+        return Err("문서에서 시트를 찾지 못했습니다".to_string());
+    }
+    Ok(out)
+}
+
 /// Every sheet as tab-separated rows under its name.
 fn excel_text(zip: &mut Zip<'_>) -> Result<String, String> {
     let mut unpacked = Budget::new(MAX_TOTAL_XML_BYTES);
@@ -574,7 +594,13 @@ fn excel_text(zip: &mut Zip<'_>) -> Result<String, String> {
             continue;
         };
         unpacked.spend(xml.len())?;
-        let head = format!("[시트 {name}]\n");
+        // Words the app put on a sheet of their own are no table (`filegen::WORDS_SHEET`).
+        let words = xml.contains(crate::filegen::WORDS_SHEET);
+        let head = if words {
+            format!("[글 {name}]\n")
+        } else {
+            format!("[시트 {name}]\n")
+        };
         let mut fitted = room.take(head.len() + 1);
         if fitted {
             out.push_str(&head);
@@ -668,6 +694,57 @@ fn style_format_ids(xml: &str) -> Vec<u32> {
                 .unwrap_or(0)
         })
         .collect()
+}
+
+/// What a cell style's number format shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CellKind {
+    /// A date or a time.
+    pub(crate) date: bool,
+    pub(crate) percent: bool,
+    /// Words as typed (`@`): an account number, a code.
+    pub(crate) words: bool,
+}
+
+/// For each cell style (`cellXfs` index) what its number format shows. A filled-in form
+/// puts a value in as a number only where the cell shows one.
+pub(crate) fn style_kinds(xml: &str) -> Vec<CellKind> {
+    let custom: std::collections::HashMap<u32, String> = FMT
+        .captures_iter(xml)
+        .filter_map(|c| Some((c[1].parse().ok()?, unescape(&c[2]))))
+        .collect();
+    let dates = date_styles(xml);
+    style_format_ids(xml)
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let date = dates.get(i).is_some_and(|s| *s != Shown::Number);
+            let percent =
+                matches!(id, 9 | 10) || custom.get(&id).is_some_and(|code| percent_code(code));
+            let words = id == 49 || custom.get(&id).is_some_and(|code| code.trim() == "@");
+            CellKind {
+                date,
+                percent,
+                words,
+            }
+        })
+        .collect()
+}
+
+/// A `%` in a number format, not in quotes or escaped.
+fn percent_code(code: &str) -> bool {
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in code.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => quoted = !quoted,
+            '%' if !quoted => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn date_styles(xml: &str) -> Vec<Shown> {

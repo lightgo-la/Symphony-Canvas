@@ -557,6 +557,8 @@ fn run_agent_text(
         *usage = match (*usage, out.usage) {
             (Some(mut sum), Some(u)) => {
                 sum.add(&u);
+                // Only the step the answer comes from can leave it cut off.
+                sum.cut = u.cut;
                 Some(sum)
             }
             _ => None,
@@ -707,6 +709,9 @@ fn run_agent_native(
                     "모델이 빈 답을 냈습니다 (stop: {}). 최대 토큰을 늘리거나 다시 실행하세요",
                     turn.stop
                 ));
+            }
+            if turn.truncated() {
+                crate::llm::mark_cut(usage);
             }
             return Ok(AgentResult {
                 answer: turn.text,

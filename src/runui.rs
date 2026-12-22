@@ -4,6 +4,7 @@
 use eframe::egui;
 
 use crate::i18n::{Lang, t};
+use crate::menupage::unmarked;
 use crate::node::{FailPolicy, MAX_AUTO_RETRIES, NodeMode, PromptNode};
 use crate::runctl::{RunRecord, RunState};
 use crate::state::App;
@@ -94,14 +95,14 @@ pub(crate) fn run_policy_fields(
     });
     changed |= row(ui, t(lang, "제한 시간"), |ui| {
         let mut secs = node.timeout_secs.unwrap_or(0);
-        let follow = t(lang, "설정 따름");
+        let follow = crate::gui::field_words(ui, t(lang, "설정 따름"));
         let drag = ui.add(
             egui::DragValue::new(&mut secs)
                 .range(0.0..=crate::run::NODE_TIMEOUT_MAX as f64)
                 .speed(5.0)
                 .custom_formatter(move |v, _| {
                     if v == 0.0 {
-                        follow.to_string()
+                        follow.clone()
                     } else {
                         format!("{v:.0}s")
                     }
@@ -393,9 +394,12 @@ impl App {
         }
     }
 
-    /// The run menu's extras: run the failed ones again, run records, run variables.
+    /// The run page's foot: run the failed ones again, the discounted run and the cost,
+    /// then the windows of runs and evaluation, as rows.
     pub(crate) fn run_menu_extras(&mut self, ui: &mut egui::Ui) {
+        use crate::gui::{Icon, MenuRow, menu_section};
         let lang = self.config.lang;
+        let pal = palette(self.config.theme);
         let failed = self.runctl.last_batch.as_ref().map_or(0, |b| {
             b.failed
                 .iter()
@@ -404,79 +408,85 @@ impl App {
         });
         let running = self.batch.is_active();
         let busy_reason = t(lang, "실행이 끝나거나 멈춘 뒤에 시작할 수 있습니다");
+        let busy_or = |tip: &'static str| if running { busy_reason } else { tip };
+        menu_section(ui, t(lang, "비용"));
         // Shown only when there is something to run again.
         if failed > 0 {
             let label = t(lang, "▶ 실패한 것만 다시 ({n})").replace("{n}", &failed.to_string());
-            if crate::theme::side_button(ui, !running, label)
-                .on_hover_text(t(
+            if MenuRow::new(Icon::Play, unmarked(&label))
+                .tip(busy_or(t(
                     lang,
                     "직전 실행에서 실패·건너뜀·중단된 노드만 다시 실행합니다 (성공한 앞 노드의 답을 그대로 씀)",
-                ))
-                .on_disabled_hover_text(busy_reason)
+                )))
+                .enabled(!running)
+                .show(ui, &pal)
                 .clicked()
             {
                 self.run_failed_again();
             }
         }
         self.poll_estimate();
-        // Short enough for the narrowest menu: the "50%" was what got cut off.
-        if crate::theme::side_button(ui, !running, t(lang, "▶ 할인 실행 −50%"))
-            .on_hover_text(t(
+        if MenuRow::new(Icon::Play, unmarked(t(lang, "▶ 할인 실행 −50%")))
+            .tip(busy_or(t(
                 lang,
                 "켜진 노드를 실행하되 Claude 노드는 Message Batches로 반값에 보냅니다. 연결 단계마다 답이 오기까지 최대 24시간 걸리고, 앱을 닫았다 열어도 이어서 받습니다",
-            ))
-            .on_disabled_hover_text(busy_reason)
+            )))
+            .enabled(!running)
+            .show(ui, &pal)
             .clicked()
         {
             self.run_discounted();
         }
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(t(lang, "예상 비용"))
-                .on_hover_text(t(
-                    lang,
-                    "켜진 노드를 지금 실행하면 대략 얼마가 드는지 (Claude 노드의 입력은 Claude가 무료로 셈)",
-                ))
-                .clicked()
-            {
-                self.spawn_estimate();
-            }
-            if self.runctl.estimate_job.is_some() {
-                ui.spinner();
-            }
-        });
+        let working = if self.runctl.estimate_job.is_some() {
+            "…"
+        } else {
+            ""
+        };
+        if MenuRow::new(Icon::Chart, t(lang, "예상 비용"))
+            .value(working)
+            .tip(t(
+                lang,
+                "켜진 노드를 지금 실행하면 대략 얼마가 드는지 (Claude 노드의 입력은 Claude가 무료로 셈)",
+            ))
+            .show(ui, &pal)
+            .clicked()
+        {
+            self.spawn_estimate();
+        }
         if let Some(est) = &self.runctl.estimate {
             ui.add(egui::Label::new(subtle(est.line(lang))).wrap());
         }
-        // The five windows of runs and evaluation, as tiles: behind a drop-down menu they
-        // were out of sight.
-        ui.add_space(4.0);
-        ui.label(subtle(t(lang, "기록·평가")));
-        let pal = palette(self.config.theme);
-        let mem = t(lang, "기억 ({n})").replace("{n}", &self.extras.memory.len().to_string());
-        let vars = t(lang, "실행 변수 ({n})").replace("{n}", &self.vars.len().to_string());
-        let items: [(crate::gui::Icon, &str, &str, bool); 5] = [
+        // The five windows of runs and evaluation, as rows: behind a drop-down menu they
+        // were out of sight. Memory and variables show their count at the right.
+        menu_section(ui, t(lang, "기록·평가"));
+        let mem = self.extras.memory.len().to_string();
+        let vars = self.vars.len().to_string();
+        let rows: [(Icon, &str, &str, &str, bool); 5] = [
             (
-                crate::gui::Icon::Clock,
+                Icon::Clock,
                 t(lang, "실행 기록"),
+                "",
                 t(lang, "지난 실행의 결과·비용을 보고 되돌립니다"),
                 self.runctl.history_open,
             ),
             (
-                crate::gui::Icon::Layers,
+                Icon::Layers,
                 t(lang, "판 이력"),
+                "",
                 t(lang, "실행할 때의 캔버스를 비교하고 되돌립니다"),
                 self.versions_open,
             ),
             (
-                crate::gui::Icon::Bookmark,
+                Icon::Bookmark,
+                t(lang, "기억"),
                 &mem,
                 t(lang, "캔버스가 실행 사이에 남긴 것을 보고 고칩니다"),
                 self.memory_open,
             ),
             (
-                crate::gui::Icon::ListCheck,
+                Icon::ListCheck,
                 t(lang, "평가 스위트"),
+                "",
                 t(
                     lang,
                     "데이터셋의 행마다 돌려 답을 검사하고 지난번과 비교합니다",
@@ -484,28 +494,25 @@ impl App {
                 self.suites_open,
             ),
             (
-                crate::gui::Icon::Braces,
+                Icon::Braces,
+                t(lang, "실행 변수"),
                 &vars,
                 t(lang, "프롬프트의 {{var.이름}}을 실행할 때 채웁니다"),
                 self.runctl.vars_open,
             ),
         ];
-        let labels: Vec<&str> = items.iter().map(|i| i.1).collect();
         let mut hit = None;
-        crate::gui::tile_rows(ui, &labels, |ui, i, size| {
-            let (icon, label, hint, open) = items[i];
-            let tone = if open {
-                crate::gui::Tone::Open
-            } else {
-                crate::gui::Tone::Plain
-            };
-            if crate::gui::tile(ui, &pal, size, icon, label, tone, true)
-                .on_hover_text(hint)
+        for (i, (icon, label, value, tip, open)) in rows.into_iter().enumerate() {
+            if MenuRow::new(icon, label)
+                .value(value)
+                .tip(tip)
+                .open(open)
+                .show(ui, &pal)
                 .clicked()
             {
                 hit = Some(i);
             }
-        });
+        }
         match hit {
             Some(0) => {
                 self.runctl.history_open = !self.runctl.history_open;

@@ -556,6 +556,11 @@ pub struct AppConfig {
         deserialize_with = "lenient"
     )]
     pub keymap: std::collections::BTreeMap<String, String>,
+    /// Told that the left rail went from seven pages to five. Missing (a settings file of
+    /// before) is false, so the person who knew the old rail hears it once; new settings
+    /// start true.
+    #[serde(default)]
+    pub rail5_noted: bool,
     /// Speech to text engines and Gnani speech (credentials encrypted, never shared).
     #[serde(default)]
     pub speech: crate::speech::SpeechConfig,
@@ -740,6 +745,7 @@ impl Default for AppConfig {
             remember_key: false,
             alarm: crate::alarm::AlarmConfig::default(),
             keymap: Default::default(),
+            rail5_noted: true,
             image_h: default_image_h(),
             text_size: default_text_size(),
             text_mono: false,
@@ -1275,6 +1281,8 @@ impl StoredDoc {
             profile.saved_key.clear();
         }
         doc.config.alarm = crate::alarm::AlarmConfig::default();
+        // Whether this PC's person heard the rail went to five pages: not the next PC's.
+        doc.config.rail5_noted = true;
         doc.config.brave_key.clear();
         doc.config.tavily_key.clear();
         doc.config.serper_key.clear();
@@ -1324,6 +1332,7 @@ impl StoredDoc {
             node.attachments.clear();
             node.image_path = None;
             node.audio_path = None;
+            node.form_file = None;
         }
         // A picture note's copy sits in this PC's app folder, under the user's name: the
         // note stays a picture note, shown as missing on the next PC.
@@ -2660,6 +2669,7 @@ mod tests {
             "crawl_allow_private",
             "report_designs",
             "keymap",
+            "rail5_noted",
         ];
         let mut cfg = AppConfig {
             saved_key: "k".into(),
@@ -2697,6 +2707,7 @@ mod tests {
                 name: "mine".into(),
                 design: crate::reportdesign::Preset::Forest.design(),
             }],
+            rail5_noted: false,
             ..AppConfig::default()
         };
         cfg.keymap.insert("save".into(), "F5".into());

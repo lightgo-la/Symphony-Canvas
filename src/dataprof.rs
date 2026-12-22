@@ -196,7 +196,8 @@ pub fn tables_from_text(lang: Lang, name: &str, text: &str, strict: bool) -> Vec
         return Vec::new();
     }
     let mut found: Vec<Table> = Vec::new();
-    if text.starts_with("[시트 ") {
+    // The sheet of an answer's words may have been moved to the front.
+    if text.starts_with("[시트 ") || text.starts_with("[글 ") {
         for (sheet, body) in sheets(text) {
             if let Some(t) = sheet_table(lang, &format!("{name} · {sheet}"), &body) {
                 found.push(t);
@@ -218,6 +219,7 @@ pub fn tables_from_text(lang: Lang, name: &str, text: &str, strict: bool) -> Vec
 
 fn sheets(text: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
+    let mut words = false;
     for line in text.lines() {
         // The line a workbook read only in part ends with is no row of its last sheet.
         if crate::attach::is_cut_notice(line) {
@@ -228,7 +230,11 @@ fn sheets(text: &str) -> Vec<(String, String)> {
             .and_then(|l| l.strip_suffix(']'))
         {
             out.push((sheet.to_string(), String::new()));
-        } else if let Some((_, body)) = out.last_mut() {
+            words = false;
+        } else if line.starts_with("[글 ") && line.ends_with(']') {
+            // The answer's words, which the app saved beside its tables.
+            words = true;
+        } else if let Some((_, body)) = out.last_mut().filter(|_| !words) {
             body.push_str(line);
             body.push('\n');
         }

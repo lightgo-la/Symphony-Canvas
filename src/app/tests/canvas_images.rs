@@ -307,11 +307,11 @@ fn the_canvas_menu_asks_for_a_picture_where_it_was_opened() {
 }
 
 #[test]
-fn the_make_page_and_the_palette_ask_for_a_picture() {
+fn the_node_page_and_the_palette_ask_for_a_picture() {
     let ctx = egui::Context::default();
     let (mut app, mut frame) = headless_app(&ctx);
     run_frame(&mut app, &mut frame, &ctx, vec![]);
-    open_page(&mut app, &mut frame, &ctx, MenuPage::Make);
+    open_page(&mut app, &mut frame, &ctx, MenuPage::Node);
     click_then_peek(&mut app, &mut frame, &ctx, "이미지 추가");
     assert_eq!(app.file_dialogs.asked(), Some(&FileFor::CanvasImage(None)));
     app.file_dialogs.forget();

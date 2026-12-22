@@ -74,6 +74,9 @@ fn label_w(ui: &egui::Ui, lang: Lang) -> f32 {
 }
 
 /// Edits that need an undo step first and `&mut self`, applied after the panel is drawn.
+/// What a company form is and how its places are named (`formfill`).
+pub(crate) const FORM_HELP: &str = "회사의 워드·엑셀 양식에 {{이름}} 자리를 두면, 저장할 글의 값으로 채운 새 파일을 만듭니다. {{input}}은 글 전체, {{본문}}은 JSON을 뺀 글, {{고객.이름}}은 글 속 JSON의 값, {{표}}는 글의 표이고, 표 한 행에 {{#항목}}…{{/항목}}을 쓰면 항목마다 그 행을 만듭니다. 양식 파일은 바뀌지 않습니다.";
+
 enum Bit {
     Toggle,
     ResetTemp,
@@ -81,6 +84,7 @@ enum Bit {
     ResetModel,
     Unlink(usize),
     RemoveFile(usize),
+    RemoveForm,
     ApplyPreset(usize),
     RemoveSkill(usize),
     AddSkill(String),
@@ -98,6 +102,8 @@ enum Act {
     SavePreset,
     RunFrom,
     RunUpTo,
+    FormAgain,
+    FormExtraction,
 }
 
 /// A name in the fixed left column and the control filling the rest of the row.
@@ -268,13 +274,15 @@ pub(crate) fn prop_row<R>(
             },
         );
         ui.spacing_mut().combo_width = ui.available_width();
+        // A longer choice is cut short; it pushed the card's right side out of the panel.
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         add(ui)
     })
     .inner
 }
 
 /// The sections, in order, for the chips that lead to them.
-const SECTION_KEYS: [&str; 8] = [
+pub(crate) const SECTION_KEYS: [&str; 8] = [
     "프롬프트",
     "모델",
     "입력",
@@ -797,8 +805,13 @@ impl App {
                 .filter(|s| crate::skills::is_approved(&self.config.skill_approvals, s))
                 .map(|s| s.name.clone())
                 .collect();
+            let form_seen = self.form_look(ui.ctx(), sel);
             let model_hint_for = |p| self.config.model_for(p).to_string();
             let bases: Vec<String> = self.config.knowledge.iter().map(|k| k.name.clone()).collect();
+            let has_extraction = self
+                .nodes
+                .iter()
+                .any(|n| inputs.contains(&n.id) && n.mode == crate::node::NodeMode::Extract);
             let Some(node) = self.nodes.iter_mut().find(|n| n.id == sel) else {
                 return;
             };
@@ -1128,13 +1141,13 @@ impl App {
                     prop_row(ui, t(lang, "최대 토큰"), |ui| {
                         let custom = node.max_tokens.is_some();
                         let mut mt = node.max_tokens.unwrap_or(0);
-                        let auto = t(lang, "기본");
+                        let auto = crate::gui::field_words(ui, t(lang, "기본"));
                         let drag = ui.add(
                             egui::DragValue::new(&mut mt)
                                 .range(0.0..=32768.0)
                                 .custom_formatter(move |v, _| {
                                     if v == 0.0 {
-                                        auto.to_string()
+                                        auto.clone()
                                     } else {
                                         format!("{v:.0}")
                                     }
@@ -1146,10 +1159,13 @@ impl App {
                             self.touched.insert(sel);
                             self.dirty = true;
                         }
-                        if ui
-                            .add_enabled(custom, egui::Button::new("↺").small())
-                            .on_hover_text(t(lang, "기본값"))
-                            .clicked()
+                        // Nothing to put back while it is the default, whose name is long in
+                        // some languages: the button after it ran out of the card.
+                        if custom
+                            && ui
+                                .small_button("↺")
+                                .on_hover_text(t(lang, "기본값"))
+                                .clicked()
                         {
                             bits.push(Bit::ResetTokens);
                         }
@@ -1243,6 +1259,53 @@ impl App {
                                 )
                                 .on_hover_text(path);
                             });
+                        }
+                    }
+                    if matches!(
+                        node.mode,
+                        crate::node::NodeMode::SystemWrite | crate::node::NodeMode::FileWrite
+                    ) {
+                        // The button first, at the right: a file's name takes what is left.
+                        egui::Sides::new().shrink_left().truncate().show(
+                            ui,
+                            |ui| {
+                                ui.label(subtle(t(lang, "양식 파일")));
+                                match &node.form_file {
+                                    Some(path) => {
+                                        if ui
+                                            .small_button("×")
+                                            .on_hover_text(t(lang, "양식 빼기"))
+                                            .clicked()
+                                        {
+                                            bits.push(Bit::RemoveForm);
+                                        }
+                                        ui.label(crate::attach::file_name(path)).on_hover_text(path);
+                                    }
+                                    None => {
+                                        ui.label(subtle(t(lang, "없음")));
+                                    }
+                                }
+                            },
+                            |ui| {
+                                if ui
+                                    .small_button(t(lang, "양식 고르기"))
+                                    .on_hover_text(t(lang, FORM_HELP))
+                                    .clicked()
+                                {
+                                    self.file_dialogs
+                                        .ask(crate::filedialog::FileFor::FormFile(sel), lang);
+                                }
+                            },
+                        );
+                        if node.form_file.is_some() {
+                            let found = form_seen.as_deref();
+                            match crate::formcheck::form_ui(ui, lang, found, has_extraction) {
+                                Some(crate::formcheck::Asked::Again) => acts.push(Act::FormAgain),
+                                Some(crate::formcheck::Asked::Extraction) => {
+                                    acts.push(Act::FormExtraction);
+                                }
+                                None => {}
+                            }
                         }
                     }
                 });
@@ -1442,6 +1505,8 @@ impl App {
                     Act::Delete => self.delete_selected(lang),
                     Act::Deselect => self.selected.clear(),
                     Act::SavePreset => self.save_node_preset(sel),
+                    Act::FormAgain => self.look_at_form_again(),
+                    Act::FormExtraction => self.add_form_extraction(sel),
                     Act::RunFrom => {
                         self.run_from(sel);
                     }
@@ -1474,6 +1539,7 @@ impl App {
                     n.attachments.remove(i);
                 }
             }
+            Bit::RemoveForm => n.form_file = None,
             Bit::ApplyPreset(_) => {
                 if let Some(system) = preset {
                     n.system = system;
@@ -1559,6 +1625,8 @@ impl App {
                     });
             });
             prop_row(ui, t(lang, "정렬"), |ui| {
+                // These go on to the next line.
+                ui.style_mut().wrap_mode = None;
                 ui.vertical(|ui| self.align_buttons(ui));
             });
             ui.horizontal_wrapped(|ui| {

@@ -278,6 +278,7 @@ mod tests {
             searches: 0,
             long: Default::default(),
             audio_ms: 0,
+            cut: 0,
         };
         // Opus 5.5: 4 + 0.20 (5% read) + 5 (1.25x write) + 20.
         let c = cost("claude-opus-5-5", &u, at(2026, 11, 3, 0)).unwrap();

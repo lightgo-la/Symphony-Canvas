@@ -2,14 +2,15 @@
 //! schemas, filling templates, matching patterns, splitting lists, judging verdicts.
 //! Everything here is plain functions on text so it can be tested without a window.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 // ── JSON extraction ─────────────────────────────────────────────
 
 /// JSON Schema for an extraction spec. The spec is either a JSON Schema itself (starts with
 /// `{`) or one field per line: `name: what it is`, optionally typed as
-/// `name (number|integer|boolean|list): what it is`. Every field is required and nothing
-/// else is allowed, which is what Claude's and Gemini's schema modes expect.
+/// `name (number|integer|boolean|list): what it is`; `items[].name` is a field of each item
+/// of a list. Every field is required and nothing else is allowed, which is what Claude's
+/// and Gemini's schema modes expect.
 pub fn field_schema(spec: &str) -> Result<Value, String> {
     let spec = spec.trim();
     if spec.starts_with(['{', '[']) {
@@ -20,8 +21,7 @@ pub fn field_schema(spec: &str) -> Result<Value, String> {
         }
         return Ok(schema);
     }
-    let mut props = Map::new();
-    let mut required = Vec::new();
+    let mut fields = ClosedObject::new();
     for line in spec.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let (head, desc) = match line.split_once(':') {
             Some((h, d)) => (h.trim(), d.trim()),
@@ -49,19 +49,59 @@ pub fn field_schema(spec: &str) -> Result<Value, String> {
         if !desc.is_empty() {
             field["description"] = Value::String(desc.to_string());
         }
-        if props.insert(name.to_string(), field).is_none() {
-            required.push(Value::String(name.to_string()));
+        match name.split_once("[].") {
+            Some((list, item)) if !list.trim().is_empty() && !item.trim().is_empty() => {
+                fields.put_in_items(list.trim(), item.trim(), field);
+            }
+            _ => fields.put(name, field),
         }
     }
-    if props.is_empty() {
+    let schema = fields.done();
+    if schema["required"] == json!([]) {
         return Err("추출할 필드를 한 줄에 하나씩 쓰세요 (예: 회사명: 계약 상대 회사)".to_string());
     }
-    Ok(json!({
-        "type": "object",
-        "properties": props,
-        "required": required,
-        "additionalProperties": false,
-    }))
+    Ok(schema)
+}
+
+/// An object with these fields, all of them and no other, in the order they are put in.
+pub(crate) struct ClosedObject(Value);
+
+impl ClosedObject {
+    pub(crate) fn new() -> Self {
+        Self(json!({
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": false,
+        }))
+    }
+
+    pub(crate) fn put(&mut self, name: &str, field: Value) {
+        if self.0["properties"].get(name).is_none()
+            && let Some(required) = self.0["required"].as_array_mut()
+        {
+            required.push(Value::String(name.to_string()));
+        }
+        self.0["properties"][name] = field;
+    }
+
+    /// Puts `field` in the items of the list `list`, which is a list of objects then.
+    pub(crate) fn put_in_items(&mut self, list: &str, item: &str, field: Value) {
+        let had = self.0["properties"]
+            .get(list)
+            .map_or(&Value::Null, |l| &l["items"]);
+        let mut items = if had["properties"].is_object() {
+            Self(had.clone())
+        } else {
+            Self::new()
+        };
+        items.put(item, field);
+        self.put(list, json!({"type": "array", "items": items.0}));
+    }
+
+    pub(crate) fn done(self) -> Value {
+        self.0
+    }
 }
 
 /// The instruction an extraction node sends with its spec.

@@ -621,7 +621,7 @@ fn text_and_tables_come_from_the_palette_and_the_search() {
     app.run_command(Cmd::Table, true);
     let id = app.notes.last().unwrap().id;
     assert_eq!((table(&app, id).cols(), table(&app, id).rows.len()), (3, 3));
-    open_page(&mut app, &mut frame, &ctx, crate::menupage::MenuPage::Make);
+    open_page(&mut app, &mut frame, &ctx, crate::menupage::MenuPage::Node);
     let count = app.notes.len();
     click_named(&mut app, &mut frame, &ctx, "텍스트 추가");
     click_named(&mut app, &mut frame, &ctx, "표 추가");

@@ -40,6 +40,7 @@ pub(crate) enum Cmd {
     RunSelected,
     RunFailed,
     RunFrom,
+    RunAfter,
     RunDiscounted,
     Estimate,
     CancelAll,
@@ -47,6 +48,8 @@ pub(crate) enum Cmd {
     // Node
     NewNode,
     Blueprint,
+    /// Loads built-in plan n (`samples::BUILTIN`) into the blueprint preview.
+    Sample(u8),
     Recording,
     Note,
     Text,
@@ -87,6 +90,7 @@ pub(crate) enum Cmd {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    ZoomHome,
     Tile,
     CollapseAll,
     ExpandAll,
@@ -371,6 +375,7 @@ pub(crate) static TABLE: LazyLock<Vec<Spec>> = LazyLock::new(|| {
     );
     add(g, Cmd::RunFailed, "run-failed", "", Canvas, "F");
     add(g, Cmd::RunFrom, "run-from", "", Canvas, "H");
+    add(g, Cmd::RunAfter, "run-after", "", Canvas, "A");
     add(g, Cmd::RunDiscounted, "run-discounted", "", Canvas, "D");
     add(g, Cmd::Estimate, "estimate", "", Canvas, "E");
     add(g, Cmd::CancelAll, "cancel-all", "", Canvas, "X");
@@ -385,6 +390,16 @@ pub(crate) static TABLE: LazyLock<Vec<Spec>> = LazyLock::new(|| {
     let g = Group::Node;
     add(g, Cmd::NewNode, "new-node", "Ctrl+N", Canvas, "N");
     add(g, Cmd::Blueprint, "blueprint", "", Canvas, "B");
+    for n in 0..crate::samples::BUILTIN.len() as u8 {
+        add(
+            g,
+            Cmd::Sample(n),
+            &format!("sample-{}", n + 1),
+            "",
+            Canvas,
+            "",
+        );
+    }
     add(g, Cmd::Recording, "recording", "", Canvas, "V");
     add(g, Cmd::Note, "note", "", Canvas, "M");
     add(g, Cmd::Text, "text", "", Canvas, "W");
@@ -480,6 +495,7 @@ pub(crate) static TABLE: LazyLock<Vec<Spec>> = LazyLock::new(|| {
     );
     add(g, Cmd::ZoomOut, "zoom-out", "Ctrl+Minus", Canvas, "U");
     add(g, Cmd::ZoomReset, "zoom-reset", "Ctrl+0", Canvas, "0");
+    add(g, Cmd::ZoomHome, "zoom-home", "", Canvas, "");
     add(g, Cmd::Tile, "tile", "", Canvas, "T");
     add(g, Cmd::CollapseAll, "collapse-all", "", Canvas, "C");
     add(g, Cmd::ExpandAll, "expand-all", "", Canvas, "X");
@@ -550,12 +566,19 @@ impl Cmd {
             Cmd::RunSelected => t(lang, "선택한 노드 실행"),
             Cmd::RunFailed => t(lang, "실패한 노드만 다시 실행"),
             Cmd::RunFrom => t(lang, "▶ 여기부터 아래로"),
+            Cmd::RunAfter => t(lang, "뒤 노드만 실행"),
             Cmd::RunDiscounted => t(lang, "▶ 할인 실행 −50%"),
             Cmd::Estimate => t(lang, "예상 비용"),
             Cmd::CancelAll => t(lang, "실행 모두 취소"),
             Cmd::Mode(mode) => return of("실행 모드", mode.label(lang)),
             Cmd::NewNode => t(lang, "새 노드"),
             Cmd::Blueprint => t(lang, "블루프린트"),
+            Cmd::Sample(n) => {
+                let name = crate::samples::BUILTIN
+                    .get(n as usize)
+                    .map_or("", |b| t(lang, b.name));
+                return of("샘플", name);
+            }
             Cmd::Recording => t(lang, "녹음으로 문서 만들기"),
             Cmd::Note => t(lang, "새 메모지"),
             Cmd::Text => t(lang, "텍스트 추가"),
@@ -606,6 +629,7 @@ impl Cmd {
             Cmd::ZoomIn => t(lang, "확대"),
             Cmd::ZoomOut => t(lang, "축소"),
             Cmd::ZoomReset => t(lang, "100% 보기"),
+            Cmd::ZoomHome => t(lang, "100%·원점"),
             Cmd::Tile => t(lang, "바둑판 정렬"),
             Cmd::CollapseAll => t(lang, "모두 접기"),
             Cmd::ExpandAll => t(lang, "모두 펼치기"),
@@ -713,6 +737,19 @@ impl KeyMap {
     }
 }
 
+/// Keys the person gave the make or edit page (a rail of seven pages) go to the node page
+/// that holds both now; with no id in the table they were dropped without a word. A key
+/// the person gave the node page itself wins. True when anything moved.
+pub(crate) fn adopt_old_page_keys(saved: &mut BTreeMap<String, String>) -> bool {
+    let make = saved.remove("page-make");
+    let edit = saved.remove("page-edit");
+    let moved = make.is_some() || edit.is_some();
+    if let Some(keys) = make.or(edit) {
+        saved.entry("page-node".to_string()).or_insert(keys);
+    }
+    moved
+}
+
 thread_local! {
     /// The table's keys and what the person put in their place, for the hints that name
     /// them ("... · Ctrl+S"). Of the UI thread: only it draws hints.
@@ -794,7 +831,12 @@ impl App {
             | Cmd::Delete
             | Cmd::Group
             | Cmd::SlotSave(_) => none(),
-            Cmd::Rename | Cmd::EditPrompt | Cmd::RunFrom | Cmd::Upstream | Cmd::Downstream => {
+            Cmd::Rename
+            | Cmd::EditPrompt
+            | Cmd::RunFrom
+            | Cmd::RunAfter
+            | Cmd::Upstream
+            | Cmd::Downstream => {
                 none().or_else(|| (picked > 1).then(|| t(lang, "노드를 하나만 선택하세요.")))
             }
             Cmd::Link => (picked < 2).then(|| t(lang, "연결할 노드를 2개 이상 선택하세요.")),
@@ -855,6 +897,11 @@ impl App {
                     self.run_from(id);
                 }
             }
+            Cmd::RunAfter => {
+                if let Some(id) = one() {
+                    self.run_after(id);
+                }
+            }
             Cmd::RunDiscounted => self.run_discounted(),
             Cmd::Estimate => {
                 self.spawn_estimate();
@@ -882,6 +929,7 @@ impl App {
                 self.blueprint_open = true;
                 self.blueprint_status.clear();
             }
+            Cmd::Sample(n) => self.load_sample(n as usize),
             Cmd::Recording => {
                 let [first, ..] = self.add_recording_doc_template(None);
                 if let Some(pos) = self.nodes.iter().find(|n| n.id == first).map(|n| n.pos) {
@@ -979,6 +1027,7 @@ impl App {
             Cmd::ZoomIn => self.zoom_step(1.2),
             Cmd::ZoomOut => self.zoom_step(1.0 / 1.2),
             Cmd::ZoomReset => self.zoom_reset(),
+            Cmd::ZoomHome => self.zoom_home(),
             Cmd::Tile => self.tile_nodes(),
             Cmd::CollapseAll => self.fold_all(true),
             Cmd::ExpandAll => self.fold_all(false),
@@ -1367,6 +1416,38 @@ pub(crate) fn command_score(query: &str, cmd: Cmd, lang: Lang) -> Option<i32> {
 mod tests {
     use super::*;
 
+    /// A key given the make or the edit page opens the node page; one given the node page
+    /// itself wins; with neither, nothing changes.
+    #[test]
+    fn old_page_keys_go_to_the_node_page() {
+        let mut saved: BTreeMap<String, String> =
+            [("page-make".to_string(), "Ctrl+M".to_string())].into();
+        assert!(adopt_old_page_keys(&mut saved));
+        assert_eq!(saved.get("page-node").map(String::as_str), Some("Ctrl+M"));
+        assert!(!saved.contains_key("page-make"));
+        let mut both: BTreeMap<String, String> = [
+            ("page-edit".to_string(), "Ctrl+E".to_string()),
+            ("page-node".to_string(), "Ctrl+J".to_string()),
+        ]
+        .into();
+        assert!(adopt_old_page_keys(&mut both));
+        assert_eq!(both.get("page-node").map(String::as_str), Some("Ctrl+J"));
+        assert_eq!(both.len(), 1);
+        let mut none: BTreeMap<String, String> = [("save".to_string(), "F5".to_string())].into();
+        assert!(!adopt_old_page_keys(&mut none));
+        assert_eq!(none.len(), 1);
+        // Alt+3 is the node page now, Alt+5 the settings.
+        use crate::menupage::MenuPage;
+        assert_eq!(MenuPage::ALL[2], MenuPage::Node);
+        assert_eq!(MenuPage::ALL[4], MenuPage::Settings);
+        // A layout kept by the seven-page rail: make, node and edit all open the node page.
+        assert_eq!(MenuPage::from_old_rail(2), Some(MenuPage::Node));
+        assert_eq!(MenuPage::from_old_rail(4), Some(MenuPage::Node));
+        assert_eq!(MenuPage::from_old_rail(5), Some(MenuPage::View));
+        assert_eq!(MenuPage::from_old_rail(6), Some(MenuPage::Settings));
+        assert_eq!(MenuPage::from_old_rail(7), None);
+    }
+
     #[test]
     fn ids_keys_and_sequences_are_unique() {
         let mut ids = std::collections::HashSet::new();
@@ -1398,8 +1479,8 @@ mod tests {
     #[test]
     fn the_table_has_the_keys_it_names() {
         let total: usize = TABLE.iter().map(|s| s.keys.len()).sum();
-        // 9 + 9 slots, 7 + 4 pages, 4 directions, and the single commands' keys.
-        assert_eq!(total, 18 + 11 + 4 + 40);
+        // 9 + 9 slots, 5 + 4 pages, 4 directions, and the single commands' keys.
+        assert_eq!(total, 18 + 9 + 4 + 40);
         let shown = |cmd: Cmd| chords_shown(&cmd.spec().keys);
         assert_eq!(shown(Cmd::ZoomIn), "Ctrl+＋");
         assert_eq!(shown(Cmd::ZoomOut), "Ctrl+−");

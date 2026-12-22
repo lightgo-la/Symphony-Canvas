@@ -3180,11 +3180,10 @@ impl App {
         // Word, PDF and web page files are laid out as the AI window shows the answer;
         // the rest are the text.
         let made_as = MadeAs::of(path);
+        let design = self.file_design();
         let word = (made_as != MadeAs::Text).then(|| {
             let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-            let pal = crate::theme::palette(self.config.theme);
-            let design = crate::reportdesign::current(&self.config.report_design, &pal);
-            report_parts(lang, a, &today, design)
+            report_parts(lang, a, &today, design.clone())
         });
         let path = path.to_path_buf();
         let name = path
@@ -3197,7 +3196,7 @@ impl App {
                 (Some(r), MadeAs::Word) => crate::reportview::report_docx(r),
                 (Some(r), MadeAs::Pdf) => crate::reportview::report_pdf(r),
                 (Some(r), MadeAs::Page) => Ok(crate::reportview::report_html(r).into_bytes()),
-                _ => crate::filegen::render_as_text(lang, &path, &text, &title),
+                _ => crate::filegen::render_as_text(lang, &path, &text, &title, &design),
             };
             let written = made
                 .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))

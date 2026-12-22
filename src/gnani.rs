@@ -218,7 +218,7 @@ fn finished(text: String, finish: &str, usage: Option<Usage>) -> Result<LlmOutpu
         ));
     }
     if !text.is_empty() {
-        return Ok(LlmOutput { text, usage });
+        return Ok(LlmOutput { text, usage }.cut_if(finish == "length"));
     }
     if finish == "length" {
         return Err(LlmError::NoAnswer(

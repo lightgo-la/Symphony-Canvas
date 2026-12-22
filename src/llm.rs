@@ -751,6 +751,10 @@ pub struct Usage {
     /// putting it into the transcript (the next node would read it as part of the speech).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub audio_ms: u64,
+    /// Answers in prose the model stopped writing at its output limit. The text is kept
+    /// (half an answer is worth having), but it looked finished: the node says so.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cut: u64,
 }
 
 /// Prompt sizes (tokens) past which some model's price changes, smallest first: Haiku 5.5
@@ -826,6 +830,7 @@ impl Usage {
         self.calls += theirs.calls.max(1);
         self.searches += theirs.searches;
         self.audio_ms += theirs.audio_ms;
+        self.cut += theirs.cut;
         for (part, more) in self.long.iter_mut().zip(theirs.long.iter()) {
             part.add(more);
         }
@@ -878,6 +883,25 @@ impl LlmOutput {
     pub fn text_only(text: String) -> Self {
         Self { text, usage: None }
     }
+
+    /// Notes that the model stopped at its output limit part way through the answer (an
+    /// API that reports no usage still says that much).
+    pub(crate) fn cut_if(mut self, cut: bool) -> Self {
+        if cut {
+            mark_cut(&mut self.usage);
+        }
+        self
+    }
+}
+
+/// Marks an answer's usage as one cut off at the output limit.
+pub(crate) fn mark_cut(usage: &mut Option<Usage>) {
+    usage
+        .get_or_insert_with(|| Usage {
+            calls: 1,
+            ..Usage::default()
+        })
+        .cut = 1;
 }
 
 /// Local demo client. Uses no network.
@@ -1099,6 +1123,7 @@ impl ChatUsage {
             searches: 0,
             long: Default::default(),
             audio_ms: 0,
+            cut: 0,
         }
     }
 }
@@ -1330,7 +1355,8 @@ impl LlmClient for MetaClient {
         Ok(LlmOutput {
             text: parse_chat_content(&parsed).map_err(|e| self.spent(e, usage))?,
             usage,
-        })
+        }
+        .cut_if(chat_cut(&parsed)))
     }
 
     fn generate_stream(
@@ -1348,7 +1374,7 @@ impl LlmClient for MetaClient {
             if !on_delta(&text) {
                 return Err(LlmError::Cancelled);
             }
-            return Ok(LlmOutput { text, usage });
+            return Ok(LlmOutput { text, usage }.cut_if(chat_cut(&parsed)));
         }
         let mut text = String::new();
         let mut usage = None;
@@ -1397,7 +1423,7 @@ impl LlmClient for MetaClient {
         }
         let text = text.trim().to_string();
         if !text.is_empty() {
-            return Ok(LlmOutput { text, usage });
+            return Ok(LlmOutput { text, usage }.cut_if(finish.as_deref() == Some("length")));
         }
         if finish.as_deref() == Some("length") {
             let lost = LlmError::NoAnswer(
@@ -1576,7 +1602,8 @@ impl LlmClient for OllamaClient {
         Ok(LlmOutput {
             text,
             usage: ollama_usage(&v),
-        })
+        }
+        .cut_if(v["done_reason"] == "length"))
     }
 
     /// The answer as newline-delimited JSON objects, the last one with `done` and the counts.
@@ -1625,7 +1652,7 @@ impl LlmClient for OllamaClient {
         if text.is_empty() {
             return Err(ollama_empty(reason.as_deref()));
         }
-        Ok(LlmOutput { text, usage })
+        Ok(LlmOutput { text, usage }.cut_if(reason.as_deref() == Some("length")))
     }
 }
 
@@ -1761,6 +1788,7 @@ fn openai_usage(u: &serde_json::Value) -> Option<Usage> {
         searches: 0,
         long: Default::default(),
         audio_ms: 0,
+        cut: 0,
     })
 }
 
@@ -1782,6 +1810,11 @@ fn openai_cut(v: &serde_json::Value, structured: bool) -> Option<LlmError> {
         )),
         _ => None,
     }
+}
+
+/// Whether a Responses API answer stopped at the output limit.
+fn openai_length(v: &serde_json::Value) -> bool {
+    v["status"] == "incomplete" && v["incomplete_details"]["reason"] == "max_output_tokens"
 }
 
 /// The answer text of a whole response: the `output_text` parts of its messages. A refusal,
@@ -1812,7 +1845,7 @@ fn openai_text(v: &serde_json::Value, structured: bool) -> Result<String, LlmErr
     if !text.is_empty() {
         return Ok(text);
     }
-    if v["status"] == "incomplete" && v["incomplete_details"]["reason"] == "max_output_tokens" {
+    if openai_length(v) {
         return Err(LlmError::NoAnswer(
             "출력 한도에 닿아 답이 비었습니다. 추론도 한도를 씁니다 — 최대 토큰을 늘리거나 추론 강도를 낮추세요"
                 .to_string(),
@@ -1840,7 +1873,8 @@ impl LlmClient for OpenAiClient {
         Ok(LlmOutput {
             text: openai_text(&v, req.json_schema.is_some())?,
             usage: openai_usage(&v["usage"]),
-        })
+        }
+        .cut_if(openai_length(&v)))
     }
 
     /// Events: `response.output_text.delta` (the answer), `response.completed` (the whole
@@ -1865,7 +1899,8 @@ impl LlmClient for OpenAiClient {
             return Ok(LlmOutput {
                 text,
                 usage: openai_usage(&v["usage"]),
-            });
+            }
+            .cut_if(openai_length(&v)));
         }
         let mut text = String::new();
         let mut done: Option<serde_json::Value> = None;
@@ -1918,13 +1953,16 @@ impl LlmClient for OpenAiClient {
         if let Some(e) = done.as_ref().and_then(|r| openai_cut(r, structured)) {
             return Err(e.with_usage(usage));
         }
+        let cut = done.as_ref().is_some_and(openai_length);
         let text = text.trim().to_string();
         if !text.is_empty() {
-            return Ok(LlmOutput { text, usage });
+            return Ok(LlmOutput { text, usage }.cut_if(cut));
         }
         // Nothing streamed: the final response says why (refusal, output limit).
         match done {
-            Some(r) => openai_text(&r, structured).map(|text| LlmOutput { text, usage }),
+            Some(r) => {
+                openai_text(&r, structured).map(|text| LlmOutput { text, usage }.cut_if(cut))
+            }
             None => Err(LlmError::BadResponse(
                 "응답에 텍스트가 없습니다".to_string(),
             )),
@@ -1937,6 +1975,14 @@ pub(crate) fn schema_instruction(schema: &serde_json::Value) -> String {
     format!(
         "Reply with only a JSON object (no code fences, no prose) that matches this JSON Schema:\n{schema}"
     )
+}
+
+/// Whether a chat/completions answer stopped at the output limit.
+fn chat_cut(resp: &ChatResponse) -> bool {
+    resp.choices
+        .first()
+        .and_then(|c| c.finish_reason.as_deref())
+        == Some("length")
 }
 
 /// Extracts the first text from a chat/completions response.
@@ -2144,6 +2190,7 @@ impl ClaudeUsage {
                 .map_or(0, |s| s.web_search_requests),
             long: Default::default(),
             audio_ms: 0,
+            cut: 0,
         }
     }
 }
@@ -2331,6 +2378,11 @@ fn parse_claude(
     ))
 }
 
+/// Whether a Claude answer stopped at the output limit (or filled the context window).
+fn claude_cut(stop: Option<&str>) -> bool {
+    matches!(stop, Some("max_tokens" | "model_context_window_exceeded"))
+}
+
 impl ClaudeClient {
     fn send(
         &self,
@@ -2394,7 +2446,9 @@ impl ClaudeClient {
                 // The sum of every turn's tokens, not the last turn's alone.
                 let text = parse_claude(&parsed, req.json_schema.is_some(), req.lang)
                     .map_err(|e| e.replace_usage(usage))?;
-                return Ok(LlmOutput { text, usage });
+                return Ok(
+                    LlmOutput { text, usage }.cut_if(claude_cut(parsed.stop_reason.as_deref()))
+                );
             }
             before.append(&mut parsed.content);
             if let Some(messages) = body["messages"].as_array_mut() {
@@ -2659,7 +2713,8 @@ impl ClaudeClient {
                             Ok(LlmOutput {
                                 text: parse_claude(&m, false, crate::i18n::Lang::Ko)?,
                                 usage: m.usage.as_ref().map(ClaudeUsage::to_usage),
-                            })
+                            }
+                            .cut_if(claude_cut(m.stop_reason.as_deref())))
                         })
                 }
                 Some("errored") => {
@@ -2838,7 +2893,8 @@ impl LlmClient for ClaudeClient {
         Ok(LlmOutput {
             text: parse_claude(&parsed, req.json_schema.is_some(), req.lang)?,
             usage: parsed.usage.as_ref().map(ClaudeUsage::to_usage),
-        })
+        }
+        .cut_if(claude_cut(parsed.stop_reason.as_deref())))
     }
 
     /// Events: `message_start` (input usage), `content_block_delta` (`text_delta` is the
@@ -2868,7 +2924,8 @@ impl LlmClient for ClaudeClient {
             return Ok(LlmOutput {
                 text,
                 usage: parsed.usage.as_ref().map(ClaudeUsage::to_usage),
-            });
+            }
+            .cut_if(claude_cut(parsed.stop_reason.as_deref())));
         }
         let mut text = String::new();
         let mut usage: Option<ClaudeUsage> = None;
@@ -2933,7 +2990,8 @@ impl LlmClient for ClaudeClient {
             text: parse_claude(&parsed, req.json_schema.is_some(), req.lang)
                 .map_err(|e| e.with_usage(usage))?,
             usage,
-        })
+        }
+        .cut_if(claude_cut(parsed.stop_reason.as_deref())))
     }
 }
 
@@ -3046,7 +3104,8 @@ impl ClaudeClient {
                         "응답에 텍스트가 없습니다".to_string(),
                     ));
                 }
-                return Ok((LlmOutput { text, usage }, files));
+                let cut = claude_cut(v["stop_reason"].as_str());
+                return Ok((LlmOutput { text, usage }.cut_if(cut), files));
             }
             // Long work paused: send the turn back and keep the same container.
             if let Some(messages) = body["messages"].as_array_mut() {
@@ -3305,6 +3364,7 @@ impl GeminiUsage {
             searches: 0,
             long: Default::default(),
             audio_ms: 0,
+            cut: 0,
         }
     }
 }
@@ -3345,7 +3405,7 @@ struct GeminiPart {
 }
 
 /// Added under an answer Gemini cut to continue later (`finishReason: CONTINUATION`).
-pub const GEMINI_CUT: &str = "[잘림] Gemini가 여기서 답을 끊고 이어받기(CONTINUATION)를 요청했습니다. 이 앱은 아직 이어받지 않으니 나누어 요청하세요.";
+pub const GEMINI_CUT: &str = "[잘림] Gemini가 여기서 답을 끊고 이어받기(CONTINUATION)를 요청했습니다. 카드의 '이어서 받기'를 누르거나 나누어 요청하세요.";
 
 /// Joins the answer text of the first candidate. A blocked prompt comes back as HTTP 200
 /// with `promptFeedback.blockReason` and no candidates.
@@ -3358,6 +3418,17 @@ fn whole_json(req: &LlmRequest, text: String) -> Result<String, LlmError> {
         ));
     }
     Ok(text)
+}
+
+/// Whether a Gemini answer stopped before it was done: at the output limit, or offering to
+/// go on (`CONTINUATION`).
+fn gemini_cut(resp: &GeminiResponse) -> bool {
+    matches!(
+        resp.candidates
+            .first()
+            .and_then(|c| c.finish_reason.as_deref()),
+        Some("MAX_TOKENS" | "CONTINUATION")
+    )
 }
 
 /// `structured`: as in `parse_claude`, a JSON answer cut at `MAX_TOKENS` is no answer.
@@ -3646,7 +3717,8 @@ impl LlmClient for GeminiClient {
         Ok(LlmOutput {
             text: whole_json(req, text)?,
             usage,
-        })
+        }
+        .cut_if(gemini_cut(&parsed)))
     }
 
     /// Each event is a partial `GenerateContentResponse`; the last one carries the usage.
@@ -3739,7 +3811,8 @@ impl LlmClient for GeminiClient {
                     .map_err(|e| e.with_usage(usage))?,
             )?,
             usage,
-        })
+        }
+        .cut_if(gemini_cut(&whole)))
     }
 }
 
@@ -5512,6 +5585,7 @@ mod tests {
                 searches: 0,
                 long: Default::default(),
                 audio_ms: 0,
+                cut: 0,
             }
         );
         let openai: ChatResponse = serde_json::from_str(
@@ -5544,6 +5618,7 @@ mod tests {
                 searches: 0,
                 long: Default::default(),
                 audio_ms: 0,
+                cut: 0,
             }
         );
     }
@@ -6051,6 +6126,107 @@ mod tests {
         assert!(
             matches!(&out, Err(LlmError::NoAnswer(_, Some(u))) if u.output == 50),
             "{out:?}"
+        );
+    }
+
+    /// Prose stopped at the output limit is kept, and says so in its usage, whichever API
+    /// wrote it and whether it streamed; a whole answer does not. Added up, the count stays.
+    #[test]
+    fn prose_cut_at_the_output_limit_says_so() {
+        let req = LlmRequest::new("hi".to_string(), vec![], "m".to_string());
+        let key = || Some("k".to_string());
+        let limit = Duration::from_secs(10);
+        let half = "계약서 1조. 2조의 앞부";
+        let cut = |out: Result<LlmOutput, LlmError>| {
+            let out = out.unwrap();
+            assert_eq!(out.text, half);
+            out.usage.map_or(0, |u| u.cut)
+        };
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        for (finish, want) in [("stop", 0), ("length", 1)] {
+            let ev = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{half}\"}},\"finish_reason\":\"{finish}\"}}]}}\n\n"
+            );
+            let (base, _rx) = local_sse(vec![ev], Duration::from_millis(1));
+            let c = MetaClient::new(base, key(), limit);
+            assert_eq!(cut(collect(&c, &req).0), want, "stream {finish}");
+            let body = leak(format!(
+                r#"{{"choices":[{{"message":{{"content":"{half}"}},"finish_reason":"{finish}"}}]}}"#
+            ));
+            let (url, _rx) = local_server("200 OK", body);
+            let c = MetaClient::new(url, key(), limit);
+            assert_eq!(cut(c.generate_full(&req)), want, "whole {finish}");
+            let body = leak(format!(
+                "{{\"message\":{{\"content\":\"{half}\"}},\"done\":true,\"done_reason\":\"{finish}\"}}\n"
+            ));
+            let (url, _rx) = local_server("200 OK", body);
+            assert_eq!(cut(collect(&OllamaClient::new(url, limit), &req).0), want);
+            let (url, _rx) = local_server("200 OK", body);
+            assert_eq!(cut(OllamaClient::new(url, limit).generate_full(&req)), want);
+        }
+        for (status, want) in [("completed", 0), ("incomplete", 1)] {
+            let body = format!(
+                r#"{{"status":"{status}","incomplete_details":{{"reason":"max_output_tokens"}},"output":[{{"type":"message","content":[{{"type":"output_text","text":"{half}"}}]}}],"usage":{{"input_tokens":3,"output_tokens":9}}}}"#
+            );
+            let events = vec![
+                format!(
+                    "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{half}\"}}\n\n"
+                ),
+                format!("data: {{\"type\":\"response.{status}\",\"response\":{body}}}\n\n"),
+            ];
+            let (url, _rx) = local_server("200 OK", leak(body));
+            let c = OpenAiClient::new(url, key(), limit);
+            assert_eq!(cut(c.generate_full(&req)), want, "openai {status}");
+            let (base, _rx) = local_sse(events, Duration::from_millis(1));
+            let c = OpenAiClient::new(base, key(), limit);
+            assert_eq!(cut(collect(&c, &req).0), want, "openai stream {status}");
+        }
+        for (stop, want) in [("end_turn", 0), ("max_tokens", 1)] {
+            let body = leak(format!(
+                r#"{{"content":[{{"type":"text","text":"{half}"}}],"stop_reason":"{stop}","usage":{{"input_tokens":3,"output_tokens":9}}}}"#
+            ));
+            let (url, _rx) = local_server("200 OK", body);
+            let c = ClaudeClient::new(url, key(), limit);
+            assert_eq!(cut(c.generate_full(&req)), want, "claude {stop}");
+            let events = vec![
+                format!(
+                    "data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"{half}\"}}}}\n\n"
+                ),
+                format!(
+                    "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop}\"}},\"usage\":{{\"output_tokens\":9}}}}\n\n"
+                ),
+                "data: {\"type\":\"message_stop\"}\n\n".to_string(),
+            ];
+            let (base, _rx) = local_sse(events, Duration::from_millis(1));
+            let c = ClaudeClient::new(base, key(), limit);
+            assert_eq!(cut(collect(&c, &req).0), want, "claude stream {stop}");
+        }
+        for (stop, want) in [("STOP", 0), ("MAX_TOKENS", 1)] {
+            let part = format!(
+                r#"{{"candidates":[{{"content":{{"parts":[{{"text":"{half}"}}]}},"finishReason":"{stop}"}}]}}"#
+            );
+            let (base, _rx) =
+                local_sse(vec![format!("data: {part}\n\n")], Duration::from_millis(1));
+            let path = "/v1beta/models/{model}:generateContent";
+            let c = GeminiClient::new(format!("{base}{path}"), key(), limit, "");
+            assert_eq!(cut(collect(&c, &req).0), want, "gemini stream {stop}");
+            let (url, _rx) = local_server("200 OK", leak(part));
+            let base = url.trim_end_matches("/v1/messages").to_string();
+            let c = GeminiClient::new(format!("{base}{path}"), key(), limit, "");
+            assert_eq!(cut(c.generate_full(&req)), want, "gemini {stop}");
+        }
+        let mut sum = Usage::default();
+        for cut in [1, 0, 1] {
+            sum.add(&Usage {
+                cut,
+                ..Usage::default()
+            });
+        }
+        assert_eq!(sum.cut, 2);
+        assert!(
+            !serde_json::to_string(&Usage::default())
+                .unwrap()
+                .contains("cut")
         );
     }
 

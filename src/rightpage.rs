@@ -31,6 +31,22 @@ pub(crate) enum RightPage {
     Share,
 }
 
+/// Each analysis's picture on the AI page: six rows with one picture were told apart only
+/// by reading them.
+fn analysis_icon(kind: crate::liveai::Kind) -> Icon {
+    use crate::liveai::Kind;
+    match kind {
+        Kind::Report => Icon::Doc,
+        Kind::Summary => Icon::Collapse,
+        Kind::Insight => Icon::Sparkle,
+        Kind::Remark => Icon::Pencil,
+        Kind::FactCheck => Icon::ListCheck,
+        Kind::CrossCheck => Icon::Layers,
+        Kind::Changes => Icon::Clock,
+        _ => Icon::Chart,
+    }
+}
+
 impl RightPage {
     pub(crate) const ALL: [RightPage; 4] = [
         RightPage::Results,
@@ -55,7 +71,8 @@ impl RightPage {
     fn rail_text(self, lang: Lang) -> &'static str {
         match self {
             RightPage::Results => t(lang, "결과"),
-            RightPage::Node => t(lang, "노드"),
+            // Not "노드": the left rail has that one, for making and finding nodes.
+            RightPage::Node => t(lang, "속성"),
             RightPage::Ai => "AI",
             RightPage::Share => t(lang, "공유"),
         }
@@ -79,6 +96,10 @@ impl RightPage {
         }
     }
 }
+
+/// Where the side pages' layout is kept: the menu page is counted in the five-page rail's
+/// order ("side-layout" counted in the seven-page one's).
+const SIDE_LAYOUT_ID: &str = "side-layout-rail5";
 
 /// The widest each page may be this frame so the canvas keeps `CANVAS_ROOM`: the left page
 /// gives way first (down to its least), then the right one (down to its least).
@@ -308,7 +329,7 @@ impl App {
             .position(|p| *p == self.results_tab)
             .unwrap_or(0) as u8;
         let layout = [menu, u8::from(self.results_open), right];
-        let id = egui::Id::unique("side-layout");
+        let id = egui::Id::unique(SIDE_LAYOUT_ID);
         if ctx.data_mut(|d| d.get_persisted::<[u8; 3]>(id)) != Some(layout) {
             ctx.data_mut(|d| d.insert_persisted(id, layout));
         }
@@ -316,12 +337,21 @@ impl App {
 
     /// Takes up the layout `keep_side_layout` kept (at start).
     pub(crate) fn restore_side_layout(&mut self, ctx: &egui::Context) {
-        let Some([menu, open, right]) =
-            ctx.data_mut(|d| d.get_persisted::<[u8; 3]>(egui::Id::unique("side-layout")))
-        else {
-            return;
+        let kept = |id: &str| ctx.data_mut(|d| d.get_persisted::<[u8; 3]>(egui::Id::unique(id)));
+        // A layout kept by the seven-page rail counts its pages in that rail's order.
+        let (layout, old_rail) = match kept(SIDE_LAYOUT_ID) {
+            Some(layout) => (layout, false),
+            None => match kept("side-layout") {
+                Some(layout) => (layout, true),
+                None => return,
+            },
         };
-        self.menu_page = crate::menupage::MenuPage::ALL.get(menu as usize).copied();
+        let [menu, open, right] = layout;
+        self.menu_page = if old_rail {
+            crate::menupage::MenuPage::from_old_rail(menu)
+        } else {
+            crate::menupage::MenuPage::ALL.get(menu as usize).copied()
+        };
         self.results_open = open != 0;
         if let Some(page) = RightPage::ALL.get(right as usize) {
             self.results_tab = *page;
@@ -578,6 +608,7 @@ impl App {
         let mut row_rects: Vec<(usize, [f32; 4])> = Vec::new();
         let mut heights: Vec<(usize, f32)> = Vec::new();
         let mut target_listed = false;
+        let mut write_on: Option<(usize, bool)> = None;
         egui::ScrollArea::vertical()
             .id_salt("results-panel-scroll")
             .auto_shrink([false, false])
@@ -669,6 +700,12 @@ impl App {
                                     );
                                 }
                             });
+                            let going = self.write_on.contains_key(&node.id);
+                            if let Some(on) =
+                                crate::writeon::cut_row(ui, lang, node, going, busy || waiting)
+                            {
+                                write_on = Some((node.id, on));
+                            }
                             // The picked node's row comes into view.
                             if self.scroll_results_to == Some(node.id) {
                                 row.response.scroll_to_me(Some(egui::Align::TOP));
@@ -721,6 +758,11 @@ impl App {
                     heights.push((node.id, (ui.cursor().min.y - top).max(1.0)));
                 }
             });
+        match write_on {
+            Some((id, true)) => self.write_on(id),
+            Some((id, false)) => self.stop_write_on(id),
+            None => {}
+        }
         // Rows the filter hides keep their height: cleared, "all" after "failed" laid out
         // every row in one frame. Only rows of nodes gone are dropped.
         self.result_heights.extend(heights);
@@ -789,33 +831,32 @@ impl App {
             .show(ui, |ui| {
                 // What is going on first: the answers open in the AI window.
                 if busy || !self.live_ai.answers.is_empty() {
-                    group(ui, pal, "", |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if busy {
-                                ui.spinner();
-                                ui.label(subtle(t(lang, "AI 분석 중…")));
-                            } else {
-                                ui.label(subtle(
-                                    t(lang, "AI 답 {n}개")
-                                        .replace("{n}", &self.live_ai.answers.len().to_string()),
-                                ));
-                            }
-                        });
-                        let label = if self.live_ai.window {
-                            t(lang, "AI 결과 창 앞으로")
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if busy {
+                            ui.spinner();
+                            ui.label(subtle(t(lang, "AI 분석 중…")));
                         } else {
-                            t(lang, "AI 결과 창 열기")
-                        };
-                        if hud_button(ui, label, pal.accent)
-                            .on_hover_text(t(
-                                lang,
-                                "보고서·요약 결과를 새 창에서 보고 Word·텍스트로 저장합니다.",
-                            ))
-                            .clicked()
-                        {
-                            self.live_ai.open_window();
+                            ui.label(subtle(
+                                t(lang, "AI 답 {n}개")
+                                    .replace("{n}", &self.live_ai.answers.len().to_string()),
+                            ));
                         }
                     });
+                    let label = if self.live_ai.window {
+                        t(lang, "AI 결과 창 앞으로")
+                    } else {
+                        t(lang, "AI 결과 창 열기")
+                    };
+                    if hud_button(ui, label, pal.accent)
+                        .on_hover_text(t(
+                            lang,
+                            "보고서·요약 결과를 새 창에서 보고 Word·텍스트로 저장합니다.",
+                        ))
+                        .clicked()
+                    {
+                        self.live_ai.open_window();
+                    }
                 }
                 let changes = self.nodes.iter().any(crate::liveground::may_have_changes);
                 let mut kinds = vec![
@@ -829,32 +870,26 @@ impl App {
                 if changes {
                     kinds.push(crate::liveai::Kind::Changes);
                 }
-                group(ui, pal, t(lang, "모든 결과로"), |ui| {
-                    for kind in kinds {
-                        let row = ui
-                            .add_enabled_ui(!busy, |ui| {
-                                action_row(
-                                    ui,
-                                    pal,
-                                    Icon::Chart,
-                                    t(lang, kind.label()),
-                                    t(lang, kind.hint()),
-                                    false,
-                                )
-                            })
-                            .inner
-                            .on_disabled_hover_text(t(lang, "다른 AI 분석이 진행 중입니다."));
-                        if row.clicked() {
-                            start = Some(kind);
-                        }
-                        ui.add_space(3.0);
+                menu_section(ui, t(lang, "모든 결과로"));
+                for kind in kinds {
+                    // While one runs, the tip says why the rows do nothing.
+                    let tip = if busy {
+                        t(lang, "다른 AI 분석이 진행 중입니다.")
+                    } else {
+                        t(lang, kind.hint())
+                    };
+                    let row = MenuRow::new(analysis_icon(kind), t(lang, kind.label()))
+                        .tip(tip)
+                        .enabled(!busy)
+                        .show(ui, pal);
+                    if row.clicked() {
+                        start = Some(kind);
                     }
-                });
-                group(ui, pal, t(lang, "AI 분석 설정"), |ui| {
-                    if crate::liveai::ai_settings(ui, lang, &mut self.config) {
-                        self.mark_dirty();
-                    }
-                });
+                }
+                menu_section(ui, t(lang, "AI 분석 설정"));
+                if crate::liveai::ai_settings(ui, lang, &mut self.config) {
+                    self.mark_dirty();
+                }
             });
         // What starts here opens in the AI window (an OS window of its own), where the
         // answer has room and its saves.
@@ -885,200 +920,164 @@ impl App {
             .id_salt("right-share-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                group(ui, pal, t(lang, "보기·복사"), |ui| {
-                    let items = [
-                        (
-                            Icon::Copy,
-                            t(lang, "전체 복사"),
-                            t(lang, "모든 노드의 출력을 제목과 함께 복사"),
-                        ),
-                        (
-                            Icon::Doc,
-                            t(lang, "새 창"),
-                            t(lang, "합친 결과를 큰 창으로"),
-                        ),
-                        (
-                            Icon::Pulse,
-                            t(lang, "라이브 결과창"),
-                            t(lang, "노드별 결과를 따로 띄운 창 (실행 중 실시간)"),
-                        ),
-                    ];
-                    let labels: Vec<&str> = items.iter().map(|i| i.1).collect();
-                    let mut hit = None;
-                    tile_rows(ui, &labels, |ui, i, size| {
-                        let (icon, label, hint) = items[i];
-                        if tile(ui, pal, size, icon, label, Tone::Plain, true)
-                            .on_hover_text(hint)
-                            .clicked()
-                        {
-                            hit = Some(i);
-                        }
-                    });
-                    match hit {
-                        Some(0) => {
-                            ctx.copy_text(combined_results(&self.nodes));
-                            self.status = t(lang, "전체 결과를 복사했습니다.").to_string();
-                        }
-                        Some(1) => {
-                            self.show_combined_zoom = true;
-                            crate::winreg::Win::CombinedZoom.raise(&ctx);
-                        }
-                        Some(_) => {
-                            self.raise_results_window = self.show_results_window;
-                            self.show_results_window = true;
-                        }
-                        None => {}
-                    }
-                });
-                group(ui, pal, t(lang, "보내기"), |ui| {
-                    if combined_chars > share::SHARE_HINT_CHARS {
-                        ui.label(subtle(
-                            t(lang, "메일·Threads에는 앞 {n}자쯤만 들어갑니다")
-                                .replace("{n}", &share::SHARE_HINT_CHARS.to_string()),
-                        ));
-                    }
-                    if action_row(
-                        ui,
-                        pal,
-                        Icon::Mail,
-                        t(lang, "메일"),
-                        t(lang, "메일 앱에 결과를 담아 엽니다"),
-                        false,
-                    )
+                menu_section(ui, t(lang, "보기·복사"));
+                if MenuRow::new(Icon::Copy, t(lang, "전체 복사"))
+                    .tip(t(lang, "모든 노드의 출력을 제목과 함께 복사"))
+                    .show(ui, pal)
                     .clicked()
-                    {
-                        let url = share::mailto_url(
-                            t(lang, "Symphony Canvas 결과"),
-                            &combined_results(&self.nodes),
-                        );
-                        self.status = if crate::gui::open_external(&url) {
-                            t(lang, "메일 앱을 열었습니다.")
-                        } else {
-                            t(lang, "메일 앱을 열지 못했습니다.")
-                        }
-                        .to_string();
+                {
+                    ctx.copy_text(combined_results(&self.nodes));
+                    self.status = t(lang, "전체 결과를 복사했습니다.").to_string();
+                }
+                if MenuRow::new(Icon::Doc, t(lang, "새 창"))
+                    .tip(t(lang, "합친 결과를 큰 창으로"))
+                    .open(self.show_combined_zoom)
+                    .show(ui, pal)
+                    .clicked()
+                {
+                    self.show_combined_zoom = true;
+                    crate::winreg::Win::CombinedZoom.raise(&ctx);
+                }
+                if MenuRow::new(Icon::Pulse, t(lang, "라이브 결과창"))
+                    .tip(t(lang, "노드별 결과를 따로 띄운 창 (실행 중 실시간)"))
+                    .open(self.show_results_window)
+                    .show(ui, pal)
+                    .clicked()
+                {
+                    self.raise_results_window = self.show_results_window;
+                    self.show_results_window = true;
+                }
+                menu_section(ui, t(lang, "보내기"));
+                if combined_chars > share::SHARE_HINT_CHARS {
+                    ui.label(subtle(
+                        t(lang, "메일·Threads에는 앞 {n}자쯤만 들어갑니다")
+                            .replace("{n}", &share::SHARE_HINT_CHARS.to_string()),
+                    ));
+                }
+                if MenuRow::new(Icon::Mail, t(lang, "메일"))
+                    .tip(t(lang, "메일 앱에 결과를 담아 엽니다"))
+                    .show(ui, pal)
+                    .clicked()
+                {
+                    let url = share::mailto_url(
+                        t(lang, "Symphony Canvas 결과"),
+                        &combined_results(&self.nodes),
+                    );
+                    self.status = if crate::gui::open_external(&url) {
+                        t(lang, "메일 앱을 열었습니다.")
+                    } else {
+                        t(lang, "메일 앱을 열지 못했습니다.")
                     }
-                    // (name, what it does, copies the text too, its page, the status line)
-                    type Site = (&'static str, &'static str, bool, fn(&str) -> String, &'static str);
-                    let sites: [Site; 5] = [
-                        (
-                            "X",
-                            t(lang, "X 작성 창에 앞부분을 담아 엽니다 (한글 약 140자)"),
-                            false,
-                            share::x_url,
-                            t(lang, "X 작성 창을 열었습니다."),
-                        ),
-                        (
-                            "LinkedIn",
-                            t(lang, "글을 복사하고 LinkedIn 작성 창을 엽니다"),
-                            true,
-                            share::linkedin_url,
-                            t(
-                                lang,
-                                "LinkedIn 작성 창을 열었습니다. 비어 있으면 붙여넣으세요 (글은 복사됨).",
-                            ),
-                        ),
-                        (
-                            "Threads",
-                            t(lang, "Threads 작성 창에 결과를 담아 엽니다"),
-                            false,
-                            share::threads_url,
-                            t(lang, "Threads 작성 창을 열었습니다."),
-                        ),
-                        // No prefilled-text support: the caption is copied, the home page opens.
-                        (
-                            "Facebook",
-                            t(lang, "캡션을 복사하고 페이스북을 엽니다"),
-                            true,
-                            |_| share::facebook_url().to_string(),
-                            t(lang, "캡션을 복사했습니다. 페이스북에 붙여넣으세요."),
-                        ),
-                        (
-                            "Instagram",
-                            t(lang, "캡션을 복사하고 인스타그램을 엽니다"),
-                            true,
-                            |_| share::instagram_url().to_string(),
-                            t(lang, "캡션을 복사했습니다. 인스타그램에 붙여넣으세요."),
-                        ),
-                    ];
-                    for (name, hint, copies, url, done) in sites {
-                        ui.add_space(3.0);
-                        if action_row(ui, pal, Icon::Share, name, hint, false).clicked() {
-                            let text = combined_results(&self.nodes);
-                            self.status = if crate::gui::open_external(url(&text)) {
-                                done
-                            } else {
-                                t(lang, "브라우저를 열지 못했습니다.")
-                            }
-                            .to_string();
-                            if copies {
-                                ctx.copy_text(text);
-                            }
-                        }
-                    }
-                });
-                group(ui, pal, t(lang, "파일"), |ui| {
-                    if action_row(
-                        ui,
-                        pal,
-                        Icon::Save,
-                        t(lang, "문서 저장"),
+                    .to_string();
+                }
+                // (name, what it does, copies the text too, its page, the status line)
+                type Site = (&'static str, &'static str, bool, fn(&str) -> String, &'static str);
+                let sites: [Site; 5] = [
+                    (
+                        "X",
+                        t(lang, "X 작성 창에 앞부분을 담아 엽니다 (한글 약 140자)"),
+                        false,
+                        share::x_url,
+                        t(lang, "X 작성 창을 열었습니다."),
+                    ),
+                    (
+                        "LinkedIn",
+                        t(lang, "글을 복사하고 LinkedIn 작성 창을 엽니다"),
+                        true,
+                        share::linkedin_url,
                         t(
                             lang,
-                            "Markdown·텍스트, 또는 표(CSV·JSON: id·상태·모델·토큰·비용·답)",
+                            "LinkedIn 작성 창을 열었습니다. 비어 있으면 붙여넣으세요 (글은 복사됨).",
                         ),
+                    ),
+                    (
+                        "Threads",
+                        t(lang, "Threads 작성 창에 결과를 담아 엽니다"),
                         false,
-                    )
-                    .clicked()
-                    {
-                        self.file_dialogs.ask(FileFor::SaveResults, lang);
-                    }
-                    ui.add_space(3.0);
-                    if action_row(
-                        ui,
-                        pal,
-                        Icon::Eye,
-                        t(lang, "이미지 저장"),
-                        t(lang, "제목과 답을 그림 한 장(PNG)으로 저장합니다"),
-                        false,
-                    )
-                    .clicked()
-                    {
-                        self.file_dialogs.ask(FileFor::SaveResultImage, lang);
-                    }
-                    ui.add_space(3.0);
-                    // The few that failed among many, as a table to paste.
-                    if action_row(
-                        ui,
-                        pal,
-                        Icon::Warn,
-                        t(lang, "실패만 복사 (CSV)"),
-                        t(lang, "실패·건너뜀 결과를 표로 복사합니다"),
-                        false,
-                    )
-                    .clicked()
-                    {
-                        ctx.copy_text(share::results_table(&self.nodes, false, true));
-                        self.status = t(lang, "실패·건너뜀 결과를 표로 복사했습니다.").to_string();
+                        share::threads_url,
+                        t(lang, "Threads 작성 창을 열었습니다."),
+                    ),
+                    // No prefilled-text support: the caption is copied, the home page opens.
+                    (
+                        "Facebook",
+                        t(lang, "캡션을 복사하고 페이스북을 엽니다"),
+                        true,
+                        |_| share::facebook_url().to_string(),
+                        t(lang, "캡션을 복사했습니다. 페이스북에 붙여넣으세요."),
+                    ),
+                    (
+                        "Instagram",
+                        t(lang, "캡션을 복사하고 인스타그램을 엽니다"),
+                        true,
+                        |_| share::instagram_url().to_string(),
+                        t(lang, "캡션을 복사했습니다. 인스타그램에 붙여넣으세요."),
+                    ),
+                ];
+                // One row for them all: five with the same picture filled the page.
+                let names = sites.map(|s| s.0).join(" · ");
+                let row = MenuRow::new(Icon::Share, t(lang, "SNS에 올리기"))
+                    .tip(&names)
+                    .show(ui, pal);
+                egui::Popup::menu(&row).show(|ui| {
+                    for (name, hint, copies, url, done) in sites {
+                        if !ui.button(name).on_hover_text(hint).clicked() {
+                            continue;
+                        }
+                        let text = combined_results(&self.nodes);
+                        self.status = if crate::gui::open_external(url(&text)) {
+                            done
+                        } else {
+                            t(lang, "브라우저를 열지 못했습니다.")
+                        }
+                        .to_string();
+                        if copies {
+                            ctx.copy_text(text);
+                        }
+                        ui.close();
                     }
                 });
-                group(ui, pal, t(lang, "합친 결과 미리보기"), |ui| {
-                    output_frame(&ctx).show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("combined-preview")
-                            .max_height(220.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(crate::node::combined_preview(
-                                        &self.nodes,
-                                        lang,
-                                    ))
+                menu_section(ui, t(lang, "파일"));
+                if MenuRow::new(Icon::Save, t(lang, "문서 저장"))
+                    .tip(t(
+                        lang,
+                        "Markdown·텍스트, 또는 표(CSV·JSON: id·상태·모델·토큰·비용·답)",
+                    ))
+                    .show(ui, pal)
+                    .clicked()
+                {
+                    self.file_dialogs.ask(FileFor::SaveResults, lang);
+                }
+                if MenuRow::new(Icon::Eye, t(lang, "이미지 저장"))
+                    .tip(t(lang, "제목과 답을 그림 한 장(PNG)으로 저장합니다"))
+                    .show(ui, pal)
+                    .clicked()
+                {
+                    self.file_dialogs.ask(FileFor::SaveResultImage, lang);
+                }
+                // The few that failed among many, as a table to paste.
+                if MenuRow::new(Icon::Warn, t(lang, "실패만 복사 (CSV)"))
+                    .tip(t(lang, "실패·건너뜀 결과를 표로 복사합니다"))
+                    .show(ui, pal)
+                    .clicked()
+                {
+                    ctx.copy_text(share::results_table(&self.nodes, false, true));
+                    self.status = t(lang, "실패·건너뜀 결과를 표로 복사했습니다.").to_string();
+                }
+                menu_section(ui, t(lang, "합친 결과 미리보기"));
+                output_frame(&ctx).show(ui, |ui| {
+                    // The page's width, as the group around it gave it.
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("combined-preview")
+                        .max_height(220.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(crate::node::combined_preview(&self.nodes, lang))
                                     .wrap()
                                     .selectable(true),
-                                );
-                            });
-                    });
+                            );
+                        });
                 });
             });
     }
@@ -1087,6 +1086,33 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No two analyses look the same on the AI page, and the two rails share no name.
+    #[test]
+    fn rows_and_rails_are_told_apart() {
+        use crate::liveai::Kind;
+        let kinds = [
+            Kind::Report,
+            Kind::Summary,
+            Kind::Insight,
+            Kind::Remark,
+            Kind::FactCheck,
+            Kind::CrossCheck,
+            Kind::Changes,
+        ];
+        for (i, a) in kinds.iter().enumerate() {
+            for b in &kinds[i + 1..] {
+                assert_ne!(analysis_icon(*a), analysis_icon(*b), "{a:?} {b:?}");
+            }
+        }
+        for right in RightPage::ALL {
+            for left in crate::menupage::MenuPage::ALL {
+                for lang in Lang::ALL {
+                    assert_ne!(right.rail_text(lang), left.label(lang), "{lang:?}");
+                }
+            }
+        }
+    }
 
     /// The left page gives way first, then the right one; the canvas keeps its room.
     #[test]

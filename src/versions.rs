@@ -34,6 +34,8 @@ const RUNTIME: &[&str] = &[
     "last_usage",
     "last_cost",
     "prev_output",
+    "output_edited",
+    "kept_edit",
     "last_done",
     "input_legacy",
 ];

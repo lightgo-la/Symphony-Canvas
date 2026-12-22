@@ -631,6 +631,8 @@ pub struct App {
     /// The window title last sent, so it is sent again only when it changes.
     pub(crate) shown_title: String,
     pub(crate) file_dialogs: crate::filedialog::FileDialogs,
+    /// The selected save node's form, as last looked at.
+    pub(crate) form_seen: crate::formcheck::FormLook,
     pub(crate) autosaver: crate::store::AutosaveWorker,
     /// Click-edited settings as they were when the pointer went down.
     pub(crate) press_fields: Vec<(usize, crate::node::NodeFields)>,
@@ -663,6 +665,8 @@ pub struct App {
     pub(crate) results_win_wrap: bool,
     /// Node id shown in the node-output standalone window (OS window).
     pub(crate) output_window: Option<usize>,
+    /// The window an output or a draft is corrected in (OS window).
+    pub(crate) edit_win: Option<crate::editwin::EditWin>,
     /// Drag/resize gesture start: (pinned ids, already-overlapping neighbor ids).
     /// Kept in memory only so drop resolves just the newly created overlaps.
     pub(crate) drop_baseline: Option<(Vec<usize>, Vec<usize>)>,
@@ -712,6 +716,8 @@ pub struct App {
     /// Saved plans (loaded when the window opens) and the name for the next save.
     pub(crate) blueprint_lib: Option<Vec<crate::blueprint::SavedBlueprint>>,
     pub(crate) blueprint_save_name: String,
+    /// The library opens unfolded on the next frame (the "Samples" row asked for it).
+    pub(crate) blueprint_show_library: bool,
     /// Alarm delivery job + last result. View state, not saved.
     pub(crate) alarm_job: Option<PendingJob>,
     pub(crate) alarm_status: String,
@@ -829,6 +835,9 @@ pub struct App {
     pub(crate) skill_ab: Vec<(usize, usize, usize, String)>,
     /// A background skill job (draft, trigger evaluation, upload) and what it is.
     pub(crate) skill_job: Option<(crate::run::PendingJob, crate::skillapp::SkillJob)>,
+    /// Cut answers being gone on with, and the node whose next job is one.
+    pub(crate) write_on: HashMap<usize, crate::writeon::WriteOn>,
+    pub(crate) write_on_for: Option<usize>,
     /// AI summary / insight / remark / report on the live results (web-grounded).
     pub(crate) live_ai: crate::liveai::LiveAi,
     /// MCP server skills whose SKILL.md is being read after approval.
@@ -957,6 +966,7 @@ impl App {
             tiles_painted: None,
             shown_title: String::new(),
             file_dialogs: Default::default(),
+            form_seen: Default::default(),
             autosaver: Default::default(),
             press_fields: Vec::new(),
             raise_output_window: false,
@@ -974,6 +984,7 @@ impl App {
             results_win_follow: true,
             results_win_wrap: true,
             output_window: None,
+            edit_win: None,
             drop_baseline: None,
             selected: HashSet::new(),
             overlay_rects: Vec::new(),
@@ -1001,6 +1012,7 @@ impl App {
             blueprint_extend: false,
             blueprint_lib: None,
             blueprint_save_name: String::new(),
+            blueprint_show_library: false,
             alarm_job: None,
             alarm_status: String::new(),
             alarm_queue: std::collections::VecDeque::new(),
@@ -1084,6 +1096,8 @@ impl App {
             blueprint_extra: String::new(),
             skill_ab: Vec::new(),
             skill_job: None,
+            write_on: Default::default(),
+            write_on_for: None,
             live_ai: Default::default(),
             skill_report: String::new(),
             mcp_skill_fetch: Vec::new(),
@@ -1229,6 +1243,7 @@ impl App {
             self.extras.doc_id = crate::versions::new_doc_id();
         }
         self.config = doc.config;
+        crate::commands::adopt_old_page_keys(&mut self.config.keymap);
         self.doc_dirty = self.config.doc_dirty;
         let names: Vec<&str> = self
             .config
@@ -1243,6 +1258,18 @@ impl App {
         // Language comes from the file just loaded, not the pre-restore default.
         if let Some(note) = backup_note {
             self.status = note;
+        } else if self.autosave_blocked.is_none() && !self.config.rail5_noted {
+            // Once, for who knew the seven-page rail: where its make and edit pages went.
+            self.config.rail5_noted = true;
+            self.dirty = true;
+            let lang = self.config.lang;
+            self.status = t(
+                lang,
+                "왼쪽 메뉴를 다섯 칸으로 줄였습니다. {make}·{edit}은 이제 {node} 페이지에 있고, Alt+숫자도 새 순서를 따릅니다.",
+            )
+            .replace("{make}", t(lang, "만들기"))
+            .replace("{edit}", t(lang, "편집"))
+            .replace("{node}", crate::menupage::MenuPage::Node.label(lang));
         } else if self.autosave_blocked.is_none() {
             self.status = t(self.config.lang, "이전 작업을 불러왔습니다.").to_string();
         }
@@ -2019,6 +2046,7 @@ impl App {
         self.results_win_follow = true;
         self.results_win_wrap = true;
         self.output_window = None;
+        self.edit_win = None;
         self.seed_sample_nodes();
         self.undo.clear();
         if let Some(s) = safety {
@@ -2407,6 +2435,7 @@ impl App {
         self.approvals.clear();
         self.mcp_asks.clear();
         self.streams.clear();
+        self.write_on.clear();
         self.skill_ab.clear();
         self.runctl.clear_jobs();
     }
@@ -2451,6 +2480,7 @@ impl App {
         self.title_focus_pending = false;
         self.tool_menu_for = None;
         self.output_window = None;
+        self.edit_win = None;
         self.open_ctx.clear();
         self.prev_open.clear();
         self.link_add_open.clear();
@@ -2661,6 +2691,10 @@ impl App {
                     .is_some_and(|p| !crate::media::is_own_media(p))
             {
                 node.image_path = None;
+            }
+            // A form names a file on this PC, read into what the node saves.
+            if !own {
+                node.form_file = None;
             }
             crate::store::sanitize_node_floats(node);
         }
@@ -2998,6 +3032,13 @@ impl App {
         self.mark_dirty();
     }
 
+    /// 100%, with the canvas's origin at the view's corner (window (0,0) is under the menu).
+    pub(crate) fn zoom_home(&mut self) {
+        self.zoom = 1.0;
+        self.canvas = self.central_rect.map_or([0.0, 0.0], |r| [r[0], r[1]]);
+        self.mark_dirty();
+    }
+
     /// Screen point to canvas coordinates.
     pub(crate) fn to_canvas(&self, p: [f32; 2]) -> [f32; 2] {
         let z = self.zoom.max(crate::zoom::MIN_ZOOM);
@@ -3133,6 +3174,7 @@ impl App {
                 copy.prune_branches();
                 // Clipboard text is outside data, like an imported file.
                 copy.attachments.clear();
+                copy.form_file = None;
                 if foreign {
                     copy.trust_inputs = false;
                     if copy.needs_trust() {

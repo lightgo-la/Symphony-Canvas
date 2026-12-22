@@ -46,6 +46,8 @@ pub(crate) enum FileFor {
     /// view's center.
     ImportTable(Option<[f32; 2]>),
     AttachFiles(usize),
+    /// A company form for this save node (by id).
+    FormFile(usize),
     SkillDir,
     FileNodeDir,
     /// A folder for the knowledge base of this name. By name, not by place in the list:
@@ -181,6 +183,9 @@ impl FileFor {
                     .pick_files()
                     .unwrap_or_default();
             }
+            Self::FormFile(_) => new()
+                .add_filter(t(lang, "워드·엑셀 양식"), crate::formfill::FORM_EXTENSIONS)
+                .pick_file(),
             Self::SkillDir | Self::FileNodeDir | Self::KnowledgeDir(_) => new().pick_folder(),
         };
         picked.into_iter().collect()
@@ -398,6 +403,7 @@ impl App {
                     self.attach_files(id, paths.iter().map(|p| p.display().to_string()).collect());
                 }
             }
+            FileFor::FormFile(id) => self.set_form_file(id, &path.display().to_string()),
             FileFor::SkillDir => {
                 self.config.skill_dirs.push(path.display().to_string());
                 self.mark_dirty();

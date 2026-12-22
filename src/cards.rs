@@ -141,6 +141,18 @@ pub(crate) enum NodeAction {
     Unlink(usize),
     UnlinkAll,
     OutputWindow,
+    /// Opens the editor on its output.
+    EditOutput,
+    /// Opens the editor on the draft it waits with.
+    EditDraft,
+    /// Runs the nodes after it, not it.
+    RunAfter,
+    /// Reads back the file it saved.
+    ReadBack,
+    /// The hand-corrected output a run replaced goes back in.
+    PutBackEdit,
+    /// The rest of a cut answer: asked for, or no longer.
+    WriteOn(bool),
 }
 
 /// Per-item commit action for the inspector (results panel). Applied when show ends.
@@ -1290,6 +1302,8 @@ pub(crate) enum NodeMenuPick {
     CopyTitle,
     CopyOutput,
     OutputWindow,
+    EditOutput,
+    RunAfter,
     /// The first table of its output, as a table on the canvas.
     OutputTable,
     Memo,
@@ -2178,6 +2192,12 @@ fn node_menu_ui(
     if menu_item(ui, info.has_output, t(lang, "출력 창으로 보기"), "") {
         pick = Some(P::OutputWindow);
     }
+    if menu_item(ui, info.has_output, t(lang, "출력 편집"), "") {
+        pick = Some(P::EditOutput);
+    }
+    if menu_item(ui, info.has_output, t(lang, "뒤 노드만 실행"), "") {
+        pick = Some(P::RunAfter);
+    }
     if info.has_table && menu_item(ui, true, t(lang, "출력의 표를 캔버스에 놓기"), "") {
         pick = Some(P::OutputTable);
     }
@@ -2658,47 +2678,33 @@ impl App {
         let lang = self.config.lang;
         let now = chrono::Local::now();
         let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
-            let label = if self.sched_open {
-                t(lang, "예약 닫기")
-            } else {
-                t(lang, "예약 설정")
-            };
-            if ui
-                .selectable_label(self.sched_open, label)
-                .on_hover_text(t(
-                    lang,
-                    "전체 실행을 정한 시각·요일·간격에 자동으로 시작합니다",
-                ))
-                .clicked()
-            {
-                self.sched_open = !self.sched_open;
-            }
-            let sched = &self.config.schedule;
-            if sched.enabled {
-                match sched.next_due(now) {
-                    Some(due) => {
-                        ui.label(
-                            egui::RichText::new(
-                                t(lang, "다음 {at} · {left}")
-                                    .replace("{at}", &short_when(due, lang))
-                                    .replace("{left}", &until_text(due, now, lang)),
-                            )
-                            .strong(),
-                        );
-                    }
-                    None => {
-                        ui.label(subtle(idle_text(sched.idle_reason(now), lang)));
-                    }
-                }
-            } else {
-                ui.label(subtle(t(lang, "예약 꺼짐")));
-            }
-        });
+        let pal = palette(self.config.theme);
+        // One row: the schedule's state (the next run and how long to it), which opens the
+        // editor under it.
+        let sched = &self.config.schedule;
+        let state = match (sched.enabled, sched.next_due(now)) {
+            (true, Some(due)) => t(lang, "다음 {at} · {left}")
+                .replace("{at}", &short_when(due, lang))
+                .replace("{left}", &until_text(due, now, lang)),
+            (true, None) => idle_text(sched.idle_reason(now), lang).to_string(),
+            (false, _) => t(lang, "예약 꺼짐").to_string(),
+        };
+        let fold = if self.sched_open { "−" } else { "›" };
+        if crate::gui::MenuRow::new(crate::gui::Icon::Clock, &state)
+            .value(fold)
+            .tip(t(
+                lang,
+                "전체 실행을 정한 시각·요일·간격에 자동으로 시작합니다",
+            ))
+            .open(self.sched_open)
+            .show(ui, &pal)
+            .clicked()
+        {
+            self.sched_open = !self.sched_open;
+        }
         if !self.sched_open {
             return;
         }
-        let pal = palette(self.config.theme);
         hud_card_frame(pal.window, pal.faint).show(ui, |ui| {
             let sched = &mut self.config.schedule;
             if ui
@@ -5010,6 +5016,8 @@ impl App {
             P::Link => return Some(NodeAction::ArmLink),
             P::UnlinkAll => return Some(NodeAction::UnlinkAll),
             P::OutputWindow => return Some(NodeAction::OutputWindow),
+            P::EditOutput => return Some(NodeAction::EditOutput),
+            P::RunAfter => return Some(NodeAction::RunAfter),
             P::ZoomTo => return Some(NodeAction::ZoomTo),
             P::PickImage => self.file_dialogs.ask(FileFor::CardImage(id), lang),
             P::Toggle
@@ -5777,15 +5785,25 @@ impl App {
                 let on_canvas = Some((bare_canvas, on_fill(bare_canvas)));
                 if self.nodes.len() < 4 && !self.shooting {
                     let mut bottom = ui.cursor().top();
-                    crate::theme::with_subtle_on(on_canvas, || {
-                        for tip in [
-                            "빈 곳 드래그: 캔버스 이동 · 설정에서 AI·MCP 연결",
-                            "연결: 동그라미 드래그 · 카드의 → 연결 버튼 · L(선택 연결)",
-                            "휠: 확대/축소 · 긴 글 위는 내용 스크롤",
-                            "Shift+드래그: 박스 선택 · 선 ×·카드 ×: 연결 끊기 · Delete: 선택 삭제",
-                        ] {
-                            bottom = ui.label(subtle(t(lang, tip))).rect.bottom();
-                        }
+                    // Clear of the canvas's edge: its dotted line and the menu's grip ran
+                    // over their first letters.
+                    let room = egui::Margin {
+                        left: 14,
+                        right: 8,
+                        top: 4,
+                        bottom: 0,
+                    };
+                    egui::Frame::new().inner_margin(room).show(ui, |ui| {
+                        crate::theme::with_subtle_on(on_canvas, || {
+                            for tip in [
+                                "빈 곳 드래그: 캔버스 이동 · 설정에서 AI·MCP 연결",
+                                "연결: 동그라미 드래그 · 카드의 → 연결 버튼 · L(선택 연결)",
+                                "휠: 확대/축소 · 긴 글 위는 내용 스크롤",
+                                "Shift+드래그: 박스 선택 · 선 ×·카드 ×: 연결 끊기 · Delete: 선택 삭제",
+                            ] {
+                                bottom = ui.label(subtle(t(lang, tip))).rect.bottom();
+                            }
+                        });
                     });
                     // The first-run cards are laid out below this (they covered the tips).
                     ctx.data_mut(|d| d.insert_temp(canvas_tips_bottom_id(), bottom));
@@ -6378,15 +6396,21 @@ impl App {
                                 self.zoom_step(1.0 / 1.2);
                             }
                             let pct = format!("{}%", (self.zoom * 100.0).round() as i32);
-                            if ui
+                            let pct_resp = ui
                                 .add(
                                     egui::Button::new(egui::RichText::new(pct).monospace())
                                         .frame(false)
                                         .min_size(egui::vec2(44.0, 0.0)),
                                 )
-                                .on_hover_text(t(lang, "100%로 · Ctrl+0"))
-                                .clicked()
-                            {
+                                .on_hover_text(t(lang, "100%로 · Ctrl+0"));
+                            // The origin to the view's corner: the view page had it.
+                            pct_resp.context_menu(|ui| {
+                                if ui.button(t(lang, "100%·원점")).clicked() {
+                                    self.zoom_home();
+                                    ui.close();
+                                }
+                            });
+                            if pct_resp.clicked() {
                                 self.zoom_reset();
                             }
                             if ui
@@ -6857,6 +6881,11 @@ impl App {
                                 } else if self.pending.contains_key(&node.id) {
                                     ui.spinner();
                                     ui.label(subtle(t(lang, "생성 중…")));
+                                } else if node.answer_cut() {
+                                    ui.label(
+                                        egui::RichText::new(t(lang, "출력 한도에서 잘린 답"))
+                                            .color(WAIT_AMBER),
+                                    );
                                 }
                                 if ui.button(t(lang, "복사")).clicked() {
                                     ctx.copy_text(node.output.clone());
@@ -7253,6 +7282,10 @@ impl App {
                 .iter()
                 .filter_map(|id| source(id).map(|n| (n.id, n.output.chars().take(150).collect())))
                 .collect();
+            let has_after = {
+                let id = self.nodes[index].id;
+                self.nodes.iter().any(|n| n.inputs.contains(&id))
+            };
             let node = &mut self.nodes[index];
             // constrain(false): the egui default (true) drags off-screen cards into the viewport,
             // piling them up at the edges. On an unlimited map pos is the truth, and
@@ -8030,6 +8063,14 @@ impl App {
                                 if ui.small_button(t(lang, "거절")).clicked() {
                                     actions.push((node_id, NodeAction::Decide(false)));
                                 }
+                                if !held
+                                    && ui
+                                        .small_button(t(lang, "편집"))
+                                        .on_hover_text(t(lang, "승인 전에 초안을 글·표로 고칩니다"))
+                                        .clicked()
+                                {
+                                    actions.push((node_id, NodeAction::EditDraft));
+                                }
                             });
                             if auto_approve_line(ui, lang, auto_left) {
                                 actions.push((node_id, NodeAction::PauseAuto));
@@ -8285,6 +8326,14 @@ impl App {
                                         .clicked()
                                     {
                                         actions.push((node_id, NodeAction::Decide(false)));
+                                    }
+                                    if !held
+                                        && ui
+                                            .button(t(lang, "편집"))
+                                            .on_hover_text(t(lang, "승인 전에 초안을 글·표로 고칩니다"))
+                                            .clicked()
+                                    {
+                                        actions.push((node_id, NodeAction::EditDraft));
                                     }
                                 });
                                 if auto_approve_line(ui, lang, auto_left) {
@@ -9164,6 +9213,18 @@ impl App {
                                     )
                                     .on_hover_text(t(lang, "이 노드만 쓰는 AI 공급자"));
                                 }
+                                if node.output_edited && !node.output.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(t(lang, "고침"))
+                                            .small()
+                                            .strong()
+                                            .color(crate::theme::warn_ink(ui)),
+                                    )
+                                    .on_hover_text(t(
+                                        lang,
+                                        "손으로 고친 출력입니다. AI 답은 '이전 출력'에 있고, 다시 실행하면 고친 출력이 '이전 출력'으로 옮겨집니다.",
+                                    ));
+                                }
                                 if node.prev_output.as_ref().is_some_and(|p| !p.is_empty()) {
                                     let open = self.prev_open.contains(&node_id);
                                     if ui
@@ -9181,6 +9242,18 @@ impl App {
                                             self.prev_open.insert(node_id);
                                         }
                                     }
+                                }
+                                if node.kept_edit.is_some()
+                                    && !busy
+                                    && ui
+                                        .small_button(t(lang, "고친 글 되돌리기"))
+                                        .on_hover_text(t(
+                                            lang,
+                                            "실행으로 바뀐 출력 대신, 직접 고쳤던 글을 다시 넣습니다",
+                                        ))
+                                        .clicked()
+                                {
+                                    actions.push((node_id, NodeAction::PutBackEdit));
                                 }
                                 // Disable the copy button for empty output.
                                 let copy_btn = ui.add_enabled(
@@ -9203,6 +9276,46 @@ impl App {
                                     .clicked()
                                 {
                                     actions.push((node_id, NodeAction::OutputWindow));
+                                }
+                                let edit_btn = ui.add_enabled(
+                                    !node.output.is_empty() && !busy,
+                                    egui::Button::new(t(lang, "편집")),
+                                );
+                                if edit_btn
+                                    .on_hover_text(t(lang, "출력을 글·표로 고칩니다"))
+                                    .clicked()
+                                {
+                                    actions.push((node_id, NodeAction::EditOutput));
+                                }
+                                if node.output_edited
+                                    && !busy
+                                    && has_after
+                                    && ui
+                                        .button(t(lang, "뒤 노드만 실행"))
+                                        .on_hover_text(t(
+                                            lang,
+                                            "이 노드는 다시 실행하지 않고, 고친 출력으로 뒤 노드만 실행합니다",
+                                        ))
+                                        .clicked()
+                                {
+                                    actions.push((node_id, NodeAction::RunAfter));
+                                }
+                                if !busy
+                                    && matches!(
+                                        node.mode,
+                                        crate::node::NodeMode::FileWrite
+                                            | crate::node::NodeMode::SystemWrite
+                                    )
+                                    && crate::editwin::readable_file(&node.output).is_some()
+                                    && ui
+                                        .button(t(lang, "파일 다시 읽기"))
+                                        .on_hover_text(t(
+                                            lang,
+                                            "엑셀·워드에서 고친 저장 파일을 다시 읽어 이 노드의 출력으로 넣습니다",
+                                        ))
+                                        .clicked()
+                                {
+                                    actions.push((node_id, NodeAction::ReadBack));
                                 }
                                 // Generated audio plays in the default player.
                                 if let Some(apath) = node.audio_path.clone()
@@ -9247,6 +9360,12 @@ impl App {
                                 let stat_resp = ui.add(egui::Label::new(subtle(stat)).wrap());
                                 if let Some(u) = &node.last_usage {
                                     stat_resp.on_hover_text(usage_detail(lang, u));
+                                }
+                                let going = self.write_on.contains_key(&node_id);
+                                if let Some(on) =
+                                    crate::writeon::cut_row(ui, lang, node, going, busy)
+                                {
+                                    actions.push((node_id, NodeAction::WriteOn(on)));
                                 }
                             }
                             // While it runs, the answer so far (streaming providers send it in pieces).
@@ -9929,6 +10048,15 @@ impl App {
                 NodeAction::PauseAuto => self.pause_auto_approve(id),
                 NodeAction::Delete => self.delete_node(id),
                 NodeAction::OutputWindow => self.open_output_window(id),
+                NodeAction::EditOutput => self.open_edit(crate::editwin::Target::Output(id)),
+                NodeAction::EditDraft => self.open_edit(crate::editwin::Target::Draft(id)),
+                NodeAction::RunAfter => {
+                    self.run_after(id);
+                }
+                NodeAction::ReadBack => self.open_read_back(id),
+                NodeAction::PutBackEdit => self.put_back_edit(id),
+                NodeAction::WriteOn(true) => self.write_on(id),
+                NodeAction::WriteOn(false) => self.stop_write_on(id),
                 NodeAction::OpenTools => {
                     self.tool_menu_for = Some(id);
                     self.tool_args = "{}".to_string();
