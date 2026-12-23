@@ -7,8 +7,8 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 > **A zero-lag, local-first Rust desktop canvas for orchestrating multi-provider LLM pipelines, bidirectional MCP agents, local RAG knowledge bases, dataset evaluation suites, and native Office/HWPX/PDF report generation — engineered to scale smoothly to 5,000+ nodes.**
-<img width="2224" height="1120" alt="SymphonyCanvas" src="https://github.com/user-attachments/assets/41010797-4bc1-4495-b898-0490bee23c0a" />
-<details>
+<img width="2185" height="1107" alt="SymphonyCanvas_0" src="https://github.com/user-attachments/assets/5b77b0b0-7795-4df7-a67d-e72dd6396267" />
+
 <summary><b>🇰🇷 한국어 요약 (Korean Overview)</b></summary>
 
 <br>
