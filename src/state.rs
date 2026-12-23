@@ -1996,15 +1996,17 @@ impl App {
         let margin = 24.0_f32;
         // The grid's gaps, as `tile_positions_sized` leaves them: cards drawn a few px wider
         // than TILE_W (332-334 at about 70%) overlapped their neighbours with none, and
-        // Linux's Noto CJK draws a card some 18 px taller than TILE_H.
-        let (gap_x, gap_y) = (16.0_f32, 40.0_f32);
+        // Linux's Noto CJK draws a card up to 57 px taller than TILE_H, zoomed out.
+        let (gap_x, gap_y) = (16.0_f32, 64.0_f32);
         let top = tips_bottom.map_or(margin, |b| (b - c[1]).max(0.0) + 12.0);
         let (avail_w, avail_h) = ((c[2] - c[0]).max(1.0), (c[3] - c[1]).max(1.0));
         // The column count that keeps the cards largest; full size whenever it fits.
         let fit = |cols: usize| {
             let rows = count.div_ceil(cols) as f32;
             let need_w = 2.0 * margin + cols as f32 * (TILE_W + gap_x) - gap_x;
-            let need_h = rows * (TILE_H + gap_y) - gap_y;
+            // The last row grows past TILE_H as the others do: with no room kept for it, its
+            // card ended a pixel below the canvas on Ubuntu. The margin takes the rest.
+            let need_h = rows * (TILE_H + gap_y) - 16.0;
             (avail_w / need_w)
                 .min((avail_h - top - margin).max(1.0) / need_h)
                 .min(1.0)

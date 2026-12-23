@@ -1318,21 +1318,36 @@ pub(crate) mod tests {
             2,
             "setup"
         );
-        let me = std::env::var("USERNAME").unwrap();
-        let acl = |args: &[&str]| {
-            assert!(
-                std::process::Command::new("icacls")
-                    .arg(&c)
-                    .args(args)
-                    .output()
-                    .unwrap()
-                    .status
-                    .success()
-            )
+        // The folder's list cannot be read, but a file in it can.
+        #[cfg(windows)]
+        let shut = |shut: bool| {
+            let me = std::env::var("USERNAME").unwrap();
+            let (what, who) = if shut {
+                ("/deny", format!("{me}:(RD)"))
+            } else {
+                ("/remove:d", me)
+            };
+            let done = std::process::Command::new("icacls")
+                .arg(&c)
+                .args([what, &who])
+                .output()
+                .unwrap();
+            assert!(done.status.success());
         };
-        acl(&["/deny", &format!("{me}:(RD)")]);
+        #[cfg(unix)]
+        let shut = |shut: bool| {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if shut { 0o311 } else { 0o755 };
+            std::fs::set_permissions(&c, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        shut(true);
+        // Root reads it all the same: nothing to see then.
+        let closed = std::fs::read_dir(&c).is_err();
         let got = build(&cfg, &WordEmbedder, &none, &|_, _| {});
-        acl(&["/remove:d", &me]);
+        shut(false);
+        if !closed {
+            return;
+        }
         let got = got.unwrap();
         assert_eq!(
             got.files.len(),

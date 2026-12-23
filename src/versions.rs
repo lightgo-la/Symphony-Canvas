@@ -1031,12 +1031,15 @@ mod repro1223 {
     fn r23_s7_unplugged_drive_is_gone() {
         let d = crate::store::TestDir::new("r23_life");
         std::fs::create_dir_all(d.path().join("doc")).unwrap();
-        std::fs::write(
-            d.path().join("doc").join(super::FILES),
-            "Q:\\work\\a.json\n",
-        )
-        .unwrap();
-        assert!(!std::path::Path::new("Q:\\").exists(), "setup");
+        let (drive, file) = if cfg!(windows) {
+            ("Q:\\", "Q:\\work\\a.json\n")
+        } else if cfg!(target_os = "macos") {
+            ("/Volumes/r23-out", "/Volumes/r23-out/work/a.json\n")
+        } else {
+            ("/mnt/r23-out", "/mnt/r23-out/work/a.json\n")
+        };
+        std::fs::write(d.path().join("doc").join(super::FILES), file).unwrap();
+        assert!(!std::path::Path::new(drive).exists(), "setup");
         assert!(!matches!(
             super::life_of(d.path(), "doc"),
             super::Life::Gone
