@@ -199,7 +199,7 @@ fn usage_of(v: &serde_json::Value) -> Option<Usage> {
 }
 
 /// The answer of a whole (not streamed) response.
-fn whole_answer(v: &serde_json::Value) -> Result<LlmOutput, LlmError> {
+fn whole_answer(v: &serde_json::Value, structured: bool) -> Result<LlmOutput, LlmError> {
     let usage = usage_of(v);
     let choice = &v["choices"][0];
     let text = choice["message"]["content"]
@@ -208,14 +208,24 @@ fn whole_answer(v: &serde_json::Value) -> Result<LlmOutput, LlmError> {
         .trim()
         .to_string();
     let finish = choice["finish_reason"].as_str().unwrap_or("");
-    finished(text, finish, usage)
+    finished(text, finish, usage, structured)
 }
 
-fn finished(text: String, finish: &str, usage: Option<Usage>) -> Result<LlmOutput, LlmError> {
+fn finished(
+    text: String,
+    finish: &str,
+    usage: Option<Usage>,
+    structured: bool,
+) -> Result<LlmOutput, LlmError> {
     if finish == "content_filter" {
-        return Err(LlmError::BadResponse(
+        return Err(LlmError::Refused(
             "Gnani의 내용 필터가 답을 막았습니다(content_filter)".to_string(),
-        ));
+        )
+        .with_usage(usage));
+    }
+    // JSON asked for by a schema, cut part way: half an object.
+    if structured && finish == "length" && !text.is_empty() {
+        return Err(LlmError::NoAnswer(crate::llm::JSON_CUT.to_string(), usage));
     }
     if !text.is_empty() {
         return Ok(LlmOutput { text, usage }.cut_if(finish == "length"));
@@ -254,7 +264,7 @@ impl LlmClient for GnaniClient {
             .resp
             .json()
             .map_err(|e| LlmError::BadResponse(crate::llm::trim_error(&e.to_string())))?;
-        whole_answer(&v)
+        whole_answer(&v, req.json_schema.is_some())
     }
 
     /// Server-sent events; a failure part way arrives as one `{"error": …}` event and the
@@ -278,7 +288,7 @@ impl LlmClient for GnaniClient {
                 .json()
                 .map_err(|e| LlmError::BadResponse(crate::llm::trim_error(&e.to_string())))?;
             drop(turn);
-            let out = whole_answer(&v)?;
+            let out = whole_answer(&v, req.json_schema.is_some())?;
             if !(on_delta.borrow_mut())(&out.text) {
                 return Err(LlmError::Cancelled);
             }
@@ -332,7 +342,8 @@ impl LlmClient for GnaniClient {
                 "응답 스트림이 끝나기 전에 끊겼습니다".to_string(),
             ));
         }
-        finished(text.trim().to_string(), &finish, usage)
+        let structured = req.json_schema.is_some();
+        finished(text.trim().to_string(), &finish, usage, structured)
     }
 
     fn chat_tools(

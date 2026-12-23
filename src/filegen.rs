@@ -498,6 +498,33 @@ struct Sheet {
 /// What marks such a sheet in its XML. Excel keeps a sheet's code name when it saves.
 pub(crate) const WORDS_SHEET: &str = "codeName=\"SymphonyWords\"";
 
+/// JSON with the whole numbers past 64 bits and the long fractions in it as words: read as
+/// numbers they came out as others (`12345678901234567890123` as `1.2345678901234568e22`;
+/// 12-23, x8). The rest of the text is as it was.
+pub(crate) fn long_numbers_as_words(text: &str) -> std::borrow::Cow<'_, str> {
+    static LONG: LazyLock<regex::Regex> = LazyLock::new(|| {
+        // A string, or a number of 18 digits or more where a value stands.
+        regex::Regex::new(
+            r#""(?:[^"\\]|\\.)*"|([:\[,]\s*)(-?(?:\d{18,}(?:\.\d+)?|\d+\.\d{17,}))(\s*[,\]}])"#,
+        )
+        .unwrap()
+    });
+    // Two in a row share the comma between them.
+    let once = |t: &str| -> Option<String> {
+        let new = LONG.replace_all(t, |c: &regex::Captures| match c.get(2) {
+            Some(n) if n.as_str().parse::<i64>().is_err() => {
+                format!("{}\"{}\"{}", &c[1], n.as_str(), &c[3])
+            }
+            _ => c[0].to_string(),
+        });
+        (new != t).then(|| new.into_owned())
+    };
+    match once(text) {
+        Some(first) => once(&first).unwrap_or(first).into(),
+        None => text.into(),
+    }
+}
+
 fn json_cell(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::Null => String::new(),
@@ -508,7 +535,7 @@ fn json_cell(value: &serde_json::Value) -> String {
 
 /// Rows from a JSON array of objects or arrays, or from an object's fields.
 fn json_rows(text: &str) -> Option<Vec<Vec<String>>> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&long_numbers_as_words(text)).ok()?;
     match &value {
         serde_json::Value::Array(items)
             if items.iter().all(|i| i.is_object()) && !items.is_empty() =>
@@ -548,23 +575,31 @@ fn json_rows(text: &str) -> Option<Vec<Vec<String>>> {
     }
 }
 
-/// One line of comma-separated text, with `"…"` quoting.
-fn csv_line(line: &str) -> Vec<String> {
-    let mut out = vec![String::new()];
+/// Comma-separated text with `"…"` quoting, line breaks inside quotes too (read line by
+/// line, one such cell and the rows were no table; 12-22, N17).
+fn csv_rows(text: &str) -> Vec<Vec<String>> {
+    let mut rows = vec![vec![String::new()]];
     let mut quoted = false;
-    let mut chars = line.chars().peekable();
+    let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
+        let row = rows.last_mut().expect("one row at least");
+        let cell = row.last_mut().expect("one cell at least");
         match c {
             '"' if quoted && chars.peek() == Some(&'"') => {
                 chars.next();
-                out.last_mut().unwrap().push('"');
+                cell.push('"');
             }
             '"' => quoted = !quoted,
-            ',' if !quoted => out.push(String::new()),
-            _ => out.last_mut().unwrap().push(c),
+            ',' if !quoted => row.push(String::new()),
+            '\n' if !quoted => rows.push(vec![String::new()]),
+            _ => cell.push(c),
         }
     }
-    out.iter().map(|c| c.trim().to_string()).collect()
+    for cell in rows.iter_mut().flatten() {
+        *cell = cell.trim().to_string();
+    }
+    rows.retain(|r| r.iter().any(|c| !c.is_empty()));
+    rows
 }
 
 /// Rows when every line has the same number (two or more) of tab- or comma-separated cells.
@@ -574,7 +609,8 @@ fn delimited_rows(text: &str) -> Option<Vec<Vec<String>>> {
         return None;
     }
     let same = |rows: Vec<Vec<String>>| {
-        (rows[0].len() >= 2 && rows.iter().all(|r| r.len() == rows[0].len())).then_some(rows)
+        (rows.len() >= 2 && rows[0].len() >= 2 && rows.iter().all(|r| r.len() == rows[0].len()))
+            .then_some(rows)
     };
     same(
         lines
@@ -582,12 +618,18 @@ fn delimited_rows(text: &str) -> Option<Vec<Vec<String>>> {
             .map(|l| l.split('\t').map(|c| c.trim().to_string()).collect())
             .collect(),
     )
-    .or_else(|| same(lines.iter().map(|l| csv_line(l)).collect()))
+    .or_else(|| same(csv_rows(text)))
+    // A quote that is one of the words (`5" 모니터,10`) and never closes.
+    .or_else(|| same(lines.iter().flat_map(|l| csv_rows(l)).collect()))
 }
 
 fn sheets(lang: Lang, text: &str) -> Vec<Sheet> {
     let inner = unfenced(text);
-    if let Some(rows) = json_rows(&inner) {
+    let parsed = placed(text);
+    // An answer with tables of its own is a report, a code block of JSON in it a part: the
+    // block took the whole workbook and the tables were gone (12-22, V3).
+    let report = parsed.iter().any(|p| matches!(p.block, Block::Table(_)));
+    if !report && let Some(rows) = json_rows(&inner) {
         return vec![Sheet {
             name: t(lang, "데이터").to_string(),
             rows,
@@ -595,7 +637,6 @@ fn sheets(lang: Lang, text: &str) -> Vec<Sheet> {
             ..Default::default()
         }];
     }
-    let parsed = placed(text);
     let mut out = Vec::new();
     let mut heading_text = None;
     let mut rest = Vec::new();
@@ -677,7 +718,11 @@ fn sheet_names(sheets: &[Sheet]) -> Vec<String> {
             .name
             .chars()
             .filter(|c| !"[]:*?/\\'".contains(*c) && !c.is_control())
-            .take(25)
+            // Excel counts an emoji as two, and takes 31.
+            .scan(0, |units, c| {
+                *units += c.len_utf16();
+                (*units <= 25).then_some(c)
+            })
             .collect();
         let base = if clean.trim().is_empty() {
             format!("Sheet{}", i + 1)
@@ -686,7 +731,7 @@ fn sheet_names(sheets: &[Sheet]) -> Vec<String> {
         };
         let mut name = base.clone();
         let mut n = 2;
-        while used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
+        while used.iter().any(|u| u.to_lowercase() == name.to_lowercase()) {
             name = format!("{base} {n}");
             n += 1;
         }
@@ -925,7 +970,7 @@ fn filter_range(sheet: &Sheet) -> Option<String> {
 
 /// The formats a number cell can take, as (style index, number format id, format code;
 /// empty for Excel's own). Style 0 is plain and 1 the bold header.
-const NUMBER_STYLES: [(usize, u32, &str); 13] = [
+const NUMBER_STYLES: [(usize, u32, &str); 29] = [
     (2, 3, ""),
     (3, 4, ""),
     (4, 9, ""),
@@ -939,6 +984,23 @@ const NUMBER_STYLES: [(usize, u32, &str); 13] = [
     (12, 170, "yyyy-mm-dd"),
     (13, 2, ""),
     (14, 1, ""),
+    (15, 171, "0.0"),
+    (16, 172, "#,##0.0"),
+    (17, 173, "0.000"),
+    (18, 174, "#,##0.000"),
+    (19, 175, "0.0000"),
+    (20, 176, "#,##0.0000"),
+    (21, 177, "#,##0.0\"원\""),
+    (22, 178, "\"₩\"#,##0.00"),
+    (23, 179, "\"$\"#,##0.0"),
+    (24, 180, "0.000%"),
+    (25, 181, "\"₩\"#,##0.0"),
+    // More decimals than the ones above have: as many as the number has.
+    (26, 182, "#,##0.0#########"),
+    (27, 183, "#,##0.0#########\"원\""),
+    (28, 184, "\"₩\"#,##0.0#########"),
+    (29, 185, "\"$\"#,##0.0#########"),
+    (30, 186, "0.0#########%"),
 ];
 
 /// The style of a body cell with a line break in it (wrapped, or Excel shows one line),
@@ -952,28 +1014,69 @@ const BASE_STYLES: usize = NUMBER_STYLES.len() + 4;
 /// The number written in a cell (`1,234.5`, `4,000원`, `₩3,000`, `12.3%`) and whether it is
 /// a percent (0.123): for a company form's cell, which shows it in its own format. `None`
 /// for what `xlsx_value` keeps as words too: a code with a leading zero, a card number.
+#[cfg(test)]
 pub(crate) fn number_in(cell: &str) -> Option<(f64, bool)> {
     let n = written_number(cell.trim())?;
     Some((n.value, n.suffix == Some("%")))
 }
 
-struct Written<'a> {
-    value: f64,
-    prefix: Option<&'a str>,
-    suffix: Option<&'a str>,
+/// A number and how it is written.
+pub(crate) struct Written<'a> {
+    pub(crate) value: f64,
+    /// `₩`, `$`.
+    pub(crate) prefix: Option<&'a str>,
+    /// `%`, `원`.
+    pub(crate) suffix: Option<&'a str>,
     int: String,
     frac: &'a str,
     grouped: bool,
 }
 
-fn written_number(t: &str) -> Option<Written<'_>> {
+impl Written<'_> {
+    /// The number format that shows it as written, with its currency. `None` where Excel's
+    /// General does.
+    pub(crate) fn format(&self) -> Option<String> {
+        let unit = self.prefix.is_some() || self.suffix.is_some();
+        let general = !unit
+            && !self.grouped
+            && self.int.len() <= 11
+            && (!self.frac.ends_with('0') || self.frac.len() > 6);
+        if general {
+            return None;
+        }
+        let mut code = String::new();
+        if let Some(p) = self.prefix {
+            code.push_str(&format!("\"{p}\""));
+        }
+        code.push_str(if self.grouped { "#,##0" } else { "0" });
+        if !self.frac.is_empty() {
+            code.push('.');
+            code.push_str(&"0".repeat(self.frac.len().min(15)));
+        }
+        if let Some(s) = self.suffix {
+            code.push_str(&format!("\"{s}\""));
+        }
+        Some(code)
+    }
+}
+
+/// A telephone number with its country (`+821012345678`): as a number it lost its `+`
+/// (12-23, x7).
+fn dialled(t: &str) -> bool {
+    t.strip_prefix('+')
+        .is_some_and(|d| d.len() >= 8 && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The number `t` is, if it is one. `None` for what `xlsx_value` keeps as words too: a code
+/// with a leading zero, more digits than Excel keeps (a card number).
+pub(crate) fn written_number(t: &str) -> Option<Written<'_>> {
     static NUMBER: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"^([+-]?)(₩|\$)?([+-]?)(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(%|원)?$")
             .unwrap()
     });
     let caps = NUMBER.captures(t)?;
     let (sign_a, sign_b) = (&caps[1], &caps[3]);
-    if !sign_a.is_empty() && !sign_b.is_empty() {
+    if (!sign_a.is_empty() && !sign_b.is_empty()) || dialled(t) {
         return None;
     }
     let suffix = caps.get(6).map(|m| m.as_str());
@@ -982,7 +1085,10 @@ fn written_number(t: &str) -> Option<Written<'_>> {
     if int.len() > 1 && int.starts_with('0') {
         return None;
     }
-    if int.trim_start_matches('0').len() + frac.len() > 15 {
+    // Past 15 digits Excel drops the rest: a card number is words. What is dropped of a
+    // fraction is no loss, and `33.333333333333336` left a total without it (12-22, F7).
+    let digits = int.trim_start_matches('0').len();
+    if digits > 15 || (frac.trim_end_matches('0').is_empty() && digits + frac.len() > 15) {
         return None;
     }
     let mut value: f64 = format!("{int}.{}", if frac.is_empty() { "0" } else { frac })
@@ -1029,26 +1135,49 @@ pub(crate) fn xlsx_value(cell: &str) -> Option<(f64, usize)> {
         grouped,
     } = written_number(t)?;
     // Only where a format shows it as written: `1,200.5` under `#,##0.00` showed
-    // `1,200.50`, and `12.345%` under `0.00%` showed `12.35%`. Those stay words.
+    // `1,200.50`. As many decimals as it has, up to four: `5.0` and `1,200.5` stayed words,
+    // and a total was short of them (12-22, V1).
     let style = match (prefix, suffix, frac.len()) {
         (None, Some("%"), 0) => 4,
         (None, Some("%"), 1) => 5,
         (None, Some("%"), 2) => 6,
-        (None, Some("%"), _) => return None,
+        (None, Some("%"), 3) => 24,
+        // `1,333.33333`, `12.3456%`: as words a total was short of them (12-23, x6). A last
+        // zero no format shows.
+        (_, _, n) if n > 2 && frac.ends_with('0') && (prefix.is_some() || suffix.is_some()) => {
+            return None;
+        }
+        (None, Some("%"), _) => 30,
         (None, Some(_), 0) => 7,
+        (None, Some(_), 1) => 21,
         (None, Some(_), 2) => 8,
+        (None, Some(_), _) => 27,
         (Some("₩"), None, 0) => 9,
+        (Some("₩"), None, 1) => 25,
+        (Some("₩"), None, 2) => 22,
+        (Some("₩"), None, _) => 28,
         (Some("$"), None, 0) => 10,
+        (Some("$"), None, 1) => 23,
         (Some("$"), None, 2) => 11,
+        (Some("$"), None, _) => 29,
         (None, None, 0) if grouped => 2,
+        (None, None, 1) if grouped => 16,
         (None, None, 2) if grouped => 3,
-        // Excel's General shows 11 characters: a longer number turned to `1.23457E+11`.
+        (None, None, 3) if grouped => 18,
+        (None, None, 4) if grouped => 20,
+        (None, None, _) if grouped && !frac.ends_with('0') => 26,
         (None, None, _) if grouped => return None,
+        // Excel's General shows 11 characters: a longer number turned to `1.23457E+11`.
         (None, None, 0) if int.len() > 11 => 14,
         (None, None, 0) => 0,
-        // General drops a last zero (`1.50` showed `1.5`); `0.00` keeps two.
-        (None, None, 2) if frac.ends_with('0') => 13,
-        (None, None, _) if !frac.ends_with('0') && int.len() + frac.len() <= 10 => 0,
+        // General drops a last zero (`1.50` showed `1.5`).
+        (None, None, n) if !frac.ends_with('0') && int.len() + n <= 10 => 0,
+        (None, None, 1) => 15,
+        (None, None, 2) => 13,
+        (None, None, 3) => 17,
+        (None, None, 4) => 19,
+        // A fraction longer than a cell shows (`33.333333333333336`): the cell holds it all.
+        (None, None, _) if !frac.ends_with('0') => 0,
         _ => return None,
     };
     Some((value, style))
@@ -1249,7 +1378,8 @@ fn fixed_range(range: &str) -> String {
 /// CSV and TSV the app writes goes through this (results tables, node files); an `.xlsx`
 /// writes its text cells as inline strings, which Excel never runs.
 pub(crate) fn safe_cell(cell: &str) -> String {
-    if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) && !plain_number(cell) {
+    // `-` by itself is how a table says "none", and no formula.
+    if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) && cell != "-" && !plain_number(cell) {
         format!("'{cell}")
     } else {
         cell.to_string()
@@ -1259,10 +1389,13 @@ pub(crate) fn safe_cell(cell: &str) -> String {
 /// A signed number as people write it (`-1,234`, `-3.5%`, `+5`): a spreadsheet reads it as
 /// the number, and it holds no formula. Marked as text, a column of them turned to words
 /// with a `'` in front. `- 항목` keeps the mark: read as typed, it is a formula (`#NAME?`).
+///
+/// With its unit too (`-4,000원`, `-$3.50`): the mark left them out of the total (12-23, x4).
 fn plain_number(cell: &str) -> bool {
-    static NUMBER: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"^[+-]?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?%?$").unwrap());
-    is_number(cell) || NUMBER.is_match(cell)
+    static NUMBER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^[+-]?[₩$]?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?(%|원)?$").unwrap()
+    });
+    !dialled(cell) && (is_number(cell) || NUMBER.is_match(cell))
 }
 
 #[cfg(test)]
@@ -1271,7 +1404,18 @@ mod safe_cell_tests {
     /// what a spreadsheet would read as a formula is still marked.
     #[test]
     fn signed_numbers_are_not_marked_but_formulas_are() {
-        for cell in ["-1,234", "-3.5%", "+5", "-0.25", "+1,000,000.5", "-12"] {
+        for cell in [
+            "-1,234",
+            "-3.5%",
+            "+5",
+            "-0.25",
+            "+1,000,000.5",
+            "-12",
+            "-",
+            "-4,000원",
+            "-₩1,200",
+            "-$3.50",
+        ] {
             assert_eq!(super::safe_cell(cell), cell, "a number was marked");
         }
         for cell in [
@@ -1279,6 +1423,8 @@ mod safe_cell_tests {
             "=1+1",
             "-1+2",
             "+82 10 1234 5678",
+            "+821012345678",
+            "-4,000원+1",
             "-1,23",
             "@SUM(A1)",
             "-2+3+cmd|' /C calc'!A0",
@@ -1342,8 +1488,8 @@ fn guard_fields(text: &str, separator: char) -> String {
 fn delimited(lang: Lang, text: &str, separator: char, excel_bom: bool) -> String {
     let inner = unfenced(text);
     let found = sheets(lang, text);
-    let table = found.iter().find(|s| s.header);
-    let Some(table) = table else {
+    let tables: Vec<&Sheet> = found.iter().filter(|s| s.header).collect();
+    if tables.is_empty() {
         // Text that is no table, already in the shape asked for or not, stays as written,
         // its formula-like fields made text.
         return format!(
@@ -1351,9 +1497,16 @@ fn delimited(lang: Lang, text: &str, separator: char, excel_bom: bool) -> String
             if excel_bom { "\u{FEFF}" } else { "" },
             guard_fields(&inner, separator)
         );
-    };
+    }
     let mut out = String::from(if excel_bom { "\u{FEFF}" } else { "" });
-    for row in &table.rows {
+    // Every table, two blank lines between them: only the first was saved, and nothing said
+    // the others were not (12-22, V4). `dataprof` reads each as one again (12-23, x3).
+    let blank = [vec![String::new()], vec![String::new()]];
+    let rows = tables.iter().enumerate().flat_map(|(i, table)| {
+        let gap: &[Vec<String>] = if i > 0 { &blank } else { &[] };
+        gap.iter().chain(&table.rows)
+    });
+    for row in rows {
         let line: Vec<String> = row
             .iter()
             .map(|cell| {
@@ -2988,7 +3141,7 @@ mod tests {
                 .lines()
                 .flat_map(|l| {
                     if sep == ',' {
-                        csv_line(l)
+                        csv_rows(l).into_iter().flatten().collect::<Vec<_>>()
                     } else {
                         l.split('\t').map(str::to_string).collect()
                     }
@@ -3180,7 +3333,8 @@ mod tests {
         );
         assert!(sheet.contains(">007<"), "a code stays words: {sheet}");
         let styles = entry(&made("a.xlsx", doc), "xl/styles.xml");
-        assert!(styles.contains("<cellXfs count=\"18\">"), "{styles}");
+        let count = format!("<cellXfs count=\"{}\">", BASE_STYLES + 1);
+        assert!(styles.contains(&count), "{styles}");
         assert!(
             styles.contains("formatCode=\"#,##0&quot;원&quot;\""),
             "{styles}"
@@ -3260,10 +3414,8 @@ mod tests {
             sheet.contains("<c r=\"G2\" s=\"14\"><v>123456789012</v></c>"),
             "{sheet}"
         );
-        assert!(
-            sheet.contains("<c r=\"F2\" s=\"15\" t=\"inlineStr\">"),
-            "{sheet}"
-        );
+        let wrapped = format!("<c r=\"F2\" s=\"{WRAP_STYLE}\" t=\"inlineStr\">");
+        assert!(sheet.contains(&wrapped), "{sheet}");
         let dir = std::env::temp_dir().join(format!("symphony-xlsx-back-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.xlsx");
@@ -3273,19 +3425,41 @@ mod tests {
         assert_eq!(back.unwrap(), rows);
     }
 
-    /// A number Excel would show otherwise is kept as words: `1,200.5` under `#,##0.00`
-    /// showed `1,200.50`, `12.345%` showed `12.35%`, `1.0` under General showed `1`.
+    /// A number goes in with as many decimals as it is written with (as words it was left
+    /// out of a total; 12-22, V1), and stays words where no format shows it as written.
     #[test]
-    fn excel_keeps_as_words_what_a_format_would_change() {
-        for cell in [
-            "1,200.5",
-            "12.345%",
-            "1.0",
-            "4,000.5원",
-            "₩1,000.50",
-            "$3.5",
+    fn excel_shows_a_number_as_it_is_written() {
+        for (cell, v, code) in [
+            ("5.0", 5.0, "0.0"),
+            ("1,200.5", 1200.5, "#,##0.0"),
+            ("12.345%", 0.12345, "0.000%"),
+            ("4,000.5원", 4000.5, "#,##0.0\"원\""),
+            ("₩1,000.50", 1000.5, "\"₩\"#,##0.00"),
+            ("$3.5", 3.5, "\"$\"#,##0.0"),
+            ("1.2300", 1.23, "0.0000"),
+            ("2,000.125", 2000.125, "#,##0.000"),
         ] {
+            let (got, style) = xlsx_value(cell).unwrap_or_else(|| panic!("{cell} is words"));
+            let of = NUMBER_STYLES.iter().find(|s| s.0 == style).map(|s| s.2);
+            assert_eq!((got, of), (v, Some(code)), "{cell}");
+        }
+        for cell in ["1,200.12340", "12.34560%", "1.50000", "1,000.1230원"] {
             assert_eq!(xlsx_value(cell), None, "{cell}");
+        }
+        // As many decimals as each has, read back as written.
+        for cell in [
+            "1,333.33333",
+            "12.3456%",
+            "2,000.125원",
+            "₩1,000.1255",
+            "$3.125",
+            "-1,200.12345",
+        ] {
+            let (table, _) = crate::node::NoteTable::from_rows(vec![vec![cell.to_string()]]);
+            let bytes = xlsx_of_table(Lang::Ko, &table, &look()).unwrap();
+            assert!(xlsx_value(cell).is_some(), "{cell} is words");
+            let back = crate::attach::excel_table(&bytes).unwrap();
+            assert_eq!(back, [[cell]]);
         }
         assert_eq!(xlsx_value("1.50"), Some((1.5, 13)));
         assert_eq!(xlsx_value("123456789012"), Some((123456789012.0, 14)));
@@ -3599,5 +3773,78 @@ mod tests {
         assert_eq!((found[3].indent, first(3)), (2, "  - 안"));
         assert_eq!(found[4].lines, 8..11);
         assert_eq!(placed("```\n열린 채").len(), 1, "a fence left open");
+    }
+}
+
+#[cfg(test)]
+mod repro1223 {
+    use super::*;
+    fn csv(text: &str) -> String {
+        String::from_utf8(
+            render(
+                Lang::Ko,
+                std::path::Path::new("a.csv"),
+                text,
+                "t",
+                &crate::reportdesign::Design::plain(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn r23_x3_two_tables_csv() {
+        let s = csv(
+            "| 품목 | 수량 |\n|---|---|\n| 가 | 1 |\n| 나 | 2 |\n\n글\n\n| 지역 | 매출 |\n|---|---|\n| 서울 | 10 |\n| 부산 | 20 |\n",
+        );
+        let t = crate::dataprof::tables_from_text(Lang::Ko, "a.csv", &s, false);
+        assert_eq!(t.len(), 2, "{s:?}");
+    }
+    #[test]
+    fn r23_x4_negative_currency() {
+        assert_eq!(safe_cell("-4,000원"), "-4,000원");
+    }
+    #[test]
+    fn r23_x6_grouped_long_fraction() {
+        assert!(xlsx_value("1333.33333").is_some(), "setup");
+        assert!(xlsx_value("1,333.33333").is_some());
+    }
+    #[test]
+    fn r23_x7_phone_plus() {
+        assert!(
+            xlsx_value("+821012345678").is_none(),
+            "{:?}",
+            xlsx_value("+821012345678")
+        );
+    }
+    #[test]
+    fn r23_x8_big_json_int() {
+        let s = csv("```json\n[{\"id\":12345678901234567890123}]\n```");
+        assert!(s.contains("12345678901234567890123"), "{s}");
+    }
+    #[test]
+    fn r23_x9_tsv_tab() {
+        assert_eq!(
+            crate::editwin::tables_in("이름\t비고\n가\t값").len(),
+            1,
+            "setup"
+        );
+        assert_eq!(crate::editwin::tables_in("이름\t비고\n가\t").len(), 1);
+    }
+    #[test]
+    fn r23_n1_script_eats_text() {
+        let t =
+            crate::web::html_to_text("<p>앞</p><script>for(i=0;i<n;i++){x()}</script><p>본문</p>")
+                .0;
+        assert!(t.contains("본문"), "{t:?}");
+    }
+    #[test]
+    fn r23_r11_empty_regex() {
+        let row = crate::evals::Row::default();
+        let c = [crate::evals::Check {
+            kind: crate::evals::CheckKind::Regex,
+            value: String::new(),
+        }];
+        assert!(!crate::evals::grade("x", false, &row, &c).is_empty());
     }
 }

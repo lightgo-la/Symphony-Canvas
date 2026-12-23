@@ -326,3 +326,24 @@ fn the_note_being_typed_in_far_out_is_pictured_at_its_size() {
     )));
     until_saved(&mut app, &mut frame, &ctx);
 }
+
+/// A picture that cannot be put in its place leaves nothing half-written beside it.
+#[test]
+fn a_picture_that_cannot_be_saved_leaves_no_piece() {
+    let dir = std::env::temp_dir().join(format!("shot_whole_{}", std::process::id()));
+    // A folder with the file's name: the picture can be written, but not moved there.
+    let taken = dir.join("a.png");
+    std::fs::create_dir_all(taken.join("kept")).unwrap();
+    let image = egui::ColorImage::filled([4, 4], egui::Color32::RED);
+    assert!(crate::canvasshot::write_picture(&image, &taken).is_err());
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "a piece was left"
+    );
+    let ok = dir.join("b.png");
+    crate::canvasshot::write_picture(&image, &ok).unwrap();
+    assert_eq!(image::image_dimensions(&ok).unwrap(), (4, 4));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}

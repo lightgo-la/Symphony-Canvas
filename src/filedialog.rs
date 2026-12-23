@@ -14,7 +14,7 @@ use eframe::egui;
 
 use crate::i18n::{Lang, t};
 use crate::state::App;
-use crate::store::save_to;
+use crate::store::export_to;
 
 /// What the picked paths are for. Also says which dialog to show.
 #[derive(Debug, Clone, PartialEq)]
@@ -324,7 +324,7 @@ impl App {
         std::thread::spawn(move || {
             // Whole in memory first: a failure leaves the file that was there.
             let saved = crate::resultimage::png(title, &sections, lang).and_then(|(png, cut)| {
-                std::fs::write(&path, png).map_err(|e| e.to_string())?;
+                crate::store::replace_file(&path, &png).map_err(|e| e.to_string())?;
                 Ok(cut)
             });
             let _ = tx.send(saved);
@@ -339,7 +339,7 @@ impl App {
             FileFor::OpenCanvas => self.request_open(path.to_path_buf()),
             FileFor::ExportCanvas => {
                 // A file meant for sharing: no saved key or alarm tokens.
-                self.status = match save_to(path, &self.snapshot().for_sharing()) {
+                self.status = match export_to(path, &self.snapshot().for_sharing()) {
                     Ok(()) => t(lang, "캔버스를 내보냈습니다.").to_string(),
                     Err(e) => t(lang, "내보내기 실패: {e}").replace("{e}", &e.to_string()),
                 };
@@ -378,7 +378,7 @@ impl App {
                         &crate::node::combined_results(&self.nodes),
                     ),
                 };
-                self.status = match std::fs::write(path, text) {
+                self.status = match crate::store::replace_file(path, text.as_bytes()) {
                     Ok(()) => t(lang, "문서를 저장했습니다.").to_string(),
                     Err(e) => t(lang, "문서 저장 실패: {e}").replace("{e}", &e.to_string()),
                 };

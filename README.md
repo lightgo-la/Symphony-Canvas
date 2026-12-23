@@ -50,7 +50,7 @@
 - **✏️ Answers You Can Correct:** Open an answer in the editor to change its text or its tables cell by cell, read a saved file back after changing it in Word or Excel, or ask the AI for the change. Apply it and run only the nodes after it; the AI's own answer stays as the previous output. An answer cut off at the output limit says so and can be gone on with from where it stops.
 - **🧭 Sample Plans:** 11 built-in plans (branching, approval, loops, memory) start from an example input and run on the offline Mock provider (one of them searches the web).
 - **🧪 Local Evaluation Suites, Semantic Versioning & FinOps:** Run dataset-driven regression suites (`{{var.column}}` bindings, deterministic assertions + LLM judge grading), compare run-semantic canvas snapshots, estimate batch token costs upfront, enforce hard USD budget caps, submit 50%-off provider Batch API jobs, and configure escalating model fallback chains.
-- **🛡️ Taint-Tracked Security & Accessibility:** **Windows DPAPI**, the **macOS Keychain** or the **Linux keyring** encrypts saved secrets per OS user (or keep keys strictly in volatile RAM); untrusted canvases and external web/file inputs are **taint-tracked** and pause for explicit human approval before any side-effect node (`Http`, `Notify`, `FileWrite`, `SystemWrite`, `Python`); child processes end with their whole tree (**Windows Job Objects**, process groups on macOS and Linux); **34 themes**, a **UI in 34 languages**, and **AccessKit** screen-reader support come built in.
+- **🛡️ Taint-Tracked Security & Accessibility:** **Windows DPAPI**, the **macOS Keychain** or the **Linux keyring** encrypts saved secrets per OS user (or keep keys strictly in volatile RAM); untrusted canvases and external web/file inputs are **taint-tracked** and pause for explicit human approval before any side-effect node (`Http`, `Notify`, `FileWrite`, `SystemWrite`, `Python`); child processes end with their whole tree (**Windows Job Objects**, process groups on macOS and Linux); **54 themes** (20 of them **gradient designs** with white icons), a **UI in 34 languages**, and **AccessKit** screen-reader support come built in.
 - **🧭 Icon Rails & Feature Pages:** A left rail (Run, File, Node, View, Settings) and a right rail (Results, Selected node, AI analysis, Share) open each function as a page of cards and tiles beside the canvas; pressing the open icon again folds the page away. Every feature window shares one frame (painted icon header, weighted footer buttons, one Esc/close registry), and narrow windows give room to the canvas first.
 - **🖼️ Node Views, Symbols & Free Sizing:** Show a node as the whole card, its prompt only, a picture card, or a bare image without a frame. Every node kind has its own symbol; pick another of 36, use your own image, and write a caption under it. Nodes resize by their edges and corner at any zoom, with no upper limit.
 - **🗒️ Notes, Text Boxes, Tables & Pictures on the Canvas:** Right-click the canvas to place a sticky note, a text box, a table or a picture (paste a screenshot with `Ctrl+V`). Tables edit like a small spreadsheet: pick a range with Shift, copy and paste with Excel, sort and filter rows, join and colour cells, add a sum or average row, double-click a column edge to fit its words, and save to or open CSV and Excel files (numbers go in as values Excel adds up, shown as they were typed). A table can become a node's prompt, and the table in an AI answer can be placed on the canvas. Zoomed far out, a click on a note or table lifts it to full size to type in. The canvas itself saves as one PNG picture.
@@ -64,7 +64,7 @@
 
 ```mermaid
 flowchart LR
-    UI["egui 0.37 Native Canvas<br/>(34 Themes · 34 Languages · AccessKit)"]
+    UI["egui 0.37 Native Canvas<br/>(54 Themes · 34 Languages · AccessKit)"]
     SCHED["Topological Scheduler & Run Control<br/>(Retries · Budget Cap · Cache · Versions)"]
     TAINT["Taint & Approval Gate<br/>(Untrusted Canvas / External Input Guard)"]
     WORKERS["Background OS Worker Threads"]
@@ -99,7 +99,7 @@ flowchart LR
 
 | Category | Node Modes | Description |
 |---|---|---|
-| **Core & Multimodal (6)** | `Normal`, `Agent`, `Image`, `Audio`, `Transcribe`, `Python` | Direct LLM generation (with multimodal image/document attachments), multi-step MCP/Skill tool-calling agents, image generation (through [Pollinations.ai](https://pollinations.ai): see *Services your text is sent to* below), offline speech audio (`.wav`) through the voices installed in Windows or macOS, or eSpeak NG on Linux (or Gnani's voices), speech to text for attached recordings and audio nodes (RTZR, CLOVA Speech, OpenAI, Gemini, Gnani), and environment-sanitized Python execution (`INPUT` / `INPUTS`). |
+| **Core & Multimodal (6)** | `Normal`, `Agent`, `Image`, `Audio`, `Transcribe`, `Python` | Direct LLM generation (with multimodal image/document attachments), multi-step MCP/Skill tool-calling agents, image generation (free through [Pollinations.ai](https://pollinations.ai), or Gemini and OpenAI models with your key: see *Pictures and voices* below), offline speech audio (`.wav`) through the voices installed in Windows or macOS, or eSpeak NG on Linux (or Gemini's and Gnani's voices), speech to text for attached recordings and audio nodes (RTZR, CLOVA Speech, OpenAI, Gemini, Gnani), and environment-sanitized Python execution (`INPUT` / `INPUTS`). |
 | **Flow Control & Composition (7)** | `Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`, `Extract` | Rule/regex/JSON-threshold conditional routing, list/JSON-array fan-out (`{{item}}`), criteria scoring with automatic feedback retries & model escalation, human-in-the-loop edit/approval checkpoints, timed delays, nested saved-canvas execution, and schema-enforced JSON extraction. |
 | **Deterministic & Local Data (5)** | `DataProfile`, `DataAnswer`, `Template`, `Merge`, `Regex` | Zero-hallucination local statistical profiling of CSV/TSV/XLSX/JSON tables (distributions, outliers, correlations, group totals) with optional LLM interpretation, `{{placeholder}}` templating, titled section merging, and regex match/replace. |
 | **Files, System & Integrations (5)** | `FileRead`, `FileWrite`, `SystemWrite`, `Http`, `Notify` | Scoped workspace file I/O (never silently overwrites), user-approved native shell folder export (`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, `.html`, `.rtf`, `.csv`, `.json`, etc.), templated HTTP requests (`{{env:VAR}}` secrets), and Telegram/Discord/WhatsApp dispatches. |
@@ -121,11 +121,23 @@ flowchart LR
 | **Local (Ollama)** | `http://127.0.0.1:11434/api/chat` & `/api/embed` | **100% offline, free, keyless** local inference and local RAG embeddings. |
 | **Mock** | Built-in deterministic offline engine | Test graph topology, branching, blueprints, and evaluation suites instantly with zero network calls. |
 
-**Speech to text** (`Transcribe` node, **Settings → Speech**): **RTZR** (Return Zero, the default; Korean), **NAVER CLOVA Speech** (Korean), **OpenAI** (`gpt-transcribe`), **Gemini** (audio input) and **Gnani** (Indian languages and English). OpenAI and Gemini use the key already set for that provider; RTZR takes a client ID and secret, CLOVA Speech its invoke URL and secret key. Upload recordings of other people only with their consent: recording or uploading a conversation without it is against the law in many countries.
+**Speech to text** (`Transcribe` node, **Settings → Speech**): **RTZR** (Return Zero, the default; Korean), **NAVER CLOVA Speech** (Korean), **OpenAI** (`gpt-transcribe`), **Gemini** (`gemini-transcribe-1`; recordings over 15 minutes with speakers told apart go to the language model) and **Gnani** (Indian languages and English). OpenAI and Gemini use the key already set for that provider; RTZR takes a client ID and secret, CLOVA Speech its invoke URL and secret key. Upload recordings of other people only with their consent: recording or uploading a conversation without it is against the law in many countries.
+
+**Pictures and voices** (`Image` and `Audio` nodes; models in **Settings → Speech**): the defaults cost nothing and need no key. Pick an engine on the node to use a paid one, with the key already set for that provider. Its price is shown on the node and counts toward the run's estimate and budget limit.
+
+| Node | Engine | What it does |
+| :--- | :--- | :--- |
+| `Image` | **Pollinations.ai** (default) | Free, one picture every 45 seconds per network, up to 768 pixels. Several image nodes wait in line. |
+| `Image` | **Gemini** (`gemini-nano-banana-3`) or **OpenAI** (`gpt-image-2.6-flare`) | Shape, size up to 4K, transparent background, linked nodes' pictures as references, and changing the card's own picture. |
+| `Audio` | **Windows / macOS / eSpeak NG** (default) | Offline voices of the PC. |
+| `Audio` | **Gemini** (`gemini-3.8-flash-lite-tts`) | 30 voices with a tone in your words, or a talk of two people from `name: words` lines. Tell listeners that the voice is AI. |
+| `Audio` | **Gnani** | Indian languages and English. |
+
+A paid request whose answer was lost is not sent again by itself, since it may have been billed.
 
 **Services your text is sent to:** Nothing leaves your PC until a node or a feature that uses an outside service runs.
 - **AI providers, speech engines and search APIs** get the prompts, attachments, recordings or searches you run with them, under your own key and their terms.
-- **Pollinations.ai** makes the pictures of `Image` nodes without a key: the first 500 characters of the prompt and its inputs go to it, with a request to keep them out of its public feed. Leave personal or secret information out, and check the service's terms and its models' licenses before using a picture commercially.
+- **Pollinations.ai** makes the pictures of `Image` nodes that use the free engine: the first 500 characters of the prompt and its inputs go to it, with a request to keep them out of its public feed. Leave personal or secret information out, and check the service's terms and its models' licenses before using a picture commercially.
 - **DuckDuckGo** gets the searches when no search API is chosen.
 - Answers grounded with **Google Search** (Gemini) carry Google's Search suggestions, which must stay with the answer where you show it. Results from the **Brave Search API** are not cached.
 
@@ -208,7 +220,7 @@ Press **`F1`** anytime in the app to open the complete shortcut reference, where
 
 ---
 
-## 📁 7. Project Structure (84 Modules)
+## 📁 7. Project Structure (87 Modules)
 
 ```text
 src/
@@ -238,7 +250,8 @@ src/
 ├── gnani.rs         Gnani.ai: Evon chat, text to speech, and speech to text (REST & batch)
 ├── speech.rs        Shared speech settings, request pacing, multipart uploads & WAV handling
 ├── transcribe.rs    Speech-to-text node over RTZR, CLOVA Speech, OpenAI, Gemini & Gnani
-├── speech_ui.rs     Speech settings and node controls
+├── voice.rs         Audio nodes read by Gemini, in one voice or as a talk of two
+├── speech_ui.rs     Speech and picture settings and node controls
 ├── pricing.rs       Dated token pricing table (USD / 1M tokens) for transparent estimates
 ├── estimate.rs      Pre-run token & cost estimator across linked chains and maps
 ├── agent.rs         Autonomous multi-turn tool-calling agent loop (native & JSON modes)
@@ -274,7 +287,8 @@ src/
 ├── reportdesign.rs  Customizable visual themes & typography for exported AI reports
 ├── reportview.rs    Structured table renderer & document exporter for Live AI reports
 ├── sysout.rs        User-approved system folder writer (OneDrive/KnownFolder aware)
-├── media.rs         Image generation & offline speech synthesis (Windows, macOS, Linux)
+├── media.rs         Offline speech synthesis (Windows, macOS, Linux) & saved media files
+├── picture.rs       Image nodes: Pollinations.ai, Gemini and OpenAI
 ├── nodeimage.rs     Off-thread image decoding & GPU texture upload cache
 ├── alarm.rs         Non-blocking Telegram, Discord & WhatsApp completion notifications
 ├── share.rs         Email, social & clipboard sharing helpers
@@ -290,7 +304,8 @@ src/
 ├── fonts.rs         Per-language system font chains & glyph coverage tests for every language
 ├── memofont.rs      Async installed-font catalog & rich per-note/memo text styling
 ├── copytext.rs      Universal right-click copy & text-field context menus
-├── theme.rs         34 built-in color themes & WCAG contrast helpers
+├── theme.rs         54 built-in themes & WCAG contrast helpers
+├── gradient.rs      The 20 gradient designs: rails, canvas, title bars, buttons, icon plates
 ├── i18n.rs          Korean-keyed UI dictionary, 34 languages (`src/locales/*.json`) & key verifier
 ├── zoom.rs          Cursor-anchored wheel-zoom & marquee selection math
 ├── usability.rs     20,000-scenario randomized graph, table & state invariant test suites
@@ -302,11 +317,11 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **1,607 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **1,774 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (1,607 unit + usability + QC tests)
+cargo t                                  # Full test suite (1,774 unit + usability + QC tests)
 cargo t -- qc_                           # Run 40k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check

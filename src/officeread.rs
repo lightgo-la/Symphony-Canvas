@@ -238,6 +238,10 @@ struct Reader<'m> {
     tables: Vec<TableIn>,
     paras: Vec<Para>,
     counts: HashMap<(String, usize), u32>,
+    /// The line just made is a plain paragraph's (no heading, no list).
+    plain: bool,
+    /// The document's last line was one.
+    after_plain: bool,
 }
 
 impl Reader<'_> {
@@ -276,6 +280,7 @@ impl Reader<'_> {
 
     /// The open paragraph's line, with its list or heading mark; its words are taken.
     fn line(&mut self) -> String {
+        self.plain = false;
         let Some(para) = self.paras.last_mut() else {
             return String::new();
         };
@@ -286,6 +291,7 @@ impl Reader<'_> {
                 .as_ref()
                 .and_then(|s| self.marks.styled.get(s).cloned())
         });
+        let code = style.as_deref() == Some(crate::reportview::CODE_STYLE);
         let head = style.and_then(|s| self.marks.heads.get(&s).copied());
         let empty = pieces.iter().all(|(t, _)| t.trim().is_empty());
         let words = |bold: bool| -> String {
@@ -308,11 +314,13 @@ impl Reader<'_> {
         if let Some(head) = head {
             return format!("{} {}", "#".repeat(usize::from(head)), words(false).trim());
         }
-        let Some((list, level)) = list else {
-            return words(true);
-        };
         // List 0 is Word's "no list".
-        let Some(kind) = self.marks.lists.get(&(list.clone(), level)).copied() else {
+        let in_list = list.and_then(|(list, level)| {
+            let kind = *self.marks.lists.get(&(list.clone(), level))?;
+            Some((list, level, kind))
+        });
+        let Some((list, level, kind)) = in_list else {
+            self.plain = !code;
             return words(true);
         };
         let indent = "  ".repeat(level.min(8));
@@ -418,6 +426,8 @@ pub(crate) fn marked_text(xml: &str, marks: &WordMarks) -> String {
         tables: Vec::new(),
         paras: Vec::new(),
         counts: HashMap::new(),
+        plain: false,
+        after_plain: false,
     };
     let mut in_text = false;
     let mut bold = false;
@@ -456,6 +466,14 @@ pub(crate) fn marked_text(xml: &str, marks: &WordMarks) -> String {
             "p" if closing => {
                 let line = r.line();
                 r.paras.pop();
+                // Going back into a node, two paragraphs are two: without a blank line
+                // between them they read as one (12-22, L15).
+                if marks.bold && r.tables.is_empty() && r.paras.is_empty() {
+                    if r.plain && r.after_plain {
+                        r.out.push('\n');
+                    }
+                    r.after_plain = r.plain;
+                }
                 let sink = r.sink();
                 sink.push_str(&line);
                 sink.push('\n');
@@ -486,7 +504,10 @@ pub(crate) fn marked_text(xml: &str, marks: &WordMarks) -> String {
             }
             "tab" if !closing && !text.contains("pos=") => r.write("\t", bold),
             "br" | "lineBreak" if !closing => r.write("\n", bold),
-            "tbl" if closing => r.end_table(),
+            "tbl" if closing => {
+                r.end_table();
+                r.after_plain = false;
+            }
             "tbl" if !empty => {
                 r.flush();
                 r.tables.push(TableIn::default());

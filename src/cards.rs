@@ -1366,7 +1366,7 @@ fn paint_note_picture(
 
 /// What a table note's menu picked (its cell menu and its header's).
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum TablePick {
+pub(crate) enum TablePick {
     Op(crate::state::TableOp),
     /// The row down (true) or up, the column right (true) or left.
     MoveRow(bool),
@@ -1414,6 +1414,8 @@ struct TableMenuInfo {
     cell: [usize; 2],
     /// The cells picked, when the menu was opened on them.
     picked: Option<[usize; 4]>,
+    /// How many of their rows are shown (all, without a filter).
+    picked_rows: usize,
     header: bool,
     wrap: bool,
     total: Option<crate::node::TableTotal>,
@@ -1444,6 +1446,7 @@ impl TableMenuInfo {
             cols,
             cell,
             picked,
+            picked_rows: picked.map_or(1, |p| t.shown_in(p).len().max(1)),
             header: t.header,
             wrap: t.wrap,
             total: t.total,
@@ -1465,7 +1468,7 @@ impl TableMenuInfo {
     /// Rows and columns of the cells picked (one of each without a pick).
     fn counts(&self) -> (usize, usize) {
         self.picked
-            .map_or((1, 1), |p| (p[2] - p[0] + 1, p[3] - p[1] + 1))
+            .map_or((1, 1), |p| (self.picked_rows, p[3] - p[1] + 1))
     }
 }
 
@@ -2959,7 +2962,7 @@ impl App {
         let hit = self.canvas_hit_clip(ui.ctx(), ui.clip_rect());
         // Read on the person's own canvas color, not only on the theme's.
         let title_ink = {
-            let bg = canvas_color(self.config.theme, self.config.canvas_bg);
+            let bg = crate::gradient::under_words(self.config.theme, self.config.canvas_bg);
             let strong = ui.visuals().strong_text_color();
             if contrast(strong, bg) < 4.5 {
                 on_fill(bg)
@@ -3256,7 +3259,7 @@ impl App {
             TablePick::Delete => NoteAct::Delete(id),
             other => NoteAct::Table(id, other, cell),
         };
-        let bare = canvas_color(self.config.theme, self.config.canvas_bg);
+        let bare = crate::gradient::under_words(self.config.theme, self.config.canvas_bg);
         let text_ink = ui.visuals().strong_text_color();
         let lang = self.config.lang;
         let z = self.zoom.max(crate::zoom::MIN_ZOOM);
@@ -3302,6 +3305,11 @@ impl App {
                     TableMenuInfo::of(t, cell, picked, self.one_selected_title())
                 });
             if !clip.intersects(r) {
+                // Cells picked in a table that went off the screen are let go: Delete and
+                // letters meant for what is on it went into them (12-22, L6).
+                if self.table_sel.is_some_and(|s| s.id == id) {
+                    self.table_sel = None;
+                }
                 continue;
             }
             // A text box shows its frame and handle only while it is pointed at, typed in or
@@ -4431,6 +4439,14 @@ impl App {
             return out;
         };
         let cell_id = Id::unique(("note-cell", id, r, c));
+        // Put in this cell anew: rows and columns may have moved under the id, and Ctrl+Z
+        // brought the words of the cell that was here before into it (12-22, N14).
+        if self.note_cell_focus
+            && let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), cell_id)
+        {
+            state.clear_undoer();
+            state.store(ui.ctx(), cell_id);
+        }
         let focused = ui.ctx().memory(|m| m.has_focus(cell_id));
         let now = table.rows[r][c].clone();
         let lines = now.contains('\n');
@@ -4672,7 +4688,7 @@ impl App {
 
     /// Does what a table menu picked, on the cell it was opened on (from the header: the cell
     /// being typed in, else the last cell), or on the cells picked when it was opened on them.
-    fn apply_table_pick(
+    pub(crate) fn apply_table_pick(
         &mut self,
         ctx: &egui::Context,
         id: usize,
@@ -4685,9 +4701,11 @@ impl App {
             return;
         };
         let (rows, cols) = (table.rows.len().max(1), table.cols().max(1));
+        // The last row in sight, not one a filter hides.
+        let last = table.shown_rows().last().copied().unwrap_or(rows - 1);
         let at = cell
             .or_else(|| self.note_cell.filter(|c| c.0 == id).map(|(_, r, c)| [r, c]))
-            .unwrap_or([rows - 1, cols - 1]);
+            .unwrap_or([last, cols - 1]);
         let at = table.anchor(at[0].min(rows - 1), at[1].min(cols - 1));
         let picked = self
             .table_sel
@@ -4695,7 +4713,9 @@ impl App {
             .map(|s| table.span(s.a, s.b))
             .filter(|p| at[0] >= p[0] && at[0] <= p[2] && at[1] >= p[1] && at[1] <= p[3]);
         let range = picked.unwrap_or_else(|| table.span(at, at));
-        let (n_rows, n_cols) = picked.map_or((1, 1), |p| (p[2] - p[0] + 1, p[3] - p[1] + 1));
+        let (n_rows, n_cols) = picked.map_or((1, 1), |p| {
+            (table.shown_in(p).len().max(1), p[3] - p[1] + 1)
+        });
         match pick {
             TablePick::Op(op) => {
                 let (from, n) = match op {
@@ -5356,6 +5376,8 @@ impl App {
         self.runctl.attempts.remove(&id);
         self.runctl.stretched.remove(&id);
         let spent = self.runctl.carried.remove(&id);
+        let shared = self.runctl.batched.contains(&id);
+        let model = self.model_sent(id);
         self.runctl.fingerprints.remove(&id);
         // The rest of this run's state for the node: left behind, the next run went on the
         // fallback model, ran outside the run slots at the discount price, or skipped the
@@ -5365,7 +5387,8 @@ impl App {
         self.runctl.to_batch.retain(|slot| slot.id != id);
         self.runctl.cleared.remove(&id);
         self.runctl.held_text.remove(&id);
-        let had_job = self.pending.remove(&id).is_some() || was_waiting;
+        let job = self.pending.remove(&id);
+        let had_job = job.is_some() || was_waiting;
         if had_job && let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
             Self::stash_output(node);
             node.output =
@@ -5376,6 +5399,9 @@ impl App {
                 node.last_cost = cost;
             }
             self.mark_dirty();
+        }
+        if let Some(job) = job.filter(|_| !shared) {
+            self.keep_bill(id, job, model);
         }
         if self.batch.queue().contains(&id) {
             // Counts as an unfinished step: its waiters are skipped and the next
@@ -5423,6 +5449,11 @@ impl App {
             .show(root, |ui| {
                 // Dot grid
                 let rect = ui.max_rect();
+                if self.config.canvas_bg == crate::store::CanvasBg::Theme
+                    && let Some(g) = crate::gradient::here(ctx)
+                {
+                    ui.painter().add(g.canvas(rect));
+                }
                 self.central_rect = Some([rect.min.x, rect.min.y, rect.max.x, rect.max.y]);
                 // Mouse wheel: zoom over the canvas (cursor-anchored). Only plain wheel here;
                 // Ctrl+wheel and pinch go through the smooth-zoom path (app.rs).
@@ -5484,7 +5515,13 @@ impl App {
                 // Adaptive grid: pick a step so on-screen spacing is ~30px.
                 {
                     let bgc = canvas_color(self.config.theme, self.config.canvas_bg);
-                    let gc = grid_color(bgc);
+                    // Quiet on a gradient: the grey dots stood out over its darker parts.
+                    let gc = match crate::gradient::here(ctx) {
+                        Some(_) if self.config.canvas_bg == crate::store::CanvasBg::Theme => {
+                            Color32::from_white_alpha(44)
+                        }
+                        _ => grid_color(bgc),
+                    };
                     let zoom_now = self.zoom;
                     let cv = self.canvas;
                     if self.config.grid != GridStyle::None && zoom_now > 0.001 {
@@ -5781,7 +5818,7 @@ impl App {
                 // Onboarding tips: on a busy board they sat on top of the work (the same tips
                 // are in the menu and in hover texts).
                 // Tips sit on the canvas itself, which can be any color the person picked.
-                let bare_canvas = canvas_color(self.config.theme, self.config.canvas_bg);
+                let bare_canvas = crate::gradient::under_words(self.config.theme, self.config.canvas_bg);
                 let on_canvas = Some((bare_canvas, on_fill(bare_canvas)));
                 if self.nodes.len() < 4 && !self.shooting {
                     let mut bottom = ui.cursor().top();
@@ -5889,7 +5926,7 @@ impl App {
         let z = self.zoom;
         let k = link_scale(z);
         let overview = z < crate::node::LAYOUT_ZOOM_FLOOR;
-        let bare = canvas_color(self.config.theme, self.config.canvas_bg);
+        let bare = crate::gradient::under_words(self.config.theme, self.config.canvas_bg);
         // Links in a neutral ink that keeps 3:1 on the canvas; the accent is for the links
         // of the card under the pointer and the selected ones.
         let base = readable_over(
@@ -6172,8 +6209,7 @@ impl App {
             let ip = in_port(r);
             let out_c = egui::Pos2::new(op[0], op[1]);
             let in_c = egui::Pos2::new(ip[0], ip[1]);
-            let (ar, ag, ab) = node.accent.rgb();
-            let accent = egui::Color32::from_rgb(ar, ag, ab);
+            let accent = crate::gradient::node_accent(ctx, node.accent);
             let in_target = self
                 .linking
                 .is_some_and(|s| s != node.id && linkable(node, s));
@@ -6856,7 +6892,10 @@ impl App {
                             if let Some(h) = known.get(&id).copied()
                                 && (top + h < view.min.y || top > view.max.y)
                             {
-                                ui.allocate_space(egui::vec2(ui.available_width(), h));
+                                // Measured with the gap after it, which the space gets again.
+                                let gap = ui.spacing().item_spacing.y;
+                                let space = (h - gap).max(0.0);
+                                ui.allocate_space(egui::vec2(ui.available_width(), space));
                                 heights.insert(id, h);
                                 continue;
                             }
@@ -7008,7 +7047,7 @@ impl App {
         let pal = palette(self.config.theme);
         let zoom = self.zoom;
         let canvas = self.canvas;
-        let canvas_fill = canvas_color(self.config.theme, self.config.canvas_bg);
+        let canvas_fill = crate::gradient::under_words(self.config.theme, self.config.canvas_bg);
         // ── Node cards ────────────────────────────────────────
         let mut actions: Vec<(usize, NodeAction)> = Vec::new();
         // Right-click menu choices. Applied after the loop.
@@ -7254,8 +7293,8 @@ impl App {
                     continue;
                 }
             }
-            let (ar, ag, ab) = self.nodes[index].accent.rgb();
-            let accent = Color32::from_rgb(ar, ag, ab);
+            let grad = crate::gradient::here(ctx);
+            let accent = crate::gradient::node_accent(ctx, self.nodes[index].accent);
             let radius = self.nodes[index].radius.px();
             // Read before the card borrows its node.
             let auto_left = self.auto_approve_left(self.nodes[index].id);
@@ -7458,7 +7497,21 @@ impl App {
                             bar_hot,
                             node.enabled,
                         );
-                        if bar_hot {
+                        // A card with no color of its own wears the gradient on its title bar.
+                        let bar_grad = grad.filter(|_| !bare && card_bg.is_none());
+                        if let Some(g) = bar_grad {
+                            let top = egui::Rect::from_min_max(
+                                bar_rect.min - egui::Vec2::splat(margin),
+                                bar_rect.max + egui::vec2(margin, 0.0),
+                            );
+                            let g = if node.enabled { *g } else { g.faded() };
+                            let round = f32::from(radius);
+                            ui.painter().add(g.shape(top, round, 0.0, 1.0));
+                            if bar_hot {
+                                let dark = Color32::from_black_alpha(48);
+                                ui.painter().rect_filled(bar_rect, 6.0, dark);
+                            }
+                        } else if bar_hot {
                             ui.painter().rect_filled(
                                 bar_rect,
                                 egui::CornerRadius::same(6),
@@ -7474,9 +7527,11 @@ impl App {
                             ui.painter().circle_filled(
                                 egui::Pos2::new(grip.x + 8.0, grip.y + dy * z_ui),
                                 1.8 * z_ui,
-                                accent,
+                                if bar_grad.is_some() { Color32::WHITE } else { accent },
                             );
                         }
+                        let title_ink = bar_grad.map(|_| Color32::WHITE).or(title_ink);
+                        let white = bar_grad.map(|_| crate::theme::WhiteSubtle::on());
                         if !bare || editing {
                             let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
                             row.horizontal(|ui| {
@@ -7503,6 +7558,8 @@ impl App {
                                 if running && compact {
                                     ui.spinner();
                                 } else {
+                                    let dot_color =
+                                        bar_grad.map_or(dot_color, |_| Color32::WHITE);
                                     ui.label(egui::RichText::new(dot).color(dot_color).strong());
                                 }
                                 // Title: normally a label (edit via bar double-click), dimmed when OFF
@@ -7528,6 +7585,7 @@ impl App {
                                         ui.data_mut(|d| d.insert_temp(before, title));
                                     }
                                     if edit.changed() {
+                                        text_typed = true;
                                         self.touched.insert(node_id);
                                         self.dirty = true;
                                     }
@@ -7621,6 +7679,7 @@ impl App {
                                         _ => None,
                                     };
                                     if let Some((word, color)) = ended {
+                                        let color = bar_grad.map_or(color, |_| Color32::WHITE);
                                         ui.label(
                                             egui::RichText::new(word).color(color).small().strong(),
                                         );
@@ -7635,7 +7694,7 @@ impl App {
                                         egui::RichText::new(
                                             t(lang, "재시도 {n}초").replace("{n}", &left.to_string()),
                                         )
-                                        .color(RUN_BLUE)
+                                        .color(bar_grad.map_or(RUN_BLUE, |_| Color32::WHITE))
                                         .small(),
                                     )
                                     .on_hover_text(t(
@@ -7697,6 +7756,7 @@ impl App {
                                 }
                             });
                         }
+                        drop(white);
                         // The picture. All of it is a handle like the title bar: a click
                         // selects, a drag moves the card.
                         let mut opened_by_picture = false;
@@ -8233,17 +8293,21 @@ impl App {
                                 let toggle_fill = if node.enabled {
                                     accent
                                 } else {
-                                    Color32::from_rgb(148, 163, 184)
+                                    // White on it too, beside the gradient.
+                                    grad.map_or(Color32::from_rgb(148, 163, 184), |_| {
+                                        Color32::from_rgb(71, 85, 105)
+                                    })
                                 };
                                 // White or ink, whichever reads on the fill (white on Arctic's
                                 // accent and on the OFF grey was about 2:1).
-                                let toggle = egui::Button::new(
-                                    egui::RichText::new(toggle_text)
-                                        .color(crate::theme::on_fill(toggle_fill))
-                                        .strong(),
-                                )
-                                .fill(toggle_fill);
-                                if ui.add(toggle).clicked() {
+                                let label = egui::RichText::new(toggle_text)
+                                    .color(crate::theme::on_fill(toggle_fill))
+                                    .strong();
+                                let toggle =
+                                    crate::gradient::button(ui, toggle_fill, |ui, fill| {
+                                        ui.add(egui::Button::new(label).fill(fill))
+                                    });
+                                if toggle.clicked() {
                                     late_bits.push(LateBit::ToggleEnabled(node_id));
                                 }
                                 if waiting {
@@ -8262,7 +8326,7 @@ impl App {
                             // Mode and agent steps are saved settings: without this they were lost on exit.
                             if crate::inspector::mode_fields(
                                 ui,
-                                lang,
+                                &self.config,
                                 node,
                                 ("node-mode", node_id),
                                 |ui, combo| {
@@ -8390,15 +8454,15 @@ impl App {
                             let run_hint = run_hint(lang, node.enabled, waiting, busy);
                             // Run button right under the prompt: no need to scroll down.
                             ui.horizontal(|ui| {
-                                let quick = ui.add_enabled(
+                                let quick = crate::gradient::button(ui, pal.accent, |ui, fill| ui.add_enabled(
                                     node.enabled && !busy,
                                     egui::Button::new(
                                         egui::RichText::new(t(lang, "▶ 실행"))
                                             .color(on_fill(pal.accent))
                                             .strong(),
                                     )
-                                    .fill(pal.accent),
-                                );
+                                    .fill(fill),
+                                    ));
                                 if quick
                                     .on_hover_text(run_hint)
                                     .on_disabled_hover_text(run_hint)
@@ -8988,15 +9052,15 @@ impl App {
                                 } else {
                                     t(lang, "▶ 재실행")
                                 };
-                                let run = ui.add_enabled(
+                                let run = crate::gradient::button(ui, pal.accent, |ui, fill| ui.add_enabled(
                                     node.enabled && !busy,
                                     egui::Button::new(
                                         egui::RichText::new(run_text)
                                             .color(on_fill(pal.accent))
                                             .strong(),
                                     )
-                                    .fill(pal.accent),
-                                );
+                                    .fill(fill),
+                                    ));
                                 if run
                                     .on_hover_text(run_hint)
                                     .on_disabled_hover_text(run_hint)
@@ -10061,20 +10125,7 @@ impl App {
                     self.tool_menu_for = Some(id);
                     self.tool_args = "{}".to_string();
                 }
-                NodeAction::ZoomTo => {
-                    let center = self.zoom_center();
-                    let (canvas, zoom) = crate::zoom::step_zoom_at_point(
-                        self.canvas,
-                        self.zoom,
-                        1.0 / self.zoom.max(crate::zoom::MIN_ZOOM),
-                        center,
-                    );
-                    self.canvas = canvas;
-                    self.zoom = zoom;
-                    self.focus_node(id);
-                    // The rect above is still the old zoom's: center again on the real one.
-                    self.refocus = Some((id, 1));
-                }
+                NodeAction::ZoomTo => self.zoom_to_card(id),
                 NodeAction::Front => {
                     if let Some(i) = self.nodes.iter().position(|n| n.id == id) {
                         let node = self.nodes.remove(i);

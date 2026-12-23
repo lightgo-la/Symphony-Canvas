@@ -466,6 +466,13 @@ impl App {
                 self.mark_dirty();
             }
         });
+        ui.add_space(6.0);
+        ui.label(section_title(t(lang, "그라디언트 디자인")));
+        ui.add_space(2.0);
+        if crate::gradient::swatches(ui, lang, &mut self.config.theme) {
+            crate::theme::apply_meta_theme(ctx, self.config.theme);
+            self.mark_dirty();
+        }
         ui.separator();
         ui.label(section_title(t(lang, "화면 크기")));
         let mut pct = (self.config.ui_scale * 100.0).round();

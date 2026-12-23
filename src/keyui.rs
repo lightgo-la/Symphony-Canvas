@@ -247,7 +247,10 @@ impl App {
         // Enter pressed the button and ran the command at once.
         let free = canvas && ctx.memory(|m| m.focused()).is_none();
         if chord.is_plain() {
-            return free && !egui::Popup::is_any_open(ctx);
+            // A letter over picked table cells is typed into them (`table_range_keys` ran
+            // before this): it also switched the selected card off (12-23, u1).
+            let cells = self.table_sel.is_some() || self.note_cell_focus;
+            return free && !cells && !egui::Popup::is_any_open(ctx);
         }
         match spec.scope {
             Scope::Always => true,

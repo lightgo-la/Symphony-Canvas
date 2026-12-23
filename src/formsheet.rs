@@ -16,7 +16,7 @@ use crate::sheetcalc::{
     pieces, shared_from, worked_out,
 };
 use regex::Regex;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// Rows and columns Excel has.
@@ -53,6 +53,8 @@ struct Sheet {
     rows: BTreeMap<u32, Row>,
     merges: Vec<Joined>,
     changed: bool,
+    /// The width (in digits) the numbers put in a column need.
+    wide: BTreeMap<u32, f64>,
 }
 
 /// The workbook a form is.
@@ -65,6 +67,13 @@ struct Book {
     own_formats: usize,
     /// A format and the one like it that breaks lines.
     breaking: HashMap<usize, usize>,
+    /// Each format's number format code (`None`: one of Excel's own that depends on where
+    /// it is), the codes made here with their ids, and the formats made with them.
+    codes: Vec<Option<String>>,
+    new_codes: Vec<(u32, String)>,
+    showing: HashMap<(usize, String), usize>,
+    /// The first number format id the workbook has not taken.
+    first_code: u32,
     /// Days are counted from 1904 (workbooks from a Mac).
     from_1904: bool,
     /// Defined names of the whole workbook and their formulas.
@@ -87,7 +96,8 @@ static CELL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<c\b([^>]*?)(?:/>|>(.*?)</c>)").unwrap());
 static WORDS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<t\b[^>]*?(?:/>|>(.*?)</t>)").unwrap());
-static PHONETIC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<rPh\b.*?</rPh>").unwrap());
+pub(crate) static PHONETIC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<rPh\b.*?</rPh>").unwrap());
 static FORMULA: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<f\b([^>]*?)(?:/>|>(.*?)</f>)").unwrap());
 static RESULT: LazyLock<Regex> =
@@ -260,6 +270,7 @@ impl Sheet {
             rows,
             merges,
             changed: false,
+            wide: BTreeMap::new(),
         };
         sheet.unshare_formulas();
         Some(sheet)
@@ -395,14 +406,94 @@ impl Sheet {
                 .replace(&self.before, format!("<dimension ref=\"{range}\"/>"))
                 .into_owned()
         };
-        format!("{before}{data}{after}")
+        format!("{}{data}{after}", widened(&before, &self.wide))
     }
 }
 
+/// The part of a sheet before its cells with its columns as wide as `wide` says, those the
+/// form gives no width of its own. Excel does it for a number typed in, which shows as
+/// `####` where it does not fit.
+fn widened(before: &str, wide: &BTreeMap<u32, f64>) -> String {
+    static COLS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<cols\b[^>]*>(.*?)</cols>").unwrap());
+    static COL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<col\b([^>]*?)/?>").unwrap());
+    static FORMAT: LazyLock<Regex> = LazyLock::new(|| tags("sheetFormatPr"));
+    if wide.is_empty() {
+        return before.to_string();
+    }
+    let usual: f64 = FORMAT
+        .find(before)
+        .and_then(|t| attr(t.as_str(), "defaultColWidth")?.parse().ok())
+        .unwrap_or(8.43);
+    let had = COLS.captures(before);
+    // First column, last column, the other attributes.
+    let mut cols: Vec<(u32, u32, String)> = had
+        .iter()
+        .flat_map(|c| COL.captures_iter(c.get(1).map_or("", |m| m.as_str())))
+        .filter_map(|c| {
+            let edge = |name| attr(&c[1], name)?.parse::<u32>().ok();
+            let rest = without_attr(&without_attr(&c[1], "min"), "max");
+            Some((edge("min")?, edge("max")?, rest))
+        })
+        .collect();
+    let mut changed = false;
+    for (&c, &need) in wide {
+        let at = cols.iter().position(|(a, b, _)| (*a..=*b).contains(&c));
+        let had = at.map(|i| cols.remove(i));
+        let own = had
+            .as_ref()
+            .is_some_and(|(_, _, t)| matches!(attr(t, "customWidth"), Some("1" | "true")));
+        let now = had
+            .as_ref()
+            .and_then(|(_, _, t)| attr(t, "width")?.parse().ok())
+            .unwrap_or(usual);
+        if own || now >= need {
+            cols.extend(had);
+            continue;
+        }
+        changed = true;
+        let (a, b, rest) = had.unwrap_or((c, c, String::new()));
+        if a < c {
+            cols.push((a, c - 1, rest.clone()));
+        }
+        if b > c {
+            cols.push((c + 1, b, rest.clone()));
+        }
+        let rest = without_attr(&without_attr(&rest, "width"), "customWidth");
+        cols.push((c, c, format!("{rest} width=\"{need}\" customWidth=\"1\"")));
+    }
+    if !changed {
+        return before.to_string();
+    }
+    cols.sort_by_key(|c| c.0);
+    let all: String = cols
+        .iter()
+        .map(|(a, b, rest)| format!("<col min=\"{a}\" max=\"{b}\"{rest}/>"))
+        .collect();
+    let all = format!("<cols>{all}</cols>");
+    match had {
+        Some(_) => COLS.replace(before, regex::NoExpand(&all)).into_owned(),
+        None => format!("{before}{all}"),
+    }
+}
+
+/// Whether a cell's XML has a formula (`<f>`, not a font's `<family>`).
+fn has_formula(body: &str) -> bool {
+    body.contains("<f>") || body.contains("<f ") || body.contains("<f/>")
+}
+
 /// A cell of a repeated row copied to row `to`: a formula's references to its own row
-/// moved with it (`=C5*D5` in row 6 is `=C6*D6`), its last result left out. `None` for a
-/// formula that holds no text of its own.
-fn moved_cell(cell: &Cell, from: u32, to: u32) -> Option<Cell> {
+/// moved with it (`=C5*D5` in row 6 is `=C6*D6`; the row above's too in the columns
+/// `chained`), its last result left out. `None` for a formula that holds no text of its
+/// own. `series`: the form's own rows go on as Excel fills them down, every reference a row
+/// on (`=단가!B2`, `=단가!B3`; `goes_on`).
+fn moved_cell(
+    cell: &Cell,
+    from: u32,
+    to: u32,
+    chained: &dyn Fn(u32) -> bool,
+    series: bool,
+) -> Option<Cell> {
     let Some(f) = FORMULA.captures(&cell.body) else {
         return Some(Cell {
             changed: true,
@@ -413,12 +504,164 @@ fn moved_cell(cell: &Cell, from: u32, to: u32) -> Option<Cell> {
     if text.trim().is_empty() {
         return None;
     }
-    let text = escaped(&moved_refs(&unescape(text), from, to));
+    // An array's formula goes on as one, on its new row: as a plain one (Excel 365 writes
+    // `=SUM(B3:C3*B$2:C$2)` as an array) it gave `#VALUE!` (12-22, F5).
+    let array = match (attr(&f[1], "t"), attr(&f[1], "ref").and_then(area_of)) {
+        (Some("array"), Some(a)) if a[0] == from && a[2] == from => {
+            format!(" t=\"array\" ref=\"{}\"", area_text(&[to, a[1], to, a[3]]))
+        }
+        (Some("array" | "dataTable"), _) => return None,
+        _ => String::new(),
+    };
+    let text = unescape(text);
+    let text = escaped(&if series {
+        shared_from(&text, i64::from(to) - i64::from(from), 0)
+    } else {
+        moved_refs(&text, from, to, chained)
+    });
     Some(Cell {
         attrs: without_attr(&cell.attrs, "t"),
-        body: format!("<f>{text}</f>"),
+        body: format!("<f{array}>{text}</f>"),
         changed: true,
     })
+}
+
+/// `cell` in the look of `own`, a cell that was there.
+fn in_look_of(mut cell: Cell, own: Option<&Cell>) -> Cell {
+    if let Some(style) = own.and_then(|c| attr(&c.attrs, "s")) {
+        cell.attrs = format!(" s=\"{style}\"{}", without_attr(&cell.attrs, "s"));
+    }
+    cell
+}
+
+/// How the formulas of a form's rows go on from the first one's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GoesOn {
+    /// As the items' row does: references to its own row move (`moved_refs`).
+    Own,
+    /// As Excel fills down: every reference moves (`shared_from`).
+    Series,
+}
+
+/// How formula `a` of row `from` goes on over the formulas `below` it, each with its row:
+/// one way for all of them. `None` where they are formulas of their own. Taken row by row,
+/// `=단가!B2`, `=단가!B3` was let go on, and then written as `=단가!B2` twice: every line had
+/// the first one's price (12-23, x1).
+fn goes_on(
+    a: &str,
+    from: u32,
+    below: &[(u32, String)],
+    chained: &dyn Fn(u32) -> bool,
+) -> Option<GoesOn> {
+    let bare = |f: &str| f.replace(' ', "");
+    let all = |f: &dyn Fn(u32) -> String| below.iter().all(|(r, b)| bare(&f(*r)) == bare(b));
+    if all(&|r| moved_refs(a, from, r, chained)) {
+        Some(GoesOn::Own)
+    } else if all(&|r| shared_from(a, i64::from(r) - i64::from(from), 0)) {
+        Some(GoesOn::Series)
+    } else {
+        None
+    }
+}
+
+/// The formulas of a column on those of `rows` that have one.
+fn formulas_below(
+    sheet: &Sheet,
+    col: u32,
+    rows: std::ops::RangeInclusive<u32>,
+) -> Vec<(u32, String)> {
+    rows.filter_map(|r| Some((r, formula_of(sheet.cell(r, col)?)?.0)))
+        .collect()
+}
+
+/// The cells of a sheet whose formulas are a list over rows: the next cell's is the same
+/// one row on (`=견적!A3`, `=견적!A4` …).
+fn listed(sheet: &Sheet) -> HashSet<(u32, u32)> {
+    let formulas: HashMap<(u32, u32), String> = sheet
+        .rows
+        .iter()
+        .flat_map(|(r, row)| {
+            row.cells
+                .iter()
+                .filter_map(move |(c, cell)| Some(((*r, *c), formula_of(cell)?.0)))
+        })
+        .collect();
+    let mut out = HashSet::new();
+    for (&(r, c), f) in &formulas {
+        for next in [(r + 1, c), (r, c + 1)] {
+            if formulas
+                .get(&next)
+                .is_some_and(|g| g != f && *g == shared_from(f, 1, 0))
+            {
+                out.extend([(r, c), next]);
+            }
+        }
+    }
+    out
+}
+
+/// The code of an `<xf>`'s format where it is one of Excel's own for plain numbers that the
+/// file does not spell out (37-41 and 43; 42 and 44 have the country's currency).
+fn own_number_code(xf: &str) -> Option<&'static str> {
+    Some(match attr(xf, "numFmtId")? {
+        "37" => "#,##0;-#,##0",
+        "38" => "#,##0;[Red]-#,##0",
+        "39" => "#,##0.00;-#,##0.00",
+        "40" => "#,##0.00;[Red]-#,##0.00",
+        "41" => "_-* #,##0_-;-* #,##0_-;_-* \"-\"_-;_-@_-",
+        "43" => "_-* #,##0.00_-;-* #,##0.00_-;_-* \"-\"??_-;_-@_-",
+        _ => return None,
+    })
+}
+
+/// Number format `code` with `unit` before or after the digits of each of its sections (a
+/// number above zero, below it, zero).
+fn with_unit(code: &str, unit: &str, before: bool) -> String {
+    // Where the digits of each section start and end.
+    let mut spots: Vec<(usize, usize)> = Vec::new();
+    let mut open = false;
+    // A section with words in place of a number (`"-"??`) is left as it is.
+    let mut worded = false;
+    let mut chars = code.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            ';' => (open, worded) = (false, false),
+            '"' => {
+                chars.by_ref().find(|(_, d)| *d == '"');
+                worded |= !open;
+            }
+            '[' => {
+                chars.by_ref().find(|(_, d)| *d == ']');
+            }
+            '\\' | '_' | '*' => {
+                chars.next();
+            }
+            '0' | '#' | '?' if open => {
+                if let Some(last) = spots.last_mut() {
+                    last.1 = i + 1;
+                }
+            }
+            '0' | '#' if !worded || c == '0' => {
+                spots.push((i, i + 1));
+                open = true;
+            }
+            _ => {}
+        }
+    }
+    let mut out = code.to_string();
+    for (a, b) in spots.into_iter().rev() {
+        out.insert_str(if before { a } else { b }, &format!("\"{unit}\""));
+    }
+    out
+}
+
+/// The header words of a column that counts its rows.
+fn counts_rows(head: &str) -> bool {
+    let head = head.trim().trim_end_matches('.').to_lowercase();
+    matches!(
+        head.as_str(),
+        "no" | "번호" | "순번" | "연번" | "#" | "№" | "nr" | "n°"
+    )
 }
 
 /// The formula in a cell, as written in Excel, and whether it is a plain one (not an
@@ -430,9 +673,18 @@ fn formula_of(cell: &Cell) -> Option<(String, bool)> {
     Some((text, plain))
 }
 
-/// A formula inside XML.
+/// A formula inside XML, without the characters XML cannot hold (one from a value put in
+/// its words, and the file did not open; 12-22, V9).
 fn escaped(formula: &str) -> String {
+    let held = |c: &char| match c {
+        '\t' | '\n' | '\r' => true,
+        '\u{FFFE}' | '\u{FFFF}' => false,
+        c => *c as u32 >= 0x20,
+    };
     formula
+        .chars()
+        .filter(held)
+        .collect::<String>()
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -648,6 +900,18 @@ fn only_place(words: &str) -> Option<String> {
     }
 }
 
+/// Whether a cell with places has words of its own around them.
+fn has_own_words(words: &str) -> bool {
+    let mut at = 0;
+    let mut own = String::new();
+    for (a, b, _) in places(words) {
+        own.push_str(&words[at..a]);
+        at = b;
+    }
+    own.push_str(&words[at..]);
+    !own.trim().is_empty()
+}
+
 impl Book {
     fn read(parts: &[Part]) -> Self {
         let listed = sheet_list(parts);
@@ -679,6 +943,13 @@ impl Book {
             own_formats: formats.len(),
             formats,
             breaking: HashMap::new(),
+            codes: text_of(parts, "xl/styles.xml")
+                .map(|x| crate::attach::style_codes(&x))
+                .unwrap_or_default(),
+            new_codes: Vec::new(),
+            showing: HashMap::new(),
+            first_code: text_of(parts, "xl/styles.xml")
+                .map_or(164, |x| crate::attach::free_format_id(&x)),
             shared: text_of(parts, "xl/sharedStrings.xml")
                 .map(|x| shared_strings(&x))
                 .unwrap_or_default(),
@@ -697,7 +968,7 @@ impl Book {
 
     /// A cell's words, when it holds words (not a number or a formula).
     fn words(&self, cell: &Cell) -> Option<String> {
-        if cell.body.contains("<f") {
+        if has_formula(&cell.body) {
             return None;
         }
         match attr(&cell.attrs, "t") {
@@ -713,7 +984,7 @@ impl Book {
 
     /// Whether a cell holds anything: a value, words or a formula.
     fn filled(&self, cell: &Cell) -> bool {
-        if cell.body.contains("<f") {
+        if has_formula(&cell.body) {
             return true;
         }
         match self.words(cell) {
@@ -724,6 +995,126 @@ impl Book {
 
     fn style(cell: &Cell) -> Option<String> {
         attr(&cell.attrs, "s").map(str::to_string)
+    }
+
+    /// The whole number a cell holds by itself.
+    fn whole(&self, cell: &Cell) -> Option<f64> {
+        if has_formula(&cell.body) || !matches!(attr(&cell.attrs, "t"), None | Some("n")) {
+            return None;
+        }
+        let v = RESULT.captures(&cell.body)?.get(1)?.as_str();
+        let v: f64 = v.trim().parse().ok()?;
+        (v >= 0.0 && v.fract() == 0.0 && v < 1e9).then_some(v)
+    }
+
+    /// The columns of the items' row `t` that count the rows, and the number they start
+    /// at: the next row has the next one, or the column's header says it does.
+    fn counted(&self, i: usize, t: u32) -> Vec<(u32, f64)> {
+        let sheet = &self.sheets[i];
+        let Some(row) = sheet.rows.get(&t) else {
+            return Vec::new();
+        };
+        let headed = |col: u32| {
+            (1..t)
+                .rev()
+                .take(3)
+                .find_map(|r| self.words(sheet.cell(r, col)?))
+                .is_some_and(|w| counts_rows(&w))
+        };
+        row.cells
+            .iter()
+            .filter_map(|(col, c)| Some((*col, self.whole(c)?)))
+            .filter(|(col, v)| {
+                let next = sheet.cell(t + 1, *col).and_then(|c| self.whole(c));
+                next == Some(v + 1.0) || (next.is_none() && *v == 1.0 && headed(*col))
+            })
+            .collect()
+    }
+
+    /// A format like `style` that shows a number in `code`.
+    fn showing(&mut self, style: Option<String>, code: String) -> Option<String> {
+        let id: usize = style.as_deref().unwrap_or("0").parse().ok()?;
+        let Some(xf) = self.formats.get(id) else {
+            return style;
+        };
+        let key = (id, code);
+        if let Some(new) = self.showing.get(&key) {
+            return Some(new.to_string());
+        }
+        let end = xf.find('>')?;
+        let close = if xf[..end].ends_with('/') { "/" } else { "" };
+        let open = xf[..end].trim_end_matches('/');
+        let open = without_attr(&without_attr(open, "numFmtId"), "applyNumberFormat");
+        let rest = xf[end..].to_string();
+        let format = match self.new_codes.iter().find(|(_, c)| *c == key.1) {
+            Some((id, _)) => *id,
+            None => {
+                let next = self
+                    .new_codes
+                    .last()
+                    .map_or(self.first_code, |(id, _)| id + 1);
+                self.new_codes.push((next, key.1.clone()));
+                next
+            }
+        };
+        let new = self.formats.len();
+        self.formats.push(format!(
+            "{} numFmtId=\"{format}\" applyNumberFormat=\"1\"{close}{rest}",
+            open.trim_end()
+        ));
+        self.like(id, new, Some(key.1.clone()));
+        self.showing.insert(key, new);
+        Some(new.to_string())
+    }
+
+    /// What is known of format `id` goes for the new one `new` too, its code aside.
+    fn like(&mut self, id: usize, new: usize, code: Option<String>) {
+        let kind = self.kinds.get(id).copied().unwrap_or_default();
+        self.kinds.resize(new, Default::default());
+        self.kinds.push(kind);
+        self.codes.resize(new, None);
+        self.codes.push(code);
+    }
+
+    /// The style in which a cell of `style` shows a number as it is written, and `None` for
+    /// one it would show as another (`$1,200` in a cell of 원): that one stays words.
+    /// `said`: the form itself has words in the cell (`{{합계}}원`).
+    fn shown_as(
+        &mut self,
+        style: Option<String>,
+        number: &crate::filegen::Written<'_>,
+        said: bool,
+    ) -> Option<Option<String>> {
+        let id: usize = style.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let unit = number.prefix.or(number.suffix);
+        let code = match self.codes.get(id) {
+            // A format of Excel's own that depends on the country. Those of plain numbers
+            // take a unit as any other does: `{{합계}}원` lost its 원 in them (12-23, x2).
+            Some(None) => match self.formats.get(id).and_then(|xf| own_number_code(xf)) {
+                Some(code) if unit.is_some() => code.to_string(),
+                _ => return Some(style),
+            },
+            Some(Some(code)) => code.clone(),
+            None => "General".to_string(),
+        };
+        if code.eq_ignore_ascii_case("general") {
+            return Some(match number.format() {
+                Some(code) => self.showing(style, code),
+                None => style,
+            });
+        }
+        // `[$₩-412]` is ₩, `[$-412]` no currency.
+        let marks = code.replace("[$", "[");
+        let won = marks.contains(['₩', '원', '\u{FFE6}']) || marks.contains("KRW");
+        let other = marks.contains(['$', '€', '£', '¥', '円', '元']);
+        match unit {
+            Some("$") if won => None,
+            Some("₩" | "원") if other && !won => None,
+            Some("$") if !other => Some(self.showing(style, with_unit(&code, "$", true))),
+            Some("원") if said && !won => Some(self.showing(style, with_unit(&code, "원", false))),
+            Some("₩") if said && !won => Some(self.showing(style, with_unit(&code, "₩", true))),
+            _ => Some(style),
+        }
     }
 
     /// A format like `style` whose words break into lines: Excel shows a line break in a
@@ -759,9 +1150,8 @@ impl Book {
         };
         let new = self.formats.len();
         self.formats.push(format!("{open}>{inside}</xf>"));
-        let kind = self.kinds.get(id).copied().unwrap_or_default();
-        self.kinds.resize(new, Default::default());
-        self.kinds.push(kind);
+        let code = self.codes.get(id).cloned().unwrap_or_default();
+        self.like(id, new, code);
         self.breaking.insert(id, new);
         Some(new.to_string())
     }
@@ -771,10 +1161,23 @@ impl Book {
     fn put(
         &mut self,
         i: usize,
-        (r, col): (u32, u32),
+        at: (u32, u32),
         style: Option<String>,
         value: &str,
         row_attrs: &str,
+    ) -> Result<(), String> {
+        self.put_said(i, at, style, value, row_attrs, false)
+    }
+
+    /// `put`, for a value the form has words of its own around (`said`).
+    fn put_said(
+        &mut self,
+        i: usize,
+        (r, col): (u32, u32),
+        mut style: Option<String>,
+        value: &str,
+        row_attrs: &str,
+        said: bool,
     ) -> Result<(), String> {
         let kind = style
             .as_deref()
@@ -790,10 +1193,26 @@ impl Book {
                 .map(|(v, _)| if self.from_1904 { v - 1462.0 } else { v })
                 .filter(|v| *v >= 0.0)
         } else {
-            crate::filegen::number_in(value)
-                .filter(|(_, percent)| *percent == kind.percent)
-                .map(|(v, _)| v)
+            let number = crate::filegen::written_number(value.trim())
+                .filter(|n| (n.suffix == Some("%")) == kind.percent);
+            // As it is written: `1.10` turned to 1.1, `110234567890` to 1.1E+11, `$1,200`
+            // to `1,200원`, and the 원 the form has after a place was gone (12-22, F9).
+            number.and_then(|n| {
+                if !kind.percent {
+                    style = self.shown_as(style.clone(), &n, said)?;
+                }
+                Some(n.value)
+            })
         };
+        if number.is_some() && !value.is_empty() && self.sheets[i].joined(r, col).is_none() {
+            let wide: u32 = value
+                .trim()
+                .chars()
+                .map(|c| if c.is_ascii() { 1 } else { 2 })
+                .sum();
+            let need = self.sheets[i].wide.entry(col).or_default();
+            *need = need.max(f64::from(wide) + 1.5);
+        }
         let lines = number.is_none() && value.contains('\n');
         let style = if lines { self.breaking(style) } else { style };
         let mut attrs = String::new();
@@ -924,7 +1343,7 @@ impl Book {
                 continue;
             }
             let text = Self::said(&words, values, None, report);
-            self.put(i, (r, col), Self::style(&cell), &text, &row_attrs)?;
+            self.put_said(i, (r, col), Self::style(&cell), &text, &row_attrs, true)?;
         }
         self.fill_in_formulas(i, values, report);
         Ok(())
@@ -963,8 +1382,9 @@ impl Book {
 
     /// Whether an item can go on row `r` of the form, below the items' row `t`: nothing is
     /// on it but the same formulas, and its cells are joined as that row's (or not at all).
-    fn row_is_free(&self, i: usize, t: u32, r: u32) -> bool {
+    fn row_is_free(&self, i: usize, t: u32, r: u32, counted: &[(u32, f64)]) -> bool {
         let sheet = &self.sheets[i];
+        let chained = |c: u32| sheet.cell(t, c).is_some_and(|c| self.filled(c));
         let joined = sheet
             .merges
             .iter()
@@ -976,10 +1396,18 @@ impl Book {
                     .iter()
                     .filter(|(_, c)| self.filled(c))
                     .all(|(col, c)| {
+                        // The rows' own numbers, written ahead.
+                        if let Some((_, first)) = counted.iter().find(|n| n.0 == *col) {
+                            return self.whole(c) == Some(first + f64::from(r - t));
+                        }
                         let own = sheet.cell(t, *col).and_then(formula_of);
                         match (own, formula_of(c)) {
-                            (Some((a, true)), Some((b, true))) => {
-                                moved_refs(&a, t, r).replace(' ', "") == b.replace(' ', "")
+                            // With the rows above it: they go on one way (`goes_on`).
+                            (Some((a, plain)), Some((b, too))) => {
+                                plain == too && !b.trim().is_empty() && {
+                                    let below = formulas_below(sheet, *col, t + 1..=r);
+                                    goes_on(&a, t, &below, &chained).is_some()
+                                }
                             }
                             _ => false,
                         }
@@ -1051,8 +1479,25 @@ impl Book {
         if n > MAX_ROW - t {
             return Err(TOO_BIG.to_string());
         }
+        let counted = self.counted(i, t);
+        let mut series: HashSet<u32> = HashSet::new();
         if n > 1 {
-            let free = (1..n).take_while(|k| self.row_is_free(i, t, t + k)).count() as u32;
+            let free = (1..n)
+                .take_while(|k| self.row_is_free(i, t, t + k, &counted))
+                .count() as u32;
+            // As the form has them, before rows put in move what they name.
+            let sheet = &self.sheets[i];
+            let chained = |c: u32| sheet.cell(t, c).is_some_and(|c| self.filled(c));
+            series = sheet.rows[&t]
+                .cells
+                .iter()
+                .filter_map(|(col, c)| Some((*col, formula_of(c)?.0)))
+                .filter(|(col, a)| {
+                    let below = formulas_below(sheet, *col, t + 1..=t + free);
+                    goes_on(a, t, &below, &chained) == Some(GoesOn::Series)
+                })
+                .map(|(col, _)| col)
+                .collect();
             let rows = Rows {
                 at: t + 1,
                 count: n - 1 - free,
@@ -1062,6 +1507,13 @@ impl Book {
             self.grow(i, &rows, parts)?;
         }
         let template = self.sheets[i].rows[&t].clone();
+        let of_items: HashSet<u32> = template
+            .cells
+            .iter()
+            .filter(|(_, c)| self.filled(c))
+            .map(|(col, _)| *col)
+            .collect();
+        let chained = |c: u32| of_items.contains(&c);
         let joined: Vec<(u32, u32)> = self.sheets[i]
             .merges
             .iter()
@@ -1076,15 +1528,36 @@ impl Book {
                 match words.iter().find(|(c, _)| c == col).map(|(_, w)| w) {
                     Some(w) if w.contains("{{") => {
                         let text = Self::said(w, values, Some((item, &list)), report);
-                        self.put(i, (to, *col), style, &text, &template.attrs)?;
+                        let said = has_own_words(w);
+                        self.put_said(i, (to, *col), style, &text, &template.attrs, said)?;
                     }
                     _ if k == 0 => {}
                     _ => {
                         let sheet = &self.sheets[i];
+                        let own = sheet.cell(to, *col);
                         // Under a cell joined over all the items there is nothing to see.
-                        let taken = sheet.cell(to, *col).is_some_and(|c| self.filled(c))
-                            || sheet.joined(to, *col).is_some_and(|m| m[0] != to);
-                        if !taken && let Some(copy) = moved_cell(cell, t, to) {
+                        if sheet.joined(to, *col).is_some_and(|m| m[0] != to) {
+                            continue;
+                        }
+                        // A formula or a number the form has on this row is the items' row's
+                        // filled down (`row_is_free`): written again, since rows put in
+                        // above it left it counting from the wrong row.
+                        let first = counted.iter().find(|n| n.0 == *col).map(|n| n.1);
+                        let copy = match first {
+                            Some(first) => Some(Cell {
+                                attrs: cell.attrs.clone(),
+                                body: format!("<v>{}</v>", first + k as f64),
+                                changed: true,
+                            }),
+                            None if !has_formula(&cell.body)
+                                && own.is_some_and(|c| self.filled(c)) =>
+                            {
+                                None
+                            }
+                            None => moved_cell(cell, t, to, &chained, series.contains(col)),
+                        };
+                        if let Some(copy) = copy {
+                            let copy = in_look_of(copy, own);
                             self.set(i, (to, *col), &template.attrs, copy);
                         }
                     }
@@ -1179,6 +1652,33 @@ impl Book {
                 sheet.shown(r + k, col, width).as_ref() == Some(&pattern) && empty(r + k, &pattern)
             })
             .count() as u32;
+        // The formulas beside the table on the form's own rows for it: those that go on
+        // from its first (`=B3*C3`, `=B4*C4`) do so on the rows put in too.
+        let outside = |c: u32| !(col..=last_col).contains(&c);
+        let first_line: Vec<(u32, String)> = (free > 0)
+            .then(|| sheet.rows.get(&(r + 1)))
+            .flatten()
+            .into_iter()
+            .flat_map(|row| &row.cells)
+            .filter(|(c, _)| outside(**c))
+            .filter_map(|(c, cell)| Some((*c, formula_of(cell)?.0)))
+            .collect();
+        let of_items: HashSet<u32> = (col..=last_col)
+            .chain(first_line.iter().map(|f| f.0))
+            .collect();
+        let chained = |c: u32| of_items.contains(&c);
+        let going_on: HashMap<u32, GoesOn> = first_line
+            .iter()
+            .filter_map(|(c, a)| {
+                let below = formulas_below(sheet, *c, r + 2..=r + free);
+                // On every one of the rows.
+                (below.len() as u32 == free - 1)
+                    .then(|| goes_on(a, r + 1, &below, &chained))
+                    .flatten()
+                    .map(|how| (*c, how))
+            })
+            .collect();
+        let put_in = height - 1 - free;
         if height > 1 {
             // After the form's own first row, so a total over its empty rows takes in the
             // new ones.
@@ -1226,12 +1726,27 @@ impl Book {
                     self.put(i, (to, c), Some(style), "", &attrs)?;
                 }
             }
-            // A row put in goes on beside the table as the form's own does.
-            let Some(line) = line.as_ref().filter(|_| k as u32 > free) else {
+            // A row put in goes on beside the table as the form's own does, its formulas
+            // too: without them its amounts were missing from the total (12-22, F1).
+            let Some(line) = line.as_ref().filter(|_| k > 1) else {
                 continue;
             };
+            let new = (2..2 + put_in).contains(&(k as u32));
             for (c, cell) in &line.cells {
-                if (col..=last_col).contains(c) || self.sheets[i].cell(to, *c).is_some() {
+                let own = self.sheets[i].cell(to, *c).cloned();
+                if !outside(*c) {
+                    continue;
+                }
+                let how = going_on.get(c);
+                if has_formula(&cell.body) && (how.is_some() || (new && own.is_none())) {
+                    let series = how == Some(&GoesOn::Series);
+                    if let Some(copy) = moved_cell(cell, r + 1, to, &chained, series) {
+                        let copy = in_look_of(copy, own.as_ref());
+                        self.set(i, (to, *c), &line.attrs, copy);
+                    }
+                    continue;
+                }
+                if !new || own.is_some() {
                     continue;
                 }
                 if let Some(style) = Self::style(cell) {
@@ -1272,13 +1787,17 @@ impl Book {
         for (k, sheet) in self.sheets.iter_mut().enumerate() {
             let own = k == i;
             sheet.changed |= own;
+            let listed = listed(sheet);
             for (r, row) in &mut sheet.rows {
-                let reach = if own && (rows.row..=rows.last).contains(r) {
-                    Reach::Fixed
-                } else {
-                    Reach::All
-                };
-                for cell in row.cells.values_mut() {
+                let items = own && (rows.row..=rows.last).contains(r);
+                for (c, cell) in &mut row.cells {
+                    let reach = if items {
+                        Reach::Fixed
+                    } else if listed.contains(&(*r, *c)) {
+                        Reach::Listed
+                    } else {
+                        Reach::All
+                    };
                     let Some(f) = FORMULA.captures(&cell.body) else {
                         continue;
                     };
@@ -1403,7 +1922,7 @@ impl Book {
                 s.rows.iter().flat_map(move |(r, row)| {
                     row.cells
                         .iter()
-                        .filter(|(_, c)| c.body.contains("<f"))
+                        .filter(|(_, c)| has_formula(&c.body))
                         .map(move |(c, _)| (i, *r, *c))
                 })
             })
@@ -1554,7 +2073,7 @@ impl crate::sheetcalc::Book for Book {
                 None => Val::Blank,
             },
             // A formula with no result kept in the file.
-            (_, None) if cell.body.contains("<f") => return Err(Unknown),
+            (_, None) if has_formula(&cell.body) => return Err(Unknown),
             (_, None) => Val::Blank,
             (Some("str" | "d"), Some(v)) => Val::Text(v),
             (Some("b"), Some(v)) => Val::Bool(v.trim() == "1"),
@@ -1784,6 +2303,7 @@ pub(crate) fn fill_excel(
     if book.formats.len() > book.own_formats
         && let Some(xml) = text_of(parts, "xl/styles.xml")
     {
+        let xml = with_codes(&xml, &book.new_codes);
         let all = FORMATS.replace(&xml, |c: &regex::Captures| {
             format!(
                 "<cellXfs{} count=\"{}\">{}{}</cellXfs>",
@@ -1832,6 +2352,38 @@ pub(crate) fn fill_excel(
         );
     }
     Ok(())
+}
+
+/// A workbook's styles with number formats added.
+fn with_codes(xml: &str, codes: &[(u32, String)]) -> String {
+    static CODES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<numFmts\b[^>]*?(?:/>|>(.*?)</numFmts>)").unwrap());
+    static SHEET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<styleSheet\b[^>]*>").unwrap());
+    if codes.is_empty() {
+        return xml.to_string();
+    }
+    let new: String = codes
+        .iter()
+        .map(|(id, code)| {
+            let code = crate::filegen::xml(code);
+            format!("<numFmt numFmtId=\"{id}\" formatCode=\"{code}\"/>")
+        })
+        .collect();
+    let (at, had) = match (CODES.captures(xml), SHEET.find(xml)) {
+        (Some(c), _) => (
+            c.get(0).expect("the whole match").range(),
+            c.get(1).map_or("", |m| m.as_str()),
+        ),
+        // They come first.
+        (None, Some(open)) => (open.end()..open.end(), ""),
+        (None, None) => return xml.to_string(),
+    };
+    let count = had.matches("<numFmt ").count() + codes.len();
+    format!(
+        "{}<numFmts count=\"{count}\">{had}{new}</numFmts>{}",
+        &xml[..at.start],
+        &xml[at.end..]
+    )
 }
 
 /// Parts with drawn words: text boxes, chart titles, SmartArt.

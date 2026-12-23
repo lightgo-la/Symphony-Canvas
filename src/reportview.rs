@@ -707,6 +707,8 @@ pub(crate) struct WordReport {
 }
 
 /// Page margin (2 cm) and the width inside the margins (A4), in twips.
+/// The paragraph style of a code block's lines.
+pub(crate) const CODE_STYLE: &str = "Code";
 const PAGE_MARGIN: u32 = 1134;
 const PAGE_W: u32 = 11906 - 2 * PAGE_MARGIN;
 
@@ -1136,7 +1138,7 @@ pub(crate) fn document_docx(text: &str, design: &Design) -> Result<Vec<u8>, Stri
             }
             Block::Code(lines) => {
                 for line in lines {
-                    body.push_str(&styled("Code", "", &run(line, "")));
+                    body.push_str(&styled(CODE_STYLE, "", &run(line, "")));
                 }
             }
             Block::Para(t) => body.push_str(&styled("Normal", "", &word_runs(t, ""))),

@@ -345,18 +345,15 @@ fn section(
     crate::cards::note_layout_fold(ui, ("insp-section", key));
 }
 
-/// Said on an image node (`run::make_media` sends them): no key and no setting names the
-/// service.
-pub(crate) const SENT_OUT: &str = "프롬프트와 입력 글의 앞 500자가 그림을 만드는 외부 서비스 Pollinations.ai로 나갑니다. 개인정보나 비밀은 넣지 마세요.";
-
 /// Mode, plus the numbers that only some modes have. True when anything changed.
 pub(crate) fn mode_fields(
     ui: &mut egui::Ui,
-    lang: Lang,
+    cfg: &crate::store::AppConfig,
     node: &mut PromptNode,
     salt: (&str, usize),
     combo_row: impl FnOnce(&mut egui::Ui, &mut dyn FnMut(&mut egui::Ui)),
 ) -> bool {
+    let lang = cfg.lang;
     let before = (
         node.mode,
         node.max_steps,
@@ -365,7 +362,7 @@ pub(crate) fn mode_fields(
         node.escalate,
         node.memory_optional,
     );
-    let engines = (node.tts_engine, node.stt_engine);
+    let engines = node.engines();
     combo_row(ui, &mut |ui: &mut egui::Ui| {
         if node.mode == NodeMode::Agent {
             // The steps box shares the row: a list filling all of it pushed the box past
@@ -430,11 +427,8 @@ pub(crate) fn mode_fields(
             "첫 실행처럼 아직 기억이 없을 때 실패하지 않고 '(기억 없음)'을 다음 노드에 넘깁니다. 이번 실행에서 같은 이름을 쓰는 노드가 있으면 그 노드가 끝날 때까지 기다립니다",
         ));
     }
-    crate::speech_ui::engine_fields(ui, lang, node, salt);
-    if node.mode == NodeMode::Image {
-        ui.label(subtle(t(lang, SENT_OUT)));
-    }
-    engines != (node.tts_engine, node.stt_engine)
+    crate::speech_ui::engine_fields(ui, cfg, node, salt);
+    engines != node.engines()
         || (
             node.mode,
             node.max_steps,
@@ -979,7 +973,7 @@ impl App {
 
                 // ── Prompt ──
                 section(ui, lang, "프롬프트", true, jump, |ui| {
-                    if mode_fields(ui, lang, node, ("insp-mode", sel), |ui, combo| {
+                    if mode_fields(ui, &self.config, node, ("insp-mode", sel), |ui, combo| {
                         prop_row(ui, t(lang, "모드"), |ui| combo(ui));
                     }) {
                         self.touched.insert(sel);

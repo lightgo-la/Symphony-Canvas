@@ -372,6 +372,11 @@ impl App {
         let ai_busy = self.live_ai.job.is_some();
         // An answer that came while neither the AI page nor its window was open.
         let ai_new = self.ai_newest() > self.ai_seen_upto;
+        let under = root.painter().add(egui::Shape::Noop);
+        let (fill, grad) = match crate::gradient::here(root.ctx()) {
+            Some(g) => (Color32::TRANSPARENT, Some(g)),
+            None => (fill, None),
+        };
         let rail = egui::Panel::right(RIGHT_RAIL_ID)
             .resizable(false)
             .exact_size(RIGHT_RAIL_W)
@@ -411,6 +416,10 @@ impl App {
                     }
                 }
             });
+        if let Some(g) = grad {
+            let shape = g.shape(rail.response.rect, 0.0, 0.0, 1.0);
+            root.painter().set(under, shape);
+        }
         self.right_rail_left = rail.response.rect.left();
     }
 
@@ -447,7 +456,17 @@ impl App {
                 if dim { ink.gamma_multiply(0.5) } else { ink }
             };
             let painter = ui.painter();
-            painter.rect_filled(rect, CornerRadius::same(10), fill);
+            let on_gradient = crate::gradient::here(ui.ctx()).is_some();
+            let (ink, badge) = if on_gradient {
+                crate::gradient::rail_plate(painter, rect, open, &resp);
+                (
+                    Color32::WHITE.gamma_multiply(if dim && !open { 0.6 } else { 1.0 }),
+                    badge.map(|c| if c == pal.accent { Color32::WHITE } else { c }),
+                )
+            } else {
+                painter.rect_filled(rect, CornerRadius::same(10), fill);
+                (ink, badge)
+            };
             let icon = egui::Rect::from_center_size(
                 pos2(rect.center().x, rect.top() + 17.0),
                 vec2(20.0, 20.0),
@@ -502,7 +521,7 @@ impl App {
             .count();
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-            paint_icon(ui.painter(), rect, page.icon(), legible(pal.accent));
+            crate::gradient::header_icon(ui, rect, page.icon(), pal.accent);
             ui.label(bold(
                 RichText::new(page.label(lang)).size(TEXT_SECTION + 2.0),
             ));

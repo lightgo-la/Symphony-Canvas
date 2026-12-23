@@ -399,6 +399,10 @@ pub struct NodeSched {
     /// after a restart, and the stop conditions still apply to its first run then.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub runs_done: u32,
+    /// How many answers the node had (`run_count`) when this last ran it: as many the next
+    /// time, and that run gave none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<u32>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -429,7 +433,8 @@ impl NodeSched {
     }
 
     /// When due, evaluates stop conditions and returns whether to run.
-    /// Conditions are judged from the previous output, so the first run always fires.
+    /// Conditions are judged from the previous run's output (empty: it gave none), so the
+    /// first run always fires.
     /// After firing or hitting a condition, schedules the next time or turns off.
     pub fn fire(&mut self, now: DateTime<Local>, latest_output: &str) -> bool {
         if !self.due(now) {

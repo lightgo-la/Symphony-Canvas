@@ -329,7 +329,7 @@ impl App {
                     "{e}",
                     &crate::exec::mask_secrets(&e.display(lang), &self.known_secrets()),
                 );
-                if let crate::run::JobError::NoAnswer(_, Some(u)) = e {
+                if let Some(u) = e.billed() {
                     let cost = price(self, "", &u);
                     self.add_node_spend(id, u, cost);
                 }

@@ -144,9 +144,24 @@ impl Estimate {
         budget_usd: f64,
         budget_tokens: u64,
     ) -> Option<String> {
+        self.over_with(lang, budget_usd, budget_tokens, (0.0, 0))
+    }
+
+    /// `over`, for a run that goes on from one that had `spent` already.
+    pub fn over_with(
+        &self,
+        lang: crate::i18n::Lang,
+        budget_usd: f64,
+        budget_tokens: u64,
+        spent: (f64, u64),
+    ) -> Option<String> {
         use crate::i18n::t;
-        let usd = self.usd();
-        let tokens = self.tokens();
+        // Nothing paid is left: what was spent stops nothing.
+        if self.usd() <= 0.0 && self.tokens() == 0 {
+            return None;
+        }
+        let usd = self.usd() + spent.0;
+        let tokens = self.tokens() + spent.1;
         let over_usd = budget_usd > 0.0 && usd > budget_usd;
         let over_tokens = budget_tokens > 0 && tokens > budget_tokens;
         if !over_usd && !over_tokens {
@@ -258,6 +273,10 @@ mod tests {
         assert!(est.over(Lang::Ko, 1.0, 0).is_none());
         assert!(est.over(Lang::Ko, 0.25, 0).unwrap().contains("상한"));
         assert!(est.over(Lang::Ko, 0.0, 100_000).is_some());
+        // A run gone on with: what was spent before counts, unless nothing paid is left.
+        assert!(est.over_with(Lang::Ko, 1.0, 0, (0.9, 0)).is_some());
+        let free = Estimate::default();
+        assert!(free.over_with(Lang::Ko, 1.0, 0, (5.0, 9)).is_none());
         assert!(est.over(Lang::Ko, 0.0, 0).is_none(), "no limits");
         let line = est.line(Lang::Ko);
         assert!(line.contains("가격을 몰라"), "{line}");

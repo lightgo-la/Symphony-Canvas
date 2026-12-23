@@ -110,7 +110,14 @@ pub(crate) fn run_policy_fields(
         );
         let hit = drag.changed();
         if hit {
-            node.timeout_secs = (secs > 0).then_some(secs.max(10));
+            node.timeout_secs = (secs > 0).then_some(secs);
+        }
+        // The least is put in when the typing ends: put in at each key, "300" became 10
+        // at its "3" and stayed there (12-22, N1).
+        if !drag.has_focus()
+            && let Some(short @ 1..=9) = &mut node.timeout_secs
+        {
+            *short = 10;
         }
         drag.on_hover_text(t(
             lang,
@@ -883,8 +890,21 @@ impl App {
     pub(crate) fn restore_run_outputs(&mut self, rec: &RunRecord) {
         let lang = self.config.lang;
         self.push_undo();
-        let mut n = 0;
-        for r in &rec.nodes {
+        let (mut n, mut left) = (0, 0);
+        let kept: Vec<crate::store::RunVar> = rec
+            .vars
+            .iter()
+            .filter(|v| !crate::store::looks_secret(&v.name))
+            .cloned()
+            .collect();
+        let vars = crate::runctl::merged_vars(&self.vars, &kept);
+        for r in rec.nodes.iter().filter(|r| !r.skipped) {
+            // A failure's words are no answer, and a record keeps the first part of a long
+            // one only: neither takes the place of what the card holds (12-22, L10).
+            if !r.ok || r.output.chars().count() >= crate::runctl::RECORD_OUTPUT_MAX {
+                left += 1;
+                continue;
+            }
             if let Some(node) = self
                 .nodes
                 .iter_mut()
@@ -898,6 +918,8 @@ impl App {
                 Self::stash_output(node);
                 node.last_done = when;
                 node.output = r.output.clone();
+                node.take_made_file();
+                Self::take_branch(node, &vars, &r.output);
                 node.last_fingerprint = None;
                 n += 1;
             }
@@ -905,5 +927,15 @@ impl App {
         self.mark_dirty();
         self.status =
             t(lang, "실행 기록에서 노드 {n}개의 답을 되돌렸습니다.").replace("{n}", &n.to_string());
+        if left > 0 {
+            self.status.push(' ');
+            self.status.push_str(
+                &t(
+                    lang,
+                    "실패했거나 너무 길어 잘린 답 {n}개는 그대로 두었습니다.",
+                )
+                .replace("{n}", &left.to_string()),
+            );
+        }
     }
 }

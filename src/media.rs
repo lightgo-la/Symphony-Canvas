@@ -1,6 +1,6 @@
-//! Image and speech audio generation, without an API key.
+//! Speech audio without an API key, and the files of made pictures and sounds (pictures are
+//! made in `picture`, Gemini's voices in `voice`).
 //!
-//! - Images: pollinations.ai (prompt → PNG)
 //! - Audio: the speech voices installed in Windows or macOS (text → WAV); nothing leaves
 //!   the PC
 
@@ -51,9 +51,9 @@ pub fn detect_lang(text: &str) -> &'static str {
 /// Image-generation URL. `private=true` keeps the prompt (which carries the node's inputs)
 /// out of the service's public feed. The picture comes as the service makes it: its mark, if
 /// it puts one, is not asked away.
-pub fn image_url(prompt: &str, seed: u32) -> String {
+pub fn image_url(base: &str, prompt: &str, seed: u32, width: u32, height: u32) -> String {
     format!(
-        "https://image.pollinations.ai/prompt/{}?width=1024&height=1024&private=true&seed={seed}",
+        "{base}/prompt/{}?width={width}&height={height}&private=true&seed={seed}",
         url_encode(prompt)
     )
 }
@@ -93,7 +93,7 @@ fn pick_voice(langs: &[String], lang: &str) -> Result<Option<usize>, String> {
 pub(crate) const MAX_SPEECH_CHARS: usize = 20_000;
 
 /// Why `text` is too long to read aloud, when it is.
-fn too_long_to_speak(text: &str) -> Option<String> {
+pub(crate) fn too_long_to_speak(text: &str) -> Option<String> {
     let n = text.chars().count();
     (n > MAX_SPEECH_CHARS).then(|| {
         format!(
@@ -390,53 +390,116 @@ pub(crate) fn speak(
     ))
 }
 
-/// Fetches bytes from a URL. Empty means an error.
-pub fn fetch_bytes(url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
-    let bytes = crate::http::shared_client(timeout)?
-        .get(url)
-        .send()
-        .map_err(|e| format!("다운로드 실패: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("서버 오류: {e}"))?
-        .bytes()
-        .map_err(|e| format!("본문 읽기 실패: {e}"))?
-        .to_vec();
-    if bytes.is_empty() {
-        return Err("빈 응답".to_string());
-    }
-    Ok(bytes)
-}
-
-/// Detects the extension from image magic bytes (PNG/JPEG).
+/// Detects the extension from image magic bytes (PNG/JPEG/WebP).
 pub fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 8 && bytes[0..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
         Some("png")
     } else if bytes.len() >= 3 && bytes[0..3] == [255, 216, 255] {
         Some("jpg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
     } else {
         None
     }
 }
 
-/// Saves media bytes to the temp folder and returns the path.
-fn media_dir() -> std::path::PathBuf {
+/// Where made pictures and sounds are kept: next to the save file. They were in %TEMP%
+/// alone, which Windows clears, the ones paid for too (12-23, s6).
+pub(crate) fn media_dir() -> std::path::PathBuf {
+    crate::store::store_path()
+        .and_then(|p| Some(p.parent()?.join("media")))
+        .unwrap_or_else(passing_dir)
+}
+
+/// The temp folder: speech by this PC's own voices, which costs nothing to make again (a
+/// long text's is 100 MB), and everything earlier versions made.
+pub(crate) fn passing_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("prompt_canvas_media")
 }
 
-/// Whether a path is a plain file this app generated (inside the media folder, no `..`).
+/// Whether a path is a plain file this app generated (inside a media folder, no `..`).
 /// Imported files can name any path, and playing one goes through the OS shell.
 pub fn is_own_media(path: &str) -> bool {
     let p = std::path::Path::new(path);
-    p.starts_with(media_dir())
+    (p.starts_with(media_dir()) || p.starts_with(passing_dir()))
         && !p
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
+/// The path of the app's own picture or sound of this name.
+pub(crate) fn own_media_named(name: &str) -> std::path::PathBuf {
+    let passing = passing_dir().join(name);
+    if passing.is_file() {
+        passing
+    } else {
+        media_dir().join(name)
+    }
+}
+
+/// Pictures and sounds of `nodes` that earlier versions left in the temp folder get a place
+/// in the media folder, and the nodes name that one. A link where the disk allows; the old
+/// file stays, for other documents that name it. A document that still names an old file
+/// since cleared away gets the one kept here. Whether any path changed, to be saved.
+pub(crate) fn keep_old_media(nodes: &mut [crate::node::PromptNode]) -> bool {
+    let (old, new) = (passing_dir(), media_dir());
+    let mut changed = false;
+    if old == new {
+        return changed;
+    }
+    for n in nodes {
+        for path in [&mut n.image_path, &mut n.audio_path] {
+            let Some(from) = path.as_deref().map(std::path::PathBuf::from) else {
+                continue;
+            };
+            let Some(name) = from.file_name().filter(|_| from.parent() == Some(&old)) else {
+                continue;
+            };
+            let to = new.join(name);
+            let here = |p: &std::path::Path| p.metadata().map(|m| m.len()).ok();
+            let gone = here(&from).is_none();
+            if (gone && here(&to).is_none()) || std::fs::create_dir_all(&new).is_err() {
+                continue;
+            }
+            // A name taken by another file is left alone.
+            if here(&to).is_none()
+                && std::fs::hard_link(&from, &to).is_err()
+                && std::fs::copy(&from, &to).is_err()
+            {
+                let _ = std::fs::remove_file(&to);
+            }
+            if !gone && here(&to) != here(&from) {
+                continue;
+            }
+            let (was, now) = (from.display().to_string(), to.display().to_string());
+            for text in [Some(&mut n.output), n.prev_output.as_mut()]
+                .into_iter()
+                .flatten()
+            {
+                if text.contains(&was) {
+                    *text = text.replace(&was, &now);
+                }
+            }
+            *path = Some(now);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// UNC/network paths (`\\host\share`, `//host/share`). Reading one makes Windows
 /// authenticate to that host, so imported documents must not point at them.
+///
+/// Windows reads either slash, mixed too, and `\??\` as the start of a device path.
 pub fn is_network_path(path: &str) -> bool {
-    path.starts_with("\\\\") || path.starts_with("//")
+    let p = path.replace('/', "\\");
+    p.starts_with("\\\\") || p.starts_with("\\??\\")
+}
+
+/// The last part of a path.
+pub fn file_name(path: &str) -> Option<String> {
+    let name = std::path::Path::new(path).file_name()?;
+    Some(name.to_string_lossy().into_owned())
 }
 
 /// A file name stem no other media file of this app takes: `prefix`, the time in
@@ -454,9 +517,18 @@ pub fn unique_stem(prefix: &str) -> String {
 /// Saves media bytes as a new file: a name already there gets a number (`-2`, `-3`…),
 /// never written over.
 pub fn save_media(stem: &str, ext: &str, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    save_media_in(&media_dir(), stem, ext, bytes)
+}
+
+/// `save_media` in one of the media folders.
+pub(crate) fn save_media_in(
+    dir: &std::path::Path,
+    stem: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, String> {
     use std::io::Write as _;
-    let dir = media_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("폴더 만들기 실패: {e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("폴더 만들기 실패: {e}"))?;
     for n in 1..=1000 {
         let name = if n == 1 {
             format!("{stem}.{ext}")
@@ -470,10 +542,16 @@ pub fn save_media(stem: &str, ext: &str, bytes: &[u8]) -> Result<std::path::Path
             .open(&path)
         {
             Ok(mut file) => {
-                return file
-                    .write_all(bytes)
-                    .map(|()| path)
-                    .map_err(|e| format!("파일 쓰기 실패: {e}"));
+                let written = file.write_all(bytes);
+                drop(file);
+                return match written {
+                    Ok(()) => Ok(path),
+                    Err(e) => {
+                        // Half a picture is no picture.
+                        let _ = std::fs::remove_file(&path);
+                        Err(format!("파일 쓰기 실패: {e}"))
+                    }
+                };
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("파일 쓰기 실패: {e}")),
@@ -604,25 +682,6 @@ mod tests {
         );
     }
 
-    /// Real-download smoke test. Requires network access.
-    /// cargo test -- --ignored live_media_download
-    #[test]
-    #[ignore]
-    fn live_media_download() {
-        let img = fetch_bytes(
-            &image_url("a red apple on a table", 7),
-            Duration::from_secs(180),
-        )
-        .expect("이미지 다운로드 실패");
-        assert!(
-            img.len() > 10_000,
-            "이미지가 너무 작다: {}바이트",
-            img.len()
-        );
-        let ext = sniff_image_ext(&img).expect("이미지 형식을 알 수 없음");
-        println!("live image: {}바이트 {ext}", img.len());
-    }
-
     /// Repro 2026-12-12: media named by the second overwrote each other (two sub-canvas
     /// pictures in one second), and a file there was written over.
     #[test]
@@ -639,6 +698,38 @@ mod tests {
         assert!(is_own_media(&second.display().to_string()));
         let _ = std::fs::remove_file(first);
         let _ = std::fs::remove_file(second);
+    }
+
+    /// 12-23, s6: what is made goes where nothing clears it, and what earlier versions left
+    /// in %TEMP% is kept there too when a document that names it is opened.
+    #[test]
+    fn made_media_is_not_left_to_the_temp_folder() {
+        let kept = save_media(&unique_stem("keep"), "png", b"paid").unwrap();
+        assert!(!kept.starts_with(passing_dir()), "{}", kept.display());
+        let _ = std::fs::remove_file(kept);
+        let old = save_media_in(&passing_dir(), &unique_stem("old"), "png", b"earlier").unwrap();
+        let was = old.display().to_string();
+        let mut n = crate::node::PromptNode::new(1, "a".into(), "p".into(), true, [0.0, 0.0]);
+        n.image_path = Some(was.clone());
+        n.output = format!("[이미지 저장됨] {was}");
+        let mut other = n.clone();
+        other.image_path = Some("C:/mine/a.png".into());
+        let as_written = n.clone();
+        let mut nodes = [n, other];
+        assert!(keep_old_media(&mut nodes), "to be saved");
+        assert!(!keep_old_media(&mut nodes), "once");
+        std::fs::remove_file(&old).unwrap();
+        // A document that was not saved since still names the file now cleared away.
+        let mut again = [as_written];
+        assert!(keep_old_media(&mut again));
+        assert_eq!(again[0].image_path, nodes[0].image_path);
+        assert_eq!(again[0].output, nodes[0].output);
+        let now = nodes[0].image_path.clone().unwrap();
+        assert_eq!(std::fs::read(&now).unwrap(), b"earlier");
+        assert_eq!(nodes[0].output, format!("[이미지 저장됨] {now}"));
+        assert!(is_own_media(&now) && is_own_media(&was));
+        assert_eq!(nodes[1].image_path.as_deref(), Some("C:/mine/a.png"));
+        let _ = std::fs::remove_file(now);
     }
 
     /// Repro 2026-12-12: any length of text was read aloud, its WAV (gigabytes for a
@@ -671,13 +762,15 @@ mod tests {
             Some("png")
         );
         assert_eq!(sniff_image_ext(&[255, 216, 255, 224]), Some("jpg"));
+        assert_eq!(sniff_image_ext(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
+        assert_eq!(sniff_image_ext(b"RIFF\0\0\0\0WAVEfmt "), None);
         assert_eq!(sniff_image_ext(&[0, 1, 2]), None);
         assert_eq!(sniff_image_ext(&[]), None);
     }
 
     #[test]
     fn urls_contain_params() {
-        let u = image_url("cat", 7);
+        let u = image_url("https://image.pollinations.ai", "cat", 7, 768, 768);
         assert!(u.contains("prompt/cat"));
         assert!(u.contains("seed=7"));
         // Not listed in the service's public feed.

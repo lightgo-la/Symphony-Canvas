@@ -21,8 +21,8 @@ pub(crate) struct At {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Span {
     Cells(At, Option<At>),
-    Cols(u32, u32),
-    /// `$1:$2`, each with its `$`.
+    /// `$A:B` and `$1:$2`, each edge with its `$`.
+    Cols((bool, u32), (bool, u32)),
     Rows((bool, u32), (bool, u32)),
 }
 
@@ -174,7 +174,7 @@ fn read_span(s: &str) -> Option<(Span, usize)> {
             let span = if rows {
                 Span::Rows((fa, a), (fb, b))
             } else {
-                Span::Cols(a.min(b), a.max(b))
+                Span::Cols((fa, a), (fb, b))
             };
             return Some((span, i + 1 + j));
         }
@@ -358,6 +358,7 @@ fn with_refs(
     mut moved: impl FnMut(usize, &[Piece]) -> Option<Result<Span, ()>>,
 ) -> String {
     let parts = pieces(formula);
+    let fixed = |f: bool| if f { "$" } else { "" };
     let mut out = String::with_capacity(formula.len());
     let mut from = 0;
     for (i, p) in parts.iter().enumerate() {
@@ -371,11 +372,10 @@ fn with_refs(
         out.push_str(&match new {
             Ok(Span::Cells(a, None)) => at_text(a),
             Ok(Span::Cells(a, Some(b))) => format!("{}:{}", at_text(a), at_text(b)),
-            Ok(Span::Rows((fa, a), (fb, b))) => {
-                let fixed = |f: bool| if f { "$" } else { "" };
-                format!("{}{a}:{}{b}", fixed(fa), fixed(fb))
+            Ok(Span::Rows((fa, a), (fb, b))) => format!("{}{a}:{}{b}", fixed(fa), fixed(fb)),
+            Ok(Span::Cols((fa, a), (fb, b))) => {
+                format!("{}{}:{}{}", fixed(fa), col_name(a), fixed(fb), col_name(b))
             }
-            Ok(Span::Cols(..)) => formula[p.bare..p.at.end].to_string(),
             Err(()) => "#REF!".to_string(),
         });
         from = p.at.end;
@@ -384,12 +384,23 @@ fn with_refs(
     out
 }
 
-/// References to row `from` in a formula moved to row `to`; `$5`, other rows, other sheets
-/// and words in quotes are left as written.
-pub(crate) fn moved_refs(formula: &str, from: u32, to: u32) -> String {
-    let row = |a: At| At {
-        row: if !a.row_fixed && a.row == from {
+/// References to row `from` in a formula moved to row `to`; `$5`, other rows and words in
+/// quotes are left as written. The row above goes along where its column is one the items
+/// fill (`chained`): a running balance `=F2+D3-E3` is `=F3+D4-E4` on the next row, and
+/// every item's counted from the first one's (12-22, F3).
+pub(crate) fn moved_refs(
+    formula: &str,
+    from: u32,
+    to: u32,
+    chained: impl Fn(u32) -> bool,
+) -> String {
+    let row = |a: At, here: bool| At {
+        row: if a.row_fixed {
+            a.row
+        } else if a.row == from {
             to
+        } else if here && a.row + 1 == from && chained(a.col) {
+            to - 1
         } else {
             a.row
         },
@@ -399,26 +410,29 @@ pub(crate) fn moved_refs(formula: &str, from: u32, to: u32) -> String {
         Tok::Ref {
             span: Span::Cells(a, b),
             outside: false,
-            ..
-        } => Some(Ok(Span::Cells(row(*a), b.map(row)))),
+            sheet,
+        } => {
+            let here = sheet.is_none();
+            Some(Ok(Span::Cells(row(*a, here), b.map(|b| row(b, here)))))
+        }
         _ => None,
     })
 }
 
 /// A formula shared from a cell, as the cell `rows` down and `cols` right of it has it.
 pub(crate) fn shared_from(formula: &str, rows: i64, cols: i64) -> String {
-    let shift = |a: At| -> Result<At, ()> {
-        let step = |n: u32, by: i64, fixed: bool, most: u32| {
-            let n = if fixed {
-                i64::from(n)
-            } else {
-                i64::from(n) + by
-            };
-            u32::try_from(n)
-                .ok()
-                .filter(|n| (1..=most).contains(n))
-                .ok_or(())
+    let step = |n: u32, by: i64, fixed: bool, most: u32| {
+        let n = if fixed {
+            i64::from(n)
+        } else {
+            i64::from(n) + by
         };
+        u32::try_from(n)
+            .ok()
+            .filter(|n| (1..=most).contains(n))
+            .ok_or(())
+    };
+    let shift = |a: At| -> Result<At, ()> {
         Ok(At {
             row: step(a.row, rows, a.row_fixed, MAX_ROW)?,
             col: step(a.col, cols, a.col_fixed, MAX_COL)?,
@@ -432,6 +446,21 @@ pub(crate) fn shared_from(formula: &str, rows: i64, cols: i64) -> String {
         } => Some(shift(*a).and_then(|a| {
             let b = b.map(shift).transpose()?;
             Ok(Span::Cells(a, b))
+        })),
+        // Whole columns too: `D:D` stayed `C:C` a column to the right (12-22, F4).
+        Tok::Ref {
+            span: Span::Cols((fa, a), (fb, b)),
+            ..
+        } => Some(step(*a, cols, *fa, MAX_COL).and_then(|a| {
+            let b = step(*b, cols, *fb, MAX_COL)?;
+            Ok(Span::Cols((*fa, a), (*fb, b)))
+        })),
+        Tok::Ref {
+            span: Span::Rows((fa, a), (fb, b)),
+            ..
+        } => Some(step(*a, rows, *fa, MAX_ROW).and_then(|a| {
+            let b = step(*b, rows, *fb, MAX_ROW)?;
+            Ok(Span::Rows((*fa, a), (*fb, b)))
         })),
         _ => None,
     })
@@ -467,6 +496,17 @@ impl Rows {
         };
         (self.moved(a), end)
     }
+
+    /// Where the form's own `row` is for a list of formulas over the rows the form has for
+    /// its items: those are places (the first item, the second), which the rows put in
+    /// between them do not move.
+    fn placed(&self, row: u32) -> u32 {
+        if row <= self.last - self.count.min(self.last) {
+            row
+        } else {
+            self.moved(row)
+        }
+    }
 }
 
 /// Which ranges over the items' row go on to the last item: all of them, or (in a formula
@@ -475,6 +515,9 @@ impl Rows {
 pub(crate) enum Reach {
     All,
     Fixed,
+    /// A formula of a list that goes over the items one by one (`=견적!A3`, `=견적!A4` …):
+    /// each names one item's row.
+    Listed,
 }
 
 /// Functions that add up or count what they are given: over one cell of the items' row
@@ -503,11 +546,22 @@ pub(crate) fn grown(formula: &str, own: bool, sheet: &str, rows: &Rows, reach: R
             return None;
         }
         let fits = |r: u32| r <= MAX_ROW;
+        if reach == Reach::Listed {
+            let at = |a: At| At {
+                row: rows.placed(a.row).min(MAX_ROW),
+                ..a
+            };
+            return match *span {
+                Span::Cells(a, b) => Some(Ok(Span::Cells(at(a), b.map(at)))),
+                _ => None,
+            };
+        }
+        // A range down to the sheet's last row stays one: it became `#REF!` (12-22, F8).
         match *span {
             Span::Cols(..) => None,
             Span::Rows((fa, a), (fb, b)) => {
-                let (a, b) = (rows.moved(a), rows.moved(b));
-                Some(if fits(b) {
+                let (a, b) = (rows.moved(a), rows.moved(b).min(MAX_ROW));
+                Some(if fits(a) {
                     Ok(Span::Rows((fa, a), (fb, b)))
                 } else {
                     Err(())
@@ -521,10 +575,13 @@ pub(crate) fn grown(formula: &str, own: bool, sheet: &str, rows: &Rows, reach: R
                 } else {
                     (rows.moved(lo.row), rows.moved(hi.row))
                 };
-                Some(if fits(r1) {
+                Some(if fits(r0) {
                     Ok(Span::Cells(
                         At { row: r0, ..lo },
-                        Some(At { row: r1, ..hi }),
+                        Some(At {
+                            row: r1.min(MAX_ROW),
+                            ..hi
+                        }),
                     ))
                 } else {
                     Err(())
@@ -619,7 +676,7 @@ fn area(sheet: usize, span: Span) -> Area {
                 (a.col.min(b.col), a.col.max(b.col)),
             )
         }
-        Span::Cols(a, b) => ((1, MAX_ROW), (a, b)),
+        Span::Cols((_, a), (_, b)) => ((1, MAX_ROW), (a.min(b), a.max(b))),
         Span::Rows((_, a), (_, b)) => ((a.min(b), a.max(b)), (1, MAX_COL)),
     };
     Area { sheet, rows, cols }
@@ -705,16 +762,25 @@ impl<B: Book> Reader<'_, B> {
 
     /// Excel's minus goes before its power: `-2^2` is 4.
     fn signed(&mut self) -> Result<Ex, Unknown> {
-        let mut minus = false;
+        let mut minus = 0;
         while let Some(op) = self.op(&["-", "+"]) {
-            minus ^= op == "-";
+            minus += usize::from(op == "-");
         }
         let mut e = self.one()?;
         while self.op(&["%"]).is_some() {
             self.grown()?;
             e = Ex::Percent(Box::new(e));
         }
-        Ok(if minus { Ex::Neg(Box::new(e)) } else { e })
+        // Two are not none: `--TRUE` is 1, and `--"x"` an error.
+        let times = match minus {
+            0 => 0,
+            n if n % 2 == 1 => 1,
+            _ => 2,
+        };
+        for _ in 0..times {
+            e = Ex::Neg(Box::new(e));
+        }
+        Ok(e)
     }
 
     /// One more operator: a formula of thousands is left to Excel.
@@ -820,6 +886,10 @@ fn number_words(n: f64) -> Result<String, Unknown> {
     } else {
         text
     };
+    // A small one with many digits it writes as `8.10000066420006E-05`.
+    if size < -4 && text.len() > 12 {
+        return Err(Unknown);
+    }
     Ok(text)
 }
 
@@ -879,10 +949,57 @@ fn compared(a: &Val, b: &Val) -> std::cmp::Ordering {
     };
     match (&a, &b) {
         (Val::Num(x), Val::Num(y)) => settled(*x).total_cmp(&settled(*y)),
-        (Val::Text(x), Val::Text(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
+        (Val::Text(x), Val::Text(y)) => {
+            let (x, y) = (x.to_lowercase(), y.to_lowercase());
+            // Excel's order passes over hyphens: `ab` comes before `a-c`.
+            let bare = |s: &str| s.replace(['-', '\''], "");
+            bare(&x).cmp(&bare(&y)).then_with(|| x.cmp(&y))
+        }
         (Val::Bool(x), Val::Bool(y)) => x.cmp(y),
         _ => rank(&a).cmp(&rank(&b)),
     }
+}
+
+/// Whether `compared` puts two values in Excel's order: of words, those of digits, Latin
+/// and Hangul letters. Marks and other scripts have an order of their own in each country.
+fn in_known_order(a: &Val, b: &Val) -> bool {
+    let plain = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '가'..='힣'))
+    };
+    match (a, b) {
+        (Val::Text(a), Val::Text(b)) => a == b || (plain(a) && plain(b)),
+        _ => true,
+    }
+}
+
+/// The number a cell's words are to a condition (`COUNTIF(A:A,5)` counts the words "5").
+fn number_in_words(t: &str) -> Result<Option<f64>, Unknown> {
+    let t = t.trim();
+    match t.parse::<f64>() {
+        Ok(n) if n.is_finite() && !t.contains(['n', 'N', 'i', 'I']) => Ok(Some(n)),
+        // A date, an amount or a percent, read as the PC's language writes them.
+        _ if t.contains(|c: char| c.is_ascii_digit())
+            && t.chars()
+                .all(|c| c.is_ascii_digit() || " .,:/-+%₩$()".contains(c))
+            && !is_a_code(t) =>
+        {
+            Err(Unknown)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `010-1234-5678`, `123-45-67890`: digits and hyphens no date is written with.
+fn is_a_code(t: &str) -> bool {
+    let parts: Vec<&str> = t.split('-').collect();
+    parts.len() >= 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && (parts.len() > 3
+            || parts.iter().any(|p| p.len() > 4)
+            || (parts.len() == 3 && parts[1].len() > 2))
 }
 
 /// One of SUM, COUNT and the like over numbers.
@@ -963,8 +1080,17 @@ impl<B: Book> Calc<'_, B> {
     }
 
     fn two(&self, op: &str, a: Val, b: Val) -> Result<Val, Unknown> {
+        // The left one's error comes first, words that are no number an error too.
+        if matches!(op, "+" | "-" | "*" | "/" | "^")
+            && let Err(e) = number(&a)?
+        {
+            return Ok(e);
+        }
         if let Some(e) = [&a, &b].into_iter().find(|v| matches!(v, Val::Error(_))) {
             return Ok(e.clone());
+        }
+        if matches!(op, "<" | ">" | "<=" | ">=") && !in_known_order(&a, &b) {
+            return Err(Unknown);
         }
         let o = compared(&a, &b);
         let yes = match op {
@@ -990,6 +1116,8 @@ impl<B: Book> Calc<'_, B> {
                     "/" => finite(a / b),
                     _ if a == 0.0 && b == 0.0 => error("#NUM!"),
                     _ if a == 0.0 && b < 0.0 => error("#DIV/0!"),
+                    // Excel takes some odd roots of these (`(-8)^(1/3)` is -2).
+                    _ if a < 0.0 && b.fract() != 0.0 => return Err(Unknown),
                     _ => finite(a.powf(b)),
                 });
             }
@@ -1044,10 +1172,19 @@ impl<B: Book> Calc<'_, B> {
                         }
                     }
                 }
-                Some(e) => match number(&self.one(e)?)? {
-                    Ok(n) => out.push(n),
-                    Err(e) => return Ok(Err(e)),
-                },
+                Some(e) => {
+                    let v = self.one(e)?;
+                    // `MAX(IF(…,A1),5)` passes over words and blanks in A1 as `MAX(A1,5)`
+                    // does, and not those written in the formula: which it was is lost here.
+                    let picked = matches!(e, Ex::Call(f, _) if f.starts_with("IF"));
+                    if picked && !matches!(v, Val::Num(_) | Val::Error(_)) {
+                        return Err(Unknown);
+                    }
+                    match number(&v)? {
+                        Ok(n) => out.push(n),
+                        Err(e) => return Ok(Err(e)),
+                    }
+                }
                 None => out.push(0.0),
             }
         }
@@ -1155,6 +1292,15 @@ impl<B: Book> Calc<'_, B> {
                 if areas.iter().any(|a| size(a) != size(&first)) {
                     return Ok(error("#VALUE!"));
                 }
+                // Areas of one cell it takes as values, where words and blanks are an error.
+                if size(&first) == (0, 0) {
+                    for a in &areas {
+                        let v = self.book.value(a.sheet, a.rows.0, a.cols.0)?;
+                        if !matches!(v, Val::Num(_) | Val::Error(_)) {
+                            return Err(Unknown);
+                        }
+                    }
+                }
                 let mut sum = 0.0;
                 for ((r, c), v) in self.all(first)? {
                     let mut product = match v {
@@ -1187,8 +1333,35 @@ impl<B: Book> Calc<'_, B> {
                     _ => return Err(Unknown),
                 };
                 let mut n = 0.0;
-                for ((r, c), v) in self.all(over)? {
-                    if !wanted(&v) {
+                let cells = self.all(over)?;
+                // `<>5` takes the empty cells too, which `all` leaves out.
+                let (rows, cols) = (over.rows.1 - over.rows.0, over.cols.1 - over.cols.0);
+                let blanks = wanted(&Val::Blank)?;
+                if blanks && name == "COUNTIF" {
+                    n += f64::from(rows + 1) * f64::from(cols + 1) - cells.len() as f64;
+                } else if blanks {
+                    let there: std::collections::HashSet<(u32, u32)> =
+                        cells.iter().map(|(at, _)| *at).collect();
+                    let beside = Area {
+                        sheet: sums.sheet,
+                        rows: (sums.rows.0, sums.rows.0 + rows),
+                        cols: (sums.cols.0, sums.cols.0 + cols),
+                    };
+                    for ((r, c), v) in self.all(beside)? {
+                        let at = (
+                            over.rows.0 + (r - sums.rows.0),
+                            over.cols.0 + (c - sums.cols.0),
+                        );
+                        match v {
+                            _ if there.contains(&at) => {}
+                            Val::Num(x) => n += x,
+                            Val::Error(_) => return Ok(v),
+                            _ => {}
+                        }
+                    }
+                }
+                for ((r, c), v) in cells {
+                    if !wanted(&v)? {
                         continue;
                     }
                     if name == "COUNTIF" {
@@ -1220,8 +1393,15 @@ impl<B: Book> Calc<'_, B> {
                 let (n, by) = (got!(self.figure(args, 0)), got!(self.figure(args, 1)));
                 if by == 0.0 {
                     error("#DIV/0!")
+                } else if (n / by).abs() >= 1e12 {
+                    // Too far apart for Excel, from a size on that differs by version.
+                    return Err(Unknown);
                 } else {
-                    finite(settled(n - by * (n / by).floor()))
+                    // What is left over, exactly, as Excel works it out (`MOD(1,0.1)` is
+                    // not 0 there).
+                    let left = n % by;
+                    let other = left != 0.0 && (left < 0.0) != (by < 0.0);
+                    finite(if other { left + by } else { left })
                 }
             }
             "IF" => {
@@ -1231,11 +1411,9 @@ impl<B: Book> Calc<'_, B> {
                     2
                 };
                 match args.get(chosen) {
-                    Some(Some(e)) => match self.one(e)? {
-                        // An empty cell chosen shows as 0.
-                        Val::Blank => Val::Num(0.0),
-                        v => v,
-                    },
+                    // An empty cell chosen is still empty (`"비고: "&IF(1,C3)` has no 0
+                    // after it); as the whole formula's result it shows as 0.
+                    Some(Some(e)) => self.one(e)?,
                     Some(None) => Val::Num(0.0),
                     None => Val::Bool(chosen == 1),
                 }
@@ -1259,16 +1437,30 @@ impl<B: Book> Calc<'_, B> {
             "AND" | "OR" => {
                 let mut any = false;
                 let mut all = true;
+                let mut counted = false;
                 for a in args {
                     let Some(e) = a else {
                         return Err(Unknown);
                     };
-                    if matches!(e, Ex::Area(a) if a.rows.0 != a.rows.1 || a.cols.0 != a.cols.1) {
-                        return Err(Unknown);
+                    let values = match e {
+                        Ex::Area(a) => self.all(*a)?.into_iter().map(|(_, v)| v).collect(),
+                        e => vec![self.one(e)?],
+                    };
+                    for v in values {
+                        let yes = match v {
+                            Val::Num(n) => n != 0.0,
+                            Val::Bool(b) => b,
+                            // Words and empty cells are passed over.
+                            Val::Text(_) | Val::Blank => continue,
+                            Val::Error(_) => return Ok(v),
+                        };
+                        counted = true;
+                        any |= yes;
+                        all &= yes;
                     }
-                    let yes = got!(self.is_true(e));
-                    any |= yes;
-                    all &= yes;
+                }
+                if !counted {
+                    return Ok(error("#VALUE!"));
                 }
                 Val::Bool(if name == "AND" { all } else { any })
             }
@@ -1317,7 +1509,7 @@ impl<B: Book> Calc<'_, B> {
 /// A cell's place (row, column) and what is in it.
 type Placed = ((u32, u32), Val);
 /// Whether a cell is one a condition counts.
-type Wanted = Box<dyn Fn(&Val) -> bool>;
+type Wanted = Box<dyn Fn(&Val) -> Result<bool, Unknown>>;
 
 /// A `SUMIF` condition (`"라떼"`, `">=10"`, 3) as a test of a cell.
 fn wanted(want: &Val) -> Result<Wanted, Unknown> {
@@ -1332,10 +1524,16 @@ fn wanted(want: &Val) -> Result<Wanted, Unknown> {
             }
             let v = match rest.trim().parse::<f64>() {
                 Ok(n) => Val::Num(n),
+                Err(_) if rest.eq_ignore_ascii_case("true") => Val::Bool(true),
+                Err(_) if rest.eq_ignore_ascii_case("false") => Val::Bool(false),
                 Err(_) if rest.contains(|c: char| c.is_ascii_digit()) && op.is_some() => {
                     return Err(Unknown);
                 }
-                Err(_) => Val::Text(rest.to_string()),
+                Err(_) => {
+                    // `2026-12-22` finds the cells with that date.
+                    number_in_words(rest)?;
+                    Val::Text(rest.to_string())
+                }
             };
             (op.unwrap_or("="), v)
         }
@@ -1343,18 +1541,35 @@ fn wanted(want: &Val) -> Result<Wanted, Unknown> {
         _ => return Err(Unknown),
     };
     Ok(Box::new(move |v: &Val| {
+        // Words that are a number count as it for `=5`. `<>5` takes them as words, as
+        // Excel does: a cell with the text "5" is counted by both.
+        let read;
+        let v = match (v, &want, op) {
+            (Val::Text(t), Val::Num(_), "=") => match number_in_words(t)? {
+                Some(n) => {
+                    read = Val::Num(n);
+                    &read
+                }
+                None => v,
+            },
+            _ => v,
+        };
         // Only values of the condition's own kind are compared.
         let same = std::mem::discriminant(v) == std::mem::discriminant(&want);
         if op == "<>" {
-            return !same || compared(v, &want).is_ne();
+            return Ok(!same || compared(v, &want).is_ne());
         }
-        same && match op {
-            "=" => compared(v, &want).is_eq(),
-            "<" => compared(v, &want).is_lt(),
-            ">" => compared(v, &want).is_gt(),
-            "<=" => compared(v, &want).is_le(),
-            _ => compared(v, &want).is_ge(),
+        if !matches!(op, "=" | "<>") && !in_known_order(v, &want) {
+            return Err(Unknown);
         }
+        Ok(same
+            && match op {
+                "=" => compared(v, &want).is_eq(),
+                "<" => compared(v, &want).is_lt(),
+                ">" => compared(v, &want).is_gt(),
+                "<=" => compared(v, &want).is_le(),
+                _ => compared(v, &want).is_ge(),
+            })
     }))
 }
 
@@ -1598,6 +1813,13 @@ mod tests {
         assert_eq!(all("SUM(D:D)+SUM($1:$5)"), "SUM(D:D)+SUM($1:$7)");
         assert_eq!(all("표1[[#Totals],[D7]]"), "표1[[#Totals],[D7]]");
         assert_eq!(all("D1048576"), "#REF!");
+        assert_eq!(all("SUM(D3:D1048576)"), "SUM(D3:D1048576)");
+        // One of a list over the items: the form's own rows for them are places. Here the
+        // form had rows 3 to 5 for five items.
+        let list = |f: &str| grown(f, false, "견적", &rows, Reach::Listed);
+        assert_eq!(list("견적!A3"), "견적!A3");
+        assert_eq!(list("견적!A5&견적!B6"), "견적!A5&견적!B8");
+        assert_eq!(list("SUM(견적!B4:D4)"), "SUM(견적!B4:D4)");
         let other = |f: &str| grown(f, false, "견적", &rows, Reach::All);
         assert_eq!(other("견적!$D$7+D7"), "견적!$D$9+D7");
         assert_eq!(other("'견적'!$A$1:$D$3"), "'견적'!$A$1:$D$7");
@@ -1623,16 +1845,75 @@ mod tests {
 
     #[test]
     fn formulas_move_with_their_row_only() {
+        let none = |_: u32| false;
         assert_eq!(
-            moved_refs("B3*C3+$D$3+E$3+F2+LOG10(B3)+'S 3'!A3", 3, 4),
+            moved_refs("B3*C3+$D$3+E$3+F2+LOG10(B3)+'S 3'!A3", 3, 4, none),
             "B4*C4+$D$3+E$3+F2+LOG10(B4)+'S 3'!A4"
         );
-        assert_eq!(moved_refs("IF(A3=\"B3\",1,0)", 3, 9), "IF(A9=\"B3\",1,0)");
+        assert_eq!(
+            moved_refs("IF(A3=\"B3\",1,0)", 3, 9, none),
+            "IF(A9=\"B3\",1,0)"
+        );
+        // The row above, in a column of the items' (F) and in another (E, a rate), and on
+        // another sheet.
+        assert_eq!(
+            moved_refs("F2+D3*E2-F$2+'S 3'!F2", 3, 5, |c| c == 6),
+            "F4+D5*E2-F$2+'S 3'!F2"
+        );
         assert_eq!(shared_from("B3*$C$3+A1", 2, 1), "C5*$C$3+B3");
+        assert_eq!(
+            shared_from("SUMIF($A:$A,$F3,C:C)+SUM(1:$2)", 1, 1),
+            "SUMIF($A:$A,$F4,D:D)+SUM(2:$2)"
+        );
         assert_eq!(shared_from("A1+1", -1, 0), "#REF!+1");
         assert_eq!(cell_ref("AB12"), Some((28, 12)));
         assert_eq!(cell_ref("AB"), None);
         assert_eq!(col_name(28), "AB");
         assert_eq!(col_name(16_384), "XFD");
+    }
+
+    /// Formulas on one sheet with the results Excel 365 gave for them (12-22, V6).
+    #[test]
+    fn formulas_give_what_excel_gave() {
+        let (cells, formulas) = include_str!("excel_answers.txt")
+            .split_once("\n# Formulas")
+            .unwrap();
+        let mut values = HashMap::new();
+        for l in cells.lines().skip(1) {
+            let p: Vec<&str> = l.split('\t').collect();
+            let (c, r) = cell_ref(p[0]).unwrap();
+            let v = match p[1] {
+                "n" => Val::Num(p[2].parse().unwrap()),
+                "t" | "f" => Val::Text(p[2].to_string()),
+                "b" => Val::Bool(p[2] == "True"),
+                _ => Val::Error(p[2].to_string()),
+            };
+            values.insert((0, r, c), v);
+        }
+        let mut book = Cells {
+            values,
+            formulas: HashMap::new(),
+        };
+        let mut wrong = Vec::new();
+        let mut seen = 0;
+        for l in formulas.lines().skip(1) {
+            let (f, want) = l.split_once('\t').unwrap();
+            seen += 1;
+            let got = worked_out(f, 0, &mut book);
+            let same = match (&got, want.split_at(2)) {
+                (Ok(Val::Num(n)), ("N ", w)) => {
+                    let w: f64 = w.parse().unwrap();
+                    (n - w).abs() <= 1e-9 * w.abs().max(1e-3)
+                }
+                (Ok(Val::Text(t)), ("T ", w)) | (Ok(Val::Error(t)), ("E ", w)) => t == w,
+                (Ok(Val::Bool(b)), ("B ", w)) => b.to_string() == w,
+                _ => false,
+            };
+            if !same {
+                wrong.push(format!("{f}: {got:?}, Excel {want}"));
+            }
+        }
+        assert!(seen > 600, "{seen}");
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

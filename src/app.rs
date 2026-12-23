@@ -89,6 +89,7 @@ impl eframe::App for App {
         if let Some(Err(_)) = self.autosaver.wait() {
             self.dirty = true;
         }
+        self.keep_open_edit();
         if self.dirty {
             self.save_now();
         }
@@ -112,7 +113,7 @@ impl App {
             || !self.write_on.is_empty()
         {
             Some(Duration::from_millis(33))
-        } else if !self.pending.is_empty() {
+        } else if !self.pending.is_empty() || !self.runctl.bills.is_empty() {
             Some(Duration::from_secs(1))
         } else {
             None
@@ -161,7 +162,9 @@ impl App {
         }
         // Start schedule: trigger a batch run when the time arrives.
         // If a batch is already running, defer to the next tick without consuming the schedule.
-        let batch_running = matches!(self.batch, crate::state::BatchState::Running { .. });
+        // A suite's rows too: a run between two of them was graded as a row (12-22, R4).
+        let batch_running = matches!(self.batch, crate::state::BatchState::Running { .. })
+            || self.suite_drive.is_some();
         if !batch_running && self.config.schedule.tick(chrono::Local::now()) {
             self.status = t(lang, "예약 시각이 되어 전체 실행을 시작합니다.").to_string();
             // A one-shot schedule just switched itself off: persist that, or it fires again next launch.
@@ -270,6 +273,7 @@ impl App {
             ctx.input(|i| i.pointer.any_pressed()),
             ctx.input(|i| i.pointer.any_down()),
         );
+        self.capture_key_fields(ctx.memory(|m| m.focused()));
         if ctx.input(|i| i.pointer.any_pressed()) {
             self.press_fields = self
                 .nodes
@@ -484,8 +488,15 @@ impl App {
                 self.central_rect
                     .is_some_and(|c| p.x >= c[0] && p.x <= c[2] && p.y >= c[1] && p.y <= c[3])
             });
+            // A drag that began on a window over the canvas is the window's.
+            let began = egui::Id::unique("middle-pan-on-canvas");
+            if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle)) {
+                let mine = !self.pointer_over_window(ctx);
+                ctx.data_mut(|d| d.insert_temp(began, mine));
+            }
+            let mine = ctx.data(|d| d.get_temp::<bool>(began)).unwrap_or(true);
             let d = ctx.input(|i| i.pointer.delta());
-            if over_canvas && d != egui::Vec2::ZERO {
+            if over_canvas && mine && d != egui::Vec2::ZERO {
                 self.canvas[0] += d.x;
                 self.canvas[1] += d.y;
                 self.mark_dirty();
@@ -1085,6 +1096,23 @@ impl App {
             self.mark_dirty();
             ctx.request_repaint();
         }
+        if ctx.input(|i| {
+            i.events
+                .iter()
+                // Korean comes from the input method, not as `Text` (12-23, u5).
+                .any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Text(_)
+                            | egui::Event::Key { .. }
+                            | egui::Event::Ime(egui::ImeEvent::Commit(_))
+                            | egui::Event::Paste(_)
+                            | egui::Event::Cut
+                    )
+                })
+        }) {
+            self.settle_keyed_undo();
+        }
         self.typing_prev = text_focused(ctx);
         self.dragging_prev = ctx.dragged_id().is_some();
         // Kept while the button is held: the gesture that uses it may start frames later.
@@ -1277,11 +1305,13 @@ impl App {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod bugs1222;
     mod canvas_images;
     mod canvas_shot;
     mod canvas_tables;
     mod keys;
     mod panels;
+    mod repro1223;
     mod table_editing;
 
     use super::*;
@@ -4697,6 +4727,47 @@ pub(crate) mod tests {
         }
     }
 
+    /// The whole window in each gradient design, and the picker (to look at; run on demand).
+    #[test]
+    #[ignore]
+    fn snapshot_the_gradient_designs() {
+        let out_dir = std::path::PathBuf::from(
+            std::env::var("SYMPHONY_SNAP_DIR").unwrap_or("target/report_samples".into()),
+        );
+        let _ = std::fs::create_dir_all(&out_dir);
+        let only = std::env::var("SNAP_ONLY").ok();
+        for theme in crate::gradient::themes() {
+            let name = format!("gradient_{theme:?}.png");
+            if only.as_deref().is_some_and(|o| !name.contains(o)) {
+                continue;
+            }
+            let ctx = egui::Context::default();
+            let (mut app, mut frame) = headless_app(&ctx);
+            app.config.theme = theme;
+            crate::theme::apply_meta_theme(&ctx, theme);
+            crate::fonts::install(&ctx);
+            for title in ["시장 조사", "요약", "그림"] {
+                app.add_node(title.to_string(), "p".to_string(), true);
+            }
+            for (i, n) in app.nodes.iter_mut().enumerate() {
+                n.pos = [40.0 + 330.0 * i as f32, 60.0];
+            }
+            app.nodes[0].output = "올해 커피 시장은 7% 성장했습니다.".into();
+            app.nodes[1].inputs = vec![1];
+            app.nodes[2].enabled = false;
+            app.menu_page = Some(crate::menupage::MenuPage::Settings);
+            if std::env::var("SNAP_RUN").is_ok() {
+                app.menu_page = Some(crate::menupage::MenuPage::Run);
+                app.selected.insert(app.nodes[1].id);
+            }
+            app.show_settings = std::env::var("SNAP_SETTINGS").is_ok();
+            app.settings_tab = crate::state::SettingsTab::View;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500.0, 860.0));
+            let img = snap_shot(&ctx, screen, 1.0, 30, |ctx| app.update(ctx, &mut frame));
+            img.save(out_dir.join(name)).unwrap();
+        }
+    }
+
     /// The right pages made of rows (share, AI) side by side, cut from the window's right
     /// side at 1360×840 and 125 %, light and dark (to look at; run on demand).
     #[test]
@@ -7844,7 +7915,7 @@ pub(crate) mod tests {
         app.config.saved_key = "META-SAVED".to_string();
         app.switch_provider(Provider::Claude);
         assert_eq!(app.config.endpoint, "https://api.anthropic.com/v1/messages");
-        assert_eq!(app.config.model, "claude-opus-5-5");
+        assert_eq!(app.config.model, "claude-opus-5-6");
         assert!(app.session_key.is_empty() && app.config.saved_key.is_empty());
         assert_eq!(app.api_key_value(), None, "Meta key would go to Anthropic");
         app.session_key = "CLAUDE".to_string();
@@ -7857,7 +7928,7 @@ pub(crate) mod tests {
             app.config.endpoint,
             "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         );
-        assert_eq!(app.config.model, "gemini-3.8-flash");
+        assert_eq!(app.config.model, "gemini-helium");
         assert_eq!(app.api_key_value(), None, "DeepSeek key would go to Google");
         assert_eq!(
             Provider::owning_endpoint(&app.config.endpoint),
@@ -14023,7 +14094,7 @@ for line in sys.stdin:
         app.nodes[0].provider = Some(Provider::Claude);
         app.nodes[1].provider = Some(Provider::Gemini);
         app.nodes[1].model = Some("gemini-3.6-flash".to_string());
-        assert_eq!(app.node_model(&app.nodes[0]), "claude-opus-5-5");
+        assert_eq!(app.node_model(&app.nodes[0]), "claude-opus-5-6");
         assert_eq!(app.node_model(&app.nodes[2]), "muse-spark-1.3");
         let timeout = std::time::Duration::from_secs(20);
         run_node_to_end(&mut app, 1);
@@ -21935,9 +22006,11 @@ for line in sys.stdin:
         app.add_node("하위".to_string(), "x".to_string(), true);
         let mut runner = crate::subcanvas::SubRunner {
             clients: Default::default(),
+            timed: None,
             models: Default::default(),
             default_provider: crate::store::Provider::Mock,
             cfg: app.job_config(),
+            media: Default::default(),
             vars: Vec::new(),
             stack: Vec::new(),
             outside: false,
@@ -21948,6 +22021,7 @@ for line in sys.stdin:
             mcp: Vec::new(),
             tools: Vec::new(),
             memory: Vec::new(),
+            skills: Default::default(),
         };
         runner.kb_names = app
             .config

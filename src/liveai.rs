@@ -513,12 +513,11 @@ fn note_call(
 ) {
     match got {
         Ok(out) => add_usage(total, out.usage),
-        Err(LlmError::NoAnswer(_, spent)) => add_usage(total, *spent),
         Err(LlmError::Cancelled) => {
             add_usage(total, Some(stopped_usage(req, streamed)));
             *estimated = true;
         }
-        Err(_) => {}
+        Err(e) => add_usage(total, e.billed()),
     }
 }
 
@@ -1488,6 +1487,7 @@ fn run(
     stage: &dyn Fn(&'static str),
 ) -> Done {
     let mut usage: Option<Usage> = None;
+    let mut estimated = false;
     // A diagnosis: the app's findings go in their own block, not after the result in it.
     let (text, findings) = match text.rsplit_once(FINDINGS_MARK) {
         Some((result, facts)) if kind == Kind::Diagnose => (result, Some(facts)),
@@ -1533,8 +1533,10 @@ fn run(
         if cancel.load(Ordering::Relaxed) {
             return Done::failed("취소됨");
         }
-        if let Ok(out) = client.generate_full(&req) {
-            add_usage(&mut usage, out.usage);
+        // Billed with or without an answer (12-22, R25).
+        let got = client.generate_full(&req);
+        note_call(&got, &req, "", &mut usage, &mut estimated);
+        if let Ok(out) = got {
             claims = ground::parse_claims(&out.text);
         }
         if claims.is_empty() {
@@ -1569,8 +1571,9 @@ fn run(
         if cancel.load(Ordering::Relaxed) {
             return Done::failed("취소됨");
         }
-        if let Ok(out) = client.generate_full(&req) {
-            add_usage(&mut usage, out.usage);
+        let got = client.generate_full(&req);
+        note_call(&got, &req, "", &mut usage, &mut estimated);
+        if let Ok(out) = got {
             queries = parse_queries(&out.text);
         }
     }
@@ -1778,7 +1781,6 @@ fn run(
         // What either one used was billed, whatever the other did: each at its own
         // model's price.
         let mut second_usage: Option<Usage> = None;
-        let mut estimated = false;
         note_call(&a, &alone, &a_streamed, &mut usage, &mut estimated);
         note_call(&b, &other, &b_streamed, &mut second_usage, &mut estimated);
         let failed = |why: &str| Done {
@@ -1817,13 +1819,14 @@ fn run(
         stage("두 답을 견주는 중…");
         let text =
             stream(client, &req, g.partial, cancel, &mut usage, &mut estimated).map(|combined| {
+                let combined = with_cut_note(combined, lang);
                 // Each AI's answer is a section of its own, its headings one level down: as
                 // "### A" with A's own "##" headings after it, the report view put B's label
                 // inside A's last section and could not tell A's rows from B's.
                 format!(
                     "{combined}\n\n## A — {model}\n{}\n\n## B — {second_model}\n{}",
-                    headings_down(&a.text),
-                    headings_down(&b.text)
+                    headings_down(&with_cut_note(a, lang)),
+                    headings_down(&with_cut_note(b, lang))
                 )
             });
         return Done {
@@ -1835,8 +1838,8 @@ fn run(
             estimated,
         };
     }
-    let mut estimated = false;
-    let text = stream(client, &req, g.partial, cancel, &mut usage, &mut estimated);
+    let text = stream(client, &req, g.partial, cancel, &mut usage, &mut estimated)
+        .map(|out| with_cut_note(out, lang));
     Done {
         text,
         sources,
@@ -1869,6 +1872,20 @@ fn headings_down(text: &str) -> String {
         .join("\n")
 }
 
+/// An answer's text, with a line under one that stopped at the output limit: it read as
+/// the whole report (12-22, R14).
+fn with_cut_note(out: crate::llm::LlmOutput, lang: Lang) -> String {
+    if out.usage.is_none_or(|u| u.cut == 0) {
+        return out.text;
+    }
+    let text = out.text.trim_end_matches(crate::llm::GEMINI_CUT);
+    format!(
+        "{}\n\n⚠ {}",
+        text.trim_end(),
+        t(lang, "출력 한도에서 잘린 답")
+    )
+}
+
 /// The answer, streamed to `partial`; stops reading when cancelled; asked once more with
 /// low effort when it was lost to thinking. A stopped answer's use is reckoned from what
 /// was sent and what came back (`estimated` set): it was billed, and went uncounted.
@@ -1879,7 +1896,7 @@ fn stream(
     cancel: &AtomicBool,
     usage: &mut Option<Usage>,
     estimated: &mut bool,
-) -> Result<String, String> {
+) -> Result<crate::llm::LlmOutput, String> {
     let mut streamed = String::new();
     let out = {
         let mut on_delta = |piece: &str| {
@@ -1902,12 +1919,8 @@ fn stream(
     };
     note_call(&out, req, &streamed, usage, estimated);
     match out {
-        Ok(out) => Ok(out.text),
+        Ok(out) => Ok(out),
         Err(crate::llm::LlmError::Cancelled) => Err("취소됨".to_string()),
-        // Thinking used the output limit: no answer, but those tokens were billed.
-        Err(crate::llm::LlmError::NoAnswer(msg, _)) => {
-            Err(crate::llm::LlmError::NoAnswer(msg, None).to_string())
-        }
         Err(e) => Err(e.to_string()),
     }
 }
@@ -3199,7 +3212,7 @@ impl App {
                 _ => crate::filegen::render_as_text(lang, &path, &text, &title, &design),
             };
             let written = made
-                .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))
+                .and_then(|b| crate::store::replace_file(&path, &b).map_err(|e| e.to_string()))
                 .map(|()| path.display().to_string());
             let _ = tx.send(written);
         });
@@ -5672,5 +5685,39 @@ pub(crate) mod tests {
         live.answers.remove(1);
         live.parsed_all(Lang::Ko);
         assert_eq!(live.parsed_len(), 1);
+    }
+
+    /// 2026-12-22, R14: an answer cut at the output limit says so under it.
+    #[test]
+    fn a_cut_live_answer_says_so() {
+        let out = |cut| crate::llm::LlmOutput {
+            text: "앞부분".into(),
+            usage: Some(Usage {
+                output: 10,
+                calls: 1,
+                cut,
+                ..Usage::default()
+            }),
+        };
+        assert_eq!(with_cut_note(out(0), Lang::Ko), "앞부분");
+        let cut = with_cut_note(out(1), Lang::Ko);
+        assert!(cut.starts_with("앞부분\n\n⚠ "), "{cut}");
+    }
+
+    /// R25: a call that was billed and gave no answer counts, whatever its error.
+    #[test]
+    fn a_failed_call_that_was_billed_counts() {
+        let used = Usage {
+            input: 30,
+            output: 4,
+            calls: 1,
+            ..Usage::default()
+        };
+        let req = LlmRequest::new("q".into(), vec![], "m".into());
+        let (mut total, mut estimated) = (None, false);
+        let refused = LlmError::Refused("x".into()).with_usage(Some(used));
+        note_call(&Err(refused), &req, "", &mut total, &mut estimated);
+        assert_eq!(total.map(|u: Usage| (u.input, u.output)), Some((30, 4)));
+        assert!(!estimated);
     }
 }

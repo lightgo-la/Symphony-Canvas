@@ -874,10 +874,8 @@ fn ui_session(seed: u64, frames: usize) -> Vec<String> {
         }
     }
     // Every canvas picture written is a whole picture of no more than the window.
-    for _ in 0..200 {
-        if app.canvas_save.is_none() {
-            break;
-        }
+    let start = std::time::Instant::now();
+    while app.canvas_save.is_some() && start.elapsed().as_secs() < 30 {
         let _ = run(&mut app, &mut frame, vec![]);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }

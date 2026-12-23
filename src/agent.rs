@@ -414,6 +414,44 @@ pub fn run_agent(
     per_call_timeout: Duration,
     progress: &std::sync::mpsc::Sender<String>,
 ) -> Result<AgentResult, Box<AgentFailure>> {
+    let heard = Progress {
+        tx: progress,
+        stop: None,
+    };
+    run_agent_until(client, backend, req, max_steps, per_call_timeout, &heard)
+}
+
+/// Where an agent says what it does, and how it learns that it should stop.
+pub struct Progress<'a> {
+    /// Its receiver is gone once the job is cancelled.
+    pub tx: &'a std::sync::mpsc::Sender<String>,
+    /// Raised to stop it. In a sub-canvas nobody holds the receiver, so a stopped agent went
+    /// on calling the model and its tools to its last step (12-23, r1).
+    pub stop: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+impl Progress<'_> {
+    /// Says `line`; an error means nobody wants the rest.
+    fn say(&self, line: String) -> Result<(), ()> {
+        if self
+            .stop
+            .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(());
+        }
+        self.tx.send(line).map_err(|_| ())
+    }
+}
+
+/// `run_agent` that also stops when it is told to.
+pub fn run_agent_until(
+    client: &dyn LlmClient,
+    backend: &dyn ToolBackend,
+    req: &LlmRequest,
+    max_steps: u32,
+    per_call_timeout: Duration,
+    progress: &Progress,
+) -> Result<AgentResult, Box<AgentFailure>> {
     // Kept out here so a run that fails still says what its billed steps used (dropped,
     // a 10-step agent that failed cost nothing on the node, the run or its budget).
     let mut usage = Some(crate::llm::Usage::default());
@@ -505,7 +543,7 @@ fn run_agent_text(
     req: &LlmRequest,
     max_steps: u32,
     per_call_timeout: Duration,
-    progress: &std::sync::mpsc::Sender<String>,
+    progress: &Progress,
     usage: &mut Option<crate::llm::Usage>,
     llm: &mut Option<crate::llm::LlmError>,
 ) -> Result<AgentResult, String> {
@@ -518,7 +556,7 @@ fn run_agent_text(
     for step in 1..=steps {
         // The receiver lives in the pending job: once the user cancels (or the job is dropped),
         // sending fails and the loop stops instead of calling more tools.
-        if progress.send(format!("agent step {step}/{steps}")).is_err() {
+        if progress.say(format!("agent step {step}/{steps}")).is_err() {
             return Err("취소됨".to_string());
         }
         let call_req = LlmRequest {
@@ -592,7 +630,7 @@ fn run_agent_text(
                     server
                 };
                 if progress
-                    .send(format!("agent step {step}/{steps}: {tool}"))
+                    .say(format!("agent step {step}/{steps}: {tool}"))
                     .is_err()
                 {
                     return Err("취소됨".to_string());
@@ -638,7 +676,7 @@ fn run_agent_native(
     req: &LlmRequest,
     max_steps: u32,
     per_call_timeout: Duration,
-    progress: &std::sync::mpsc::Sender<String>,
+    progress: &Progress,
     usage: &mut Option<crate::llm::Usage>,
     llm: &mut Option<crate::llm::LlmError>,
 ) -> Result<AgentResult, String> {
@@ -670,7 +708,7 @@ fn run_agent_native(
     let steps = max_steps.clamp(1, 10);
     let mut log: Vec<ToolStep> = Vec::new();
     for step in 1..=steps {
-        if progress.send(format!("agent step {step}/{steps}")).is_err() {
+        if progress.say(format!("agent step {step}/{steps}")).is_err() {
             return Err("취소됨".to_string());
         }
         let mut step_req = call_req.clone();
@@ -732,7 +770,7 @@ fn run_agent_native(
         let mut outs = Vec::with_capacity(turn.calls.len());
         for call in turn.calls {
             if progress
-                .send(format!("agent step {step}/{steps}: {}", call.name))
+                .say(format!("agent step {step}/{steps}: {}", call.name))
                 .is_err()
             {
                 return Err("취소됨".to_string());

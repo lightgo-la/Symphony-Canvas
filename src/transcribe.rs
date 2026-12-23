@@ -325,6 +325,69 @@ fn gemini_mime(ext: &str) -> Option<&'static str> {
     })
 }
 
+/// Gemini's model made for transcripts, used unless the settings name another.
+pub const GEMINI_TRANSCRIBE: &str = "gemini-transcribe-1";
+
+/// The longest recording it tells speakers apart in.
+const DIARIZE_SECONDS: f64 = 15.0 * 60.0;
+
+fn is_transcriber(model: &str) -> bool {
+    model
+        .trim()
+        .trim_start_matches("models/")
+        .starts_with("gemini-transcribe")
+}
+
+/// The spoken language as the transcript model takes it. None: it finds out by itself.
+fn bcp47(language: &str) -> Option<&'static str> {
+    Some(match iso639(language)?.as_str() {
+        "ko" => "ko-KR",
+        "ja" => "ja-JP",
+        "en" => "en-US",
+        "de" => "de-DE",
+        "fr" => "fr-FR",
+        _ => return None,
+    })
+}
+
+/// The transcript model's settings (it takes no instruction).
+fn transcriber_config(diarize: bool, language: &str, keywords: &[String]) -> serde_json::Value {
+    let mut c = serde_json::Map::new();
+    if diarize {
+        c.insert("diarization".into(), true.into());
+    }
+    if let Some(l) = bcp47(language) {
+        c.insert("languageCodes".into(), serde_json::json!([l]));
+    }
+    if !keywords.is_empty() {
+        c.insert("customVocabulary".into(), serde_json::json!(keywords));
+    }
+    serde_json::json!({"audioTranscriptionConfig": c})
+}
+
+/// The answer's pieces with the speaker each is labelled with. Empty when none is.
+fn labelled(parts: &serde_json::Value) -> Vec<(Option<String>, String)> {
+    let said: Vec<_> = parts
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["thought"] != true)
+        .filter_map(|p| {
+            let said = &p["audioTranscription"];
+            let text = said["text"].as_str().or_else(|| p["text"].as_str())?;
+            Some((
+                said["speakerLabel"].as_str().map(str::to_string),
+                text.to_string(),
+            ))
+        })
+        .collect();
+    if said.iter().any(|(who, _)| who.is_some()) {
+        said
+    } else {
+        Vec::new()
+    }
+}
+
 /// What Gemini is asked.
 pub fn gemini_instruction(diarize: bool, language: &str) -> String {
     let mut s =
@@ -435,11 +498,19 @@ fn gemini(
         }
         serde_json::json!({"fileData": {"mimeType": mime, "fileUri": uri}})
     };
-    let body = serde_json::json!({
-        "contents": [{"role": "user", "parts": [part, {"text": gemini_instruction(ctx.diarize, &ctx.language)}]}],
-        "store": false,
-        "generationConfig": {"maxOutputTokens": 65_536},
-    });
+    let body = if is_transcriber(model) {
+        serde_json::json!({
+            "contents": [{"role": "user", "parts": [part]}],
+            "store": false,
+            "generationConfig": transcriber_config(ctx.diarize, &ctx.language, &ctx.keywords),
+        })
+    } else {
+        serde_json::json!({
+            "contents": [{"role": "user", "parts": [part, {"text": gemini_instruction(ctx.diarize, &ctx.language)}]}],
+            "store": false,
+            "generationConfig": {"maxOutputTokens": 65_536},
+        })
+    };
     (ctx.progress)(format!("{name} · Gemini · {}", ctx.word("받아 적는 중")));
     let answer = speech::send(&t, &mut || {
         Ok(client.post(&url).header("x-goog-api-key", key).json(&body))
@@ -464,13 +535,24 @@ fn gemini(
             "{name}: Gemini가 요청을 차단했습니다({reason})"
         )));
     }
-    let text: String = first["content"]["parts"]
+    let pieces: Vec<&str> = first["content"]["parts"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|p| p["thought"] != true)
-        .filter_map(|p| p["text"].as_str())
+        .filter_map(|p| {
+            p["text"]
+                .as_str()
+                .or_else(|| p["audioTranscription"]["text"].as_str())
+        })
         .collect();
+    // The transcript model's pieces are phrases; the language model's are one text cut up.
+    let text = if is_transcriber(model) {
+        let phrases = pieces.iter().map(|p| p.trim()).filter(|p| !p.is_empty());
+        phrases.collect::<Vec<_>>().join(" ")
+    } else {
+        pieces.concat()
+    };
     let u = &v["usageMetadata"];
     let usage = u.is_object().then(|| {
         let prompt = u["promptTokenCount"].as_u64().unwrap_or(0);
@@ -488,8 +570,9 @@ fn gemini(
             ..Usage::default()
         }
     });
+    let segments = labelled(&first["content"]["parts"]);
     let cut = finish == "MAX_TOKENS" || finish == "CONTINUATION";
-    if text.trim().is_empty() && cut {
+    if text.trim().is_empty() && segments.is_empty() && cut {
         return Err(JobError::NoAnswer(
             "출력 한도에 닿아 녹취가 비었습니다 — 녹음을 나누어 다시 실행하세요".to_string(),
             usage,
@@ -500,11 +583,11 @@ fn gemini(
         .and_then(|used| gemini_cost(model, used, u, chrono::Utc::now()));
     Ok(Heard {
         text: text.trim().to_string(),
+        segments,
         seconds,
         usage,
         cost,
         cut,
-        ..Heard::default()
     })
 }
 
@@ -1072,6 +1155,8 @@ pub struct SttJob {
     pub gemini_endpoint: String,
     pub gemini_key: Option<String>,
     pub gemini_model: String,
+    /// For recordings the transcript model cannot tell the speakers of.
+    pub gemini_chat_model: String,
     pub pace: Pace,
     pub gate: &'static Gate,
     pub limit: Duration,
@@ -1087,6 +1172,18 @@ impl SttJob {
             SttEngine::OpenAi if none(&self.openai_key) => Some(JobError::MissingKey),
             SttEngine::Gemini if none(&self.gemini_key) => Some(JobError::MissingKey),
             _ => None,
+        }
+    }
+
+    /// The Gemini model for a recording. The transcript model tells speakers apart in 15
+    /// minutes at most: a longer recording, or one whose length is not known, goes to the
+    /// language model, which has no such limit.
+    fn gemini_for(&self, path: &Path) -> &str {
+        let short = || speech::wav_info_file(path).is_ok_and(|i| i.seconds() <= DIARIZE_SECONDS);
+        if self.diarize && is_transcriber(&self.gemini_model) && !short() {
+            &self.gemini_chat_model
+        } else {
+            &self.gemini_model
         }
     }
 
@@ -1109,13 +1206,26 @@ impl SttJob {
                     path,
                 )
             }
-            SttEngine::Gemini => gemini(
-                ctx,
-                &self.gemini_endpoint,
-                &key(&self.gemini_key),
-                &self.gemini_model,
-                path,
-            ),
+            SttEngine::Gemini => {
+                let model = self.gemini_for(path);
+                let heard = gemini(
+                    ctx,
+                    &self.gemini_endpoint,
+                    &key(&self.gemini_key),
+                    model,
+                    path,
+                );
+                // An answer cut empty was billed, at the price of the model that heard it.
+                heard.map_err(|e| match e {
+                    JobError::NoAnswer(msg, Some(used)) => {
+                        let model = model.trim().trim_start_matches("models/");
+                        let at = chrono::Utc::now();
+                        let cost = crate::pricing::cost_with_audio(model, &used, used.input, at);
+                        JobError::SpentPriced(Box::new(JobError::NoAnswer(msg, None)), used, cost)
+                    }
+                    e => e,
+                })
+            }
             SttEngine::Gnani => crate::gnani::transcribe(
                 ctx,
                 &self.speech.gnani.base_url,
@@ -1195,7 +1305,13 @@ impl SttJob {
         let text = sections(&texts);
         let (usage, cost) = self.charge(&bill);
         let model = match self.engine {
-            SttEngine::Gemini => self.gemini_model.clone(),
+            // The one that heard the last recording, when two shared them.
+            SttEngine::Gemini => files
+                .last()
+                .map_or(self.gemini_model.as_str(), |f| {
+                    self.gemini_for(Path::new(f))
+                })
+                .to_string(),
             SttEngine::OpenAi => self.speech.openai_model.clone(),
             engine => engine.label().to_string(),
         };
@@ -1249,18 +1365,6 @@ impl SttJob {
             JobError::SpentPriced(inner, used, cost) => {
                 bill.add(Some(&used), cost, None);
                 *inner
-            }
-            // A Gemini answer cut empty: its tokens were billed at the speech model's price
-            // (the run would price them at the node's own model).
-            JobError::NoAnswer(msg, Some(used)) => {
-                let cost = crate::pricing::cost_with_audio(
-                    self.gemini_model.trim().trim_start_matches("models/"),
-                    &used,
-                    used.input,
-                    chrono::Utc::now(),
-                );
-                bill.add(Some(&used), cost, None);
-                JobError::NoAnswer(msg, None)
             }
             other => other,
         };
@@ -1352,7 +1456,7 @@ impl crate::state::App {
     }
 
     /// The key of `p` as a run would use it: typed, saved, or its environment variable.
-    fn speech_key(&self, p: crate::store::Provider) -> Option<String> {
+    pub(crate) fn speech_key(&self, p: crate::store::Provider) -> Option<String> {
         self.key_for(p).or_else(|| {
             std::env::var(p.key_env())
                 .ok()
@@ -1369,7 +1473,7 @@ impl crate::state::App {
         speech.gnani.base_url = speech::base_or(&speech.gnani.base_url, speech::GNANI_BASE).into();
         speech.rtzr.base_url = speech::base_or(&speech.rtzr.base_url, speech::RTZR_BASE).into();
         let gemini_model = if speech.gemini_model.trim().is_empty() {
-            self.config.model_for(Provider::Gemini)
+            GEMINI_TRANSCRIBE.to_string()
         } else {
             speech.gemini_model.trim().to_string()
         };
@@ -1383,6 +1487,7 @@ impl crate::state::App {
             gemini_endpoint: self.config.connection_for(Provider::Gemini).0,
             gemini_key: self.speech_key(Provider::Gemini),
             gemini_model,
+            gemini_chat_model: self.config.model_for(Provider::Gemini),
             speech,
             pace: Pace::for_app(),
             gate: speech::gnani_gate(),
@@ -1449,7 +1554,16 @@ impl crate::state::App {
                 }
             }
             SttEngine::Gemini => {
-                let model = job.gemini_model.trim().trim_start_matches("models/");
+                // One long recording among them prices them all as the language model does
+                // (the dear side).
+                let model = files
+                    .iter()
+                    .map(|f| job.gemini_for(Path::new(f)))
+                    .find(|m| !is_transcriber(m))
+                    .unwrap_or(&job.gemini_model)
+                    .trim()
+                    .trim_start_matches("models/");
+                let a_second = if is_transcriber(model) { 25.0 } else { 32.0 };
                 guess.model = model.to_string();
                 // A transcript runs to about 4 tokens a second of speech.
                 guess.output = match (past, total) {
@@ -1459,7 +1573,7 @@ impl crate::state::App {
                 };
                 guess.from_records = past.is_some();
                 if let Some(s) = total {
-                    guess.input = (s * 32.0).ceil() as u64;
+                    guess.input = (s * a_second).ceil() as u64;
                     let used = Usage {
                         calls: guess.calls,
                         input: guess.input,
@@ -1477,6 +1591,40 @@ impl crate::state::App {
             engine => guess.model = engine.label().to_string(),
         }
         guess
+    }
+
+    /// The share of a paid image or audio node, whose text is `text_tokens` long.
+    pub(crate) fn media_guess(
+        &self,
+        node: &crate::node::PromptNode,
+        text_tokens: u64,
+    ) -> crate::estimate::NodeGuess {
+        let mut guess = crate::estimate::NodeGuess {
+            id: node.id,
+            model: String::new(),
+            calls: 1,
+            input: text_tokens,
+            output: 0,
+            counted: false,
+            from_records: true,
+            usd: None,
+        };
+        if node.mode == crate::node::NodeMode::Image {
+            guess.model = self
+                .config
+                .image_models
+                .model(node.image.engine)
+                .to_string();
+            (guess.output, guess.usd) =
+                crate::picture::expected(&node.image, &guess.model, text_tokens);
+            return guess;
+        }
+        if node.tts_engine != speech::TtsEngine::Gemini {
+            return self.speech_guess(node, None);
+        }
+        guess.model = self.config.speech.gemini_voice.model.trim().to_string();
+        guess.output = crate::voice::expected_audio(text_tokens);
+        guess.priced(chrono::Utc::now())
     }
 
     /// Gnani's speech settings as an audio node uses them.
@@ -1552,13 +1700,10 @@ impl crate::state::App {
         let Some(node) = self.nodes.iter().find(|n| n.id == node_id).cloned() else {
             return;
         };
-        let mut parts = vec![node.prompt.clone()];
-        parts.extend(
-            crate::node::ancestor_context(&node, &self.nodes)
-                .into_iter()
-                .map(|c| c.text),
+        let text = crate::run::media_text(
+            &node.prompt,
+            &crate::node::ancestor_context(&node, &self.nodes),
         );
-        let text = parts.join("\n");
         let key = self.speech_key(crate::store::Provider::Gnani);
         let cfg = self.gnani_tts_config();
         let stem = format!(
@@ -1698,6 +1843,7 @@ mod tests {
             gemini_endpoint: String::new(),
             gemini_key: Some("GEMINI-K".into()),
             gemini_model: "gemini-3.8-flash".into(),
+            gemini_chat_model: "gemini-3.8-flash".into(),
             pace: Pace::FAST,
             gate: Box::leak(Box::new(Gate::new(Duration::from_millis(5)))),
             limit: Duration::from_secs(20),
@@ -3476,5 +3622,127 @@ mod tests {
             "{:?} vs {want}",
             g.usd
         );
+    }
+
+    fn transcriber_job(base: &str) -> SttJob {
+        let mut j = job(SttEngine::Gemini);
+        j.gemini_endpoint = format!("{base}/v1beta/models/{{model}}:generateContent");
+        j.gemini_model = GEMINI_TRANSCRIBE.into();
+        j.gemini_chat_model = "gemini-3.8-flash".into();
+        j.speech.stt_language = "ko-KR".into();
+        j.diarize = true;
+        j.keywords = vec!["심포니".into()];
+        j
+    }
+
+    fn labelled_answer() -> Reply {
+        let said =
+            |who: &str, text: &str| json!({"audioTranscription":{"speakerLabel":who,"text":text}});
+        Reply::json(
+            200,
+            json!({"candidates":[{"content":{"parts":[said("spk:0","안녕하세요"),
+                    said("spk:1","네,"), said("spk:1","반갑습니다")]},"finishReason":"STOP"}],
+                "usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":100}}),
+        )
+    }
+
+    /// The transcript model takes settings, not an instruction, and answers with speakers.
+    #[test]
+    fn the_transcript_model_is_asked_its_own_way() {
+        let dir = TempDir::new("transcriber");
+        let short = dir.file("s.wav", &wav(8_000, 1.0));
+        let fake = Fake::start(|_| labelled_answer());
+        let j = transcriber_job(&fake.base);
+        let JobResult::Priced {
+            text, model, cost, ..
+        } = j.run(&[short], &|| false, &|_| {})
+        else {
+            panic!("not priced")
+        };
+        assert_eq!(text, "화자 1: 안녕하세요\n화자 2: 네, 반갑습니다");
+        assert_eq!(model, GEMINI_TRANSCRIBE);
+        // $1.25 a million in, $7.50 out.
+        assert!((cost.unwrap() - 0.002).abs() < 1e-12, "{cost:?}");
+        let r = &fake.requests()[0];
+        assert_eq!(r.path, "/v1beta/models/gemini-transcribe-1:generateContent");
+        let b = r.json();
+        assert_eq!(b["contents"][0]["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            b["generationConfig"],
+            json!({"audioTranscriptionConfig":{"diarization":true,"languageCodes":["ko-KR"],
+                "customVocabulary":["심포니"]}})
+        );
+    }
+
+    /// Speakers of a recording over 15 minutes, or of unknown length, are told apart by the
+    /// language model; without speakers the transcript model hears it all.
+    #[test]
+    fn long_recordings_with_speakers_go_to_the_language_model() {
+        let dir = TempDir::new("transcriber_long");
+        let long = dir.file("l.wav", &wav(8_000, 901.0));
+        let edge = dir.file("e.wav", &wav(8_000, 900.0));
+        let unknown = dir.file("u.mp3", b"not really");
+        let mut j = transcriber_job("http://127.0.0.1:9");
+        let model = |j: &SttJob, p: &str| j.gemini_for(Path::new(p)).to_string();
+        assert_eq!(model(&j, &edge), GEMINI_TRANSCRIBE);
+        assert_eq!(model(&j, &long), "gemini-3.8-flash");
+        assert_eq!(model(&j, &unknown), "gemini-3.8-flash");
+        j.diarize = false;
+        assert_eq!(model(&j, &long), GEMINI_TRANSCRIBE);
+        // A model named in the settings is kept as it is.
+        j.diarize = true;
+        j.gemini_model = "gemini-3.1-flash-lite".into();
+        assert_eq!(model(&j, &long), "gemini-3.1-flash-lite");
+    }
+
+    /// An audio node read by Gemini, transcribed by the node after it with the default model.
+    #[test]
+    fn gemini_reads_and_hears_on_the_canvas() {
+        let fake = Fake::start(|r| {
+            if r.path.contains("-tts:") {
+                Reply::json(
+                    200,
+                    json!({"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/wav",
+                        "data":crate::llm::base64(&wav(24_000, 0.2))}}]},"finishReason":"STOP"}],
+                        "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1000}}),
+                )
+            } else {
+                labelled_answer()
+            }
+        });
+        let mut app = new_app();
+        app.config.provider = Provider::Gemini;
+        app.config.endpoint = format!("{}/v1beta/models/{{model}}:generateContent", fake.base);
+        app.config.speech.stt_engine = SttEngine::Gemini;
+        app.session_key = "G-KEY".into();
+        app.add_node("읽기".into(), "안녕하세요.".into(), true);
+        app.nodes[0].mode = NodeMode::Audio;
+        app.nodes[0].tts_engine = crate::speech::TtsEngine::Gemini;
+        app.add_node("받아 적기".into(), String::new(), true);
+        app.nodes[1].mode = NodeMode::Transcribe;
+        app.nodes[1].add_input(1);
+        let est = app.estimate_run(&[1]);
+        assert!(est.nodes[0].usd.is_some_and(|c| c > 0.0), "{:?}", est.nodes);
+        app.spawn_generate(1);
+        until_done(&mut app, 1);
+        let audio = app.nodes[0]
+            .audio_path
+            .clone()
+            .unwrap_or_else(|| panic!("{}", app.nodes[0].output));
+        let want = crate::pricing::cost(
+            crate::voice::MODELS[0],
+            &app.nodes[0].last_usage.expect("no usage on the card"),
+            chrono::Utc::now(),
+        );
+        assert!(want.is_some() && app.nodes[0].last_cost == want);
+        app.spawn_generate(2);
+        until_done(&mut app, 2);
+        assert!(
+            app.nodes[1].output.starts_with("안녕하세요 네, 반갑습니다"),
+            "{}",
+            app.nodes[1].output
+        );
+        assert!(fake.paths()[1].contains(GEMINI_TRANSCRIBE));
+        let _ = std::fs::remove_file(&audio);
     }
 }

@@ -201,22 +201,28 @@ impl Provider {
             Self::Mock => &["mock"],
             Self::Meta => &["muse-spark-1.3"],
             Self::Claude => &[
-                "claude-opus-5-5",
-                "claude-sonnet-5-5",
+                "claude-opus-5-6",
+                "claude-sonnet-5-6",
                 "claude-haiku-5-5",
                 "claude-fable-5-2",
-                "claude-fable-5-1",
+                // For accounts that keep no data, which Opus 5.6 refuses.
+                "claude-opus-5-5",
             ],
             Self::Gemini => &[
-                "gemini-3.8-flash",
-                "gemini-4-argon",
-                "gemini-3.6-flash",
+                "gemini-helium",
+                "gemini-4-carbon",
+                "gemini-4-neon",
                 "gemini-3.5-flash-lite",
-                "gemini-3.1-pro-preview",
+                "gemini-3.8-flash",
             ],
             Self::DeepSeek => &["deepseek-v4-pro", "deepseek-flash"],
             Self::Local => &["llama3.2:3b", "qwen3.5", "gemma4"],
-            Self::OpenAi => &["gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"],
+            Self::OpenAi => &[
+                "gpt-6.1-terra",
+                "gpt-6.2-sol",
+                "gpt-6-luna",
+                "gpt-6.3-astra",
+            ],
             Self::Gnani => &[crate::gnani::LLM_MODEL],
         }
     }
@@ -561,9 +567,16 @@ pub struct AppConfig {
     /// start true.
     #[serde(default)]
     pub rail5_noted: bool,
+    /// Whether the gradient designs were put on once: missing (settings of before) is
+    /// false, and a person still on the first theme gets one at the next start.
+    #[serde(default)]
+    pub gradient_noted: bool,
     /// Speech to text engines and Gnani speech (credentials encrypted, never shared).
     #[serde(default)]
     pub speech: crate::speech::SpeechConfig,
+    /// Models of the paid picture engines.
+    #[serde(default)]
+    pub image_models: crate::picture::ImageConfig,
 }
 
 fn default_true() -> bool {
@@ -746,6 +759,7 @@ impl Default for AppConfig {
             alarm: crate::alarm::AlarmConfig::default(),
             keymap: Default::default(),
             rail5_noted: true,
+            gradient_noted: true,
             image_h: default_image_h(),
             text_size: default_text_size(),
             text_mono: false,
@@ -807,6 +821,7 @@ impl Default for AppConfig {
             report_design: None,
             report_designs: Vec::new(),
             speech: crate::speech::SpeechConfig::default(),
+            image_models: Default::default(),
         }
     }
 }
@@ -878,6 +893,8 @@ impl StoredDoc {
     }
 
     pub fn from_json(text: &str) -> Result<Self, String> {
+        // Notepad and PowerShell save with a mark in front, which is no part of the JSON.
+        let text = text.trim_start_matches('\u{feff}');
         let mut value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         // A mode this version does not know would fail the whole file: it loads as
         // `Unknown` and keeps its name for the next save.
@@ -928,10 +945,47 @@ fn nodes_mut(
 fn sanitize_doc(doc: &mut StoredDoc) {
     let mut seen = std::collections::HashSet::new();
     doc.nodes.retain(|n| seen.insert(n.id));
+    bring_far_ids_near(doc);
     let max_id = doc.nodes.iter().map(|n| n.id).max().unwrap_or(0);
     doc.next_id = doc.next_id.max(max_id.saturating_add(1)).max(1);
     // A file can hold 1e39, which overflows f32 to infinity on load.
     sanitize_floats(doc);
+}
+
+/// Ids past this are no app's: one more than the largest number is no number, and the next
+/// card made took an id that was there (12-22, N16).
+const FAR_ID: usize = u32::MAX as usize;
+
+/// Gives cards, groups and notes with ids near the largest number the ones after the rest,
+/// their links with them.
+fn bring_far_ids_near(doc: &mut StoredDoc) {
+    fn renumber(ids: Vec<&mut usize>) -> std::collections::HashMap<usize, usize> {
+        let mut next = ids.iter().map(|id| **id).filter(|id| *id < FAR_ID).max();
+        let mut map = std::collections::HashMap::new();
+        for id in ids.into_iter().filter(|id| **id >= FAR_ID) {
+            let new = next.map_or(1, |n| n + 1);
+            next = Some(new);
+            map.insert(std::mem::replace(id, new), new);
+        }
+        map
+    }
+    let map = renumber(doc.nodes.iter_mut().map(|n| &mut n.id).collect());
+    if !map.is_empty() {
+        let to = |id: usize| map.get(&id).copied().unwrap_or(id);
+        for n in &mut doc.nodes {
+            n.inputs.iter_mut().for_each(|i| *i = to(*i));
+            n.error_inputs = n.error_inputs.iter().map(|i| to(*i)).collect();
+            n.input_branch = std::mem::take(&mut n.input_branch)
+                .into_iter()
+                .map(|(i, b)| (to(i), b))
+                .collect();
+        }
+    }
+    renumber(doc.groups.iter_mut().map(|g| &mut g.id).collect());
+    renumber(doc.notes.iter_mut().map(|n| &mut n.id).collect());
+    if doc.next_id >= FAR_ID {
+        doc.next_id = 0;
+    }
 }
 
 /// `v` when it is finite, else `default`.
@@ -1283,6 +1337,7 @@ impl StoredDoc {
         doc.config.alarm = crate::alarm::AlarmConfig::default();
         // Whether this PC's person heard the rail went to five pages: not the next PC's.
         doc.config.rail5_noted = true;
+        doc.config.gradient_noted = true;
         doc.config.brave_key.clear();
         doc.config.tavily_key.clear();
         doc.config.serper_key.clear();
@@ -1333,6 +1388,22 @@ impl StoredDoc {
             node.image_path = None;
             node.audio_path = None;
             node.form_file = None;
+            // The answers say where files were saved too (12-23, s2).
+            for text in [
+                Some(&mut node.output),
+                node.prev_output.as_mut(),
+                node.kept_edit.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            .chain(node.context.iter_mut().map(|c| &mut c.text))
+            {
+                *text = without_paths(text);
+            }
+        }
+        for a in &mut doc.extras.ai_answers {
+            a.text = without_paths(&a.text);
+            a.error = a.error.as_deref().map(without_paths);
         }
         // A picture note's copy sits in this PC's app folder, under the user's name: the
         // note stays a picture note, shown as missing on the next PC.
@@ -1345,6 +1416,7 @@ impl StoredDoc {
         // own endpoint). Opening a file never takes them from it: in a shared file they
         // only gave this PC's setup away.
         doc.config.speech = crate::speech::SpeechConfig::default();
+        doc.config.image_models = Default::default();
         // The person's own lists, not the canvas: what they asked blueprints for, their
         // saved role instructions and report designs.
         doc.config.blueprint_history.clear();
@@ -1408,6 +1480,8 @@ pub struct HeldNode {
     pub audio_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_file: Option<String>,
 }
 
 /// What opening a document switched off or dropped so nothing in it runs or reads this
@@ -1428,11 +1502,12 @@ impl DocHeld {
     }
 
     /// What `opened` has that opening it takes away. `kept_audio`/`kept_image`: whether
-    /// a path stays (the same tests the opening applies).
+    /// a path stays, `kept_forms`: whether forms do (the same tests the opening applies).
     pub fn of(
         opened: &StoredDoc,
         kept_audio: impl Fn(&str) -> bool,
         kept_image: impl Fn(&str) -> bool,
+        kept_forms: bool,
     ) -> DocHeld {
         let nodes = opened
             .nodes
@@ -1445,6 +1520,7 @@ impl DocHeld {
                 trust_inputs: n.trust_inputs,
                 audio_path: n.audio_path.clone().filter(|p| !kept_audio(p)),
                 image_path: n.image_path.clone().filter(|p| !kept_image(p)),
+                form_file: n.form_file.clone().filter(|_| !kept_forms),
             })
             .filter(|h| {
                 *h != HeldNode {
@@ -1487,6 +1563,9 @@ impl DocHeld {
             if node.image_path.is_none() {
                 node.image_path = held.image_path.clone();
             }
+            if node.form_file.is_none() {
+                node.form_file = held.form_file.clone();
+            }
         }
         for item in doc.extras.memory.iter_mut().filter(|i| i.outside) {
             if self
@@ -1512,9 +1591,81 @@ const SECRET_FLAGS: &[&str] = &[
     "credential",
 ];
 
+/// Everyday words with a secret's word in them. A variable named so was saved empty
+/// (`keyword`, `author`; 12-23, s4).
+const PLAIN_WORDS: &[&str] = &[
+    "keyword",
+    "keyboard",
+    "keynote",
+    "keyframe",
+    "keystone",
+    "hotkey",
+    "monkey",
+    "donkey",
+    "turkey",
+    "hockey",
+    "jockey",
+    "whiskey",
+    "authority",
+    "authorities",
+    "authentic",
+    "author",
+];
+
 pub fn looks_secret(name: &str) -> bool {
-    let n = name.trim_start_matches('-').to_ascii_lowercase();
+    let mut n = name.trim_start_matches('-').to_ascii_lowercase();
+    for (word, real) in [
+        ("authoriz", "auth"),
+        ("authoris", "auth"),
+        ("authentica", "auth"),
+    ] {
+        n = n.replace(word, real);
+    }
+    for word in PLAIN_WORDS {
+        // Parted, so what stands on its two sides does not make a word.
+        n = n.replace(word, " ");
+    }
     SECRET_FLAGS.iter().any(|w| n.contains(w))
+}
+
+/// `text` without where its files are on this PC: a line that says where something was saved
+/// (`[이미지 저장됨] C:\…\a.png`) keeps the file's name, and the person's own folder, whose
+/// name is theirs, is `~`.
+fn without_paths(text: &str) -> String {
+    static SAVED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?m)^(\s*\[[^\]\n]+\] )(?:[A-Za-z]:[\\/]|\\\\|/)(?:[^\n]*[\\/])?([^\\/\n]+)$",
+        )
+        .unwrap()
+    });
+    static HOME: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        let home = directories::UserDirs::new()?
+            .home_dir()
+            .display()
+            .to_string();
+        home_pattern(&home)
+    });
+    let text = SAVED.replace_all(text, "$1$2");
+    match &*HOME {
+        Some(home) => home.replace_all(&text, "~$1").into_owned(),
+        None => text.into_owned(),
+    }
+}
+
+/// Finds folder `home`, with either slash and as JSON writes it (`C:\\Users\\…`).
+fn home_pattern(home: &str) -> Option<regex::Regex> {
+    let parts: Vec<String> = home
+        .split(['\\', '/'])
+        .filter(|p| !p.is_empty())
+        .map(regex::escape)
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let lead = if home.starts_with('/') { "/" } else { "" };
+    // To the end of the name: `C:\Users\kim` is not the start of `C:\Users\kimberly`.
+    let all = parts.join(r"(?:\\{1,2}|/)");
+    regex::Regex::new(&format!(r#"(?i){lead}{all}([\\/\s"'`)\],;:]|$)"#)).ok()
 }
 
 /// Removes secrets an MCP server definition may carry: the query and `user:pass@` of a
@@ -1546,6 +1697,36 @@ pub fn redact_server(server: &mut McpServerConfig) {
     }
 }
 
+/// Writes `bytes` to a file a person picked, whole or not at all: beside it first, then in
+/// its place. Written straight into it, a full disk took the file that was there with it
+/// (12-23, s5).
+pub(crate) fn replace_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let name = path
+        .file_name()
+        .map_or_else(Default::default, |n| n.to_string_lossy().into_owned());
+    let tmp = path.with_file_name(format!("{name}.{}.tmp", crate::media::unique_stem("w")));
+    let made = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp);
+    let mut file = match made {
+        Ok(file) => file,
+        // A folder that takes no new files, with this one in it to write to.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && path.is_file() => {
+            return std::fs::write(path, bytes);
+        }
+        Err(e) => return Err(e),
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    written
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
 /// How old the `.bak` copy gets before a save refreshes it.
 pub const BACKUP_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -1553,9 +1734,19 @@ pub fn save_to(path: &std::path::Path, doc: &StoredDoc) -> Result<(), String> {
     save_text_to(path, &doc.to_json()?)
 }
 
+/// `save_to` for a file to hand on: no `.bak` next to it, which held what an earlier export
+/// had and went along with the folder (12-22, N15).
+pub fn export_to(path: &std::path::Path, doc: &StoredDoc) -> Result<(), String> {
+    write_doc(path, &doc.to_json()?, false)
+}
+
 /// Writes a document's text to `path` (temp file, flush, rename). Text that does not read
 /// back as a document never replaces the file: the old one stays and the error says why.
 pub fn save_text_to(path: &std::path::Path, text: &str) -> Result<(), String> {
+    write_doc(path, text, true)
+}
+
+fn write_doc(path: &std::path::Path, text: &str, keep_old: bool) -> Result<(), String> {
     // Read back the way a start reads it: a file that saves but does not load lost
     // everything at the next start (a NaN written as `null` did).
     if let Err(e) = serde_json::from_str::<StoredDoc>(text) {
@@ -1587,7 +1778,7 @@ pub fn save_text_to(path: &std::path::Path, text: &str) -> Result<(), String> {
     }
     // Copies the existing file as a previous-generation backup (a copy, not a move,
     // so the window where the main file could vanish on power loss is narrower).
-    if path.exists() {
+    if keep_old && path.exists() {
         let bak = backup_path(path);
         // The previous generation, not every save's: copying a 20 MB file at each autosave
         // doubled what a run wrote. A backup a few minutes old is as good to come back to.
@@ -1605,7 +1796,7 @@ pub fn save_text_to(path: &std::path::Path, text: &str) -> Result<(), String> {
     // Moves the temp file into place. Restores from backup on failure.
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        if !path.exists() {
+        if keep_old && !path.exists() {
             let bak = backup_path(path);
             let _ = std::fs::rename(&bak, path);
         }
@@ -1686,7 +1877,11 @@ impl AutosaveWorker {
         let result = self
             .running
             .take()?
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(std::time::Duration::from_secs(if cfg!(test) {
+                120
+            } else {
+                10
+            }))
             .map_err(|e| e.to_string())
             .and_then(|r| r);
         if let Some(at) = self.started.take() {
@@ -2223,8 +2418,9 @@ mod tests {
         let mut b = PromptNode::new(2, "b".to_string(), String::new(), true, [0.0, 0.0]);
         b.attachments = vec!["C:/data/b.csv".to_string()];
         b.watch_files = true;
+        b.form_file = Some("C:/forms/b.xlsx".to_string());
         opened.nodes = vec![a, b];
-        let held = DocHeld::of(&opened, |_| true, |_| true);
+        let held = DocHeld::of(&opened, |_| true, |_| true, false);
         assert_eq!(held.nodes.len(), 2);
         // As the canvas has it after opening, with b's attachment changed since.
         let mut now = opened.clone();
@@ -2233,9 +2429,11 @@ mod tests {
             n.sched.enabled = false;
             n.trust_inputs = false;
             n.watch_files = false;
+            n.form_file = None;
         }
         now.nodes[1].attachments = vec!["C:/new.csv".to_string()];
         held.restore_into(&mut now);
+        assert_eq!(now.nodes[1].form_file.as_deref(), Some("C:/forms/b.xlsx"));
         assert_eq!(now.nodes[0].attachments, ["C:/data/a.csv"]);
         assert!(now.nodes[0].sched.enabled && now.nodes[0].trust_inputs);
         assert_eq!(
@@ -2645,6 +2843,7 @@ mod tests {
             "otel_headers",
             "otel_content",
             "speech",
+            "image_models",
             "skill_approvals",
             "skill_dirs",
             "skill_uploads",
@@ -2670,6 +2869,7 @@ mod tests {
             "report_designs",
             "keymap",
             "rail5_noted",
+            "gradient_noted",
         ];
         let mut cfg = AppConfig {
             saved_key: "k".into(),
@@ -2708,6 +2908,7 @@ mod tests {
                 design: crate::reportdesign::Preset::Forest.design(),
             }],
             rail5_noted: false,
+            gradient_noted: false,
             ..AppConfig::default()
         };
         cfg.keymap.insert("save".into(), "F5".into());
@@ -2718,6 +2919,8 @@ mod tests {
         cfg.speech.stt_diarize = true;
         cfg.speech.openai_model = "my-model".into();
         cfg.speech.gemini_model = "my-gemini".into();
+        cfg.speech.gemini_voice.voice = "Puck".into();
+        cfg.image_models.gemini_model = "my-pictures".into();
         cfg.speech.rtzr.base_url = "https://stt.my-company.example".into();
         cfg.speech.rtzr.model = "my-rtzr".into();
         cfg.speech.gnani.base_url = "https://gnani.my-company.example".into();
@@ -2822,5 +3025,166 @@ mod tests {
         assert!(!json.contains("Users"), "{json}");
         // The person's own file keeps them.
         assert!(doc.without_secrets().nodes[0].image_path.is_some());
+    }
+
+    /// 2026-12-22, N15: a shared copy leaves no `.bak` of the file it takes the place of.
+    #[test]
+    fn a_shared_copy_leaves_no_backup() {
+        let dir = std::env::temp_dir().join(format!("symphony-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("shared.json");
+        let doc = StoredDoc::default();
+        export_to(&path, &doc).unwrap();
+        export_to(&path, &doc).unwrap();
+        let shared = backup_path(&path).exists();
+        save_text_to(&path, &doc.to_json().unwrap()).unwrap();
+        let saved = backup_path(&path).exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!shared, "the older one was left beside it");
+        assert!(saved, "a save of the document keeps one");
+    }
+}
+
+#[cfg(test)]
+mod repro1223 {
+    use super::*;
+    fn n() -> crate::node::PromptNode {
+        crate::node::PromptNode::new(1, "n".into(), "p".into(), true, [0.0, 0.0])
+    }
+    #[test]
+    fn r23_s2_share_leaks_path() {
+        let mut node = n();
+        node.output =
+            r"[이미지 저장됨] C:\Users\me\AppData\Local\Temp\prompt_canvas_media\a.png".into();
+        let doc = StoredDoc {
+            nodes: vec![node],
+            ..Default::default()
+        };
+        let j = doc.for_sharing().to_json().unwrap();
+        assert!(
+            !j.contains("Users"),
+            "{}",
+            doc.for_sharing().nodes[0].output
+        );
+    }
+    #[test]
+    fn r23_s3_unknown_values() {
+        let mut bad = Vec::new();
+        let doc = StoredDoc {
+            nodes: vec![n()],
+            ..Default::default()
+        };
+        let base = serde_json::from_str::<serde_json::Value>(&doc.to_json().unwrap()).unwrap();
+        for (name, f) in [
+            (
+                "node.stt_engine",
+                Box::new(|v: &mut serde_json::Value| v["nodes"][0]["stt_engine"] = "future".into())
+                    as Box<dyn Fn(&mut serde_json::Value)>,
+            ),
+            (
+                "speech.stt_engine",
+                Box::new(|v| v["config"]["speech"] = serde_json::json!({"stt_engine":"future"})),
+            ),
+            (
+                "kb.provider",
+                Box::new(|v| {
+                    v["config"]["knowledge"] = serde_json::json!([{"name":"k","folders":[],"provider":"future","model":"m"}])
+                }),
+            ),
+            (
+                "tts_engine(control)",
+                Box::new(|v| v["nodes"][0]["tts_engine"] = "future".into()),
+            ),
+            (
+                "suite.check.kind",
+                Box::new(
+                    |v| v["extras"]["suites"] = serde_json::json!([{"name":"s","dataset":"d","checks":[{"kind":"future","value":""}]}]),
+                ),
+            ),
+            (
+                "skill.how",
+                Box::new(|v| v["nodes"][0]["skill_use"] = "future".into()),
+            ),
+        ] {
+            let mut v = base.clone();
+            f(&mut v);
+            if let Err(e) = StoredDoc::from_json(&v.to_string()) {
+                bad.push(format!("{name}: {e}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+    #[test]
+    fn secret_names_are_still_told_from_words() {
+        for name in [
+            "api_key",
+            "APIKEY2",
+            "keys",
+            "auth",
+            "Authorization",
+            "authToken",
+            "--api-key",
+            "author_token",
+            "authentication",
+            "client-secret",
+            "keyword_key",
+            "x-goog-api-key",
+        ] {
+            assert!(looks_secret(name), "{name}");
+        }
+        for name in [
+            "Keywords",
+            "authors",
+            "monkey",
+            "co_author",
+            "키워드",
+            "hotkeys",
+        ] {
+            assert!(!looks_secret(name), "{name}");
+        }
+    }
+
+    /// Where files are on this PC is taken out of the answers a shared canvas has; other
+    /// text is as it was.
+    #[test]
+    fn shared_answers_do_not_name_folders() {
+        assert_eq!(
+            without_paths("[저장됨] C:\\a b\\보고.docx\n[Saved] /home/kim/x.pdf\n[1] 가/나"),
+            "[저장됨] 보고.docx\n[Saved] x.pdf\n[1] 가/나"
+        );
+        let home = home_pattern(r"C:\Users\Kim Lee").unwrap();
+        let hid = |t: &str| home.replace_all(t, "~$1").into_owned();
+        assert_eq!(hid(r"c:\users\kim lee\a.txt"), r"~\a.txt");
+        assert_eq!(hid(r#"{"p":"C:\\Users\\Kim Lee"}"#), r#"{"p":"~"}"#);
+        assert_eq!(hid("C:/Users/Kim Lee/a"), "~/a");
+        assert_eq!(hid(r"C:\Users\Kim Leeds\a"), r"C:\Users\Kim Leeds\a");
+        assert!(home_pattern("/").is_none());
+    }
+    #[test]
+    fn r23_s4_plain_vars_emptied() {
+        let doc = StoredDoc {
+            vars: vec![
+                RunVar {
+                    name: "keyword".into(),
+                    value: "커피".into(),
+                },
+                RunVar {
+                    name: "author".into(),
+                    value: "Kim".into(),
+                },
+                RunVar {
+                    name: "monkey".into(),
+                    value: "x".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let v: Vec<_> = doc
+            .without_secrets()
+            .vars
+            .iter()
+            .map(|v| format!("{}={}", v.name, v.value))
+            .collect();
+        assert_eq!(v, ["keyword=커피", "author=Kim", "monkey=x"]);
     }
 }

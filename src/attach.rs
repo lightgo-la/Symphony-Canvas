@@ -421,6 +421,13 @@ fn numbered(zip: &mut Zip<'_>, prefix: &str, label: &str) -> Result<String, Stri
     Ok(out)
 }
 
+/// A workbook string's words, without how they are read (furigana), which stood after them.
+fn string_text(xml: &str) -> String {
+    xml_text(&crate::formsheet::PHONETIC.replace_all(xml, ""))
+        .trim_end_matches('\n')
+        .to_string()
+}
+
 /// The strings a workbook's cells point to. They count toward what the document unpacked
 /// to, like its sheets.
 fn shared_strings(zip: &mut Zip<'_>, unpacked: &mut Budget) -> Result<Vec<String>, String> {
@@ -430,12 +437,7 @@ fn shared_strings(zip: &mut Zip<'_>, unpacked: &mut Budget) -> Result<Vec<String
         Ok(xml) => {
             unpacked.spend(xml.len())?;
             SI.captures_iter(&xml)
-                .map(|c| {
-                    c.get(1)
-                        .map_or(String::new(), |m| xml_text(m.as_str()))
-                        .trim_end_matches('\n')
-                        .to_string()
-                })
+                .map(|c| c.get(1).map_or(String::new(), |m| string_text(m.as_str())))
                 .collect()
         }
         // A workbook of numbers only has none.
@@ -731,6 +733,42 @@ pub(crate) fn style_kinds(xml: &str) -> Vec<CellKind> {
         .collect()
 }
 
+/// For each cell style its number format's code; `None` for Excel's own ones that differ by
+/// country (currency, accounting, dates).
+pub(crate) fn style_codes(xml: &str) -> Vec<Option<String>> {
+    let custom: std::collections::HashMap<u32, String> = FMT
+        .captures_iter(xml)
+        .filter_map(|c| Some((c[1].parse().ok()?, unescape(&c[2]))))
+        .collect();
+    style_format_ids(xml)
+        .into_iter()
+        .map(|id| {
+            custom.get(&id).cloned().or_else(|| {
+                let own = match id {
+                    0 => "General",
+                    1 => "0",
+                    2 => "0.00",
+                    3 => "#,##0",
+                    4 => "#,##0.00",
+                    9 => "0%",
+                    10 => "0.00%",
+                    49 => "@",
+                    _ => return None,
+                };
+                Some(own.to_string())
+            })
+        })
+        .collect()
+}
+
+/// A number format id the workbook has not taken (Excel's own go up to 163).
+pub(crate) fn free_format_id(xml: &str) -> u32 {
+    FMT.captures_iter(xml)
+        .filter_map(|c| c[1].parse::<u32>().ok())
+        .max()
+        .map_or(164, |id| id.saturating_add(1).max(164))
+}
+
 /// A `%` in a number format, not in quotes or escaped.
 fn percent_code(code: &str) -> bool {
     let mut quoted = false;
@@ -802,6 +840,8 @@ struct NumShape {
     before: String,
     after: String,
     decimals: usize,
+    /// Of the decimals, the last ones shown only where they are not zeros (`0.0##`).
+    optional: usize,
     grouped: bool,
     percent: bool,
 }
@@ -810,6 +850,7 @@ impl NumShape {
     fn parse(code: &str) -> Option<NumShape> {
         let (mut before, mut after) = (String::new(), String::new());
         let (mut decimals, mut grouped, mut percent) = (0_usize, false, false);
+        let mut optional = 0_usize;
         // In the digits; past them; after the decimal point.
         let (mut digits, mut past, mut point) = (false, false, false);
         let mut chars = code.chars().peekable();
@@ -835,6 +876,7 @@ impl NumShape {
                     digits = true;
                     if point {
                         decimals += 1;
+                        optional = if c == '#' { optional + 1 } else { 0 };
                     }
                     None
                 }
@@ -875,6 +917,7 @@ impl NumShape {
             before,
             after,
             decimals,
+            optional,
             grouped,
             percent,
         })
@@ -887,6 +930,8 @@ impl NumShape {
         let v = (v.abs() * scale).round() / scale * v.signum();
         let text = format!("{:.*}", self.decimals, v.abs());
         let (int, frac) = text.split_once('.').unwrap_or((&text, ""));
+        let least = frac.len().saturating_sub(self.optional);
+        let frac = &frac[..frac.trim_end_matches('0').len().max(least)];
         let int = if self.grouped {
             let n = int.len();
             int.chars()
@@ -1059,7 +1104,7 @@ fn sheet_cells(
             }
             let value = match kind.as_deref() {
                 Some("s") => shared_one().cloned().unwrap_or_default(),
-                Some("inlineStr") => xml_text(body).trim_end_matches('\n').to_string(),
+                Some("inlineStr") => string_text(body),
                 Some("b") => match raw.as_deref() {
                     Some("1") => "TRUE".to_string(),
                     Some("0") => "FALSE".to_string(),

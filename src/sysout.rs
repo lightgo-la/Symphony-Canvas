@@ -149,6 +149,11 @@ const RESERVED_NAMES: &[&str] = &[
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
+/// Whether a file name without its ending is one Windows keeps for a device.
+pub(crate) fn is_device_name(stem: &str) -> bool {
+    RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem))
+}
+
 /// The user's shell folders as Explorer shows them.
 #[derive(Clone, Debug, PartialEq)]
 struct KnownFolders {

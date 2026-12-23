@@ -159,7 +159,7 @@ pub(crate) fn settings_tab_strip(
                     legible_on(ui.visuals().text_color(), fill)
                 };
                 let painter = ui.painter();
-                painter.rect_filled(rect, CornerRadius::same(8), fill);
+                crate::gradient::fill_rect(painter, rect, 8, fill);
                 let icon = Rect::from_center_size(
                     pos2(rect.left() + 10.0 + 8.0, rect.center().y),
                     vec2(16.0, 16.0),
@@ -282,10 +282,11 @@ impl App {
             missing.insert(0, default);
         }
         let needs_key = self.config.provider.bills()
-            || self
-                .nodes
-                .iter()
-                .any(|n| n.enabled && n.mode.calls_provider() && self.node_provider(n).bills());
+            || self.nodes.iter().any(|n| {
+                n.enabled
+                    && (n.media_provider().is_some()
+                        || (n.mode.calls_provider() && self.node_provider(n).bills()))
+            });
         (needs_key, missing)
     }
 
@@ -294,7 +295,12 @@ impl App {
         let pal = palette(self.config.theme);
         let fill = mix(pal.menu, pal.accent, if pal.dark { 0.12 } else { 0.18 });
         let running = self.batch.is_active() || !self.pending.is_empty();
-        egui::Panel::left(RAIL_PANEL_ID)
+        let under = root.painter().add(egui::Shape::Noop);
+        let (fill, grad) = match crate::gradient::here(root.ctx()) {
+            Some(g) => (Color32::TRANSPARENT, Some(g)),
+            None => (fill, None),
+        };
+        let rail = egui::Panel::left(RAIL_PANEL_ID)
             .resizable(false)
             .exact_size(RAIL_W)
             .frame(
@@ -327,6 +333,10 @@ impl App {
                     self.rail_page(ui, &pal, fill, MenuPage::Settings, (running, key_alert));
                 });
             });
+        if let Some(g) = grad {
+            let shape = g.shape(rail.response.rect, 0.0, 0.0, 1.0);
+            root.painter().set(under, shape);
+        }
     }
 
     /// One page's button on the rail, with its dot, opening or folding the page.
@@ -382,7 +392,17 @@ impl App {
                 legible_on(ui.visuals().text_color(), fill)
             };
             let painter = ui.painter();
-            painter.rect_filled(rect, CornerRadius::same(10), fill);
+            let on_gradient = crate::gradient::here(ui.ctx()).is_some();
+            let (ink, badge) = if on_gradient {
+                crate::gradient::rail_plate(painter, rect, open, &resp);
+                (
+                    Color32::WHITE,
+                    badge.map(|c| if c == pal.accent { Color32::WHITE } else { c }),
+                )
+            } else {
+                painter.rect_filled(rect, CornerRadius::same(10), fill);
+                (ink, badge)
+            };
             let icon =
                 Rect::from_center_size(pos2(rect.center().x, rect.top() + 17.0), vec2(20.0, 20.0));
             paint_icon(painter, icon, page.icon(), ink);
@@ -423,7 +443,7 @@ impl App {
         let lang = self.config.lang;
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-            paint_icon(ui.painter(), rect, page.icon(), legible(pal.accent));
+            crate::gradient::header_icon(ui, rect, page.icon(), pal.accent);
             // Cut with "…" (the whole on hover): a long name ran past the narrow page.
             ui.add(
                 egui::Label::new(bold(

@@ -745,7 +745,11 @@ pub(crate) fn tile(
             vec2(TILE_ICON, TILE_ICON),
         );
         let icon_ink = if tone != Tone::Warn && enabled {
-            legible_on(pal.accent, fill)
+            if crate::gradient::here(ui.ctx()).is_some() {
+                Color32::WHITE
+            } else {
+                legible_on(pal.accent, fill)
+            }
         } else {
             ink
         };
@@ -845,7 +849,7 @@ pub(crate) fn action_row(
             pos2(rect.left() + TILE_PAD, rect.center().y - plate / 2.0),
             vec2(plate, plate),
         );
-        painter.rect_filled(plate_rect, CornerRadius::same(8), pal.accent);
+        crate::gradient::fill_rect(painter, plate_rect, 8, pal.accent);
         paint_icon(painter, plate_rect.shrink(8.0), icon, on_fill(pal.accent));
         let x = plate_rect.right() + 10.0;
         let top = rect.center().y - text_h / 2.0;
@@ -1057,7 +1061,25 @@ impl<'a> MenuRow<'a> {
                 ),
                 vec2(MENU_ROW_ICON, MENU_ROW_ICON),
             );
-            paint_icon(painter, icon, self.icon, icon_ink);
+            if let Some(g) = crate::gradient::here(ui.ctx()) {
+                // A white picture on a plate of the gradient (amber for a warning).
+                let dim = if self.enabled { 1.0 } else { 0.45 };
+                let plate = icon.expand(4.0);
+                if self.tone == Tone::Warn {
+                    let amber = Color32::from_rgb(180, 83, 9).gamma_multiply(dim);
+                    painter.rect_filled(plate, CornerRadius::same(7), amber);
+                } else {
+                    painter.add(g.shape(plate, 7.0, 7.0, dim));
+                }
+                paint_icon(
+                    painter,
+                    icon.shrink(1.0),
+                    self.icon,
+                    Color32::WHITE.gamma_multiply(dim),
+                );
+            } else {
+                paint_icon(painter, icon, self.icon, icon_ink);
+            }
             let text_left = icon.right() + MENU_ROW_GAP;
             let mut right = rect.right() - MENU_ROW_PAD;
             if show_value {
@@ -1156,7 +1178,7 @@ pub(crate) fn switch_row(
         } else {
             mix(pal.faint, ui.visuals().text_color(), 0.25)
         };
-        painter.rect_filled(track, CornerRadius::same(8), track_fill);
+        crate::gradient::fill_rect(painter, track, 8, track_fill);
         let knob_x = if state {
             track.right() - 8.0
         } else {
@@ -1211,15 +1233,21 @@ pub(crate) fn weighted_button(
     weight: Weight,
     enabled: bool,
 ) -> egui::Response {
+    if weight == Weight::Primary {
+        return crate::gradient::button(ui, pal.accent, |ui, fill| {
+            let label = bold(RichText::new(text).color(on_fill(pal.accent)));
+            let button = egui::Button::new(label)
+                .fill(fill)
+                .stroke(Stroke::new(1.0, fill));
+            ui.add_enabled(enabled, button.min_size(vec2(0.0, 30.0)))
+        });
+    }
     let button = match weight {
-        Weight::Primary => egui::Button::new(bold(RichText::new(text).color(on_fill(pal.accent))))
-            .fill(pal.accent)
-            .stroke(Stroke::new(1.0, pal.accent)),
         Weight::Danger => {
             let ink = warn_ink(ui);
             egui::Button::new(RichText::new(text).color(ink)).stroke(Stroke::new(1.3, ink))
         }
-        Weight::Plain => egui::Button::new(text),
+        Weight::Primary | Weight::Plain => egui::Button::new(text),
     };
     ui.add_enabled(enabled, button.min_size(vec2(0.0, 30.0)))
 }
@@ -1421,8 +1449,7 @@ pub(crate) fn window_header(
     };
     ui.horizontal(|ui| {
         let (plate, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-        ui.painter()
-            .rect_filled(plate, CornerRadius::same(9), pal.accent);
+        crate::gradient::fill_rect(ui.painter(), plate, 9, pal.accent);
         paint_icon(ui.painter(), plate.shrink(7.5), icon, on_fill(pal.accent));
         if one_row {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1448,8 +1475,7 @@ pub(crate) fn window_header(
     ui.add_space(6.0);
     let w = ui.available_width();
     let (line, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
-    ui.painter()
-        .rect_filled(line, CornerRadius::ZERO, mix(pal.faint, pal.accent, 0.25));
+    crate::gradient::hairline(ui.painter(), line, pal);
     ui.add_space(6.0);
 }
 
@@ -1520,8 +1546,7 @@ pub(crate) fn segmented_with_tips<T: PartialEq + Copy>(
             pal.soft
         };
         if on || resp.hovered() {
-            ui.painter()
-                .rect_filled(seg.shrink(2.0), CornerRadius::same(6), fill);
+            crate::gradient::fill_rect(ui.painter(), seg.shrink(2.0), 6, fill);
         }
         let ink = if on {
             on_fill(pal.accent)
@@ -1642,7 +1667,7 @@ pub(crate) fn toggle_chip(
         } else {
             legible_on(ui.visuals().text_color(), fill)
         };
-        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+        crate::gradient::fill_rect(ui.painter(), rect, 8, fill);
         let icon_rect = Rect::from_center_size(
             pos2(rect.left() + 9.0 + 8.0, rect.center().y),
             vec2(15.0, 15.0),
@@ -1843,8 +1868,7 @@ impl<'a> Shell<'a> {
         let shown = win.show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let (plate, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(plate, CornerRadius::same(9), pal.accent);
+                crate::gradient::fill_rect(ui.painter(), plate, 9, pal.accent);
                 paint_icon(ui.painter(), plate.shrink(7.5), icon, on_fill(pal.accent));
                 // Painted, not labels: a drag on the header moves the window.
                 let room = if closable { 36.0 } else { 0.0 };
@@ -1889,8 +1913,7 @@ impl<'a> Shell<'a> {
             ui.add_space(6.0);
             let w = ui.available_width();
             let (line, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
-            ui.painter()
-                .rect_filled(line, CornerRadius::ZERO, mix(pal.faint, pal.accent, 0.25));
+            crate::gradient::hairline(ui.painter(), line, &pal);
             ui.add_space(6.0);
             add(ui)
         });

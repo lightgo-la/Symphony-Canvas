@@ -63,6 +63,7 @@ pub enum TtsEngine {
     #[default]
     Windows,
     Gnani,
+    Gemini,
 }
 
 impl TtsEngine {
@@ -171,7 +172,7 @@ impl Default for ClovaConfig {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpeechConfig {
     /// Engine of a speech-to-text node that has none of its own.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::store::lenient")]
     pub stt_engine: SttEngine,
     /// Spoken language (ISO 639-1, e.g. `ko`) for OpenAI, Gemini and RTZR whisper.
     #[serde(default = "ko")]
@@ -181,9 +182,12 @@ pub struct SpeechConfig {
     pub stt_diarize: bool,
     #[serde(default = "openai_stt_model")]
     pub openai_model: String,
-    /// Gemini model for transcripts; empty uses the language model setting's Gemini model.
+    /// Gemini model for transcripts; empty uses `transcribe::GEMINI_TRANSCRIBE`.
     #[serde(default)]
     pub gemini_model: String,
+    /// Gemini's voices (audio nodes).
+    #[serde(default)]
+    pub gemini_voice: crate::voice::GeminiVoice,
     #[serde(default)]
     pub gnani: GnaniSpeech,
     #[serde(default)]
@@ -200,6 +204,7 @@ impl Default for SpeechConfig {
             stt_diarize: false,
             openai_model: openai_stt_model(),
             gemini_model: String::new(),
+            gemini_voice: Default::default(),
             gnani: GnaniSpeech::default(),
             rtzr: RtzrConfig::default(),
             clova: ClovaConfig::default(),
@@ -737,6 +742,15 @@ pub fn send<'g>(
     t: &Try<'g, '_>,
     build: &mut dyn FnMut() -> Result<reqwest::blocking::RequestBuilder, JobError>,
 ) -> Result<Held<'g>, JobError> {
+    send_or(t, build, &|e| send_failed(e, t.secrets))
+}
+
+/// `send`, with `failed` saying what a request that got no answer ends as.
+pub fn send_or<'g>(
+    t: &Try<'g, '_>,
+    build: &mut dyn FnMut() -> Result<reqwest::blocking::RequestBuilder, JobError>,
+    failed: &dyn Fn(reqwest::Error) -> JobError,
+) -> Result<Held<'g>, JobError> {
     let mut tries = 0;
     loop {
         if (t.stop)() {
@@ -749,7 +763,7 @@ pub fn send<'g>(
             Some(g) => Some(g.enter(t.deadline, &mut || (t.stop)())?),
             None => None,
         };
-        let resp = build()?.send().map_err(|e| send_failed(e, t.secrets))?;
+        let resp = build()?.send().map_err(failed)?;
         let status = resp.status().as_u16();
         if resp.status().is_success() {
             return Ok(Held { resp, turn });
@@ -1062,15 +1076,12 @@ pub fn base_or<'a>(url: &'a str, default: &'a str) -> &'a str {
 }
 
 impl crate::node::PromptNode {
-    /// Sends speech out to a service that bills for it: a speech-to-text node (every
-    /// engine bills, by the minute, the hour or the token), or an audio node read by Gnani.
+    /// Uses a picture or speech service that bills for it: a speech-to-text node (every
+    /// engine bills, by the minute, the hour or the token), an audio node read by Gnani or
+    /// Gemini, or an image node on Gemini or OpenAI.
     /// Such a node counts against the run's budget and in its estimate like a model call.
-    pub fn bills_speech(&self) -> bool {
-        match self.mode {
-            crate::node::NodeMode::Transcribe => true,
-            crate::node::NodeMode::Audio => self.tts_engine == TtsEngine::Gnani,
-            _ => false,
-        }
+    pub fn bills_media(&self) -> bool {
+        self.mode == crate::node::NodeMode::Transcribe || self.media_provider().is_some()
     }
 }
 

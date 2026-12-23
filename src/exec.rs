@@ -159,22 +159,23 @@ fn input_named<'a>(inputs: &'a [InputDoc], name: &str) -> Option<&'a InputDoc> {
 /// `{{input}}` all inputs, `{{1}}` the first link, `{{제목}}` the input with that title,
 /// `{{1.field}}` / `{{제목.a.b}}` a field of an input that is a JSON object (lists become
 /// one item per line). Every unknown name is reported, not left in the text.
+#[cfg(test)]
 pub fn render_template(template: &str, inputs: &[InputDoc]) -> Result<String, String> {
-    render_template_with(template, inputs, &|s: &str| s.to_string())
+    render_template_vars(template, inputs, &[])
 }
 
-/// `render_template` with every filled-in value passed through `escape` (the template's own
-/// text is kept as written).
-pub fn render_template_with(
+/// `render_template` that fills the run variables too, in the same pass: a value holding
+/// `{{1}}` is those words, not the first input (12-22, R12).
+pub fn render_template_vars(
     template: &str,
     inputs: &[InputDoc],
-    escape: &dyn Fn(&str) -> String,
+    vars: &[crate::store::RunVar],
 ) -> Result<String, String> {
-    render_with_vars(template, inputs, &[], escape)
+    render_with_vars(template, inputs, vars, &|s: &str| s.to_string())
 }
 
-/// `render_template_with` that also fills `{{var.NAME}}` from `vars`, in the same pass:
-/// a value is escaped like an input and never read again for placeholders.
+/// `render_template_vars` with every filled-in value passed through `escape` (the
+/// template's own text is kept as written).
 fn render_with_vars(
     template: &str,
     inputs: &[InputDoc],
@@ -437,6 +438,17 @@ pub fn safe_path(dir: &std::path::Path, rel: &str) -> Result<std::path::PathBuf,
             "'{rel}': 폴더 안의 상대 경로만 쓸 수 있습니다 (.. 과 절대 경로 금지)"
         ));
     }
+    // Windows writes "회의록 10:30.md" into a hidden stream of an empty file "회의록 10", with
+    // no error (12-22, L3); the names below reach a device, or a file Explorer cannot open.
+    if cfg!(windows)
+        && rel_path
+            .components()
+            .any(|c| !name_fits_windows(c.as_os_str()))
+    {
+        return Err(format!(
+            "'{rel}': 윈도우에서 파일 이름으로 쓸 수 없습니다 (: * ? \" < > | , 끝의 점, CON·NUL 같은 이름)"
+        ));
+    }
     let root = dir
         .canonicalize()
         .map_err(|e| format!("허용 폴더를 찾을 수 없습니다: {e}"))?;
@@ -453,6 +465,17 @@ pub fn safe_path(dir: &std::path::Path, rel: &str) -> Result<std::path::PathBuf,
         return Err(format!("'{rel}': 링크 파일은 읽거나 쓸 수 없습니다"));
     }
     Ok(file)
+}
+
+/// Whether Windows can hold a file or folder of this name as it is written.
+fn name_fits_windows(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    let stem = name.split('.').next().unwrap_or("").trim_end();
+    name == "."
+        || !(name.contains([':', '*', '?', '"', '<', '>', '|'])
+            || name.chars().any(|c| c < ' ')
+            || name.ends_with(['.', ' '])
+            || crate::sysout::is_device_name(stem))
 }
 
 /// Reads the files listed one per line (relative to `dir`); several come back under

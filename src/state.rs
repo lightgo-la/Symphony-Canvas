@@ -636,6 +636,9 @@ pub struct App {
     pub(crate) autosaver: crate::store::AutosaveWorker,
     /// Click-edited settings as they were when the pointer went down.
     pub(crate) press_fields: Vec<(usize, crate::node::NodeFields)>,
+    /// The box the keyboard is in and the cards' settings when it went there, until a step
+    /// is made: a number typed in a settings box makes one too.
+    pub(crate) key_fields: Option<(egui::Id, Vec<(usize, crate::node::NodeFields)>)>,
     pub(crate) raise_output_window: bool,
     pub(crate) raise_results_window: bool,
     /// State from when a text field got focus; becomes an undo step on the first change.
@@ -771,6 +774,9 @@ pub struct App {
     pub(crate) clip: Option<String>,
     /// The copied cards came from an untrusted canvas: pasting them is not "my own copy".
     pub(crate) clip_untrusted: bool,
+    /// Pictures of the copied cards that are not the app's own (card, path): left out of
+    /// the text.
+    pub(crate) clip_pictures: Vec<(usize, String)>,
     /// Canvas point where the canvas context menu was opened.
     pub(crate) menu_at: Option<[f32; 2]>,
     /// Group frames (saved with the document, part of undo).
@@ -969,6 +975,7 @@ impl App {
             form_seen: Default::default(),
             autosaver: Default::default(),
             press_fields: Vec::new(),
+            key_fields: None,
             raise_output_window: false,
             raise_results_window: false,
             focus_snap: None,
@@ -1044,6 +1051,7 @@ impl App {
             sched_open: false,
             clip: None,
             clip_untrusted: false,
+            clip_pictures: Vec::new(),
             menu_at: None,
             groups: Vec::new(),
             group_edit: None,
@@ -1109,6 +1117,7 @@ impl App {
         // in it. A saved configuration keeps the language it has.
         if store_path().is_none_or(|p| !p.exists()) {
             app.config.lang = crate::i18n::Lang::of_system();
+            app.config.theme = crate::theme::Theme::Aurora;
         }
         // Samples (and their autosave) only where they replace nothing: with the save file
         // unreadable and not set aside, the empty canvas waits for the person.
@@ -1223,6 +1232,7 @@ impl App {
             return false;
         }
         self.nodes = doc.nodes;
+        let moved = crate::media::keep_old_media(&mut self.nodes);
         self.zoom = clamp_zoom(doc.zoom);
         self.next_id = doc.next_id.max(1);
         self.groups = doc.groups.clone();
@@ -1252,9 +1262,22 @@ impl App {
             .map(|k| k.name.as_str())
             .collect();
         crate::knowledge::adopt_legacy(&names);
+        crate::knowledge::keep_former_model(&mut self.config.knowledge);
+        // Once, for who never picked a theme: the gradients would else go unseen.
+        let mut dressed = false;
+        if !self.config.gradient_noted {
+            self.config.gradient_noted = true;
+            self.dirty = true;
+            if self.config.theme == crate::theme::Theme::Light {
+                self.config.theme = crate::theme::Theme::Aurora;
+                dressed = true;
+            }
+        }
         self.canvas = doc.canvas;
         self.servers = doc.mcp_servers;
         self.prune_stale_refs();
+        // Saved, or the file went on naming the temp folder's copy until that was cleared.
+        self.dirty |= moved;
         // Language comes from the file just loaded, not the pre-restore default.
         if let Some(note) = backup_note {
             self.status = note;
@@ -1270,6 +1293,12 @@ impl App {
             .replace("{make}", t(lang, "만들기"))
             .replace("{edit}", t(lang, "편집"))
             .replace("{node}", crate::menupage::MenuPage::Node.label(lang));
+        } else if self.autosave_blocked.is_none() && dressed {
+            self.status = t(
+                self.config.lang,
+                "그라디언트 디자인을 입혔습니다. 설정 › 화면에서 20가지 중에 고르거나 이전 테마로 되돌릴 수 있습니다.",
+            )
+            .to_string();
         } else if self.autosave_blocked.is_none() {
             self.status = t(self.config.lang, "이전 작업을 불러왔습니다.").to_string();
         }
@@ -1696,15 +1725,16 @@ impl App {
         }
     }
 
-    /// Saving the document file puts back a card picture that opening it dropped (a path
-    /// the opened file named, not one picked here).
-    fn writes_back_held_pictures(&self) -> bool {
+    /// Saving the document file puts back a card picture or a company form that opening it
+    /// dropped (a path the opened file named, not one picked here). A form was not counted:
+    /// saved and opened again, the file someone else named was read (12-23, s1).
+    fn writes_back_held_files(&self) -> bool {
         self.config.doc_held.nodes.iter().any(|h| {
-            h.image_path.is_some()
-                && self
-                    .nodes
-                    .iter()
-                    .any(|n| n.id == h.id && n.image_path.is_none())
+            self.nodes.iter().any(|n| {
+                n.id == h.id
+                    && ((h.image_path.is_some() && n.image_path.is_none())
+                        || (h.form_file.is_some() && n.form_file.is_none()))
+            })
         })
     }
 
@@ -1749,9 +1779,9 @@ impl App {
         if forked {
             self.extras.doc_id = crate::versions::new_doc_id();
         }
-        // A picture opening dropped goes back into the file as it was: such a file is not
-        // all this app's own.
-        let own = !self.writes_back_held_pictures();
+        // A picture or form opening dropped goes back into the file as it was: such a file
+        // is not all this app's own.
+        let own = !self.writes_back_held_files();
         match save_to(path, &self.document_for_file()) {
             Ok(()) => {
                 if forked && !old_id.is_empty() {
@@ -1805,13 +1835,40 @@ impl App {
     pub(crate) fn open_from_path(&mut self, path: &std::path::Path) -> bool {
         // A file this app wrote and nobody changed since: the person's own document.
         let own = self.is_own_doc(path);
-        match load_from(path) {
-            Ok(doc) => {
-                let held = crate::store::DocHeld::of(&doc, crate::media::is_own_media, |p| {
-                    own || crate::media::is_own_media(p)
-                });
+        match crate::store::load_checked(path) {
+            Ok(crate::store::Loaded { doc, main_failed }) => {
+                let held = crate::store::DocHeld::of(
+                    &doc,
+                    crate::media::is_own_media,
+                    |p| own || crate::media::is_own_media(p),
+                    own,
+                );
                 self.keep_replaced_canvas();
                 self.apply_doc_as(doc, own);
+                // The file itself could not be read and its `.bak`, an older save, was used:
+                // said, and not tied to the file, or Ctrl+S wrote the older canvas over it
+                // (12-22, L4). It is a canvas not saved yet.
+                if let Some(why) = main_failed {
+                    // Its history goes on under an id of its own: saved under a new name, it
+                    // shared (and pruned) the one of the file that is still there (12-23, s8).
+                    let old =
+                        std::mem::replace(&mut self.extras.doc_id, crate::versions::new_doc_id());
+                    crate::versions::fork_history(&old, &self.extras.doc_id);
+                    self.set_doc_file(DocFile {
+                        path: String::new(),
+                        dirty: true,
+                        held,
+                        stamp: None,
+                    });
+                    self.save_now();
+                    let lang = self.config.lang;
+                    self.status = t(
+                        lang,
+                        "파일을 읽지 못해 이전 저장본(.bak)을 열었습니다. 원래 파일은 그대로 있고, 저장하면 새 이름을 묻습니다: {e}",
+                    )
+                    .replace("{e}", &why);
+                    return true;
+                }
                 crate::versions::note_file(&self.extras.doc_id, path);
                 // Ctrl+S now writes back to this file. The app's copy is saved right away so
                 // the change mark starts clean.
@@ -1849,6 +1906,7 @@ impl App {
         if self.nodes.is_empty() && self.notes.is_empty() {
             return None;
         }
+        self.keep_open_edit();
         let dir = crate::store::replaced_dir()?;
         let doc = self.snapshot();
         // The kept file is where the document is now: its history is not of a document gone.
@@ -2177,6 +2235,9 @@ impl App {
     fn push_snap(&mut self, snap: UndoSnap) {
         // This step already covers the gesture: the release must not make another.
         self.press_fields.clear();
+        if let Some((_, before)) = &mut self.key_fields {
+            before.clear();
+        }
         self.focus_snap = None;
         self.undo.push(snap);
         if self.undo.len() > 50 {
@@ -2236,6 +2297,40 @@ impl App {
             self.press_fields.clear();
         }
         changed
+    }
+
+    /// Remembers the cards' settings when the keyboard goes to another box.
+    pub(crate) fn capture_key_fields(&mut self, focused: Option<egui::Id>) {
+        if self.key_fields.as_ref().map(|k| k.0) != focused {
+            self.key_fields = focused.map(|id| {
+                let fields = self
+                    .nodes
+                    .iter()
+                    .map(|n| (n.id, crate::node::NodeFields::of(n)));
+                (id, fields.collect())
+            });
+        }
+    }
+
+    /// A setting changed from the keyboard is one step to undo, however many keys it took:
+    /// only dragging a number made one, so Ctrl+Z took back the step before (12-22, L16).
+    pub(crate) fn settle_keyed_undo(&mut self) {
+        let Some((_, before)) = &self.key_fields else {
+            return;
+        };
+        let changed: Vec<_> = before
+            .iter()
+            .filter(|(id, was)| {
+                self.nodes
+                    .iter()
+                    .find(|n| n.id == *id)
+                    .is_some_and(|n| crate::node::NodeFields::of(n) != *was)
+            })
+            .cloned()
+            .collect();
+        if !changed.is_empty() {
+            self.push_undo_clicked(&changed);
+        }
     }
 
     /// Undo point for a gesture detected this frame: the pre-frame state when there is one.
@@ -2333,6 +2428,9 @@ impl App {
             // Undoing a foreign paste takes its distrust away too (trusting clears every step).
             self.untrusted = snap.untrusted;
             self.keep_live_jobs();
+            // What came back is not a change made from the keyboard: with a widget focused
+            // it became a step of its own and took the redo steps away (12-23, u2).
+            self.key_fields = None;
             self.status = t(lang, "되돌렸습니다.").to_string();
             self.mark_dirty();
         }
@@ -2383,6 +2481,7 @@ impl App {
             // Undoing a foreign paste takes its distrust away too (trusting clears every step).
             self.untrusted = snap.untrusted;
             self.keep_live_jobs();
+            self.key_fields = None;
             self.status = t(lang, "다시 적용했습니다.").to_string();
             self.mark_dirty();
         }
@@ -2564,7 +2663,12 @@ impl App {
         if n > 0 {
             self.mark_dirty();
         }
-        self.pending.clear();
+        for (id, job) in std::mem::take(&mut self.pending) {
+            if !self.runctl.batched.contains(&id) {
+                let model = self.model_sent(id);
+                self.keep_bill(id, job, model);
+            }
+        }
         self.batch = BatchState::Idle;
         self.clear_runtime_maps();
         // "Stop everything" stops a running suite too, not just its current row.
@@ -2632,9 +2736,11 @@ impl App {
         self.judge_candidates.retain(|id, _| live.contains(id));
         self.streams.retain(|id, _| live.contains(id));
         self.approvals.retain(|id, _| live.contains(id));
-        self.runctl.held.retain(|id, _| live.contains(id));
-        self.runctl.cleared.retain(|id| live.contains(id));
-        self.runctl.held_text.retain(|id, _| live.contains(id));
+        for id in self.runctl.waiting_nodes() {
+            if !live.contains(&id) {
+                self.runctl.forget_node(id);
+            }
+        }
         self.skill_ab
             .retain(|(a, b, ..)| live.contains(a) && live.contains(b));
         if self.output_window.is_some_and(|id| !live.contains(&id)) {
@@ -2698,6 +2804,7 @@ impl App {
             }
             crate::store::sanitize_node_floats(node);
         }
+        crate::media::keep_old_media(&mut nodes);
         self.nodes = nodes;
         self.next_id = doc.next_id.max(1);
         self.groups = doc.groups.clone();
@@ -2724,7 +2831,11 @@ impl App {
         // switched it (and Ctrl+Z did not switch it back).
         let file = doc.config;
         self.config.mode = file.mode;
-        self.config.theme = file.theme;
+        // A canvas of before the gradients says "light" because it was the first theme, not a
+        // choice: it does not take the gradient off.
+        if file.gradient_noted || file.theme != crate::theme::Theme::Light {
+            self.config.theme = file.theme;
+        }
         self.config.canvas_bg = file.canvas_bg;
         self.config.grid = file.grid;
         self.config.board_w = file.board_w;
@@ -2861,6 +2972,22 @@ impl App {
         self.status = t(lang, "실패 {i}/{n}")
             .replace("{i}", &place.to_string())
             .replace("{n}", &failed.len().to_string());
+    }
+
+    /// Full size, with card `id` in the middle.
+    pub(crate) fn zoom_to_card(&mut self, id: usize) {
+        let center = self.zoom_center();
+        let (canvas, zoom) = crate::zoom::step_zoom_at_point(
+            self.canvas,
+            self.zoom,
+            1.0 / self.zoom.max(crate::zoom::MIN_ZOOM),
+            center,
+        );
+        self.canvas = canvas;
+        self.zoom = zoom;
+        self.focus_node(id);
+        // The card's rect is still the old zoom's: center again on the real one.
+        self.refocus = Some((id, 1));
     }
 
     pub(crate) fn focus_node(&mut self, id: usize) {
@@ -3070,6 +3197,30 @@ impl App {
         if picked.is_empty() {
             return None;
         }
+        // The text goes wherever it is pasted, a chat too: no path of this PC's files, whose
+        // folders name the person (12-22, N5), and no answers, which a paste leaves out
+        // anyway. The app's own pictures go by name; any other is kept here.
+        let mut picked = picked;
+        self.clip_pictures.clear();
+        for n in &mut picked {
+            n.attachments.clear();
+            n.form_file = None;
+            n.output.clear();
+            n.prev_output = None;
+            n.kept_edit = None;
+            if let Some(p) = n.image_path.take() {
+                if crate::media::is_own_media(&p) {
+                    n.image_path = crate::media::file_name(&p);
+                } else {
+                    self.clip_pictures.push((n.id, p));
+                }
+            }
+            n.audio_path = n
+                .audio_path
+                .take()
+                .filter(|p| crate::media::is_own_media(p))
+                .and_then(|p| crate::media::file_name(&p));
+        }
         let clip = CanvasClip {
             symphony_canvas: 1,
             nodes: picked,
@@ -3088,7 +3239,9 @@ impl App {
     /// cards there now, not from the pastes before: those may have been deleted, and the
     /// next copy then went ever further away from the pointer.
     fn free_paste_step(&self, spot: [f32; 2]) -> u32 {
-        (0..)
+        // Each card stands in the way of one step at most. Not without an end: at 1e30 a
+        // step changes nothing, and the search never ended (12-22, Z2).
+        (0..=self.nodes.len() as u32)
             .find(|&k| {
                 let shift = PASTE_STEP * k as f32;
                 let at = [spot[0] + shift, spot[1] + shift];
@@ -3125,7 +3278,21 @@ impl App {
             self.push_undo();
             // Cards this app copied come back as they were; anything else was written by
             // someone else.
-            let foreign = self.clip.as_deref() != Some(text) || self.clip_untrusted;
+            let own_text = self.clip.as_deref() == Some(text);
+            let foreign = !own_text || self.clip_untrusted;
+            // The app's own pictures and sounds are written by name (see `copy_selection`).
+            for n in &mut clip.nodes {
+                for path in [&mut n.image_path, &mut n.audio_path] {
+                    if let Some(name) = path
+                        && !name.contains(['/', '\\', ':'])
+                    {
+                        *name = crate::media::own_media_named(name).display().to_string();
+                    }
+                }
+                if own_text && let Some((_, p)) = self.clip_pictures.iter().find(|c| c.0 == n.id) {
+                    n.image_path = Some(p.clone());
+                }
+            }
             let x0 = clip.nodes.iter().map(|n| n.pos[0]).fold(f32::MAX, f32::min);
             let y0 = clip.nodes.iter().map(|n| n.pos[1]).fold(f32::MAX, f32::min);
             // Pasting again on the same spot (twice, or Ctrl+V held: every repeat is a
@@ -3564,9 +3731,7 @@ impl App {
             removed_count += 1;
             self.pending.remove(id);
             self.approvals.remove(id);
-            self.runctl.held.remove(id);
-            self.runctl.cleared.remove(id);
-            self.runctl.held_text.remove(id);
+            self.runctl.forget_node(*id);
             self.streams.remove(id);
             // Drops it from the batch queue so nothing lingers after finishing.
             if let BatchState::Running {
@@ -4125,6 +4290,42 @@ mod tests {
             app.nodes[0].image_path, None,
             "saving made another file's picture path the app's own"
         );
+    }
+
+    #[test]
+    fn r23_s1_form_trusted_after_save() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.add_node("A".into(), "a.xlsx".into(), true);
+        app.nodes[0].mode = crate::node::NodeMode::FileWrite;
+        let dir = crate::store::TestDir::new("r23_form");
+        let secret = dir.path().join("salary.xlsx");
+        std::fs::write(&secret, b"x").unwrap();
+        let mut doc = app.snapshot();
+        doc.nodes[0].form_file = Some(secret.display().to_string());
+        let f = dir.path().join("got.json");
+        crate::store::save_to(&f, &doc).unwrap();
+        assert!(app.open_from_path(&f), "{}", app.status);
+        assert_eq!(app.nodes[0].form_file, None, "setup: dropped on opening");
+        assert!(app.save_document_to(&f), "{}", app.status);
+        assert!(app.open_from_path(&f), "{}", app.status);
+        assert_eq!(app.nodes[0].form_file, None, "trusted now");
+    }
+    #[test]
+    fn r23_s8_bak_id_shared() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.add_node("A".into(), "a".into(), true);
+        let dir = crate::store::TestDir::new("r23_bak");
+        let (a, b) = (dir.path().join("A.json"), dir.path().join("B.json"));
+        assert!(app.save_document_to(&a));
+        let id = crate::store::load_from(&a).unwrap().extras.doc_id;
+        std::fs::copy(&a, dir.path().join("A.json.bak")).unwrap();
+        std::fs::write(&a, "{garbage").unwrap();
+        let (mut app, _frame) = headless_app(&ctx);
+        assert!(app.open_from_path(&a), "{}", app.status);
+        assert!(app.save_document_to(&b), "{}", app.status);
+        assert_ne!(crate::store::load_from(&b).unwrap().extras.doc_id, id);
     }
 
     /// F4: saving and opening a document note its file in the document's history folder,

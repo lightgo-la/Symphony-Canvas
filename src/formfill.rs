@@ -637,9 +637,36 @@ impl Got {
     }
 
     /// What a repeated row is made for: a list's items, one record, a table's rows.
+    ///
+    /// Every item has the fields any of them has, empty where it had none: its place took
+    /// the document's own value of that name (a total in an item's price; 12-22, F6).
     pub(crate) fn items(&self) -> Option<Vec<J>> {
         match self {
-            Got::Value(J::Arr(items)) => Some(items.clone()),
+            Got::Value(J::Arr(items)) => {
+                let mut items = items.clone();
+                let mut all: Vec<String> = Vec::new();
+                let mut known = std::collections::HashSet::new();
+                for item in &items {
+                    if let J::Obj(fields) = item {
+                        for (k, _) in fields {
+                            if known.insert(k.clone()) {
+                                all.push(k.clone());
+                            }
+                        }
+                    }
+                }
+                for item in &mut items {
+                    if let J::Obj(fields) = item
+                        && fields.len() < all.len()
+                    {
+                        let had: std::collections::HashSet<String> =
+                            fields.iter().map(|(k, _)| k.clone()).collect();
+                        let missing = all.iter().filter(|k| !had.contains(*k));
+                        fields.extend(missing.map(|k| (k.clone(), J::Null)));
+                    }
+                }
+                Some(items)
+            }
             Got::Value(v @ J::Obj(_)) => Some(vec![v.clone()]),
             Got::Table(rows) => {
                 let (head, rest) = rows.split_first()?;
@@ -647,9 +674,15 @@ impl Got {
                     rest.iter()
                         .map(|r| {
                             J::Obj(
+                                // A short row's last cells are empty, as a list's missing
+                                // fields are: their places took the document's own value
+                                // of that name (12-23, x5).
                                 head.iter()
-                                    .zip(r.iter())
-                                    .map(|(k, v)| (k.clone(), J::Str(v.clone())))
+                                    .enumerate()
+                                    .map(|(i, k)| {
+                                        let v = r.get(i).map(|v| J::Str(v.clone()));
+                                        (k.clone(), v.unwrap_or(J::Null))
+                                    })
                                     .collect(),
                             )
                         })
@@ -723,6 +756,10 @@ impl Values {
             match read.next() {
                 Some(Ok(v)) if v.is_record() => {
                     at = i + read.byte_offset();
+                    let v = match crate::filegen::long_numbers_as_words(&text[i..at]) {
+                        std::borrow::Cow::Owned(kept) => serde_json::from_str(&kept).unwrap_or(v),
+                        _ => v,
+                    };
                     docs.push(v);
                     let (a, b) = with_fence(&text, i, at);
                     prose.push_str(&text[from.min(a)..a]);
@@ -2182,6 +2219,31 @@ mod tests {
         assert!(err.contains("'B1'") && err.contains("32768"), "{err}");
     }
 
+    #[test]
+    fn r24_x2_won_dropped() {
+        for code in [
+            r#"<styleSheet><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="41"/></cellXfs></styleSheet>"#,
+            r##"<styleSheet><numFmts count="1"><numFmt numFmtId="170" formatCode="#,##0;[Red]-#,##0"/></numFmts><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="170"/></cellXfs></styleSheet>"##,
+        ] {
+            let form = zipped(&[
+                ("[Content_Types].xml", "<Types/>"),
+                ("xl/workbook.xml", "<workbook><sheets/></workbook>"),
+                ("xl/styles.xml", code),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    r#"<worksheet><sheetData><row r="1"><c r="A1" s="1" t="inlineStr"><is><t>{{합계}}원</t></is></c></row></sheetData></worksheet>"#,
+                ),
+            ]);
+            let out = fill("a.xlsx", &form, r#"{"합계":"1,234,000"}"#, &design()).unwrap();
+            let sheet = part(&out, "xl/worksheets/sheet1.xml").unwrap();
+            let styles = part(&out, "xl/styles.xml").unwrap();
+            assert!(
+                sheet.contains('원') || styles.contains('원'),
+                "{sheet}\n{styles}"
+            );
+        }
+    }
+
     /// Lines in a cell break as they do in the text (Excel ran them together), in the
     /// cell's own format otherwise, and the row is as high as they are.
     #[test]
@@ -2721,5 +2783,397 @@ mod tests {
             Some(r"C:\forms\a.docx"),
             "duplicate"
         );
+    }
+
+    /// A workbook of sheets, each a list of `cell value` (a number, `=formula`, or words).
+    fn book(sheets: &[(&str, &[&str])]) -> Vec<u8> {
+        let mut names = String::new();
+        let mut rels = String::new();
+        let mut parts: Vec<(String, String)> = Vec::new();
+        for (i, (name, cells)) in sheets.iter().enumerate() {
+            let i = i + 1;
+            names.push_str(&format!(
+                r#"<sheet name="{name}" sheetId="{i}" r:id="rId{i}"/>"#
+            ));
+            rels.push_str(&format!(
+                r#"<Relationship Id="rId{i}" Type="worksheet" Target="worksheets/sheet{i}.xml"/>"#
+            ));
+            let mut rows = String::new();
+            let mut row = 0;
+            for cell in *cells {
+                let (at, value) = cell.split_once(' ').unwrap();
+                let (_, r) = crate::sheetcalc::cell_ref(at).unwrap();
+                if r != row {
+                    if row > 0 {
+                        rows.push_str("</row>");
+                    }
+                    rows.push_str(&format!(r#"<row r="{r}">"#));
+                    row = r;
+                }
+                rows.push_str(&if value.starts_with('<') {
+                    format!(r#"<c r="{at}" cm="1">{value}</c>"#)
+                } else if let Some(f) = value.strip_prefix('=') {
+                    format!(r#"<c r="{at}"><f>{f}</f><v>0</v></c>"#)
+                } else if value.parse::<f64>().is_ok() {
+                    format!(r#"<c r="{at}"><v>{value}</v></c>"#)
+                } else {
+                    format!(r#"<c r="{at}" t="inlineStr"><is><t>{value}</t></is></c>"#)
+                });
+            }
+            parts.push((
+                format!("xl/worksheets/sheet{i}.xml"),
+                format!(
+                    r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</row></sheetData></worksheet>"#
+                ),
+            ));
+        }
+        parts.push(("[Content_Types].xml".into(), "<Types/>".into()));
+        parts.push((
+            "xl/workbook.xml".into(),
+            format!("<workbook><sheets>{names}</sheets></workbook>"),
+        ));
+        parts.push((
+            "xl/_rels/workbook.xml.rels".into(),
+            format!("<Relationships>{rels}</Relationships>"),
+        ));
+        parts.push(("xl/styles.xml".into(), STYLES.into()));
+        let parts: Vec<(&str, &str)> = parts
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_str()))
+            .collect();
+        zipped(&parts)
+    }
+
+    /// What the cells of a sheet hold, `cell=value` or `cell=value =formula`.
+    fn held(bytes: &[u8], sheet: usize) -> Vec<String> {
+        static CELL: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"<c r="(\w+)"[^>]*?(?:/>|>(.*?)</c>)"#).unwrap());
+        let xml = part(bytes, &format!("xl/worksheets/sheet{sheet}.xml")).unwrap();
+        CELL.captures_iter(&xml)
+            .filter_map(|c| {
+                let body = c.get(2)?.as_str();
+                let of = |tag: &str| {
+                    let from = body.find(&format!("<{tag}"))?;
+                    let from = from + body[from..].find('>')? + 1;
+                    Some(&body[from..from + body[from..].find('<')?])
+                };
+                let value = of("v").or_else(|| of("t")).unwrap_or("?");
+                let formula = of("f").map_or(String::new(), |f| format!(" ={f}"));
+                Some(format!("{}={value}{formula}", &c[1]))
+            })
+            .collect()
+    }
+
+    fn filled(sheets: &[(&str, &[&str])], text: &str) -> Vec<u8> {
+        fill("a.xlsx", &book(sheets), text, &design()).unwrap()
+    }
+
+    #[track_caller]
+    fn holds(bytes: &[u8], sheet: usize, wanted: &[&str]) {
+        let got = held(bytes, sheet);
+        for w in wanted {
+            assert!(got.iter().any(|g| g == w), "no {w} in {got:?}");
+        }
+    }
+
+    /// 2026-12-22, F1: a table put over formula rows makes one for each row it brings.
+    #[test]
+    fn a_table_longer_than_its_formula_rows_carries_them_on() {
+        let out = filled(
+            &[(
+                "견적",
+                &[
+                    "A2 {{표}}",
+                    "D2 금액",
+                    "D3 =B3*C3",
+                    "D4 =B4*C4",
+                    "C5 합계",
+                    "D5 =SUM(D3:D4)",
+                ],
+            )],
+            "| 품목 | 수량 | 단가 |\n|---|---|---|\n| 가 | 1 | 100 |\n| 나 | 2 | 100 |\n| 다 | 3 | 100 |\n| 라 | 4 | 100 |",
+        );
+        holds(
+            &out,
+            1,
+            &[
+                "D2=금액",
+                "D5=300 =B5*C5",
+                "D6=400 =B6*C6",
+                "D7=1000 =SUM(D3:D6)",
+            ],
+        );
+    }
+
+    /// F2: a range that is one row of the items, read from another sheet, stays one row.
+    #[test]
+    fn a_range_of_one_item_row_on_another_sheet_stays_one() {
+        let row = |p: &str, n: i32| format!(r#"{{"품목":"{p}","가":{n},"나":{n},"다":{n}}}"#);
+        let text = format!(
+            r#"{{"항목":[{},{},{}]}}"#,
+            row("가", 1),
+            row("나", 10),
+            row("다", 100)
+        );
+        let out = filled(
+            &[
+                (
+                    "내역",
+                    &[
+                        "A3 {{#항목}}{{품목}}",
+                        "B3 {{가}}",
+                        "C3 {{나}}",
+                        "D3 {{다}}{{/항목}}",
+                        "A8 끝",
+                    ],
+                ),
+                (
+                    "요약",
+                    &[
+                        "A1 =SUM(내역!B3:D3)",
+                        "A2 =SUM(내역!B4:D4)",
+                        "A3 =SUM(내역!B5:D5)",
+                    ],
+                ),
+            ],
+            &text,
+        );
+        holds(
+            &out,
+            2,
+            &[
+                "A1=3 =SUM(내역!B3:D3)",
+                "A2=30 =SUM(내역!B4:D4)",
+                "A3=300 =SUM(내역!B5:D5)",
+            ],
+        );
+    }
+
+    /// F3: a running balance looks at the row above it on every row.
+    #[test]
+    fn a_running_balance_goes_on_from_the_row_above() {
+        let out = filled(
+            &[(
+                "장부",
+                &[
+                    "A2 이월",
+                    "F2 1000",
+                    "A3 {{#항목}}{{내용}}",
+                    "D3 {{입금}}",
+                    "E3 {{출금}}{{/항목}}",
+                    "F3 =F2+D3-E3",
+                    "A9 끝",
+                ],
+            )],
+            r#"{"항목":[{"내용":"가","입금":100,"출금":0},{"내용":"나","입금":100,"출금":0},{"내용":"다","입금":0,"출금":50}]}"#,
+        );
+        holds(
+            &out,
+            1,
+            &[
+                "F3=1100 =F2+D3-E3",
+                "F4=1200 =F3+D4-E4",
+                "F5=1150 =F4+D5-E5",
+            ],
+        );
+    }
+
+    /// F5: an array formula of an item row is made for each row, with its own range.
+    #[test]
+    fn an_array_formula_is_made_for_each_item() {
+        let out = filled(
+            &[(
+                "배열",
+                &[
+                    "B2 10",
+                    "C2 100",
+                    "A3 {{#항목}}{{품목}}",
+                    "B3 {{가}}",
+                    "C3 {{나}}{{/항목}}",
+                    r#"F3 <f t="array" ref="F3">SUM(B3:C3*B$2:C$2)</f><v>0</v>"#,
+                    "A8 합",
+                    "F8 =SUM(F3:F7)",
+                ],
+            )],
+            r#"{"항목":[{"품목":"가","가":1,"나":1},{"품목":"나","가":2,"나":2}]}"#,
+        );
+        let sheet = part(&out, "xl/worksheets/sheet1.xml").unwrap();
+        for f in [
+            r#"<f t="array" ref="F3">SUM(B3:C3*B$2:C$2)</f>"#,
+            r#"<f t="array" ref="F4">SUM(B4:C4*B$2:C$2)</f>"#,
+        ] {
+            assert!(sheet.contains(f), "{sheet}");
+        }
+        // Not worked out here: Excel does it as the file opens.
+        holds(&out, 1, &["F3=? =SUM(B3:C3*B$2:C$2)", "F8=? =SUM(F3:F7)"]);
+    }
+
+    #[test]
+    fn r23_x1_formula_overwritten() {
+        // The first one keeps the value the form was saved with.
+        let out = filled(
+            &[
+                (
+                    "견적",
+                    &["A2 {{표}}", "D3 <f>단가!B2</f><v>100</v>", "D4 =단가!B3"],
+                ),
+                ("단가", &["B2 100", "B3 200"]),
+            ],
+            "| 품목 | 수량 |\n|---|---|\n| 가 | 1 |\n| 나 | 1 |",
+        );
+        holds(&out, 1, &["D3=100 =단가!B2", "D4=200 =단가!B3"]);
+    }
+    #[test]
+    fn r23_x5_short_row_takes_document_value() {
+        let form: &[(&str, &[&str])] = &[(
+            "명세",
+            &[
+                "A1 총액",
+                "B1 {{금액}}",
+                "A3 {{#표}}{{품목}}",
+                "B3 {{금액}}{{/표}}",
+            ],
+        )];
+        let out = filled(
+            form,
+            "```json\n{\"금액\":14000}\n```\n\n| 품목 | 금액 |\n|---|---|\n| 라떼 | 9000 |\n| 쿠키 |\n",
+        );
+        let got = held(&out, 1);
+        assert!(got.iter().any(|g| g == "A4=쿠키"), "setup {got:?}");
+        assert!(!got.iter().any(|g| g.starts_with("B4=1")), "{got:?}");
+    }
+
+    /// F6: a field an item lacks is empty, not the document's field of that name. F7: a
+    /// number with many places is a number.
+    #[test]
+    fn an_items_missing_field_is_empty_and_long_fractions_are_numbers() {
+        let form: &[(&str, &[&str])] = &[(
+            "명세",
+            &[
+                "A1 총액",
+                "B1 {{금액}}",
+                "A3 {{#항목}}{{품목}}",
+                "B3 {{금액}}{{/항목}}",
+                "A8 합",
+                "B8 =SUM(B3:B7)",
+            ],
+        )];
+        let out = filled(
+            form,
+            r#"{"금액":14000,"항목":[{"품목":"라떼","금액":9000},{"품목":"쿠키"}]}"#,
+        );
+        holds(&out, 1, &["B1=14000", "A4=쿠키", "B8=9000 =SUM(B3:B7)"]);
+        assert!(!held(&out, 1).iter().any(|c| c.starts_with("B4=1")));
+        let out = filled(
+            form,
+            r#"{"금액":1,"항목":[{"품목":"가","금액":33.333333333333336},{"품목":"나","금액":10}]}"#,
+        );
+        holds(
+            &out,
+            1,
+            &["B3=33.333333333333336", "B8=43.333333333333336 =SUM(B3:B7)"],
+        );
+    }
+
+    /// F8: a range down to the sheet's last row is not pushed off it.
+    #[test]
+    fn a_range_to_the_last_row_stays_on_the_sheet() {
+        let out = filled(
+            &[
+                (
+                    "견적",
+                    &["A3 {{#항목}}{{품목}}", "D3 {{금액}}{{/항목}}", "A4 끝"],
+                ),
+                ("요약", &["A1 =SUM(견적!D3:D1048576)"]),
+            ],
+            r#"{"항목":[{"품목":"가","금액":1},{"품목":"나","금액":2},{"품목":"다","금액":3}]}"#,
+        );
+        holds(&out, 1, &["A6=끝"]);
+        holds(&out, 2, &["A1=6 =SUM(견적!D3:D1048576)"]);
+    }
+
+    /// F9: a value shows as it was written: its unit, its places, all its digits.
+    #[test]
+    fn a_value_shows_as_it_was_written() {
+        let out = filled(
+            &[(
+                "글",
+                &["A1 {{합계}}원", "B1 {{달러}}", "A2 {{버전}}", "A3 {{계좌}}"],
+            )],
+            r#"{"합계":"1,234,000","버전":"1.10","계좌":"110234567890","달러":"$1,200"}"#,
+        );
+        let shown = &crate::attach::excel_sheets(&out).unwrap()[0].2;
+        assert_eq!(shown[0][..2], ["1,234,000원", "$1,200"], "{shown:?}");
+        assert_eq!(shown[1][0], "1.10", "{shown:?}");
+        assert_eq!(shown[2][0], "110234567890", "{shown:?}");
+    }
+
+    /// F10: a column numbered beforehand keeps its numbers.
+    #[test]
+    fn a_numbered_column_keeps_its_numbers() {
+        let mut cells = vec!["A3 1", "B3 {{#항목}}{{품목}}", "C3 {{금액}}{{/항목}}"];
+        cells.extend(["A4 2", "A5 3", "A6 4", "A7 5", "A8 합계", "C8 =SUM(C3:C7)"]);
+        let out = filled(
+            &[("번호", &cells)],
+            r#"{"항목":[{"품목":"가","금액":1},{"품목":"나","금액":2},{"품목":"다","금액":3}]}"#,
+        );
+        holds(
+            &out,
+            1,
+            &["A3=1", "A4=2", "A5=3", "A6=4", "A7=5", "C8=6 =SUM(C3:C7)"],
+        );
+    }
+
+    /// F11: a sheet that shows the items' cells shows the first ones, not those that were
+    /// pushed down.
+    #[test]
+    fn a_copy_sheet_shows_the_first_items() {
+        let items: Vec<String> = ["가", "나", "다", "라", "마"]
+            .iter()
+            .zip(1..)
+            .map(|(p, n)| format!(r#"{{"품목":"{p}","금액":{n}}}"#))
+            .collect();
+        let out = filled(
+            &[
+                (
+                    "견적",
+                    &[
+                        "A3 {{#항목}}{{품목}}",
+                        "B3 {{금액}}{{/항목}}",
+                        "A6 합계",
+                        "B6 =SUM(B3:B5)",
+                    ],
+                ),
+                (
+                    "사본",
+                    &["A1 =견적!A3", "A2 =견적!A4", "A3 =견적!A5", "A4 =견적!B6"],
+                ),
+            ],
+            &format!(r#"{{"항목":[{}]}}"#, items.join(",")),
+        );
+        holds(
+            &out,
+            2,
+            &[
+                "A1=가 =견적!A3",
+                "A2=나 =견적!A4",
+                "A3=다 =견적!A5",
+                "A4=15 =견적!B8",
+            ],
+        );
+    }
+
+    /// V7: a place in a cell whose words have their own look (`<family/>` is no formula).
+    /// V9: a value in a formula's quotes brings no control characters into the file.
+    #[test]
+    fn a_cell_with_its_own_font_is_filled_and_formulas_stay_readable() {
+        let rows = r#"<row r="1"><c r="A1" t="inlineStr"><is><r><rPr><family val="2"/></rPr><t>{{이름}}</t></r></is></c><c r="B1" t="str"><f>"비고: {{비고}}"</f><v>x</v></c></row>"#;
+        let form = excel_form(rows);
+        let text = "{\"이름\":\"한빛\",\"비고\":\"첫\\u0001줄\"}";
+        let out = fill("a.xlsx", &form, text, &design()).unwrap();
+        let sheet = part(&out, "xl/worksheets/sheet1.xml").unwrap();
+        assert!(sheet.contains("한빛") && !sheet.contains("{{"), "{sheet}");
+        assert!(!sheet.contains('\u{1}'), "{sheet:?}");
+        well_formed(&sheet).unwrap();
     }
 }

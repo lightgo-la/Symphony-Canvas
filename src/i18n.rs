@@ -631,6 +631,30 @@ fn from_template(lang: Lang, text: &str) -> Option<String> {
 /// Text that reaches the screen from worker threads, which have no UI language: job errors
 /// and the like. `{...}` holes are filled from the message, see `translated`.
 const EN_RUNTIME: &[(&str, &str)] = &[
+    (
+        "답을 받기 전에 연결이 끊겼거나 시간이 지났습니다. 이미 청구됐을 수 있어 자동으로 다시 보내지 않았습니다",
+        "The connection was lost or timed out before the answer. It may have been billed already, so it was not sent again automatically",
+    ),
+    (
+        "참고 그림이 너무 큽니다 (모두 합쳐 14MB까지)",
+        "The reference pictures are too large (up to 14 MB together)",
+    ),
+    (
+        "그림을 만들지 않았습니다 ({why})",
+        "No picture was made ({why})",
+    ),
+    (
+        "두 목소리로 읽으려면 글이 두 사람의 '이름: 말' 줄이어야 합니다 (찾은 이름 {n}개)",
+        "Two voices need the text as 'name: words' lines of two people (names found: {n})",
+    ),
+    (
+        "소리가 출력 한도에서 끊겼습니다 — 글을 나누어 실행하세요",
+        "The sound was cut at the output limit — split the text and run the parts",
+    ),
+    (
+        "소리를 만들지 않았습니다 ({why})",
+        "No sound was made ({why})",
+    ),
     // 12-19 i18n-text
     (
         "{name}: 파일을 읽지 못했습니다 ({e})",
@@ -1759,6 +1783,10 @@ const EN_RUNTIME: &[(&str, &str)] = &[
         "The output limit cut the JSON before it was complete. Raise the max tokens or lower the reasoning effort",
     ),
     (
+        "모델이 정해진 JSON 형식에 맞는 답을 만들지 못했습니다. 다시 실행하거나, 프롬프트와 형식이 같은 항목을 요구하는지 확인하세요",
+        "The model could not make an answer that fits the required JSON format. Run it again, or check that the prompt and the format ask for the same fields",
+    ),
+    (
         "일괄 처리 결과가 JSON 줄이 아닙니다",
         "The batch results are not JSON lines",
     ),
@@ -1933,6 +1961,28 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("더스크", "Dusk"),
     ("스톰", "Storm"),
     ("차콜", "Charcoal"),
+    ("오로라", "Aurora"),
+    ("네뷸라", "Nebula"),
+    ("루비", "Ruby"),
+    ("자수정", "Amethyst"),
+    ("비취", "Jade"),
+    ("샴페인 골드", "Champagne Gold"),
+    ("오팔", "Opal"),
+    ("토파즈", "Topaz"),
+    ("은하수", "Galaxy"),
+    ("홀로그램", "Hologram"),
+    ("플라밍고", "Flamingo"),
+    ("용암", "Lava"),
+    ("심해", "Deep Sea"),
+    ("벨벳", "Velvet"),
+    ("티타늄", "Titanium"),
+    ("열대", "Tropical"),
+    ("흑진주", "Black Pearl"),
+    ("그라디언트 디자인", "Gradient designs"),
+    (
+        "그라디언트 디자인을 입혔습니다. 설정 › 화면에서 20가지 중에 고르거나 이전 테마로 되돌릴 수 있습니다.",
+        "The app now wears a gradient design. Pick one of 20, or go back to your earlier theme, in Settings › View.",
+    ),
     ("거절됨", "Rejected"),
     ("건너뜀", "Skipped"),
     ("결론", "Conclusion"),
@@ -2729,13 +2779,43 @@ const EN_TABLE: &[(&str, &str)] = &[
         "Uses the OpenAI key from the language model settings · $0.0045 a minute · up to 25 MB (long WAVs are sent in pieces) · no speaker labels.",
     ),
     (
-        "비우면 언어 모델 설정의 Gemini 모델",
-        "empty: the Gemini model of the language model settings",
+        "무료 · 45초에 한 장 · 768픽셀까지",
+        "Free · one picture every 45 seconds · up to 768 pixels",
     ),
     (
-        "언어 모델 설정의 Gemini 키를 씁니다 · 오디오 1초에 32토큰으로 과금 · 20MB가 넘으면 Files API로 올린 뒤 지웁니다.",
-        "Uses the Gemini key from the language model settings · billed at 32 tokens per second of audio · over 20 MB the file goes through the Files API and is deleted after.",
+        "프롬프트, 입력 글, 함께 보내는 그림이 {engine}로 나갑니다. 한 장에 약 {usd}입니다.",
+        "The prompt, its inputs and the pictures sent along go to {engine}. About {usd} a picture.",
     ),
+    (
+        "글이 Google Gemini로 나갑니다. 소리 10분에 약 {usd}입니다. 듣는 사람에게 AI 목소리라고 알려 주세요.",
+        "The text goes to Google Gemini. About {usd} for 10 minutes of sound. Tell listeners that the voice is AI.",
+    ),
+    (
+        "언어 모델 설정의 Gemini 키를 씁니다 · 1분에 약 $0.0032 · 15분이 넘거나 길이를 모르는 녹음의 화자 구분은 언어 모델이 합니다 · 20MB가 넘으면 Files API로 올린 뒤 지웁니다.",
+        "Uses the Gemini key from the language model settings · about $0.0032 a minute · speakers in recordings over 15 minutes or of unknown length are told apart by the language model · over 20 MB the file goes through the Files API and is deleted after.",
+    ),
+    (
+        "그림·음성 모델 (언어 모델 설정의 키 사용)",
+        "Picture and voice models (with the language model settings' keys)",
+    ),
+    ("그림 엔진:", "Picture engine:"),
+    ("비율:", "Shape:"),
+    ("품질:", "Quality:"),
+    ("투명 배경", "Transparent background"),
+    (
+        "연결된 노드의 그림도 보내기",
+        "Also send linked nodes' pictures",
+    ),
+    (
+        "이 카드의 그림을 프롬프트대로 고치기",
+        "Change this card's picture as the prompt says",
+    ),
+    ("둘째 목소리:", "Second voice:"),
+    (
+        "둘째 목소리를 고르면 두 사람의 대화로 읽습니다. 글을 '이름: 말' 줄로 쓰세요.",
+        "With a second voice the text is read as a talk of two people. Write it as 'name: words' lines.",
+    ),
+    ("말투 (예: 차분하게):", "Tone (e.g. calm):"),
     (
         "Gnani.ai 음성 (읽기·받아 적기)",
         "Gnani.ai speech (reading out and transcribing)",
@@ -3228,6 +3308,10 @@ const EN_TABLE: &[(&str, &str)] = &[
     (
         "출력 한도에 닿아 답이 비었습니다: 생각(추론)에 한도를 다 썼습니다. 최대 토큰을 늘리거나(예: 32000) 노력(effort)을 낮추세요. 앱은 이미 한 번 낮은 노력으로 다시 물었습니다.",
         "The output limit ran out with no answer: thinking used it all. Raise max tokens (e.g. 32000) or lower the effort. The app already asked once more with low effort.",
+    ),
+    (
+        "최대 토큰이 이 모델이 낼 수 있는 양보다 큽니다. 노드의 최대 토큰을 오류에 적힌 최댓값 이하로 낮추거나 비우세요.",
+        "Max tokens is more than this model can write. Lower the node's max tokens to the maximum the error names, or leave it empty.",
     ),
     (
         "이번 실패에 쓴 토큰: 입력 {input}, 출력 {output}",
@@ -6700,6 +6784,42 @@ const EN_TABLE: &[(&str, &str)] = &[
         "양식의 수식을 계산하지 못했습니다",
         "The form's formulas could not be worked out",
     ),
+    (
+        "폴더를 읽지 못해 색인을 그대로 두었습니다: {folder} ({e})",
+        "Could not read a folder, so the index is unchanged: {folder} ({e})",
+    ),
+    (
+        "폴더에서 읽을 파일을 찾지 못해 색인을 그대로 두었습니다",
+        "No readable file was found in the folders, so the index is unchanged",
+    ),
+    (
+        "파일을 읽지 못해 이전 저장본(.bak)을 열었습니다. 원래 파일은 그대로 있고, 저장하면 새 이름을 묻습니다: {e}",
+        "The file could not be read, so its earlier save (.bak) was opened. The file itself is unchanged, and saving asks for a new name: {e}",
+    ),
+    (
+        "'{rel}': 윈도우에서 파일 이름으로 쓸 수 없습니다 (: * ? \" < > | , 끝의 점, CON·NUL 같은 이름)",
+        "'{rel}': Windows cannot use this as a file name (: * ? \" < > | , a dot at the end, names like CON and NUL)",
+    ),
+    (
+        "실패했거나 너무 길어 잘린 답 {n}개는 그대로 두었습니다.",
+        "{n} answers that failed or were cut for length were left as they are.",
+    ),
+    (
+        "평가할 노드 '{title}'이(가) 꺼져 있거나 비어 있어 시작하지 않았습니다.",
+        "Not started: the node to grade, '{title}', is off or empty.",
+    ),
+    (
+        "'{title}': 하위 캔버스의 '{file}'은(는) 그 캔버스가 있는 폴더나 파일 폴더 밖에 있어 읽지 않았습니다. 그 폴더로 옮기거나 바깥 캔버스에서 붙이세요",
+        "'{title}': '{file}' in the sub-canvas is outside that canvas's folder and the file folder, so it was not read. Move it there, or attach it on the outer canvas",
+    ),
+    (
+        "'{title}': 샌드박스 스킬은 하위 캔버스 안에서 실행할 수 없습니다",
+        "'{title}': sandbox skills cannot run inside a sub-canvas",
+    ),
+    (
+        "[잘림] 응답이 커서 앞 200KB만 받았습니다.",
+        "[Cut] The response is large, so only the first 200 KB was received.",
+    ),
 ];
 
 fn en(key: &str) -> Option<&'static str> {
@@ -7021,6 +7141,8 @@ mod tests {
             "[시트 {name}]\n",
             "[글 {name}]\n",
             "화자 {n}: {t}",
+            // A number format of a workbook.
+            "{code}\"원\"",
             " .,%+-−~$₩€£¥원만억천개명건배회x×()",
         ];
         let not_a_message = |m: &str| {

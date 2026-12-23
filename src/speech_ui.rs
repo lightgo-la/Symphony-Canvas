@@ -1,8 +1,9 @@
 //! Settings and node controls for speech: the speech-to-text engines (RTZR, CLOVA Speech,
-//! OpenAI, Gemini, Gnani) and Gnani's voices.
+//! OpenAI, Gemini, Gnani), Gemini's and Gnani's voices, and the picture engines.
 
-use crate::i18n::{Lang, t};
+use crate::i18n::t;
 use crate::node::{NodeMode, PromptNode};
+use crate::picture::{self, Aspect, ImageEngine, ImageQuality, ImageSize};
 use crate::speech::{self, SttEngine, TtsEngine};
 use crate::state::App;
 use crate::store::{Provider, ProviderProfile};
@@ -14,6 +15,16 @@ pub(crate) const CONSENT: &str = "다른 사람의 목소리가 담긴 녹음은
 
 /// Gnani does not read or write Korean; said wherever a Gnani language is picked.
 const NO_KOREAN: &str = "Gnani.ai는 한국어를 지원하지 않습니다 (인도 언어와 en-IN만). 한국어 녹음은 RTZR·CLOVA·OpenAI·Gemini를 쓰세요.";
+
+/// Said on an image node on the free service (`picture` sends them).
+pub(crate) const SENT_OUT: &str = "프롬프트와 입력 글의 앞 500자가 그림을 만드는 외부 서비스 Pollinations.ai로 나갑니다. 개인정보나 비밀은 넣지 마세요.";
+
+/// Said on an image node on a paid engine.
+pub(crate) const PICTURE_PAID: &str =
+    "프롬프트, 입력 글, 함께 보내는 그림이 {engine}로 나갑니다. 한 장에 약 {usd}입니다.";
+
+/// Said on an audio node read by Gemini.
+pub(crate) const VOICE_PAID: &str = "글이 Google Gemini로 나갑니다. 소리 10분에 약 {usd}입니다. 듣는 사람에게 AI 목소리라고 알려 주세요.";
 
 fn combo(ui: &mut egui::Ui, salt: &str, value: &mut String, options: &[&str]) -> bool {
     let mut changed = false;
@@ -154,6 +165,46 @@ impl App {
         egui::CollapsingHeader::new(t(lang, "엔진별 설정·키 (Gnani.ai 음성 포함)"))
             .id_salt("stt-engines")
             .show(ui, |ui| self.speech_engines(ui));
+        ui.separator();
+        ui.label(section_title(t(
+            lang,
+            "그림·음성 모델 (언어 모델 설정의 키 사용)",
+        )));
+        let (image, voice) = (
+            &mut self.config.image_models,
+            &mut self.config.speech.gemini_voice,
+        );
+        for (what, salt, value, options) in [
+            (
+                format!("Gemini · {}:", t(lang, "이미지")),
+                "gemini-image-model",
+                &mut image.gemini_model,
+                &picture::GEMINI_MODELS[..],
+            ),
+            (
+                format!("OpenAI · {}:", t(lang, "이미지")),
+                "openai-image-model",
+                &mut image.openai_model,
+                &picture::OPENAI_MODELS[..],
+            ),
+            (
+                format!("Gemini · {}:", t(lang, "오디오")),
+                "gemini-voice-model",
+                &mut voice.model,
+                &crate::voice::MODELS[..],
+            ),
+            (
+                t(lang, "목소리:").to_string(),
+                "gemini-voice",
+                &mut voice.voice,
+                &crate::voice::VOICES[..],
+            ),
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(what);
+                combo(ui, salt, value, options);
+            });
+        }
     }
 
     /// The engines' own settings and keys, and Gnani's voices.
@@ -263,12 +314,12 @@ impl App {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.config.speech.gemini_model)
                             .desired_width(180.0)
-                            .hint_text(t(lang, "비우면 언어 모델 설정의 Gemini 모델")),
+                            .hint_text(crate::transcribe::GEMINI_TRANSCRIBE),
                     );
                 });
                 ui.label(subtle(t(
                     lang,
-                    "언어 모델 설정의 Gemini 키를 씁니다 · 오디오 1초에 32토큰으로 과금 · 20MB가 넘으면 Files API로 올린 뒤 지웁니다.",
+                    "언어 모델 설정의 Gemini 키를 씁니다 · 1분에 약 $0.0032 · 15분이 넘거나 길이를 모르는 녹음의 화자 구분은 언어 모델이 합니다 · 20MB가 넘으면 Files API로 올린 뒤 지웁니다.",
                 )));
             });
 
@@ -348,15 +399,162 @@ impl App {
     }
 }
 
-/// The speech engine row of an audio or speech-to-text node. True when it changed.
+/// A box to pick one of a few values.
+fn pick<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut T,
+    options: &[T],
+    name: impl Fn(T) -> String,
+) {
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(name(*value))
+        .show_ui(ui, |ui| {
+            for o in options {
+                ui.selectable_value(value, *o, name(*o));
+            }
+        });
+}
+
+/// An image node's engine and what that engine takes.
+fn picture_fields(
+    ui: &mut egui::Ui,
+    cfg: &crate::store::AppConfig,
+    node: &mut PromptNode,
+    salt: (&str, usize),
+) {
+    let lang = cfg.lang;
+    let o = &mut node.image;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(t(lang, "그림 엔진:"));
+        pick(
+            ui,
+            (salt, "engine"),
+            &mut o.engine,
+            &ImageEngine::ALL,
+            |e| e.label().to_string(),
+        );
+    });
+    // A row each: side by side the name stayed behind when its box went to the next line.
+    ui.horizontal_wrapped(|ui| {
+        ui.label(t(lang, "비율:"));
+        pick(ui, (salt, "aspect"), &mut o.aspect, &Aspect::ALL, |a| {
+            a.text().unwrap_or_else(|| t(lang, "자동").to_string())
+        });
+    });
+    if o.engine == ImageEngine::Pollinations {
+        ui.label(subtle(t(lang, "무료 · 45초에 한 장 · 768픽셀까지")));
+        ui.label(subtle(t(lang, SENT_OUT)));
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("{}:", t(lang, "크기")));
+        pick(ui, (salt, "size"), &mut o.size, &ImageSize::ALL, |s| {
+            s.text().to_string()
+        });
+    });
+    if o.engine == ImageEngine::OpenAi {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(lang, "품질:"));
+            pick(
+                ui,
+                (salt, "quality"),
+                &mut o.quality,
+                &ImageQuality::ALL,
+                |q| {
+                    let name = match q {
+                        ImageQuality::Low => t(lang, "낮음"),
+                        ImageQuality::Medium => t(lang, "중간"),
+                        ImageQuality::High => t(lang, "높음"),
+                    };
+                    name.to_string()
+                },
+            );
+        });
+    }
+    ui.checkbox(&mut o.transparent, t(lang, "투명 배경"));
+    ui.checkbox(&mut o.references, t(lang, "연결된 노드의 그림도 보내기"));
+    ui.checkbox(
+        &mut o.refine,
+        t(lang, "이 카드의 그림을 프롬프트대로 고치기"),
+    );
+    let usd = picture::expected(o, cfg.image_models.model(o.engine), 0).1;
+    let usd = crate::pricing::format_cost(usd);
+    ui.label(subtle(
+        t(lang, PICTURE_PAID)
+            .replace("{engine}", o.engine.label())
+            .replace("{usd}", &usd),
+    ));
+}
+
+/// The voice, style and second speaker of an audio node read by Gemini.
+fn voice_fields(
+    ui: &mut egui::Ui,
+    cfg: &crate::store::AppConfig,
+    node: &mut PromptNode,
+    salt: (&str, usize),
+) {
+    let lang = cfg.lang;
+    let v = &mut node.voice;
+    let voices = |ui: &mut egui::Ui, key: &str, value: &mut String, none: &str| {
+        let shown = if value.is_empty() {
+            none
+        } else {
+            value.as_str()
+        };
+        egui::ComboBox::from_id_salt((salt, key))
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(value, String::new(), none);
+                for name in crate::voice::VOICES {
+                    ui.selectable_value(value, name.to_string(), name);
+                }
+            });
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(t(lang, "목소리:"));
+        voices(ui, "voice", &mut v.voice, t(lang, "설정 따름"));
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(t(lang, "둘째 목소리:"));
+        voices(ui, "second", &mut v.second, t(lang, "없음"));
+    })
+    .response
+    .on_hover_text(t(
+        lang,
+        "둘째 목소리를 고르면 두 사람의 대화로 읽습니다. 글을 '이름: 말' 줄로 쓰세요.",
+    ));
+    ui.horizontal_wrapped(|ui| {
+        ui.label(t(lang, "말투 (예: 차분하게):"));
+        ui.add(
+            egui::TextEdit::singleline(&mut v.style)
+                .id_salt((salt, "style"))
+                .desired_width(180.0),
+        );
+    });
+    // Ten minutes at 25 tokens a second.
+    let used = crate::llm::Usage {
+        calls: 1,
+        output: 15_000,
+        ..Default::default()
+    };
+    let usd = crate::pricing::cost(&cfg.speech.gemini_voice.model, &used, chrono::Utc::now());
+    ui.label(subtle(
+        t(lang, VOICE_PAID).replace("{usd}", &crate::pricing::format_cost(usd)),
+    ));
+}
+
+/// The engine rows of an image, audio or speech-to-text node. True when they changed.
 pub(crate) fn engine_fields(
     ui: &mut egui::Ui,
-    lang: Lang,
+    cfg: &crate::store::AppConfig,
     node: &mut PromptNode,
     salt: (&str, usize),
 ) -> bool {
-    let before = (node.tts_engine, node.stt_engine);
+    let lang = cfg.lang;
+    let before = node.engines();
     match node.mode {
+        NodeMode::Image => picture_fields(ui, cfg, node, salt),
         NodeMode::Audio => {
             // Wrapped: in some languages the two were wider than the side page.
             ui.horizontal_wrapped(|ui| {
@@ -365,6 +563,7 @@ pub(crate) fn engine_fields(
                     .selected_text(match node.tts_engine {
                         TtsEngine::Windows => t(lang, "Windows 음성"),
                         TtsEngine::Gnani => "Gnani.ai",
+                        TtsEngine::Gemini => "Google Gemini",
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
@@ -372,11 +571,19 @@ pub(crate) fn engine_fields(
                             TtsEngine::Windows,
                             t(lang, "Windows 음성"),
                         );
+                        ui.selectable_value(
+                            &mut node.tts_engine,
+                            TtsEngine::Gemini,
+                            "Google Gemini",
+                        );
                         ui.selectable_value(&mut node.tts_engine, TtsEngine::Gnani, "Gnani.ai");
                     });
             });
             if node.tts_engine == TtsEngine::Gnani {
                 ui.label(subtle(t(lang, NO_KOREAN)));
+            }
+            if node.tts_engine == TtsEngine::Gemini {
+                voice_fields(ui, cfg, node, salt);
             }
         }
         NodeMode::Transcribe => {
@@ -398,5 +605,5 @@ pub(crate) fn engine_fields(
         }
         _ => {}
     }
-    (node.tts_engine, node.stt_engine) != before
+    node.engines() != before
 }

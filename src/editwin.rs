@@ -354,7 +354,28 @@ impl Grid {
         }
     }
 
+    /// Ends the typing under way: what its cell held before becomes a step to undo.
+    fn settle_typing(&mut self) {
+        if let Some((r, c, was)) = self.typing.take()
+            && self
+                .rows
+                .get(r)
+                .and_then(|row| row.get(c))
+                .is_some_and(|now| *now != was)
+        {
+            self.undo.push(Undo::Cell(r, c, was));
+        }
+    }
+
+    fn begin_typing(&mut self, r: usize, c: usize) {
+        if self.typing.as_ref().is_none_or(|t| (t.0, t.1) != (r, c)) {
+            self.settle_typing();
+            self.typing = Some((r, c, self.rows[r][c].clone()));
+        }
+    }
+
     fn save(&mut self) {
+        self.settle_typing();
         let kinds = self.kinds().cloned();
         self.undo.push(Undo::Whole(
             self.rows.clone(),
@@ -375,6 +396,7 @@ impl Grid {
     }
 
     pub(crate) fn undo(&mut self) -> bool {
+        self.settle_typing();
         match self.undo.pop() {
             Some(Undo::Cell(r, c, was)) => {
                 if let Some(cell) = self.rows.get_mut(r).and_then(|row| row.get_mut(c)) {
@@ -774,8 +796,28 @@ fn json_str(s: &str) -> String {
     serde_json::Value::String(s.to_string()).to_string()
 }
 
-/// A JSON object with its fields in the order written (serde_json's map sorts them).
-struct Ordered(Vec<(String, serde_json::Value)>);
+/// A JSON object with its fields in the order written (serde_json's map sorts them), each
+/// value as it was written: read as a number, one past 64 bits came back as `1.2e+22`
+/// after an edit of another cell (12-22, L14).
+struct Ordered(Vec<(String, Box<serde_json::value::RawValue>)>);
+
+/// `raw` (valid JSON) without the space between its parts.
+fn compact_json(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let (mut quoted, mut escaped) = (false, false);
+    for c in raw.chars() {
+        if quoted {
+            quoted = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+        } else if c.is_ascii_whitespace() {
+            continue;
+        } else {
+            quoted = c == '"';
+        }
+        out.push(c);
+    }
+    out
+}
 
 impl<'de> serde::Deserialize<'de> for Ordered {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -790,7 +832,7 @@ impl<'de> serde::Deserialize<'de> for Ordered {
                 mut map: A,
             ) -> Result<Ordered, A::Error> {
                 let mut out = Vec::new();
-                while let Some(field) = map.next_entry::<String, serde_json::Value>()? {
+                while let Some(field) = map.next_entry()? {
                     out.push(field);
                 }
                 Ok(Ordered(out))
@@ -825,25 +867,42 @@ fn json_grid(text: &str) -> Option<Grid> {
             }
         }
     }
-    let value_of = |item: &Ordered, key: &str| {
-        item.0
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-    };
-    let cols = keys
+    // What each cell holds and its words, item by item.
+    let read: Vec<Vec<(Kind, String)>> = items
         .iter()
-        .map(|key| {
-            let values: Vec<serde_json::Value> = items
+        .map(|item| {
+            keys.iter()
+                .map(|key| {
+                    let Some((_, raw)) = item.0.iter().find(|(k, _)| k == key) else {
+                        return (Kind::Missing, String::new());
+                    };
+                    let raw = raw.get().trim();
+                    match raw.as_bytes().first() {
+                        Some(b'n') => (Kind::Null, String::new()),
+                        Some(b'"') => (
+                            Kind::Text,
+                            serde_json::from_str(raw).unwrap_or_else(|_| raw.to_string()),
+                        ),
+                        Some(b't' | b'f') => (Kind::Bool, raw.to_string()),
+                        Some(b'[' | b'{') => (Kind::Raw, compact_json(raw)),
+                        _ => (Kind::Number, raw.to_string()),
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let cols = (0..keys.len())
+        .map(|c| {
+            let kinds: Vec<Kind> = read
                 .iter()
-                .filter_map(|item| value_of(item, key))
-                .filter(|v| !v.is_null())
+                .map(|row| row[c].0)
+                .filter(|k| !matches!(k, Kind::Missing | Kind::Null))
                 .collect();
-            if values.iter().any(|v| v.is_array() || v.is_object()) {
+            if kinds.contains(&Kind::Raw) {
                 Kind::Raw
-            } else if !values.is_empty() && values.iter().all(serde_json::Value::is_number) {
+            } else if !kinds.is_empty() && kinds.iter().all(|k| *k == Kind::Number) {
                 Kind::Number
-            } else if !values.is_empty() && values.iter().all(serde_json::Value::is_boolean) {
+            } else if !kinds.is_empty() && kinds.iter().all(|k| *k == Kind::Bool) {
                 Kind::Bool
             } else {
                 Kind::Text
@@ -851,32 +910,14 @@ fn json_grid(text: &str) -> Option<Grid> {
         })
         .collect();
     let cells = std::iter::once(vec![Kind::Text; keys.len()])
-        .chain(items.iter().map(|item| {
-            keys.iter()
-                .map(|key| match value_of(item, key) {
-                    None => Kind::Missing,
-                    Some(serde_json::Value::Null) => Kind::Null,
-                    Some(serde_json::Value::String(_)) => Kind::Text,
-                    Some(serde_json::Value::Number(_)) => Kind::Number,
-                    Some(serde_json::Value::Bool(_)) => Kind::Bool,
-                    Some(_) => Kind::Raw,
-                })
-                .collect()
-        }))
+        .chain(read.iter().map(|row| row.iter().map(|c| c.0).collect()))
         .collect();
     let kinds = Kinds { cols, cells };
     let mut rows = vec![keys.clone()];
-    for item in &items {
-        rows.push(
-            keys.iter()
-                .map(|key| match value_of(item, key) {
-                    None | Some(serde_json::Value::Null) => String::new(),
-                    Some(serde_json::Value::String(s)) => s,
-                    Some(other) => other.to_string(),
-                })
-                .collect(),
-        );
-    }
+    rows.extend(
+        read.into_iter()
+            .map(|row| row.into_iter().map(|c| c.1).collect()),
+    );
     Some(Grid::new(rows, Vec::new(), Source::Json { fenced, kinds }))
 }
 
@@ -891,7 +932,9 @@ fn delimited_grid(text: &str) -> Option<Grid> {
     } else {
         return None;
     };
-    let mut rows = crate::node::parse_delimited(text.trim(), sep);
+    // A tab at the end is an empty last cell (12-23, x9).
+    let whole = text.trim_matches(|c: char| c.is_whitespace() && c != '\t');
+    let mut rows = crate::node::parse_delimited(whole, sep);
     rows.retain(|row| !(row.len() == 1 && row[0].trim().is_empty()));
     let width = rows.first()?.len();
     (width >= 2 && rows.len() >= 2 && rows.iter().all(|row| row.len() == width))
@@ -1256,7 +1299,7 @@ fn column_name(mut c: usize) -> String {
     String::from_utf8(name).unwrap_or_default()
 }
 
-fn cell_id(r: usize, c: usize) -> egui::Id {
+pub(crate) fn cell_id(r: usize, c: usize) -> egui::Id {
     egui::Id::unique(("edit-window-cell", r, c))
 }
 
@@ -1386,7 +1429,7 @@ impl Grid {
                         }
                         let resp = ui.add(edit);
                         if resp.gained_focus() {
-                            self.typing = Some((r, c, self.rows[r][c].clone()));
+                            self.begin_typing(r, c);
                         }
                         if resp.changed() {
                             self.dirty = true;
@@ -1412,15 +1455,14 @@ impl Grid {
                             }
                         }
                         if resp.lost_focus()
-                            && let Some((tr, tc, was)) = self.typing.take()
+                            && self.typing.as_ref().is_some_and(|t| (t.0, t.1) == (r, c))
                         {
-                            if (tr, tc) == (r, c) && was != self.rows[r][c] {
-                                self.undo.push(Undo::Cell(r, c, was));
-                            } else if (tr, tc) != (r, c) {
-                                self.typing = Some((tr, tc, was));
-                            }
+                            self.settle_typing();
                         }
                         if self.go_to == Some((r, c)) && next.is_none() {
+                            // The cell never says it gained the focus it is given here, so
+                            // what was typed in it made no step to undo (12-22, L12).
+                            self.begin_typing(r, c);
                             resp.request_focus();
                             self.go_to = None;
                         }
@@ -1635,6 +1677,13 @@ impl App {
             return;
         }
         let (target, text) = (w.target, w.text.clone());
+        // Nothing was changed here: a new answer that came while the window was open stays
+        // (12-22, L9: the old text was written over it).
+        if replaced && !w.stale {
+            self.status = t(lang, "바뀐 것이 없습니다.").to_string();
+            self.edit_win = None;
+            return;
+        }
         match target {
             Target::Output(id) => {
                 let Some(old) = self
@@ -1686,6 +1735,27 @@ impl App {
             },
         }
         self.edit_win = None;
+    }
+
+    /// The app closes, or another canvas takes this one's place, with a correction still
+    /// open: it stays with its node as the text "put back my correction" offers. It was
+    /// gone without a word (12-22, L8).
+    pub(crate) fn keep_open_edit(&mut self) {
+        let Some(w) = self.edit_win.as_mut() else {
+            return;
+        };
+        if !w.changed() {
+            return;
+        }
+        w.sync();
+        let (id, text) = (w.target.node(), w.text.clone());
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id)
+            && node.output != text
+            && !text.trim().is_empty()
+        {
+            node.kept_edit = Some(text);
+            self.mark_dirty();
+        }
     }
 
     /// R3: asks the node's AI to change the whole text as told. The demo model cannot (it
@@ -1804,9 +1874,7 @@ impl App {
             }
             JobResult::Error(e) => {
                 w.note = t(lang, "AI로 고치지 못했습니다: {e}").replace("{e}", &e.display(lang));
-                if let crate::run::JobError::NoAnswer(_, Some(u)) = e {
-                    spent = Some((u, String::new()));
-                }
+                spent = e.billed().map(|u| (u, String::new()));
             }
             JobResult::Priced { .. } => {}
         }

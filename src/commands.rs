@@ -954,6 +954,15 @@ impl App {
             }
             Cmd::Rename => {
                 self.editing_title = one();
+                // A step of its own once the name changes: undone, it took the move before
+                // it along (12-22, L13).
+                self.settle_text_undo(true, false);
+                // A zoomed-out tile has no title box: the view goes to the card first.
+                if self.zoom < crate::node::LAYOUT_ZOOM_FLOOR
+                    && let Some(id) = self.editing_title
+                {
+                    self.zoom_to_card(id);
+                }
                 // Without it the box opened unfocused: typing went to canvas shortcuts and
                 // Esc could neither close it nor anything else.
                 self.title_focus_pending = true;

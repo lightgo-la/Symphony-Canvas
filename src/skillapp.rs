@@ -1,6 +1,7 @@
 //! The app side of skills: where they are found, which are approved, and what a node's
 //! request carries for them.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::i18n::t;
@@ -181,52 +182,77 @@ impl App {
     /// The skills a node's run carries: its own, plus a `/name` command at the start of its
     /// prompt. They share a quarter of the provider's context window.
     pub(crate) fn prepare_skills(&self, node: &PromptNode) -> Result<SkillPrep, String> {
-        let mut picked: Vec<(&Skill, SkillHow, Option<String>)> = Vec::new();
-        for name in &node.skills {
-            picked.push((self.node_skill(name)?, SkillHow::Assigned, None));
-        }
-        let mut prep = SkillPrep::default();
-        if let Some((name, args)) = skills::slash(&node.prompt) {
-            let found = self.skill_named(&name).is_some_and(|s| s.user_invocable);
-            if found {
-                let skill = self.node_skill(&name)?;
-                if !picked.iter().any(|(s, _, _)| s.name == skill.name) {
-                    picked.push((skill, SkillHow::Slash, Some(args.clone())));
-                }
-                prep.prompt = Some(if args.trim().is_empty() {
-                    "Follow the skill's instructions.".to_string()
-                } else {
-                    args
-                });
-            }
-        }
-        if picked.is_empty() {
-            return Ok(prep);
-        }
-        let provider = node.provider.unwrap_or(self.config.provider);
-        let each = (context_tokens(provider) / 4 / picked.len()).max(500);
-        let mut blocks = Vec::new();
-        for (skill, how, args) in picked {
-            let body = match &args {
-                Some(a) => skills::substitute(&skill.body, a, &skill.arguments),
-                None => skill.body.clone(),
-            };
-            let (block, truncated) = skills::prompt_block(skill, &body, each);
-            blocks.push(block);
-            prep.uses.push(SkillUse {
-                name: skill.name.clone(),
-                hash: skill.hash.chars().take(12).collect(),
-                how,
-                truncated,
-            });
-        }
-        prep.system_prefix = format!(
-            "The person attached these skills to this step. Follow their instructions.\n{}",
-            blocks.join("\n")
-        );
-        Ok(prep)
+        prepare_skills_from(
+            node,
+            node.provider.unwrap_or(self.config.provider),
+            &|name| self.node_skill(name),
+            &|name| self.skill_named(name),
+        )
     }
 
+    /// Every skill by its name, or why it cannot sit on a node: for a sub-canvas, whose
+    /// nodes run away from the app.
+    pub(crate) fn skills_by_name(&self) -> HashMap<String, Result<Skill, String>> {
+        self.all_skills()
+            .map(|s| (s.name.clone(), self.node_skill(&s.name).cloned()))
+            .collect()
+    }
+}
+
+/// `App::prepare_skills` with the app's skills looked up by `usable` (one a node may have,
+/// or why not) and `named`.
+pub(crate) fn prepare_skills_from<'a>(
+    node: &PromptNode,
+    provider: Provider,
+    usable: &dyn Fn(&str) -> Result<&'a Skill, String>,
+    named: &dyn Fn(&str) -> Option<&'a Skill>,
+) -> Result<SkillPrep, String> {
+    let mut picked: Vec<(&Skill, SkillHow, Option<String>)> = Vec::new();
+    for name in &node.skills {
+        picked.push((usable(name)?, SkillHow::Assigned, None));
+    }
+    let mut prep = SkillPrep::default();
+    if let Some((name, args)) = skills::slash(&node.prompt) {
+        let found = named(&name).is_some_and(|s| s.user_invocable);
+        if found {
+            let skill = usable(&name)?;
+            if !picked.iter().any(|(s, _, _)| s.name == skill.name) {
+                picked.push((skill, SkillHow::Slash, Some(args.clone())));
+            }
+            prep.prompt = Some(if args.trim().is_empty() {
+                "Follow the skill's instructions.".to_string()
+            } else {
+                args
+            });
+        }
+    }
+    if picked.is_empty() {
+        return Ok(prep);
+    }
+    let each = (context_tokens(provider) / 4 / picked.len()).max(500);
+    let mut blocks = Vec::new();
+    for (skill, how, args) in picked {
+        let body = match &args {
+            Some(a) => skills::substitute(&skill.body, a, &skill.arguments),
+            None => skill.body.clone(),
+        };
+        let (block, truncated) = skills::prompt_block(skill, &body, each);
+        blocks.push(block);
+        prep.uses.push(SkillUse {
+            name: skill.name.clone(),
+            hash: skill.hash.chars().take(12).collect(),
+            how,
+            truncated,
+        });
+    }
+    prep.system_prefix = format!(
+        "The person attached these skills to this step. Follow their instructions.\n{}",
+        blocks.join("\n")
+    );
+    Ok(prep)
+}
+
+impl App {
     /// Skills an agent node may switch on itself: approved, meant for models, not already on it.
     pub(crate) fn offered_skills(&self, node: &PromptNode) -> Vec<Skill> {
         self.all_skills()
@@ -688,9 +714,7 @@ impl App {
         if let SkillJob::Draft(judge) = &kind {
             let spent = match &result {
                 crate::run::JobResult::Llm { usage, .. } => *usage,
-                crate::run::JobResult::Error(
-                    crate::run::JobError::Spent(_, u) | crate::run::JobError::NoAnswer(_, Some(u)),
-                ) => Some(*u),
+                crate::run::JobResult::Error(e) => e.billed(),
                 _ => None,
             };
             let model = self.nodes.iter().find(|n| n.id == *judge);

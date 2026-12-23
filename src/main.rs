@@ -11,6 +11,8 @@ mod app;
 mod askui;
 mod attach;
 mod blueprint;
+#[cfg(test)]
+mod bugs1222;
 mod canvasimage;
 mod canvasshot;
 mod cards;
@@ -28,6 +30,7 @@ mod formcheck;
 mod formfill;
 mod formsheet;
 mod gnani;
+mod gradient;
 mod gui;
 mod http;
 mod i18n;
@@ -52,6 +55,7 @@ mod officeread;
 mod otel;
 mod panels;
 mod pdftext;
+mod picture;
 mod pricing;
 mod proctree;
 #[cfg(test)]
@@ -87,6 +91,7 @@ mod transcribe;
 #[cfg(test)]
 mod usability;
 mod versions;
+mod voice;
 mod web;
 mod winreg;
 mod writeon;

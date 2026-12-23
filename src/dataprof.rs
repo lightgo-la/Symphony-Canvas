@@ -210,8 +210,8 @@ pub fn tables_from_text(lang: Lang, name: &str, text: &str, strict: bool) -> Vec
         found.push(t);
     } else if looks_like_json(text) {
         // JSON that is no table is not comma-separated text either.
-    } else if let Some(t) = delimited(lang, name, text, None) {
-        found.push(t);
+    } else if !(strict && prose(text)) {
+        found = delimited(lang, name, text, None);
     }
     found.retain(|t| !t.rows.is_empty() && (!strict || t.header.len() >= 2));
     found
@@ -248,7 +248,11 @@ fn looks_like_json(text: &str) -> bool {
 }
 
 fn json_table(lang: Lang, name: &str, text: &str) -> Option<Table> {
-    let trimmed = text.trim();
+    if !text.trim_start().starts_with(['[', '{']) {
+        return None;
+    }
+    let whole = crate::filegen::long_numbers_as_words(text);
+    let trimmed = whole.trim();
     let rows: Vec<serde_json::Value> = if trimmed.starts_with('[') {
         serde_json::from_str::<Vec<serde_json::Value>>(trimmed).ok()?
     } else if trimmed.starts_with('{') {
@@ -339,23 +343,105 @@ fn markdown_table(lang: Lang, name: &str, text: &str) -> Option<Table> {
     Some(shaped(lang, name, header, body))
 }
 
-/// Rows split by `delim`, or by whichever of tab, comma, semicolon or bar the first line
-/// holds most of. Quotes follow RFC 4180 (`""` inside quotes is one quote).
-fn delimited(lang: Lang, name: &str, text: &str, delim: Option<char>) -> Option<Table> {
-    let first = text.lines().find(|l| !l.trim().is_empty())?;
-    let delim = match delim {
-        Some(d) => d,
-        None => {
-            let counts = ['\t', ',', ';', '|'].map(|d| (d, first.matches(d).count()));
-            let best = counts.iter().max_by_key(|(_, n)| *n)?;
-            if best.1 == 0 { ',' } else { best.0 }
-        }
+/// Whether lines with commas are sentences and no rows: the first line, which would name
+/// the columns, has no comma or tab, or ends as a sentence does (12-22, V5: two lines of
+/// prose were a table).
+fn prose(text: &str) -> bool {
+    let Some(first) = text.lines().find(|l| !l.trim().is_empty()) else {
+        return true;
     };
-    let mut records = parse_records(text, delim);
-    records.retain(|r| r.iter().any(|c| !c.trim().is_empty()));
-    if records.is_empty() {
-        return None;
+    if first.contains(['\t', ';', '|']) {
+        return false;
     }
+    let last = first.rsplit(',').next().unwrap_or("").trim();
+    let sentence = last.ends_with(['.', '!', '?', '。', '！', '？', ':']) && last.contains(' ');
+    !first.contains(',') || sentence
+}
+
+/// Rows split by `delim`, or by whichever of tab, comma, semicolon or bar the first line
+/// holds most of. Quotes follow RFC 4180 (`""` inside quotes is one quote). More than one
+/// table where blank lines part them (`parted`).
+fn delimited(lang: Lang, name: &str, text: &str, delim: Option<char>) -> Vec<Table> {
+    let Some(first) = text.lines().find(|l| !l.trim().is_empty()) else {
+        return Vec::new();
+    };
+    let delim = delim.unwrap_or_else(|| {
+        let counts = ['\t', ',', ';', '|'].map(|d| (d, first.matches(d).count()));
+        let best = counts.into_iter().max_by_key(|(_, n)| *n);
+        best.filter(|b| b.1 > 0).map_or(',', |b| b.0)
+    });
+    let parts = parted(parse_records(text, delim));
+    let many = parts.len() > 1;
+    let named = |i: usize| match many {
+        true => {
+            let table = t(lang, "표 {n}").replace("{n}", &(i + 1).to_string());
+            format!("{name} · {table}")
+        }
+        false => name.to_string(),
+    };
+    parts
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, records)| records_table(lang, &named(i), records))
+        .collect()
+}
+
+/// A delimited file's rows as its tables, without its blank rows. After a blank row another
+/// table starts where the next rows have a header of their own: no number in the first of
+/// them, and two blank rows before it (as this app writes tables in a CSV), or another
+/// width, or numbers under it. A table with blank rows in it stays one.
+fn parted(records: Vec<Vec<String>>) -> Vec<Vec<Vec<String>>> {
+    let width = |r: &[String]| {
+        r.iter()
+            .rposition(|c| !c.trim().is_empty())
+            .map_or(0, |i| i + 1)
+    };
+    let number = |c: &String| number(c).is_some();
+    let mut out: Vec<Vec<Vec<String>>> = Vec::new();
+    let mut gap = 0;
+    // The rows between blank ones, each with how many blank ones come before it.
+    let mut runs: Vec<(usize, Vec<Vec<String>>)> = Vec::new();
+    for r in records {
+        if width(&r) == 0 {
+            gap += 1;
+        } else if let Some((_, run)) = runs.last_mut().filter(|_| gap == 0) {
+            run.push(r);
+        } else {
+            runs.push((gap, vec![r]));
+            gap = 0;
+        }
+        if runs.is_empty() {
+            gap = 0;
+        }
+    }
+    for (gap, run) in runs {
+        let head = &run[0];
+        let wide = width(head);
+        let starts = out.last().is_none_or(|before| {
+            let numbered = |c: usize| run[1..].iter().any(|r| r.get(c).is_some_and(number));
+            run.len() > 1
+                && !head.iter().any(number)
+                && head[..wide].iter().all(|c| !c.trim().is_empty())
+                && (gap > 1 || (wide > 1 && (wide != width(&before[0]) || (0..wide).any(numbered))))
+        });
+        match out.last_mut().filter(|_| !starts) {
+            Some(table) => table.extend(run),
+            None => out.push(run),
+        }
+    }
+    if out.len() > 1 {
+        // Excel writes every row as wide as the widest table's.
+        for table in &mut out {
+            let wide = table.iter().map(|r| width(r)).max().unwrap_or(0);
+            for r in table {
+                r.truncate(wide.max(1));
+            }
+        }
+    }
+    out
+}
+
+fn records_table(lang: Lang, name: &str, mut records: Vec<Vec<String>>) -> Option<Table> {
     let header = records.remove(0);
     let width = header.len();
     // Rows of another width than the header: more than a fifth and it is no table.
@@ -475,12 +561,20 @@ fn blank(s: &str) -> bool {
 pub fn number(s: &str) -> Option<f64> {
     static THOUSANDS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$").unwrap());
-    let t = s
-        .trim()
+    let t = s.trim();
+    // The sign before the currency or after it (`-₩3,000`, `₩-3,000`).
+    let (minus, t) = match t.strip_prefix(['-', '\u{2212}']) {
+        Some(rest) if rest.starts_with(['₩', '$', '€', '£', '¥']) => (true, rest),
+        _ => (false, t),
+    };
+    let t = t
         .trim_start_matches(['₩', '$', '€', '£', '¥'])
         .trim_end_matches('원')
         .trim_end_matches('%')
         .trim();
+    if minus && t.starts_with(['-', '+']) {
+        return None;
+    }
     if t.is_empty() || t.chars().any(|c| c.is_alphabetic() && c != 'e' && c != 'E') {
         return None;
     }
@@ -489,7 +583,8 @@ pub fn number(s: &str) -> Option<f64> {
     } else {
         t.to_string()
     };
-    plain.parse::<f64>().ok().filter(|v| v.is_finite())
+    let v = plain.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    Some(if minus { -v } else { v })
 }
 
 /// A date at the start of a cell (`2026-11-14`, `2026/11/14`, `2026.11.14`, with or

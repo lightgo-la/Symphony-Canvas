@@ -975,6 +975,60 @@ fn google_suggestions_show_wherever_the_answer_is_read() {
     }
 }
 
+/// The rows of every picture and voice engine fit the node page in every language, and the
+/// paid ones say what they cost.
+#[test]
+fn paid_engine_rows_fit_and_show_a_price() {
+    use crate::i18n::{Lang, t};
+    use crate::node::NodeMode;
+    let _tall = TallWindow::new();
+    let ctx = egui::Context::default();
+    let (mut app, mut frame) = headless_app(&ctx);
+    inspector_on(&mut app, &mut frame, &ctx);
+    app.nodes[0].pos = [-6000.0, 0.0];
+    for lang in Lang::ALL {
+        app.config.lang = lang;
+        for (mode, engine) in [
+            (NodeMode::Image, "Google Gemini"),
+            (NodeMode::Image, "OpenAI"),
+            (NodeMode::Audio, "Google Gemini"),
+        ] {
+            app.nodes[0].mode = mode;
+            app.nodes[0].image.engine = if engine == "OpenAI" {
+                crate::picture::ImageEngine::OpenAi
+            } else {
+                crate::picture::ImageEngine::Gemini
+            };
+            app.nodes[0].tts_engine = crate::speech::TtsEngine::Gemini;
+            settle(&mut app, &mut frame, &ctx);
+            let key = if mode == NodeMode::Image {
+                crate::speech_ui::PICTURE_PAID
+            } else {
+                crate::speech_ui::VOICE_PAID
+            };
+            let usd = match (mode, engine) {
+                (NodeMode::Image, "OpenAI") => "$0.0435",
+                (NodeMode::Image, _) => "$0.0336",
+                _ => "$",
+            };
+            let text = t(lang, key).replace("{engine}", engine);
+            let (head, tail) = text.split_once("{usd}").unwrap();
+            let rail = app.right_rail_left;
+            let left = app.central_rect.unwrap()[2];
+            let whole = labels_containing(&ctx, head, |ctx| App::update(&mut app, ctx, &mut frame));
+            assert!(!whole.is_empty(), "{lang:?} {mode:?}: not shown");
+            if usd != "$" {
+                let said = format!("{head}{usd}{tail}");
+                let shown = rects_named(&mut app, &mut frame, &ctx, &said);
+                assert!(
+                    shown.iter().any(|r| r.left() >= left && r.right() <= rail),
+                    "{lang:?} {mode:?}: {shown:?} past {rail}"
+                );
+            }
+        }
+    }
+}
+
 /// The node that sends its text to a service no setting names says so, and the one that
 /// sends a recording says whose consent it needs; other modes say neither.
 #[test]
@@ -1007,7 +1061,7 @@ fn image_and_transcribe_nodes_say_what_leaves_and_whose_voice() {
     for lang in Lang::ALL {
         app.config.lang = lang;
         for (mode, text) in [
-            (NodeMode::Image, crate::inspector::SENT_OUT),
+            (NodeMode::Image, crate::speech_ui::SENT_OUT),
             (NodeMode::Transcribe, crate::speech_ui::CONSENT),
         ] {
             app.nodes[0].mode = mode;
