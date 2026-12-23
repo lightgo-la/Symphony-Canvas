@@ -151,7 +151,7 @@ const MODE_GUIDE: &[(&str, &str)] = &[
     ),
     (
         "judge",
-        "scores two or more alternative inputs against the criteria in its prompt and outputs the best one",
+        "scores two or more alternative inputs against the criteria in its prompt and outputs the best one; with pass_score (1-10) it may read a single draft: below the score the draft's node is run again with the judge's feedback, up to retries (1-3) times. Other nodes use pass_score 0 and retries 0",
     ),
     (
         "branch",
@@ -317,14 +317,17 @@ pub(crate) fn plan_schema(skills: &[String], env: &PlanEnv) -> serde_json::Value
                         "mode": {"type": "string", "enum": env.allowed_keys()},
                         "inputs": {"type": "array", "items": {"type": "integer"}},
                         "system": {"type": "string"},
+                        "pass_score": {"type": "number"},
+                        "retries": {"type": "integer"},
                         "branch": {"type": "string"},
                         "skills": skill_items,
                         "memo": {"type": "string"},
                         "existing_inputs": existing_items.clone(),
                         "feeds": existing_items
                     },
-                    "required": ["title", "prompt", "mode", "inputs", "system", "branch",
-                                 "skills", "memo", "existing_inputs", "feeds"],
+                    "required": ["title", "prompt", "mode", "inputs", "system", "pass_score",
+                                 "retries", "branch", "skills", "memo", "existing_inputs",
+                                 "feeds"],
                     "additionalProperties": false
                 }
             }
@@ -342,7 +345,7 @@ pub(crate) fn plan_system_prompt() -> String {
 
 /// System instructions for plan requests under `env`.
 pub(crate) fn plan_system_prompt_for(env: &PlanEnv) -> String {
-    let schema = r#"{"title":"pipeline name","nodes":[{"title":"short","prompt":"full runnable instruction","mode":"key","inputs":[0],"system":"","branch":"","skills":[],"memo":"one line: what this node does","existing_inputs":[],"feeds":[]}]}"#;
+    let schema = r#"{"title":"pipeline name","nodes":[{"title":"short","prompt":"full runnable instruction","mode":"key","inputs":[0],"system":"","pass_score":0,"retries":0,"branch":"","skills":[],"memo":"one line: what this node does","existing_inputs":[],"feeds":[]}]}"#;
     let mut modes: Vec<String> = MODE_GUIDE
         .iter()
         .filter(|(k, _)| parse_mode_key(k).is_some_and(|m| env.unavailable_reason(m).is_none()))
@@ -427,6 +430,11 @@ struct RawNode {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    /// A judge's pass score and the rounds it may send its inputs back (0: none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pass_score: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retries: Option<u32>,
     branch: String,
     skills: Vec<String>,
     memo: String,
@@ -457,6 +465,10 @@ pub(crate) struct BlueprintNode {
     pub(crate) model: Option<String>,
     pub(crate) temperature: Option<f32>,
     pub(crate) max_tokens: Option<u32>,
+    /// A judge's pass score (1–10): below it, its inputs run again with its feedback.
+    pub(crate) pass_score: Option<f32>,
+    /// How many times a judge with a pass score sends its inputs back (1–20).
+    pub(crate) retries: Option<u32>,
     /// Branch name this node runs on when one of its inputs is a branch node.
     pub(crate) branch: Option<String>,
     /// Skills the plan attached (checked against the approved ones when applied).
@@ -739,6 +751,12 @@ fn raw_node(v: &serde_json::Value) -> RawNode {
         max_tokens: number_of(obj.get("max_tokens"))
             .filter(|m| m.is_finite() && *m >= 0.0)
             .map(|m| m.min(u32::MAX as f64) as u32),
+        pass_score: number_of(obj.get("pass_score"))
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .map(|p| p.min(10.0) as f32),
+        retries: number_of(obj.get("retries"))
+            .filter(|r| r.is_finite() && *r >= 1.0)
+            .map(|r| r.min(20.0) as u32),
         branch: text_of(obj.get("branch")),
         skills,
         memo: text_of(obj.get("memo")),
@@ -840,6 +858,11 @@ fn repair_nodes(
             model: r.model.as_deref().map(str::trim).map(|s| cap(s, 120)),
             temperature,
             max_tokens: r.max_tokens.filter(|m| *m > 0),
+            // Only a judge has a pass score; one without tries gets the app's default.
+            pass_score: r.pass_score.filter(|_| mode == NodeMode::Judge),
+            retries: r
+                .retries
+                .filter(|_| mode == NodeMode::Judge && r.pass_score.is_some()),
             branch: Some(r.branch.trim())
                 .filter(|b| !b.is_empty())
                 .map(|b| cap(b, 60)),
@@ -978,8 +1001,9 @@ struct Ordered {
 }
 
 /// What may not run as planned (Korean, for the person): modes the settings cannot run,
-/// judges with fewer than two inputs, maps without {{item}}, branches without rules,
-/// templates without placeholders, branch labels no branch has, unconnected nodes.
+/// judges with fewer than two inputs and no pass score, maps without {{item}}, branches
+/// without rules, templates reading inputs without placeholders, branch labels no branch
+/// has, unconnected nodes.
 pub(crate) fn check_plan(plan: &BlueprintPlan, env: &PlanEnv) -> Vec<String> {
     let mut out = Vec::new();
     let n = plan.nodes.len();
@@ -1001,7 +1025,8 @@ pub(crate) fn check_plan(plan: &BlueprintPlan, env: &PlanEnv) -> Vec<String> {
         }
         let ins = node.inputs.len() + node.existing_inputs.len();
         match node.mode {
-            NodeMode::Judge if ins < 2 => out.push(format!(
+            // With a pass score one input is enough: it is scored and sent back to rewrite.
+            NodeMode::Judge if ins < 2 && node.pass_score.is_none() => out.push(format!(
                 "{tag}: 평가는 입력이 둘 이상이어야 비교할 수 있습니다."
             )),
             NodeMode::Map if !node.prompt.contains("{{item}}") => {
@@ -1010,7 +1035,8 @@ pub(crate) fn check_plan(plan: &BlueprintPlan, env: &PlanEnv) -> Vec<String> {
             NodeMode::Branch if crate::exec::branch_names(&node.prompt).is_empty() => {
                 out.push(format!("{tag}: 가지 규칙이 없습니다."))
             }
-            NodeMode::Template if !node.prompt.contains("{{") => {
+            // A template with no input is a fixed text the plan starts from (an example).
+            NodeMode::Template if ins > 0 && !node.prompt.contains("{{") => {
                 out.push(format!("{tag}: 템플릿에 {{{{…}}}} 자리가 없습니다."))
             }
             _ => {}
@@ -1064,6 +1090,8 @@ pub(crate) fn plan_to_json(plan: &BlueprintPlan) -> String {
                 model: n.model.clone(),
                 temperature: n.temperature,
                 max_tokens: n.max_tokens,
+                pass_score: n.pass_score,
+                retries: n.retries,
                 branch: n.branch.clone().unwrap_or_default(),
                 skills: n.skills.clone(),
                 memo: n.memo.clone(),
@@ -1209,47 +1237,6 @@ pub(crate) struct SavedBlueprint {
     /// Plan JSON (`plan_to_json`).
     pub(crate) plan: String,
 }
-
-/// Plans that ship with the app: they load without a model (offline, and with Mock too).
-/// The names are i18n keys.
-pub(crate) const BUILTIN: &[(&str, &str)] = &[
-    (
-        "기사 요약 → 영어 번역 → 검수",
-        r#"{"title":"기사 요약·번역","nodes":[
-{"title":"요약","prompt":"아래 기사를 핵심만 요약하세요.\n\n(기사를 붙여 넣으세요)","mode":"summarize","inputs":[],"memo":"기사의 핵심을 3줄로 줄입니다"},
-{"title":"영어 번역","prompt":"요약을 자연스러운 영어로 번역하세요.","mode":"translate_en","inputs":[0],"memo":"요약을 영어로 옮깁니다"},
-{"title":"번역 검수","prompt":"원문 요약과 번역을 비교해 오역과 어색한 표현을 고친 최종 번역만 쓰세요.","mode":"normal","inputs":[0,1],"memo":"오역을 잡고 최종 번역을 냅니다"}]}"#,
-    ),
-    (
-        "웹 조사 → 정리 → 보고서",
-        r#"{"title":"웹 조사 보고서","nodes":[
-{"title":"웹 조사","prompt":"다음 주제의 최신 정보를 찾아 답하세요: (주제를 입력)","mode":"web_answer","inputs":[],"memo":"웹에서 근거와 함께 찾습니다"},
-{"title":"핵심 정리","prompt":"조사 결과의 핵심을 불릿으로 정리하세요.","mode":"bullets","inputs":[0],"memo":"핵심만 불릿으로 추립니다"},
-{"title":"보고서","prompt":"정리한 내용으로 1쪽 분량의 보고서를 쓰세요. 출처를 끝에 다세요.","mode":"normal","inputs":[0,1],"memo":"최종 보고서를 씁니다"}]}"#,
-    ),
-    (
-        "아이디어 → 장단점 → 실행 계획",
-        r#"{"title":"아이디어 기획","nodes":[
-{"title":"아이디어","prompt":"다음 주제로 아이디어 5가지를 내세요: (주제를 입력)","mode":"expand","inputs":[],"memo":"아이디어를 넓힙니다"},
-{"title":"장단점","prompt":"각 아이디어의 장단점을 비교하세요.","mode":"pros_cons","inputs":[0],"memo":"아이디어를 비교합니다"},
-{"title":"실행 계획","prompt":"가장 나은 아이디어 하나를 골라 실행 계획을 세우세요.","mode":"plan","inputs":[1],"memo":"고른 안의 계획을 세웁니다"}]}"#,
-    ),
-    (
-        "초안 3개 → 평가로 최선 고르기",
-        r#"{"title":"문구 비교","nodes":[
-{"title":"초안 A","prompt":"다음 제품의 홍보 문구를 감성적으로 한 문단 쓰세요: (제품을 입력)","mode":"normal","inputs":[],"memo":"감성 중심 초안"},
-{"title":"초안 B","prompt":"다음 제품의 홍보 문구를 기능 중심으로 한 문단 쓰세요: (제품을 입력)","mode":"normal","inputs":[],"memo":"기능 중심 초안"},
-{"title":"초안 C","prompt":"다음 제품의 홍보 문구를 짧고 재치 있게 쓰세요: (제품을 입력)","mode":"normal","inputs":[],"memo":"짧은 초안"},
-{"title":"평가","prompt":"설득력, 간결함, 정확성","mode":"judge","inputs":[0,1,2],"memo":"세 초안 중 최선을 고릅니다"}]}"#,
-    ),
-    (
-        "이메일 초안 → 다듬기 → 승인",
-        r#"{"title":"이메일 작성","nodes":[
-{"title":"초안","prompt":"다음 내용으로 이메일 초안을 쓰세요: (받는 사람과 용건을 입력)","mode":"email","inputs":[],"memo":"이메일 초안을 씁니다"},
-{"title":"다듬기","prompt":"더 정중하고 간결하게 다듬으세요.","mode":"polish","inputs":[0],"memo":"문장을 다듬습니다"},
-{"title":"보내기 전 확인","prompt":"보내기 전에 받는 사람과 내용, 숫자를 확인하세요.","mode":"approve","inputs":[1],"memo":"사람이 확인한 뒤 넘깁니다"}]}"#,
-    ),
-];
 
 /// Where saved plans live: next to the canvas save file (`<save>.blueprints.json`, so each
 /// test thread's own save file gets its own library too).
@@ -1816,13 +1803,67 @@ mod tests {
         assert_eq!(file_name_for("  "), "blueprint");
     }
 
-    /// The built-in plans load cleanly, with no warnings.
+    /// The built-in plans load cleanly, with no warnings, in both languages.
     #[test]
     fn builtin_plans_are_clean() {
-        for (name, json) in BUILTIN {
-            let plan = parse_plan(json).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(plan.warnings.is_empty(), "{name}: {:?}", plan.warnings);
-            assert!(!plan.title.is_empty() && plan.nodes.iter().all(|n| !n.memo.is_empty()));
+        for b in crate::samples::BUILTIN {
+            for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+                let plan = parse_plan(b.json(lang)).unwrap_or_else(|e| panic!("{}: {e}", b.name));
+                assert!(plan.warnings.is_empty(), "{}: {:?}", b.name, plan.warnings);
+                assert!(!plan.title.is_empty() && plan.nodes.iter().all(|n| !n.memo.is_empty()));
+            }
         }
+    }
+
+    /// A judge's pass score and tries come through reading, repair and writing back; a
+    /// judge with a pass score may read one draft; a template that reads nothing is a fixed
+    /// start text, not a template missing its places.
+    #[test]
+    fn pass_scores_and_start_texts_read_without_warnings() {
+        let plan = parse_plan(
+            r#"{"title":"t","nodes":[
+            {"title":"예시","prompt":"고정 글","mode":"template","inputs":[]},
+            {"title":"초안","prompt":"써라","inputs":[0]},
+            {"title":"평가","prompt":"기준","mode":"judge","inputs":[1],"pass_score":"7","retries":2.0},
+            {"title":"틀","prompt":"자리 없음","mode":"template","inputs":[1]},
+            {"title":"x","prompt":"p","inputs":[0],"pass_score":9,"retries":3},
+            {"title":"과함","prompt":"기준","mode":"judge","inputs":[1,4],"pass_score":42,"retries":99},
+            {"title":"점수만","prompt":"기준","mode":"judge","inputs":[1,4],"pass_score":6}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (plan.nodes[2].pass_score, plan.nodes[2].retries),
+            (Some(7.0), Some(2))
+        );
+        assert_eq!(
+            plan.warnings,
+            vec!["4번 노드 '틀': 템플릿에 {{…}} 자리가 없습니다.".to_string()],
+            "the judge reading one draft and the start text are fine"
+        );
+        assert_eq!(
+            (plan.nodes[4].pass_score, plan.nodes[4].retries),
+            (None, None),
+            "only a judge"
+        );
+        assert_eq!(
+            (plan.nodes[5].pass_score, plan.nodes[5].retries),
+            (Some(10.0), Some(20))
+        );
+        assert_eq!(plan.nodes[6].retries, None, "the app's own default");
+        let back = parse_plan(&plan_to_json(&plan)).unwrap();
+        assert_eq!(back.nodes[2].pass_score, Some(7.0));
+        assert_eq!(back.nodes[2].retries, Some(2));
+        assert!(!plan_to_json(&plan).contains("\"pass_score\": null"));
+        // Without a pass score a judge still needs two inputs.
+        let one = parse_plan(
+            r#"{"title":"t","nodes":[{"title":"a","prompt":"p"},
+            {"title":"j","prompt":"c","mode":"judge","inputs":[0]}]}"#,
+        )
+        .unwrap();
+        assert!(
+            one.warnings.iter().any(|w| w.contains("둘 이상")),
+            "{:?}",
+            one.warnings
+        );
     }
 }

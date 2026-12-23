@@ -34,6 +34,8 @@ const RUNTIME: &[&str] = &[
     "last_usage",
     "last_cost",
     "prev_output",
+    "output_edited",
+    "kept_edit",
     "last_done",
     "input_legacy",
 ];
@@ -251,8 +253,36 @@ enum Life {
     Gone,
     /// Nothing noted (a history from before files were noted).
     Unknown,
-    /// One of its files is there.
+    /// One of its files is there, or may be: on a drive or a server not connected now.
     Alive,
+}
+
+/// The drive, server share or mount `file` is on cannot be reached: nothing is known of the
+/// file. A document on a USB stick that was out counted as gone, and its history could be
+/// cleared (12-23, s7).
+fn out_of_reach(file: &std::path::Path) -> bool {
+    use std::path::Component;
+    let mut root = PathBuf::new();
+    let mut parts = file.components();
+    for c in parts.by_ref() {
+        root.push(c);
+        if c == Component::RootDir {
+            break;
+        }
+    }
+    if cfg!(windows) {
+        return file.is_absolute() && !root.exists();
+    }
+    // `/Volumes/X`, `/mnt/x`, `/media/kim/X`, `/run/media/kim/X`.
+    let names: Vec<_> = parts.map(|c| c.as_os_str().to_string_lossy()).collect();
+    let deep = match names.iter().map(|n| &**n).collect::<Vec<_>>()[..] {
+        ["Volumes" | "mnt", _, _, ..] => 2,
+        ["media", _, _, _, ..] => 3,
+        ["run", "media", _, _, _, ..] => 4,
+        _ => return false,
+    };
+    root.extend(names.iter().take(deep).map(|n| &**n));
+    !root.exists()
 }
 
 fn life_of(versions_root: &std::path::Path, name: &str) -> Life {
@@ -262,7 +292,8 @@ fn life_of(versions_root: &std::path::Path, name: &str) -> Life {
             let there = text
                 .lines()
                 .map(str::trim)
-                .any(|l| !l.is_empty() && std::path::Path::new(l).exists());
+                .map(std::path::Path::new)
+                .any(|l| !l.as_os_str().is_empty() && (l.exists() || out_of_reach(l)));
             if there { Life::Alive } else { Life::Gone }
         }
     }
@@ -991,5 +1022,27 @@ mod tests {
         std::fs::remove_file(dir.join(format!("{}.json", two.hash))).unwrap();
         assert_eq!(list(&doc).len(), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod repro1223 {
+    #[test]
+    fn r23_s7_unplugged_drive_is_gone() {
+        let d = crate::store::TestDir::new("r23_life");
+        std::fs::create_dir_all(d.path().join("doc")).unwrap();
+        let (drive, file) = if cfg!(windows) {
+            ("Q:\\", "Q:\\work\\a.json\n")
+        } else if cfg!(target_os = "macos") {
+            ("/Volumes/r23-out", "/Volumes/r23-out/work/a.json\n")
+        } else {
+            ("/mnt/r23-out", "/mnt/r23-out/work/a.json\n")
+        };
+        std::fs::write(d.path().join("doc").join(super::FILES), file).unwrap();
+        assert!(!std::path::Path::new(drive).exists(), "setup");
+        assert!(!matches!(
+            super::life_of(d.path(), "doc"),
+            super::Life::Gone
+        ));
     }
 }

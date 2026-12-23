@@ -101,8 +101,23 @@ pub(crate) struct BlockedStart {
     /// unknown. Lost, "run anyway" handed paid batches in again and re-ran side effects.
     pub(crate) reattach: HashMap<usize, String>,
     pub(crate) unknown: HashSet<usize>,
+    /// The values the run was started with (a resumed run's, a caller's).
+    pub(crate) vars: Option<Vec<RunVar>>,
     /// The record of the resumed run, closed once the run starts.
     pub(crate) resumed: Option<String>,
+}
+
+/// A stopped job that may still say what it cost: the provider bills what was sent.
+pub(crate) struct LateBill {
+    pub(crate) node: usize,
+    pub(crate) rx: std::sync::mpsc::Receiver<crate::run::JobResult>,
+    /// The model of the node as it was sent.
+    pub(crate) model: String,
+    /// The run it was part of.
+    pub(crate) run: Option<String>,
+    /// The stopped card's text: anything else there is a newer run's.
+    pub(crate) said: String,
+    pub(crate) until: std::time::Instant,
 }
 
 /// Batch-run state that is not the batch itself. Memory-only.
@@ -222,6 +237,13 @@ pub(crate) struct RunCtl {
     /// Spent by judge rounds that later rounds replaced (USD, tokens): still this batch's.
     pub(crate) extra_usd: f64,
     pub(crate) extra_tokens: u64,
+    /// What the run this one goes on from had spent (USD, tokens): counted against the
+    /// limits, not in this run's own cost.
+    pub(crate) carried_spent: (f64, u64),
+    /// The same, for the next start.
+    pub(crate) carry: (f64, u64),
+    /// Jobs a person stopped whose bill may still come (see `App::keep_bill`).
+    pub(crate) bills: Vec<LateBill>,
     /// The file list each watched node had at the last look.
     pub(crate) watch_spec: HashMap<usize, String>,
     /// The job whose result is being handled right now (still listed as pending).
@@ -277,6 +299,34 @@ impl RunCtl {
         self.reattach.clear();
     }
 
+    /// The nodes something of a run waits for or is kept for.
+    pub(crate) fn waiting_nodes(&self) -> Vec<usize> {
+        let mut ids: Vec<usize> = self.retry.keys().copied().collect();
+        ids.extend(self.attempts.keys());
+        ids.extend(self.held.keys());
+        ids.extend(self.cleared.iter());
+        ids.extend(self.held_text.keys());
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// Drops what the run keeps for a card that was deleted: a retry left waiting ran the
+    /// card, paid, as soon as undo brought it back (12-23, u3).
+    pub(crate) fn forget_node(&mut self, id: usize) {
+        self.retry.remove(&id);
+        self.attempts.remove(&id);
+        self.stretched.remove(&id);
+        self.carried.remove(&id);
+        self.fallback.remove(&id);
+        self.cascade.remove(&id);
+        self.fingerprints.remove(&id);
+        self.keys.remove(&id);
+        self.held.remove(&id);
+        self.cleared.remove(&id);
+        self.held_text.remove(&id);
+    }
+
     /// Drops what belongs to the outgoing canvas. Node ids restart per document, so the
     /// last batch, a resume offer or watched files would land on unrelated cards.
     pub(crate) fn forget_document(&mut self) {
@@ -284,6 +334,8 @@ impl RunCtl {
         self.last_batch = None;
         self.record = None;
         self.resume = None;
+        self.bills.clear();
+        self.carried_spent = (0.0, 0);
         self.watch.clear();
         self.watch_spec.clear();
         self.watch_due.clear();
@@ -623,6 +675,9 @@ pub struct RunRecord {
     /// Variable values the run used (a value named like a secret is left out).
     #[serde(default)]
     pub vars: Vec<RunVar>,
+    /// The screen's language, which the answers follow (none in a record from before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<crate::i18n::Lang>,
     /// Claude nodes went to the Message Batches API (half price, up to a day).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub discount: bool,
@@ -633,6 +688,10 @@ pub struct RunRecord {
     /// Spent by judge rounds a later round replaced (USD, tokens).
     #[serde(default)]
     pub extra: (f64, u64),
+    /// Spent by the interrupted runs this one goes on from (USD, tokens): against the
+    /// limits only, their own records hold it.
+    #[serde(default)]
+    pub carried: (f64, u64),
     /// Version of the canvas the run started from (see `versions`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -673,6 +732,9 @@ pub struct RunNode {
     /// The last answer was reused instead of calling again.
     #[serde(default)]
     pub reused: bool,
+    /// Left out: no branch led to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
     /// Automatic retries it took.
     #[serde(default)]
     pub tries: u32,
@@ -697,6 +759,7 @@ impl RunNode {
             usage: (!node.reused).then_some(node.last_usage).flatten(),
             cost: (!node.reused).then_some(node.last_cost).flatten(),
             reused: node.reused,
+            skipped: node.branch_skipped,
             tries,
             answered_by: node.answered_by.clone(),
             key: None,
@@ -1102,19 +1165,20 @@ mod tests {
         let first = list_records_kept(&dir, 10);
         assert_eq!(first.len(), 2);
         let again = list_records_kept(&dir, 10);
-        assert!(
-            std::sync::Arc::ptr_eq(&first[0], &again[0]),
-            "not read again"
-        );
+        // Another test that lists its own folder lets these go: one look that kept them does.
+        let kept = |i: usize| {
+            (0..50).any(|_| {
+                let (a, b) = (list_records_kept(&dir, 10), list_records_kept(&dir, 10));
+                std::sync::Arc::ptr_eq(&a[i], &b[i])
+            })
+        };
+        assert!(kept(0), "not read again");
         assert_eq!(again[0].nodes[0].output, "둘째 답");
         // Written again (another length, so the stamp differs even on a coarse clock).
         write("20260102-000000-aa", "둘째 답, 고침");
         let after = list_records_kept(&dir, 10);
         assert_eq!(after[0].nodes[0].output, "둘째 답, 고침");
-        assert!(
-            std::sync::Arc::ptr_eq(&first[1], &after[1]),
-            "the other kept"
-        );
+        assert!(kept(1), "the other kept");
         let heads = list_record_heads(&dir, 10);
         assert_eq!(heads.len(), 2);
         assert!(heads.iter().all(|r| r.nodes[0].output.is_empty()));

@@ -798,7 +798,20 @@ fn root_rules(node: &PromptNode, nodes: &[PromptNode], lang: Lang) -> Vec<String
             .to_string(),
         );
     }
+    // Asked for more than the model can write: "raise it" was the wrong way (12-23, n8).
     if out.contains("max_tokens")
+        && says(
+            out,
+            &[
+                "maximum allowed",
+                "max allowed",
+                "at most",
+                "less than or equal",
+            ],
+        )
+    {
+        facts.push(t(lang, "최대 토큰이 이 모델이 낼 수 있는 양보다 큽니다. 노드의 최대 토큰을 오류에 적힌 최댓값 이하로 낮추거나 비우세요.").to_string());
+    } else if out.contains("max_tokens")
         || out.contains("출력 한도")
         || says_app(
             out,
@@ -1068,6 +1081,13 @@ mod tests {
             rules("[오류] 1,503 토큰").is_empty(),
             "a number, not a status"
         );
+    }
+
+    #[test]
+    fn r24_n8_wrong_advice() {
+        let out = "[오류] API 오류 400: max_tokens: 200000 > 64000, which is the maximum allowed number of output tokens";
+        let r = root_rules(&node(1, NodeMode::Normal, "", &[], out), &[], Lang::Ko).join("\n");
+        assert!(!r.contains("늘리"), "{r}");
     }
 
     /// 2026-12-01 A8/G7: with the last batch known, only its cards count; a new card

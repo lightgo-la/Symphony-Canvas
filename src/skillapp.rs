@@ -1,6 +1,7 @@
 //! The app side of skills: where they are found, which are approved, and what a node's
 //! request carries for them.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::i18n::t;
@@ -181,52 +182,77 @@ impl App {
     /// The skills a node's run carries: its own, plus a `/name` command at the start of its
     /// prompt. They share a quarter of the provider's context window.
     pub(crate) fn prepare_skills(&self, node: &PromptNode) -> Result<SkillPrep, String> {
-        let mut picked: Vec<(&Skill, SkillHow, Option<String>)> = Vec::new();
-        for name in &node.skills {
-            picked.push((self.node_skill(name)?, SkillHow::Assigned, None));
-        }
-        let mut prep = SkillPrep::default();
-        if let Some((name, args)) = skills::slash(&node.prompt) {
-            let found = self.skill_named(&name).is_some_and(|s| s.user_invocable);
-            if found {
-                let skill = self.node_skill(&name)?;
-                if !picked.iter().any(|(s, _, _)| s.name == skill.name) {
-                    picked.push((skill, SkillHow::Slash, Some(args.clone())));
-                }
-                prep.prompt = Some(if args.trim().is_empty() {
-                    "Follow the skill's instructions.".to_string()
-                } else {
-                    args
-                });
-            }
-        }
-        if picked.is_empty() {
-            return Ok(prep);
-        }
-        let provider = node.provider.unwrap_or(self.config.provider);
-        let each = (context_tokens(provider) / 4 / picked.len()).max(500);
-        let mut blocks = Vec::new();
-        for (skill, how, args) in picked {
-            let body = match &args {
-                Some(a) => skills::substitute(&skill.body, a, &skill.arguments),
-                None => skill.body.clone(),
-            };
-            let (block, truncated) = skills::prompt_block(skill, &body, each);
-            blocks.push(block);
-            prep.uses.push(SkillUse {
-                name: skill.name.clone(),
-                hash: skill.hash.chars().take(12).collect(),
-                how,
-                truncated,
-            });
-        }
-        prep.system_prefix = format!(
-            "The person attached these skills to this step. Follow their instructions.\n{}",
-            blocks.join("\n")
-        );
-        Ok(prep)
+        prepare_skills_from(
+            node,
+            node.provider.unwrap_or(self.config.provider),
+            &|name| self.node_skill(name),
+            &|name| self.skill_named(name),
+        )
     }
 
+    /// Every skill by its name, or why it cannot sit on a node: for a sub-canvas, whose
+    /// nodes run away from the app.
+    pub(crate) fn skills_by_name(&self) -> HashMap<String, Result<Skill, String>> {
+        self.all_skills()
+            .map(|s| (s.name.clone(), self.node_skill(&s.name).cloned()))
+            .collect()
+    }
+}
+
+/// `App::prepare_skills` with the app's skills looked up by `usable` (one a node may have,
+/// or why not) and `named`.
+pub(crate) fn prepare_skills_from<'a>(
+    node: &PromptNode,
+    provider: Provider,
+    usable: &dyn Fn(&str) -> Result<&'a Skill, String>,
+    named: &dyn Fn(&str) -> Option<&'a Skill>,
+) -> Result<SkillPrep, String> {
+    let mut picked: Vec<(&Skill, SkillHow, Option<String>)> = Vec::new();
+    for name in &node.skills {
+        picked.push((usable(name)?, SkillHow::Assigned, None));
+    }
+    let mut prep = SkillPrep::default();
+    if let Some((name, args)) = skills::slash(&node.prompt) {
+        let found = named(&name).is_some_and(|s| s.user_invocable);
+        if found {
+            let skill = usable(&name)?;
+            if !picked.iter().any(|(s, _, _)| s.name == skill.name) {
+                picked.push((skill, SkillHow::Slash, Some(args.clone())));
+            }
+            prep.prompt = Some(if args.trim().is_empty() {
+                "Follow the skill's instructions.".to_string()
+            } else {
+                args
+            });
+        }
+    }
+    if picked.is_empty() {
+        return Ok(prep);
+    }
+    let each = (context_tokens(provider) / 4 / picked.len()).max(500);
+    let mut blocks = Vec::new();
+    for (skill, how, args) in picked {
+        let body = match &args {
+            Some(a) => skills::substitute(&skill.body, a, &skill.arguments),
+            None => skill.body.clone(),
+        };
+        let (block, truncated) = skills::prompt_block(skill, &body, each);
+        blocks.push(block);
+        prep.uses.push(SkillUse {
+            name: skill.name.clone(),
+            hash: skill.hash.chars().take(12).collect(),
+            how,
+            truncated,
+        });
+    }
+    prep.system_prefix = format!(
+        "The person attached these skills to this step. Follow their instructions.\n{}",
+        blocks.join("\n")
+    );
+    Ok(prep)
+}
+
+impl App {
     /// Skills an agent node may switch on itself: approved, meant for models, not already on it.
     pub(crate) fn offered_skills(&self, node: &PromptNode) -> Vec<Skill> {
         self.all_skills()
@@ -280,7 +306,7 @@ impl App {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SkillJob {
     /// Writing a skill draft from a judged result.
-    Draft,
+    Draft(usize),
     /// Measuring how often a skill is switched on.
     Trigger(String),
     /// Uploading a skill to Claude (name, local digest).
@@ -338,6 +364,8 @@ impl App {
                 n.prune_branches();
                 n.output.clear();
                 n.prev_output = None;
+                n.output_edited = false;
+                n.kept_edit = None;
                 n
             })
             .collect();
@@ -598,18 +626,32 @@ impl App {
              Task:\n{task}\n\nJudging criteria:\n{}\n\nBest answer:\n{best}",
             judge.prompt
         );
-        let client = self.client_for(self.node_provider(&judge));
-        let req = LlmRequest::new(prompt, vec![], self.node_model(&judge)).with_schema(schema);
+        let provider = self.node_provider(&judge);
+        let model = self.node_model(&judge);
+        let sent = crate::estimate::rough_tokens(&prompt);
+        if let Some(over) =
+            self.call_over_limit(provider, &model, sent, crate::estimate::OUTPUT_GUESS)
+        {
+            self.status = over;
+            return;
+        }
+        let client = self.client_for(provider);
+        let req = LlmRequest::new(prompt, vec![], model).with_schema(schema);
         let root = Self::app_skills_dir();
         let rx = crate::run::spawn_job_pub("job-skill-draft".to_string(), move || {
-            let text = match client.generate(&req) {
-                Ok(t) => t,
+            let out = match crate::llm::full_retrying(&*client, &req) {
+                Ok(out) => out,
                 Err(e) => return crate::run::JobResult::Error(crate::run::JobError::from(e)),
             };
-            let Some(v) = crate::exec::json_value(&text) else {
-                return crate::run::JobResult::Error(crate::run::JobError::Parse(
-                    "초안 JSON이 없습니다".into(),
-                ));
+            // Paid for, usable or not.
+            let failed = |e: crate::run::JobError| {
+                crate::run::JobResult::Error(match out.usage {
+                    Some(u) => crate::run::JobError::Spent(Box::new(e), u),
+                    None => e,
+                })
+            };
+            let Some(v) = crate::exec::json_value(&out.text) else {
+                return failed(crate::run::JobError::Parse("초안 JSON이 없습니다".into()));
             };
             let name = skills::slugify(v["name"].as_str().unwrap_or("draft"));
             let md = skills::skill_md(
@@ -628,9 +670,7 @@ impl App {
                 {"id": 1, "prompt": task, "expected_output": "", "assertions": assertions}
             ]});
             let Some(root) = root else {
-                return crate::run::JobResult::Error(crate::run::JobError::Other(
-                    "스킬 폴더 없음".into(),
-                ));
+                return failed(crate::run::JobError::Other("스킬 폴더 없음".into()));
             };
             match skills::write_skill(
                 &root,
@@ -641,13 +681,17 @@ impl App {
                     serde_json::to_string_pretty(&evals).unwrap_or_default(),
                 )],
             ) {
-                Ok(dir) => crate::run::JobResult::Text(dir.display().to_string()),
-                Err(e) => crate::run::JobResult::Error(crate::run::JobError::Other(e)),
+                Ok(dir) => crate::run::JobResult::Llm {
+                    text: dir.display().to_string(),
+                    usage: out.usage,
+                    model: req.model.clone(),
+                },
+                Err(e) => failed(crate::run::JobError::Other(e)),
             }
         });
         self.skill_job = Some((
             crate::run::PendingJob::simple(rx, self.timeout()),
-            SkillJob::Draft,
+            SkillJob::Draft(judge_id),
         ));
         self.status = t(lang, "스킬 초안을 만드는 중…").to_string();
     }
@@ -666,6 +710,19 @@ impl App {
             }
             Err(_) => crate::run::JobResult::Error(crate::run::JobError::Timeout),
         };
+        // What a draft cost is on the judge it was drawn from.
+        if let SkillJob::Draft(judge) = &kind {
+            let spent = match &result {
+                crate::run::JobResult::Llm { usage, .. } => *usage,
+                crate::run::JobResult::Error(e) => e.billed(),
+                _ => None,
+            };
+            let model = self.nodes.iter().find(|n| n.id == *judge);
+            if let (Some(u), Some(model)) = (spent, model.map(|n| self.node_model(n))) {
+                let cost = crate::pricing::cost(&model, &u, chrono::Utc::now());
+                self.add_node_spend(*judge, u, cost);
+            }
+        }
         let text = match result {
             crate::run::JobResult::Text(t)
             | crate::run::JobResult::Llm { text: t, .. }
@@ -673,7 +730,7 @@ impl App {
             crate::run::JobResult::Error(e) => Err(e.display(lang)),
         };
         match (kind, text) {
-            (SkillJob::Draft, Ok(dir)) => {
+            (SkillJob::Draft(_), Ok(dir)) => {
                 self.rescan_skills();
                 self.skill_report =
                     t(lang, "스킬 초안을 저장했습니다(승인 전): {dir}").replace("{dir}", &dir);

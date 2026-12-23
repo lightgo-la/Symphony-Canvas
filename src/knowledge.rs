@@ -38,7 +38,10 @@ pub struct KbConfig {
     /// File extensions to read, comma-separated (empty: every readable kind).
     #[serde(default)]
     pub exts: String,
-    #[serde(default = "default_provider")]
+    #[serde(
+        default = "default_provider",
+        deserialize_with = "known_provider_or_local"
+    )]
     pub provider: Provider,
     /// Embedding model (empty: the provider's default).
     #[serde(default)]
@@ -54,6 +57,14 @@ pub struct KbConfig {
 
 fn default_provider() -> Provider {
     Provider::Local
+}
+
+/// A provider this build does not know (12-23, s3: the whole document failed to load): the
+/// one that costs nothing. The base's index was made by another, and a search says so.
+fn known_provider_or_local<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Provider, D::Error> {
+    use serde::Deserialize as _;
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_else(|_| default_provider()))
 }
 
 fn default_chunk() -> u32 {
@@ -117,8 +128,27 @@ pub const EMBEDDERS: [Provider; 3] = [Provider::Local, Provider::OpenAi, Provide
 pub fn default_model(p: Provider) -> &'static str {
     match p {
         Provider::OpenAi => "text-embedding-3-small",
-        Provider::Gemini => "gemini-embedding-001",
+        Provider::Gemini => "gemini-embedding-2",
         _ => "embeddinggemma",
+    }
+}
+
+/// Gemini's default before 2026-12-23. Vectors of the two do not compare.
+const FORMER_GEMINI: &str = "gemini-embedding-001";
+
+/// Writes the former default model into each base that named none and has an index made
+/// with it: it goes on answering, where the new default would ask for the whole index to be
+/// built, and paid for, again. (That model is served until 2028-05-14.)
+pub fn keep_former_model(bases: &mut [KbConfig]) {
+    for kb in bases {
+        if kb.provider != Provider::Gemini || !kb.model.trim().is_empty() {
+            continue;
+        }
+        let made = |i: &Index| i.provider == Some(kb.provider) && i.model == FORMER_GEMINI;
+        let part = || part_path(&kb.name).and_then(|p| load_at(&kb.name, &p).ok());
+        if load(&kb.name).ok().or_else(part).is_some_and(|i| made(&i)) {
+            kb.model = FORMER_GEMINI.to_string();
+        }
     }
 }
 
@@ -128,7 +158,8 @@ pub fn price_per_mtok(p: Provider, model: &str) -> Option<f64> {
         (Provider::Local, _) => Some(0.0),
         (Provider::OpenAi, "text-embedding-3-small") => Some(0.02),
         (Provider::OpenAi, "text-embedding-3-large") => Some(0.13),
-        (Provider::Gemini, "gemini-embedding-001") => Some(0.15),
+        (Provider::Gemini, "gemini-embedding-2") => Some(0.20),
+        (Provider::Gemini, FORMER_GEMINI) => Some(0.15),
         _ => None,
     }
 }
@@ -263,6 +294,11 @@ pub fn rename_index(old: &str, new: &str, others: &[&str]) -> Result<(), String>
     let (Some((current, legacy)), Some((to, _))) = (index_paths(old), index_paths(new)) else {
         return Err("저장 위치를 알 수 없습니다".to_string());
     };
+    // What a stopped build left goes with it; without it the next build only pays again.
+    if let (Some(a), Some(b)) = (part_path(old), part_path(new)) {
+        let _ = std::fs::rename(a.with_extension("vec"), b.with_extension("vec"));
+        let _ = std::fs::rename(a, b);
+    }
     let from = match legacy {
         Some(legacy) if !current.exists() && legacy.exists() => {
             let owned = others
@@ -292,9 +328,34 @@ pub fn rename_index(old: &str, new: &str, others: &[&str]) -> Result<(), String>
     Ok(())
 }
 
+/// Where a build that stopped keeps what it finished while a whole index is in use.
+fn part_path(name: &str) -> Option<PathBuf> {
+    Some(index_paths(name)?.0.with_extension("part.json"))
+}
+
 pub fn load(name: &str) -> Result<Index, String> {
-    let path = index_path(name).ok_or("저장 위치를 알 수 없습니다")?;
-    let text = std::fs::read_to_string(&path)
+    load_at(name, &index_path(name).ok_or("저장 위치를 알 수 없습니다")?)
+}
+
+/// The index a build starts from: the base's own with what a stopped build added to it,
+/// when they were made the same way as `cfg` asks.
+pub fn known(cfg: &KbConfig) -> Option<Index> {
+    let main = load(&cfg.name).ok().filter(|o| o.same_space(cfg));
+    let part = part_path(&cfg.name)
+        .and_then(|p| load_at(&cfg.name, &p).ok())
+        .filter(|o| o.same_space(cfg) && o.dims > 0);
+    match (main, part) {
+        (Some(mut main), Some(part)) if main.dims == part.dims => {
+            main.add(&part);
+            Some(main)
+        }
+        (Some(main), _) if !main.files.is_empty() => Some(main),
+        (main, part) => part.or(main),
+    }
+}
+
+fn load_at(name: &str, path: &Path) -> Result<Index, String> {
+    let text = std::fs::read_to_string(path)
         .map_err(|_| format!("지식 묶음 '{name}'의 색인이 없습니다. 설정에서 색인을 만드세요"))?;
     let mut index: Index =
         serde_json::from_str(&text).map_err(|e| format!("색인을 읽지 못했습니다: {e}"))?;
@@ -314,6 +375,16 @@ pub fn load(name: &str) -> Result<Index, String> {
 
 fn save(name: &str, index: &Index) -> Result<(), String> {
     let (path, _) = index_paths(name).ok_or("저장 위치를 알 수 없습니다")?;
+    save_at(name, &path, index)?;
+    // It holds all a stopped build had.
+    if let Some(part) = part_path(name) {
+        let _ = std::fs::remove_file(part.with_extension("vec"));
+        let _ = std::fs::remove_file(part);
+    }
+    Ok(())
+}
+
+fn save_at(name: &str, path: &Path, index: &Index) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -325,20 +396,25 @@ fn save(name: &str, index: &Index) -> Result<(), String> {
     let vec_path = path.with_extension("vec");
     write_atomic(&vec_path, &raw)?;
     let json = serde_json::to_vec(index).map_err(|e| e.to_string())?;
-    write_atomic(&path, &json)?;
+    write_atomic(path, &json)?;
     // A save in the same clock tick as the last one may leave the files' modified times
     // as they were, so the kept copy goes with every save, not only when the times differ.
     forget_loaded(name);
     Ok(())
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Writes the file whole or not at all: a full disk leaves the one that was there.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension(format!(
         "{}.tmp",
         path.extension().and_then(|e| e.to_str()).unwrap_or("")
     ));
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
 }
 
 // ── Embedding ───────────────────────────────────────────────────
@@ -353,6 +429,13 @@ type Pieces = Vec<((u32, u32), String)>;
 pub trait Embedder: Send + Sync {
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String>;
 
+    /// The vector of a question to look for, where a model wants it told from a document.
+    fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
+        self.embed(&[text.to_string()])?
+            .pop()
+            .ok_or_else(|| "임베딩 응답이 비어 있습니다".to_string())
+    }
+
     /// The provider and model its vectors come from, when known: a query compares only
     /// with an index built the same way.
     fn space(&self) -> Option<(Provider, String)> {
@@ -363,6 +446,10 @@ pub trait Embedder: Send + Sync {
 impl Embedder for std::sync::Arc<dyn Embedder> {
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
         (**self).embed(texts)
+    }
+
+    fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
+        (**self).embed_query(text)
     }
 
     fn space(&self) -> Option<(Provider, String)> {
@@ -431,7 +518,36 @@ impl Embedder for HttpEmbedder {
         Some((self.provider, self.model.clone()))
     }
 
+    /// Gemini Embedding 2 reads what a text is for in the text itself.
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        if self.told_in_text() {
+            let texts: Vec<String> = texts
+                .iter()
+                .map(|t| format!("title: none | text: {t}"))
+                .collect();
+            return self.send(&texts);
+        }
+        self.send(texts)
+    }
+
+    fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
+        let text = if self.told_in_text() {
+            format!("task: search result | query: {text}")
+        } else {
+            text.to_string()
+        };
+        self.send(&[text])?
+            .pop()
+            .ok_or_else(|| "임베딩 응답이 비어 있습니다".to_string())
+    }
+}
+
+impl HttpEmbedder {
+    fn told_in_text(&self) -> bool {
+        self.provider == Provider::Gemini && self.model == "gemini-embedding-2"
+    }
+
+    fn send(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
         let url = self.url()?;
         let client = crate::http::api_client(self.timeout)?;
         let (req, pick): (_, Pick) = match self.provider {
@@ -530,12 +646,23 @@ impl Plan {
     }
 }
 
-fn walk(dir: &Path, depth: usize, cfg: &KbConfig, out: &mut Vec<PathBuf>) {
-    if depth > MAX_DEPTH || out.len() >= MAX_FILES {
+/// The files of a base's folders, and the folders inside them that could not be read.
+#[derive(Default)]
+struct Found {
+    files: Vec<PathBuf>,
+    unread: Vec<(PathBuf, String)>,
+}
+
+fn walk(dir: &Path, depth: usize, cfg: &KbConfig, found: &mut Found) {
+    if depth > MAX_DEPTH || found.files.len() >= MAX_FILES {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            found.unread.push((dir.to_path_buf(), e.to_string()));
+            return;
+        }
     };
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
@@ -551,27 +678,38 @@ fn walk(dir: &Path, depth: usize, cfg: &KbConfig, out: &mut Vec<PathBuf>) {
         }
         let path = e.path();
         if kind.is_dir() {
-            walk(&path, depth + 1, cfg, out);
+            walk(&path, depth + 1, cfg, found);
         } else if kind.is_file() && cfg.wants(&path) {
-            out.push(path);
-            if out.len() >= MAX_FILES {
+            found.files.push(path);
+            if found.files.len() >= MAX_FILES {
                 return;
             }
         }
     }
 }
 
-fn files_of(cfg: &KbConfig) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+/// The base's files. An error when a folder it names cannot be read (a drive not there, a
+/// server out of reach), or when nothing is left of the files `old` holds: taken as "no
+/// files", a build then put an empty index in place of the whole one (12-22, L1).
+fn files_of(cfg: &KbConfig, old: Option<&Index>) -> Result<Found, String> {
+    let mut found = Found::default();
     for f in &cfg.folders {
-        let f = f.trim();
-        if !f.is_empty() {
-            walk(Path::new(f), 0, cfg, &mut out);
+        let folder = f.trim();
+        if !folder.is_empty() {
+            walk(Path::new(folder), 0, cfg, &mut found);
+            if let Some((_, e)) = found.unread.iter().find(|(p, _)| p == Path::new(folder)) {
+                return Err(format!(
+                    "폴더를 읽지 못해 색인을 그대로 두었습니다: {folder} ({e})"
+                ));
+            }
         }
     }
-    out.sort();
-    out.dedup();
-    out
+    found.files.sort();
+    found.files.dedup();
+    if found.files.is_empty() && old.is_some_and(|o| !o.files.is_empty()) {
+        return Err("폴더에서 읽을 파일을 찾지 못해 색인을 그대로 두었습니다".to_string());
+    }
+    Ok(found)
 }
 
 fn stamp(path: &Path) -> Option<(u64, u64)> {
@@ -650,10 +788,10 @@ fn read_file(path: &Path, size: usize) -> Result<(String, Pieces), String> {
 }
 
 /// Counts what `build` would embed, reading files but calling nothing.
-pub fn plan(cfg: &KbConfig, old: Option<&Index>) -> Plan {
+pub fn plan(cfg: &KbConfig, old: Option<&Index>) -> Result<Plan, String> {
     let mut plan = Plan::default();
     let reusable = old.filter(|o| o.same_space(cfg));
-    for path in files_of(cfg) {
+    for path in files_of(cfg, old)?.files {
         plan.files += 1;
         let key = path.to_string_lossy().to_string();
         let st = stamp(&path);
@@ -677,7 +815,7 @@ pub fn plan(cfg: &KbConfig, old: Option<&Index>) -> Plan {
             Err(_) => plan.skipped += 1,
         }
     }
-    plan
+    Ok(plan)
 }
 
 /// Builds the base's index, reusing what `old` already holds for unchanged files, and
@@ -688,7 +826,11 @@ pub fn build(
     cancel: &AtomicBool,
     progress: &dyn Fn(usize, usize),
 ) -> Result<Index, String> {
-    let old = load(&cfg.name).ok().filter(|o| o.same_space(cfg));
+    let found = {
+        let used = load(&cfg.name).ok();
+        files_of(cfg, used.as_ref())?
+    };
+    let old = known(cfg);
     let mut index = Index {
         version: VERSION,
         provider: Some(cfg.provider),
@@ -719,7 +861,29 @@ pub fn build(
             list.push(ci);
         }
     }
-    for path in files_of(cfg) {
+    // Files of a folder that cannot be read just now stay in the index as they are, each
+    // once: folders of the base can be one in another (12-23, n6).
+    let mut taken = std::collections::HashSet::new();
+    let mut told = std::collections::HashSet::new();
+    for (dir, why) in found.unread.iter().filter(|(d, _)| told.insert(d)) {
+        index
+            .skipped
+            .push((dir.to_string_lossy().to_string(), why.clone()));
+        for (fi, f) in old.iter().flat_map(|o| o.files.iter().enumerate()) {
+            if Path::new(&f.path).starts_with(dir)
+                && old_files.get(f.path.as_str()) == Some(&fi)
+                && taken.insert(fi)
+            {
+                index.take(
+                    old.as_ref().expect("its files"),
+                    fi,
+                    &old_chunks[fi],
+                    &mut kept,
+                );
+            }
+        }
+    }
+    for path in found.files {
         let key = path.to_string_lossy().to_string();
         let Some((size, modified)) = stamp(&path) else {
             continue;
@@ -732,15 +896,7 @@ pub fn build(
                 .map(|i| (o, i))
         });
         if let Some((o, fi)) = same {
-            let file = index.files.len();
-            index.files.push(o.files[fi].clone());
-            for &ci in &old_chunks[fi] {
-                index.chunks.push(Chunk {
-                    file,
-                    ..o.chunks[ci].clone()
-                });
-                kept.push(Some(o.vector(ci).to_vec()));
-            }
+            index.take(o, fi, &old_chunks[fi], &mut kept);
             continue;
         }
         match read_file(&path, cfg.chunk_chars as usize) {
@@ -806,8 +962,10 @@ pub fn build(
 }
 
 /// What a build that stopped (cancelled, a failed batch) had finished: the files whose
-/// chunks all have vectors, saved as the index so the next build embeds only the rest.
-/// Thrown away, every embedding already paid for was paid again.
+/// chunks all have vectors, saved so the next build embeds only the rest. Thrown away,
+/// every embedding already paid for was paid again. It becomes the index only when there is
+/// none: a whole one stays in use, and this is kept beside it (12-22, L2: a rebuild that was
+/// stopped left the base with a part of its files).
 fn save_partial(name: &str, index: Index, kept: Vec<Option<Vec<f32>>>) {
     if index.dims == 0 {
         return;
@@ -837,10 +995,44 @@ fn save_partial(name: &str, index: Index, kept: Vec<Option<Vec<f32>>>) {
             out.vectors.extend(v);
         }
     }
-    let _ = save(name, &out);
+    let in_use = load(name).is_ok_and(|i| !i.files.is_empty());
+    let _ = match part_path(name) {
+        Some(part) if in_use => save_at(name, &part, &out),
+        _ => save(name, &out),
+    };
 }
 
 impl Index {
+    /// Takes over file `fi` of `from` (its chunks are `chunks`), their vectors into `kept`.
+    fn take(
+        &mut self,
+        from: &Index,
+        fi: usize,
+        chunks: &[usize],
+        kept: &mut Vec<Option<Vec<f32>>>,
+    ) {
+        let file = self.files.len();
+        self.files.push(from.files[fi].clone());
+        for &ci in chunks {
+            self.chunks.push(Chunk {
+                file,
+                ..from.chunks[ci].clone()
+            });
+            kept.push(Some(from.vector(ci).to_vec()));
+        }
+    }
+
+    /// Adds the files of `other`, of the same model, behind its own.
+    fn add(&mut self, other: &Index) {
+        let base = self.files.len();
+        self.files.extend(other.files.iter().cloned());
+        self.chunks.extend(other.chunks.iter().map(|c| Chunk {
+            file: c.file + base,
+            ..c.clone()
+        }));
+        self.vectors.extend_from_slice(&other.vectors);
+    }
+
     /// Everything but the files, chunks and vectors.
     fn clone_meta(&self) -> Index {
         Index {
@@ -993,10 +1185,7 @@ pub fn query(name: &str, embedder: &dyn Embedder, text: &str, k: usize) -> Resul
             index.model
         ));
     }
-    let v = embedder
-        .embed(&[text.to_string()])?
-        .pop()
-        .ok_or("임베딩 응답이 비어 있습니다")?;
+    let v = embedder.embed_query(text)?;
     let hits = search(&index, text, &v, k);
     Ok(format_hits(&hits))
 }
@@ -1108,6 +1297,67 @@ pub(crate) mod tests {
     }
 
     /// Building reads the folders (PDFs with text too, not hidden folders), embeds every chunk once,
+    #[test]
+    fn r24_n6_twice_in_the_index() {
+        let dir = temp_dir("r24twice");
+        let c = dir.join("B").join("C");
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::write(c.join("a.md"), "계약 금액은 3억 원").unwrap();
+        std::fs::write(dir.join("top.md"), "맨 위 글").unwrap();
+        let mut cfg = KbConfig::new(&format!("r24{}", std::process::id()));
+        cfg.folders = vec![
+            dir.display().to_string(),
+            dir.join("B").display().to_string(),
+        ];
+        let none = AtomicBool::new(false);
+        assert_eq!(
+            build(&cfg, &WordEmbedder, &none, &|_, _| {})
+                .unwrap()
+                .files
+                .len(),
+            2,
+            "setup"
+        );
+        // The folder's list cannot be read, but a file in it can.
+        #[cfg(windows)]
+        let shut = |shut: bool| {
+            let me = std::env::var("USERNAME").unwrap();
+            let (what, who) = if shut {
+                ("/deny", format!("{me}:(RD)"))
+            } else {
+                ("/remove:d", me)
+            };
+            let done = std::process::Command::new("icacls")
+                .arg(&c)
+                .args([what, &who])
+                .output()
+                .unwrap();
+            assert!(done.status.success());
+        };
+        #[cfg(unix)]
+        let shut = |shut: bool| {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if shut { 0o311 } else { 0o755 };
+            std::fs::set_permissions(&c, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        shut(true);
+        // Root reads it all the same: nothing to see then.
+        let closed = std::fs::read_dir(&c).is_err();
+        let got = build(&cfg, &WordEmbedder, &none, &|_, _| {});
+        shut(false);
+        if !closed {
+            return;
+        }
+        let got = got.unwrap();
+        assert_eq!(
+            got.files.len(),
+            2,
+            "{:?} skipped {:?}",
+            got.files.iter().map(|f| &f.path).collect::<Vec<_>>(),
+            got.skipped
+        );
+    }
+
     /// and a rebuild embeds only the changed file; the search finds by meaning and words.
     #[test]
     fn builds_incrementally_and_finds_the_right_passage() {
@@ -1137,7 +1387,7 @@ pub(crate) mod tests {
         cfg.folders = vec![dir.display().to_string()];
         let emb = Counting(std::sync::Mutex::new(0));
         let none = AtomicBool::new(false);
-        let p = plan(&cfg, None);
+        let p = plan(&cfg, None).unwrap();
         // The damaged PDF (no text to find) is skipped, the one with text is read.
         assert_eq!(
             (p.files, p.changed, p.chunks, p.skipped),
@@ -1146,7 +1396,7 @@ pub(crate) mod tests {
         );
         let mut listed = cfg.clone();
         listed.exts = "md, txt".to_string();
-        assert_eq!(plan(&listed, None).files, 2);
+        assert_eq!(plan(&listed, None).unwrap().files, 2);
         let index = build(&cfg, &emb, &none, &|_, _| {}).unwrap();
         assert_eq!(index.files.len(), 3);
         assert_eq!(index.skipped.len(), 1, "{:?}", index.skipped);
@@ -1160,7 +1410,10 @@ pub(crate) mod tests {
         assert_eq!(*emb.0.lock().unwrap(), 3);
         std::thread::sleep(Duration::from_millis(1100));
         std::fs::write(dir.join("회의.txt"), "회의가 수요일 오전 열 시로 바뀜").unwrap();
-        assert_eq!(plan(&cfg, load(&cfg.name).ok().as_ref()).changed, 1);
+        assert_eq!(
+            plan(&cfg, load(&cfg.name).ok().as_ref()).unwrap().changed,
+            1
+        );
         build(&cfg, &emb, &none, &|_, _| {}).unwrap();
         assert_eq!(*emb.0.lock().unwrap(), 4);
         let hits = query(&cfg.name, &WordEmbedder, "회의 수요일", 1).unwrap();
@@ -1250,7 +1503,7 @@ pub(crate) mod tests {
         assert!(err.contains("MB보다 큽니다"), "{err}");
         let mut cfg = KbConfig::new(&format!("huge{}", std::process::id()));
         cfg.folders = vec![dir.display().to_string()];
-        let p = plan(&cfg, None);
+        let p = plan(&cfg, None).unwrap();
         assert_eq!((p.files, p.changed, p.skipped), (2, 1, 1), "{p:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1382,5 +1635,160 @@ pub(crate) mod tests {
             "https://generativelanguage.googleapis.com/v1beta/models/m:batchEmbedContents"
         );
         assert!(e(Provider::Claude, "").url().is_err());
+    }
+
+    fn cleaned(cfg: &KbConfig, dir: PathBuf) {
+        let _ = std::fs::remove_dir_all(dir);
+        if let Some(p) = index_path(&cfg.name) {
+            let _ = std::fs::remove_file(p.with_extension("vec"));
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// Gemini Embedding 2 is told in the text what each text is for (it refuses the field
+    /// earlier models have for it); other models get the text as it is.
+    #[test]
+    fn gemini_embedding_2_reads_the_task_in_the_text() {
+        use std::io::{Read, Write};
+        let ask = |model: &str, question: bool| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}/v1beta/x", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+                loop {
+                    let n = sock.read(&mut buf).unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_string();
+                    if n == 0 || text.trim_end().ends_with("]}") {
+                        let body = r#"{"embeddings":[{"values":[1.0,0.0]}]}"#;
+                        let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json";
+                        let len = body.len();
+                        let _ = write!(
+                            sock,
+                            "{head}\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n{body}"
+                        );
+                        return text;
+                    }
+                }
+            });
+            let e = HttpEmbedder {
+                provider: Provider::Gemini,
+                endpoint,
+                key: Some("k".to_string()),
+                model: model.to_string(),
+                timeout: Duration::from_secs(10),
+            };
+            if question {
+                assert_eq!(e.embed_query("납기").unwrap(), vec![1.0, 0.0]);
+            } else {
+                assert_eq!(e.embed(&["납기".to_string()]).unwrap().len(), 1);
+            }
+            let raw = server.join().unwrap();
+            let v: serde_json::Value =
+                serde_json::from_str(&raw[raw.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+            assert!(v["requests"][0].get("taskType").is_none());
+            v["requests"][0]["content"]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let new = default_model(Provider::Gemini);
+        assert_eq!(new, "gemini-embedding-2");
+        assert_eq!(ask(new, false), "title: none | text: 납기");
+        assert_eq!(ask(new, true), "task: search result | query: 납기");
+        assert_eq!(ask(FORMER_GEMINI, false), "납기");
+        assert_eq!(ask(FORMER_GEMINI, true), "납기");
+    }
+
+    /// A base that named no model keeps the former default when its index was made with it;
+    /// one without an index, or with a model of its own, is left as it is.
+    #[test]
+    fn an_index_of_the_former_default_keeps_its_model() {
+        let dir = temp_dir("former");
+        std::fs::write(dir.join("a.txt"), "ACME 계약 금액은 3억 원").unwrap();
+        let base = |tag: &str, model: &str| KbConfig {
+            name: format!("former-{tag}-{}", std::process::id()),
+            folders: vec![dir.to_string_lossy().to_string()],
+            exts: String::new(),
+            provider: Provider::Gemini,
+            model: model.to_string(),
+            chunk_chars: 1000,
+            aliases: Vec::new(),
+        };
+        let build_with = |cfg: &KbConfig| {
+            build(cfg, &WordEmbedder, &AtomicBool::new(false), &|_, _| {}).unwrap();
+        };
+        let mut bases = vec![base("old", ""), base("none", ""), base("new", "")];
+        build_with(&base("old", FORMER_GEMINI));
+        build_with(&bases[2]);
+        keep_former_model(&mut bases);
+        let kept: Vec<&str> = bases.iter().map(|b| b.model.as_str()).collect();
+        assert_eq!(kept, [FORMER_GEMINI, "", ""]);
+        for b in &bases {
+            cleaned(b, dir.clone());
+        }
+    }
+
+    /// 2026-12-22, L1: a folder that cannot be reached (a drive that is off) keeps what was
+    /// read from it.
+    #[test]
+    fn a_folder_out_of_reach_keeps_the_index() {
+        let dir = temp_dir("gone");
+        for i in 0..5 {
+            std::fs::write(dir.join(format!("f{i}.txt")), format!("문서 {i}")).unwrap();
+        }
+        let mut cfg = KbConfig::new(&format!("gone{}", std::process::id()));
+        cfg.folders = vec![dir.display().to_string()];
+        let none = AtomicBool::new(false);
+        assert_eq!(
+            build(&cfg, &WordEmbedder, &none, &|_, _| {})
+                .unwrap()
+                .files
+                .len(),
+            5
+        );
+        let away = dir.with_extension("away");
+        std::fs::rename(&dir, &away).unwrap();
+        let p = plan(&cfg, load(&cfg.name).ok().as_ref());
+        let again = build(&cfg, &WordEmbedder, &none, &|_, _| {}).map(|i| i.files.len());
+        let left = load(&cfg.name).unwrap().files.len();
+        cleaned(&cfg, away);
+        assert_eq!(left, 5, "plan {p:?}; build {again:?}");
+    }
+
+    /// L2: a rebuild that fails part way leaves the index searched now as it was.
+    #[test]
+    fn a_stopped_rebuild_keeps_the_whole_index() {
+        struct FailSecond(std::sync::Mutex<usize>);
+        impl Embedder for FailSecond {
+            fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+                let mut c = self.0.lock().unwrap();
+                *c += 1;
+                if *c == 2 {
+                    return Err("끊김".into());
+                }
+                WordEmbedder.embed(texts)
+            }
+        }
+        let dir = temp_dir("stopped");
+        for i in 0..80 {
+            std::fs::write(dir.join(format!("f{i:02}.txt")), format!("문서 {i}번 내용")).unwrap();
+        }
+        let mut cfg = KbConfig::new(&format!("stopped{}", std::process::id()));
+        cfg.folders = vec![dir.display().to_string()];
+        let none = AtomicBool::new(false);
+        assert_eq!(
+            build(&cfg, &WordEmbedder, &none, &|_, _| {})
+                .unwrap()
+                .files
+                .len(),
+            80
+        );
+        cfg.chunk_chars = 900;
+        let _ = build(&cfg, &FailSecond(Default::default()), &none, &|_, _| {});
+        let left = load(&cfg.name).unwrap().files.len();
+        cleaned(&cfg, dir);
+        assert_eq!(left, 80, "the index searched now");
     }
 }

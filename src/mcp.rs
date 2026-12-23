@@ -172,7 +172,8 @@ pub fn parse_tool_result(resp: &serde_json::Value) -> Result<String, McpError> {
 }
 
 fn check_rpc_error(resp: &serde_json::Value) -> Result<(), McpError> {
-    if let Some(err) = resp.get("error") {
+    // `"error": null` next to a result is how some servers say there was none.
+    if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
         let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
         let msg = err
             .get("message")
@@ -415,6 +416,8 @@ pub struct InputAsk {
     pub server: String,
     pub params: serde_json::Value,
     pub reply: std::sync::mpsc::Sender<InputAnswer>,
+    /// Alive while the call waits for the answer.
+    pub waiting: std::sync::Weak<()>,
 }
 
 /// Times one request may be sent again with the person's answers.
@@ -796,7 +799,9 @@ impl McpClient {
         // server sending progress every few seconds held the call (and the server's lock)
         // for ever. On the limit the server is told to stop, as over stdio.
         let deadline = Instant::now() + timeout;
-        for line in reader.lines() {
+        // A server may close right after its answer, without the empty line that ends an
+        // event: one more is read after the last (12-22, N10).
+        for line in reader.lines().chain(std::iter::once(Ok(String::new()))) {
             if Instant::now() >= deadline {
                 if let Some(id) = want.as_ref() {
                     let note = serde_json::json!({"jsonrpc": "2.0",
@@ -921,10 +926,12 @@ impl McpClient {
                 )
             })?;
         let (reply, answer) = std::sync::mpsc::channel();
+        let waiting = std::sync::Arc::new(());
         tx.send(InputAsk {
             server: self.server_name.clone(),
             params: params.clone(),
             reply,
+            waiting: std::sync::Arc::downgrade(&waiting),
         })
         .map_err(|_| McpError::Protocol("앱이 질문을 받지 못했습니다".to_string()))?;
         answer.recv_timeout(ASK_WAIT).map_err(|_| McpError::Timeout)
@@ -945,7 +952,29 @@ impl McpClient {
             .to_string();
         // On disk while followed: an app closed meanwhile cancels it on the next connect.
         let _logged = tasklog::Following::start(&self.server_name, &self.place, &id);
-        let deadline = Instant::now() + timeout;
+        let mut over = false;
+        let got = self.task_result(task, &id, timeout, &mut over);
+        // However it is given up (time, a question nobody could answer, a server that sent
+        // nonsense), a task still going goes on doing what it does (12-23, n4).
+        if got.is_err() && !over {
+            let _ = self.call_raw(
+                "tasks/cancel",
+                serde_json::json!({"taskId": id}),
+                Duration::from_secs(5),
+            );
+        }
+        got
+    }
+
+    /// `follow_task`'s loop. `over`: the server said that the task has ended.
+    fn task_result(
+        &self,
+        task: &serde_json::Value,
+        id: &str,
+        timeout: Duration,
+        over: &mut bool,
+    ) -> Result<serde_json::Value, McpError> {
+        let mut deadline = Instant::now() + timeout;
         let mut answered: std::collections::HashSet<String> = Default::default();
         let mut state = task.clone();
         loop {
@@ -954,6 +983,7 @@ impl McpClient {
                     return Ok(serde_json::json!({"result": state["result"].clone()}));
                 }
                 "failed" => {
+                    *over = true;
                     let msg = state["error"]["message"]
                         .as_str()
                         .or(state["statusMessage"].as_str())
@@ -962,6 +992,7 @@ impl McpClient {
                     return Err(McpError::Server(code, msg.to_string()));
                 }
                 "cancelled" => {
+                    *over = true;
                     return Err(McpError::Protocol("서버가 작업을 취소했습니다".to_string()));
                 }
                 "input_required" => {
@@ -975,7 +1006,10 @@ impl McpClient {
                         })
                         .unwrap_or_default();
                     if !fresh.is_empty() {
+                        // The person's time is not the task's.
+                        let asked = Instant::now();
                         let answers = self.gather(&serde_json::Value::Object(fresh))?;
+                        deadline += asked.elapsed();
                         answered.extend(answers.keys().cloned());
                         let resp = self.call_raw(
                             "tasks/update",
@@ -988,11 +1022,6 @@ impl McpClient {
                 _ => {}
             }
             if Instant::now() >= deadline {
-                let _ = self.call_raw(
-                    "tasks/cancel",
-                    serde_json::json!({"taskId": id}),
-                    Duration::from_secs(5),
-                );
                 return Err(McpError::Timeout);
             }
             let wait = state["pollIntervalMs"]
@@ -1024,7 +1053,7 @@ impl McpClient {
                     serde_json::json!({"taskId": task}),
                     timeout.min(Duration::from_secs(10)),
                 )
-                .is_ok_and(|resp| resp.get("error").is_none())
+                .is_ok_and(|resp| check_rpc_error(&resp).is_ok())
             })
             .count()
     }
@@ -1972,6 +2001,75 @@ mod tests {
         assert!(err.to_string().contains("창이 없는"), "{err}");
     }
 
+    #[test]
+    fn r23_n4_task_left_running() {
+        let task = |status: &str, extra: serde_json::Value| {
+            let mut r = serde_json::json!({"resultType": "complete", "taskId": "T-9", "status": status,
+                "createdAt": "2026-11-13T00:00:00Z", "lastUpdatedAt": "2026-11-13T00:00:00Z", "ttlMs": 60000, "pollIntervalMs": 1});
+            for (k, v) in extra.as_object().unwrap() {
+                r[k] = v.clone();
+            }
+            serde_json::json!({"jsonrpc": "2.0", "id": "ID", "result": r}).to_string()
+        };
+        let (url, rx) = scripted(5, move |method, _| match method {
+            "server/discover" => (200, DISCOVER.to_string()),
+            "tools/call" => (
+                200,
+                task("working", serde_json::json!({"resultType": "task"})),
+            ),
+            "tasks/get" => (
+                200,
+                task(
+                    "input_required",
+                    serde_json::json!({"inputRequests": {"n": {"method": "elicitation/create", "params": {"message": "?", "requestedSchema": {"type": "object", "properties": {}}}}}}),
+                ),
+            ),
+            _ => (
+                200,
+                r#"{"jsonrpc":"2.0","id":"ID","result":{"resultType":"complete"}}"#.to_string(),
+            ),
+        });
+        let client = McpClient::connect(&remote(url), Duration::from_secs(10)).unwrap();
+        let got = client.call_tool("long", serde_json::json!({}), Duration::from_secs(10));
+        assert!(got.is_err(), "setup {got:?}");
+        let mut seen = Vec::new();
+        while let Ok(r) = rx.recv_timeout(Duration::from_secs(1)) {
+            seen.push(r);
+        }
+        assert!(
+            seen.iter().any(|r| r.contains("\"tasks/cancel\"")),
+            "requests {} left on the log {}",
+            seen.len(),
+            tasklog::has("T-9")
+        );
+    }
+
+    /// n4: a task the server says is over is not cancelled as well.
+    #[test]
+    fn a_failed_task_is_not_cancelled() {
+        let task = |status: &str, kind: &str| {
+            serde_json::json!({"jsonrpc": "2.0", "id": "ID", "result": {
+                "resultType": kind, "taskId": "T-8", "status": status, "ttlMs": 60000,
+                "createdAt": "2026-11-13T00:00:00Z", "lastUpdatedAt": "2026-11-13T00:00:00Z",
+                "pollIntervalMs": 1, "error": {"code": -32000, "message": "no"}}})
+            .to_string()
+        };
+        let (url, rx) = scripted(4, move |method, _| match method {
+            "server/discover" => (200, DISCOVER.to_string()),
+            "tools/call" => (200, task("working", "task")),
+            _ => (200, task("failed", "complete")),
+        });
+        let client = McpClient::connect(&remote(url), Duration::from_secs(10)).unwrap();
+        let got = client.call_tool("long", serde_json::json!({}), Duration::from_secs(10));
+        assert!(got.is_err(), "{got:?}");
+        let mut seen = Vec::new();
+        while let Ok(r) = rx.recv_timeout(Duration::from_millis(300)) {
+            seen.push(r);
+        }
+        assert!(seen.iter().any(|r| r.contains("\"tasks/get\"")));
+        assert!(!seen.iter().any(|r| r.contains("\"tasks/cancel\"")));
+    }
+
     /// Tasks: a tool call that becomes a task is polled with tasks/get (named in Mcp-Name),
     /// its question answered once with tasks/update, and its result returned; past the
     /// time limit the task is cancelled.
@@ -2425,5 +2523,55 @@ for line in sys.stdin:
         assert!(manager.get("dies").is_none());
         drop(client);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-22, N4 and N10: `"error": null` next to a result is no error, and a server
+    /// that closes right after its last event has answered.
+    #[test]
+    fn an_answer_with_error_null_or_no_last_line_is_an_answer() {
+        use std::io::{Read as _, Write as _};
+        let with_null = serde_json::json!({"jsonrpc": "2.0", "id": 1,
+            "result": {"ok": true}, "error": null});
+        assert!(check_rpc_error(&with_null).is_ok());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut data = Vec::new();
+                let mut buf = [0u8; 8192];
+                let asked: serde_json::Value = loop {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    data.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&data);
+                    let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string());
+                    if let Some(v) = body.and_then(|b| serde_json::from_str(&b).ok()) {
+                        break v;
+                    }
+                    if n == 0 {
+                        break serde_json::Value::Null;
+                    }
+                };
+                let result = match asked["method"].as_str() {
+                    Some("initialize") => serde_json::json!({"protocolVersion": "2025-06-18",
+                        "capabilities": {"tools": {}}, "serverInfo": {"name": "t", "version": "1"}}),
+                    Some("tools/list") => serde_json::json!({"tools": [
+                        {"name": "look", "description": "", "inputSchema": {"type": "object"}}]}),
+                    _ => serde_json::json!({"content": [{"type": "text", "text": "찾음"}]}),
+                };
+                let answer = serde_json::json!({"jsonrpc": "2.0", "id": asked["id"],
+                    "result": result, "error": null});
+                // No empty line after the event, and the connection closes.
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\nevent: message\ndata: {answer}\n"
+                );
+            }
+        });
+        let cfg = remote(url);
+        let limit = Duration::from_secs(20);
+        let client = McpClient::connect(&cfg, limit).unwrap();
+        let out = client.call_tool("look", serde_json::json!({}), limit);
+        assert_eq!(out.unwrap(), "찾음");
     }
 }

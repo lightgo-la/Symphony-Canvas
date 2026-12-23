@@ -10,14 +10,23 @@ use eframe::egui;
 
 use crate::i18n::t;
 use crate::mcp::{InputAnswer, InputAsk};
+use crate::node::NodeMode;
 use crate::state::App;
 use crate::theme::subtle;
+
+/// How long after a run's last job a question still counts as that run's.
+const RUN_OVER: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The questions waiting and the form being filled.
 pub(crate) struct Asks {
     pub tx: mpsc::Sender<InputAsk>,
     rx: mpsc::Receiver<InputAsk>,
     pub queue: VecDeque<InputAsk>,
+    /// When a waiting question was last seen: until it is answered the clock of the runs
+    /// that may have asked stands still.
+    seen: Option<std::time::Instant>,
+    /// When a job that may ask last ran.
+    ran: Option<std::time::Instant>,
     /// Values typed into the current form, by property.
     pub form: serde_json::Map<String, serde_json::Value>,
 }
@@ -29,6 +38,8 @@ impl Default for Asks {
             tx,
             rx,
             queue: VecDeque::new(),
+            seen: None,
+            ran: None,
             form: serde_json::Map::new(),
         }
     }
@@ -154,6 +165,54 @@ impl App {
             self.status = t(lang, "MCP '{server}'가 묻습니다 — 창에서 답하세요.")
                 .replace("{server}", &ask.server);
             self.asks.queue.push_back(ask);
+        }
+        // A question outlived the call that asked it: answered, it went nowhere, and the
+        // node had run out of time while the person was still reading it (12-22, N9).
+        let front = |q: &VecDeque<InputAsk>| q.front().map(|a| a.waiting.clone());
+        let before = front(&self.asks.queue);
+        self.asks.queue.retain(|a| a.waiting.strong_count() > 0);
+        let asking: Vec<usize> = self
+            .pending
+            .iter()
+            .filter(|(id, job)| {
+                matches!(job.kind, crate::run::JobKind::Tool { .. })
+                    || self.nodes.iter().any(|n| {
+                        n.id == **id && matches!(n.mode, NodeMode::Agent | NodeMode::SubCanvas)
+                    })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let now = std::time::Instant::now();
+        if !asking.is_empty() {
+            self.asks.ran = Some(now);
+        } else if self.asks.ran.is_some_and(|at| now - at < RUN_OVER) {
+            // The run was stopped: the server is told so. A server that asks while it
+            // connects has no job here: its question was answered "no" before anyone saw it,
+            // and it could not be connected at all (12-23, n7).
+            let connecting = &self.mcp_connecting;
+            self.asks.queue.retain(|ask| {
+                let keep = connecting.contains_key(&ask.server);
+                if !keep {
+                    let _ = ask.reply.send(InputAnswer::Cancel);
+                }
+                keep
+            });
+        }
+        if self.asks.queue.is_empty() {
+            self.asks.seen = None;
+        } else if let Some(seen) = self.asks.seen.replace(now) {
+            for id in asking {
+                if let Some(job) = self.pending.get_mut(&id) {
+                    job.timeout += now - seen;
+                }
+            }
+        }
+        let same = match (before, front(&self.asks.queue)) {
+            (Some(a), Some(b)) => a.ptr_eq(&b),
+            _ => false,
+        };
+        if !same {
+            self.asks.form.clear();
         }
     }
 

@@ -141,6 +141,18 @@ pub(crate) enum NodeAction {
     Unlink(usize),
     UnlinkAll,
     OutputWindow,
+    /// Opens the editor on its output.
+    EditOutput,
+    /// Opens the editor on the draft it waits with.
+    EditDraft,
+    /// Runs the nodes after it, not it.
+    RunAfter,
+    /// Reads back the file it saved.
+    ReadBack,
+    /// The hand-corrected output a run replaced goes back in.
+    PutBackEdit,
+    /// The rest of a cut answer: asked for, or no longer.
+    WriteOn(bool),
 }
 
 /// Per-item commit action for the inspector (results panel). Applied when show ends.
@@ -1290,6 +1302,8 @@ pub(crate) enum NodeMenuPick {
     CopyTitle,
     CopyOutput,
     OutputWindow,
+    EditOutput,
+    RunAfter,
     /// The first table of its output, as a table on the canvas.
     OutputTable,
     Memo,
@@ -1352,7 +1366,7 @@ fn paint_note_picture(
 
 /// What a table note's menu picked (its cell menu and its header's).
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum TablePick {
+pub(crate) enum TablePick {
     Op(crate::state::TableOp),
     /// The row down (true) or up, the column right (true) or left.
     MoveRow(bool),
@@ -1400,6 +1414,8 @@ struct TableMenuInfo {
     cell: [usize; 2],
     /// The cells picked, when the menu was opened on them.
     picked: Option<[usize; 4]>,
+    /// How many of their rows are shown (all, without a filter).
+    picked_rows: usize,
     header: bool,
     wrap: bool,
     total: Option<crate::node::TableTotal>,
@@ -1430,6 +1446,7 @@ impl TableMenuInfo {
             cols,
             cell,
             picked,
+            picked_rows: picked.map_or(1, |p| t.shown_in(p).len().max(1)),
             header: t.header,
             wrap: t.wrap,
             total: t.total,
@@ -1451,7 +1468,7 @@ impl TableMenuInfo {
     /// Rows and columns of the cells picked (one of each without a pick).
     fn counts(&self) -> (usize, usize) {
         self.picked
-            .map_or((1, 1), |p| (p[2] - p[0] + 1, p[3] - p[1] + 1))
+            .map_or((1, 1), |p| (self.picked_rows, p[3] - p[1] + 1))
     }
 }
 
@@ -2178,6 +2195,12 @@ fn node_menu_ui(
     if menu_item(ui, info.has_output, t(lang, "출력 창으로 보기"), "") {
         pick = Some(P::OutputWindow);
     }
+    if menu_item(ui, info.has_output, t(lang, "출력 편집"), "") {
+        pick = Some(P::EditOutput);
+    }
+    if menu_item(ui, info.has_output, t(lang, "뒤 노드만 실행"), "") {
+        pick = Some(P::RunAfter);
+    }
     if info.has_table && menu_item(ui, true, t(lang, "출력의 표를 캔버스에 놓기"), "") {
         pick = Some(P::OutputTable);
     }
@@ -2658,47 +2681,33 @@ impl App {
         let lang = self.config.lang;
         let now = chrono::Local::now();
         let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
-            let label = if self.sched_open {
-                t(lang, "예약 닫기")
-            } else {
-                t(lang, "예약 설정")
-            };
-            if ui
-                .selectable_label(self.sched_open, label)
-                .on_hover_text(t(
-                    lang,
-                    "전체 실행을 정한 시각·요일·간격에 자동으로 시작합니다",
-                ))
-                .clicked()
-            {
-                self.sched_open = !self.sched_open;
-            }
-            let sched = &self.config.schedule;
-            if sched.enabled {
-                match sched.next_due(now) {
-                    Some(due) => {
-                        ui.label(
-                            egui::RichText::new(
-                                t(lang, "다음 {at} · {left}")
-                                    .replace("{at}", &short_when(due, lang))
-                                    .replace("{left}", &until_text(due, now, lang)),
-                            )
-                            .strong(),
-                        );
-                    }
-                    None => {
-                        ui.label(subtle(idle_text(sched.idle_reason(now), lang)));
-                    }
-                }
-            } else {
-                ui.label(subtle(t(lang, "예약 꺼짐")));
-            }
-        });
+        let pal = palette(self.config.theme);
+        // One row: the schedule's state (the next run and how long to it), which opens the
+        // editor under it.
+        let sched = &self.config.schedule;
+        let state = match (sched.enabled, sched.next_due(now)) {
+            (true, Some(due)) => t(lang, "다음 {at} · {left}")
+                .replace("{at}", &short_when(due, lang))
+                .replace("{left}", &until_text(due, now, lang)),
+            (true, None) => idle_text(sched.idle_reason(now), lang).to_string(),
+            (false, _) => t(lang, "예약 꺼짐").to_string(),
+        };
+        let fold = if self.sched_open { "−" } else { "›" };
+        if crate::gui::MenuRow::new(crate::gui::Icon::Clock, &state)
+            .value(fold)
+            .tip(t(
+                lang,
+                "전체 실행을 정한 시각·요일·간격에 자동으로 시작합니다",
+            ))
+            .open(self.sched_open)
+            .show(ui, &pal)
+            .clicked()
+        {
+            self.sched_open = !self.sched_open;
+        }
         if !self.sched_open {
             return;
         }
-        let pal = palette(self.config.theme);
         hud_card_frame(pal.window, pal.faint).show(ui, |ui| {
             let sched = &mut self.config.schedule;
             if ui
@@ -2953,7 +2962,7 @@ impl App {
         let hit = self.canvas_hit_clip(ui.ctx(), ui.clip_rect());
         // Read on the person's own canvas color, not only on the theme's.
         let title_ink = {
-            let bg = canvas_color(self.config.theme, self.config.canvas_bg);
+            let bg = crate::gradient::under_words(self.config.theme, self.config.canvas_bg);
             let strong = ui.visuals().strong_text_color();
             if contrast(strong, bg) < 4.5 {
                 on_fill(bg)
@@ -3250,7 +3259,7 @@ impl App {
             TablePick::Delete => NoteAct::Delete(id),
             other => NoteAct::Table(id, other, cell),
         };
-        let bare = canvas_color(self.config.theme, self.config.canvas_bg);
+        let bare = crate::gradient::under_words(self.config.theme, self.config.canvas_bg);
         let text_ink = ui.visuals().strong_text_color();
         let lang = self.config.lang;
         let z = self.zoom.max(crate::zoom::MIN_ZOOM);
@@ -3296,6 +3305,11 @@ impl App {
                     TableMenuInfo::of(t, cell, picked, self.one_selected_title())
                 });
             if !clip.intersects(r) {
+                // Cells picked in a table that went off the screen are let go: Delete and
+                // letters meant for what is on it went into them (12-22, L6).
+                if self.table_sel.is_some_and(|s| s.id == id) {
+                    self.table_sel = None;
+                }
                 continue;
             }
             // A text box shows its frame and handle only while it is pointed at, typed in or
@@ -4425,6 +4439,14 @@ impl App {
             return out;
         };
         let cell_id = Id::unique(("note-cell", id, r, c));
+        // Put in this cell anew: rows and columns may have moved under the id, and Ctrl+Z
+        // brought the words of the cell that was here before into it (12-22, N14).
+        if self.note_cell_focus
+            && let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), cell_id)
+        {
+            state.clear_undoer();
+            state.store(ui.ctx(), cell_id);
+        }
         let focused = ui.ctx().memory(|m| m.has_focus(cell_id));
         let now = table.rows[r][c].clone();
         let lines = now.contains('\n');
@@ -4666,7 +4688,7 @@ impl App {
 
     /// Does what a table menu picked, on the cell it was opened on (from the header: the cell
     /// being typed in, else the last cell), or on the cells picked when it was opened on them.
-    fn apply_table_pick(
+    pub(crate) fn apply_table_pick(
         &mut self,
         ctx: &egui::Context,
         id: usize,
@@ -4679,9 +4701,11 @@ impl App {
             return;
         };
         let (rows, cols) = (table.rows.len().max(1), table.cols().max(1));
+        // The last row in sight, not one a filter hides.
+        let last = table.shown_rows().last().copied().unwrap_or(rows - 1);
         let at = cell
             .or_else(|| self.note_cell.filter(|c| c.0 == id).map(|(_, r, c)| [r, c]))
-            .unwrap_or([rows - 1, cols - 1]);
+            .unwrap_or([last, cols - 1]);
         let at = table.anchor(at[0].min(rows - 1), at[1].min(cols - 1));
         let picked = self
             .table_sel
@@ -4689,7 +4713,9 @@ impl App {
             .map(|s| table.span(s.a, s.b))
             .filter(|p| at[0] >= p[0] && at[0] <= p[2] && at[1] >= p[1] && at[1] <= p[3]);
         let range = picked.unwrap_or_else(|| table.span(at, at));
-        let (n_rows, n_cols) = picked.map_or((1, 1), |p| (p[2] - p[0] + 1, p[3] - p[1] + 1));
+        let (n_rows, n_cols) = picked.map_or((1, 1), |p| {
+            (table.shown_in(p).len().max(1), p[3] - p[1] + 1)
+        });
         match pick {
             TablePick::Op(op) => {
                 let (from, n) = match op {
@@ -5010,6 +5036,8 @@ impl App {
             P::Link => return Some(NodeAction::ArmLink),
             P::UnlinkAll => return Some(NodeAction::UnlinkAll),
             P::OutputWindow => return Some(NodeAction::OutputWindow),
+            P::EditOutput => return Some(NodeAction::EditOutput),
+            P::RunAfter => return Some(NodeAction::RunAfter),
             P::ZoomTo => return Some(NodeAction::ZoomTo),
             P::PickImage => self.file_dialogs.ask(FileFor::CardImage(id), lang),
             P::Toggle
@@ -5348,6 +5376,8 @@ impl App {
         self.runctl.attempts.remove(&id);
         self.runctl.stretched.remove(&id);
         let spent = self.runctl.carried.remove(&id);
+        let shared = self.runctl.batched.contains(&id);
+        let model = self.model_sent(id);
         self.runctl.fingerprints.remove(&id);
         // The rest of this run's state for the node: left behind, the next run went on the
         // fallback model, ran outside the run slots at the discount price, or skipped the
@@ -5357,7 +5387,8 @@ impl App {
         self.runctl.to_batch.retain(|slot| slot.id != id);
         self.runctl.cleared.remove(&id);
         self.runctl.held_text.remove(&id);
-        let had_job = self.pending.remove(&id).is_some() || was_waiting;
+        let job = self.pending.remove(&id);
+        let had_job = job.is_some() || was_waiting;
         if had_job && let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
             Self::stash_output(node);
             node.output =
@@ -5368,6 +5399,9 @@ impl App {
                 node.last_cost = cost;
             }
             self.mark_dirty();
+        }
+        if let Some(job) = job.filter(|_| !shared) {
+            self.keep_bill(id, job, model);
         }
         if self.batch.queue().contains(&id) {
             // Counts as an unfinished step: its waiters are skipped and the next
@@ -5415,6 +5449,11 @@ impl App {
             .show(root, |ui| {
                 // Dot grid
                 let rect = ui.max_rect();
+                if self.config.canvas_bg == crate::store::CanvasBg::Theme
+                    && let Some(g) = crate::gradient::here(ctx)
+                {
+                    ui.painter().add(g.canvas(rect));
+                }
                 self.central_rect = Some([rect.min.x, rect.min.y, rect.max.x, rect.max.y]);
                 // Mouse wheel: zoom over the canvas (cursor-anchored). Only plain wheel here;
                 // Ctrl+wheel and pinch go through the smooth-zoom path (app.rs).
@@ -5476,7 +5515,13 @@ impl App {
                 // Adaptive grid: pick a step so on-screen spacing is ~30px.
                 {
                     let bgc = canvas_color(self.config.theme, self.config.canvas_bg);
-                    let gc = grid_color(bgc);
+                    // Quiet on a gradient: the grey dots stood out over its darker parts.
+                    let gc = match crate::gradient::here(ctx) {
+                        Some(_) if self.config.canvas_bg == crate::store::CanvasBg::Theme => {
+                            Color32::from_white_alpha(44)
+                        }
+                        _ => grid_color(bgc),
+                    };
                     let zoom_now = self.zoom;
                     let cv = self.canvas;
                     if self.config.grid != GridStyle::None && zoom_now > 0.001 {
@@ -5773,19 +5818,29 @@ impl App {
                 // Onboarding tips: on a busy board they sat on top of the work (the same tips
                 // are in the menu and in hover texts).
                 // Tips sit on the canvas itself, which can be any color the person picked.
-                let bare_canvas = canvas_color(self.config.theme, self.config.canvas_bg);
+                let bare_canvas = crate::gradient::under_words(self.config.theme, self.config.canvas_bg);
                 let on_canvas = Some((bare_canvas, on_fill(bare_canvas)));
                 if self.nodes.len() < 4 && !self.shooting {
                     let mut bottom = ui.cursor().top();
-                    crate::theme::with_subtle_on(on_canvas, || {
-                        for tip in [
-                            "빈 곳 드래그: 캔버스 이동 · 설정에서 AI·MCP 연결",
-                            "연결: 동그라미 드래그 · 카드의 → 연결 버튼 · L(선택 연결)",
-                            "휠: 확대/축소 · 긴 글 위는 내용 스크롤",
-                            "Shift+드래그: 박스 선택 · 선 ×·카드 ×: 연결 끊기 · Delete: 선택 삭제",
-                        ] {
-                            bottom = ui.label(subtle(t(lang, tip))).rect.bottom();
-                        }
+                    // Clear of the canvas's edge: its dotted line and the menu's grip ran
+                    // over their first letters.
+                    let room = egui::Margin {
+                        left: 14,
+                        right: 8,
+                        top: 4,
+                        bottom: 0,
+                    };
+                    egui::Frame::new().inner_margin(room).show(ui, |ui| {
+                        crate::theme::with_subtle_on(on_canvas, || {
+                            for tip in [
+                                "빈 곳 드래그: 캔버스 이동 · 설정에서 AI·MCP 연결",
+                                "연결: 동그라미 드래그 · 카드의 → 연결 버튼 · L(선택 연결)",
+                                "휠: 확대/축소 · 긴 글 위는 내용 스크롤",
+                                "Shift+드래그: 박스 선택 · 선 ×·카드 ×: 연결 끊기 · Delete: 선택 삭제",
+                            ] {
+                                bottom = ui.label(subtle(t(lang, tip))).rect.bottom();
+                            }
+                        });
                     });
                     // The first-run cards are laid out below this (they covered the tips).
                     ctx.data_mut(|d| d.insert_temp(canvas_tips_bottom_id(), bottom));
@@ -5871,7 +5926,7 @@ impl App {
         let z = self.zoom;
         let k = link_scale(z);
         let overview = z < crate::node::LAYOUT_ZOOM_FLOOR;
-        let bare = canvas_color(self.config.theme, self.config.canvas_bg);
+        let bare = crate::gradient::under_words(self.config.theme, self.config.canvas_bg);
         // Links in a neutral ink that keeps 3:1 on the canvas; the accent is for the links
         // of the card under the pointer and the selected ones.
         let base = readable_over(
@@ -6154,8 +6209,7 @@ impl App {
             let ip = in_port(r);
             let out_c = egui::Pos2::new(op[0], op[1]);
             let in_c = egui::Pos2::new(ip[0], ip[1]);
-            let (ar, ag, ab) = node.accent.rgb();
-            let accent = egui::Color32::from_rgb(ar, ag, ab);
+            let accent = crate::gradient::node_accent(ctx, node.accent);
             let in_target = self
                 .linking
                 .is_some_and(|s| s != node.id && linkable(node, s));
@@ -6378,15 +6432,21 @@ impl App {
                                 self.zoom_step(1.0 / 1.2);
                             }
                             let pct = format!("{}%", (self.zoom * 100.0).round() as i32);
-                            if ui
+                            let pct_resp = ui
                                 .add(
                                     egui::Button::new(egui::RichText::new(pct).monospace())
                                         .frame(false)
                                         .min_size(egui::vec2(44.0, 0.0)),
                                 )
-                                .on_hover_text(t(lang, "100%로 · Ctrl+0"))
-                                .clicked()
-                            {
+                                .on_hover_text(t(lang, "100%로 · Ctrl+0"));
+                            // The origin to the view's corner: the view page had it.
+                            pct_resp.context_menu(|ui| {
+                                if ui.button(t(lang, "100%·원점")).clicked() {
+                                    self.zoom_home();
+                                    ui.close();
+                                }
+                            });
+                            if pct_resp.clicked() {
                                 self.zoom_reset();
                             }
                             if ui
@@ -6832,7 +6892,10 @@ impl App {
                             if let Some(h) = known.get(&id).copied()
                                 && (top + h < view.min.y || top > view.max.y)
                             {
-                                ui.allocate_space(egui::vec2(ui.available_width(), h));
+                                // Measured with the gap after it, which the space gets again.
+                                let gap = ui.spacing().item_spacing.y;
+                                let space = (h - gap).max(0.0);
+                                ui.allocate_space(egui::vec2(ui.available_width(), space));
                                 heights.insert(id, h);
                                 continue;
                             }
@@ -6857,6 +6920,11 @@ impl App {
                                 } else if self.pending.contains_key(&node.id) {
                                     ui.spinner();
                                     ui.label(subtle(t(lang, "생성 중…")));
+                                } else if node.answer_cut() {
+                                    ui.label(
+                                        egui::RichText::new(t(lang, "출력 한도에서 잘린 답"))
+                                            .color(WAIT_AMBER),
+                                    );
                                 }
                                 if ui.button(t(lang, "복사")).clicked() {
                                     ctx.copy_text(node.output.clone());
@@ -6979,7 +7047,7 @@ impl App {
         let pal = palette(self.config.theme);
         let zoom = self.zoom;
         let canvas = self.canvas;
-        let canvas_fill = canvas_color(self.config.theme, self.config.canvas_bg);
+        let canvas_fill = crate::gradient::under_words(self.config.theme, self.config.canvas_bg);
         // ── Node cards ────────────────────────────────────────
         let mut actions: Vec<(usize, NodeAction)> = Vec::new();
         // Right-click menu choices. Applied after the loop.
@@ -7225,8 +7293,8 @@ impl App {
                     continue;
                 }
             }
-            let (ar, ag, ab) = self.nodes[index].accent.rgb();
-            let accent = Color32::from_rgb(ar, ag, ab);
+            let grad = crate::gradient::here(ctx);
+            let accent = crate::gradient::node_accent(ctx, self.nodes[index].accent);
             let radius = self.nodes[index].radius.px();
             // Read before the card borrows its node.
             let auto_left = self.auto_approve_left(self.nodes[index].id);
@@ -7253,6 +7321,10 @@ impl App {
                 .iter()
                 .filter_map(|id| source(id).map(|n| (n.id, n.output.chars().take(150).collect())))
                 .collect();
+            let has_after = {
+                let id = self.nodes[index].id;
+                self.nodes.iter().any(|n| n.inputs.contains(&id))
+            };
             let node = &mut self.nodes[index];
             // constrain(false): the egui default (true) drags off-screen cards into the viewport,
             // piling them up at the edges. On an unlimited map pos is the truth, and
@@ -7425,7 +7497,21 @@ impl App {
                             bar_hot,
                             node.enabled,
                         );
-                        if bar_hot {
+                        // A card with no color of its own wears the gradient on its title bar.
+                        let bar_grad = grad.filter(|_| !bare && card_bg.is_none());
+                        if let Some(g) = bar_grad {
+                            let top = egui::Rect::from_min_max(
+                                bar_rect.min - egui::Vec2::splat(margin),
+                                bar_rect.max + egui::vec2(margin, 0.0),
+                            );
+                            let g = if node.enabled { *g } else { g.faded() };
+                            let round = f32::from(radius);
+                            ui.painter().add(g.shape(top, round, 0.0, 1.0));
+                            if bar_hot {
+                                let dark = Color32::from_black_alpha(48);
+                                ui.painter().rect_filled(bar_rect, 6.0, dark);
+                            }
+                        } else if bar_hot {
                             ui.painter().rect_filled(
                                 bar_rect,
                                 egui::CornerRadius::same(6),
@@ -7441,9 +7527,11 @@ impl App {
                             ui.painter().circle_filled(
                                 egui::Pos2::new(grip.x + 8.0, grip.y + dy * z_ui),
                                 1.8 * z_ui,
-                                accent,
+                                if bar_grad.is_some() { Color32::WHITE } else { accent },
                             );
                         }
+                        let title_ink = bar_grad.map(|_| Color32::WHITE).or(title_ink);
+                        let white = bar_grad.map(|_| crate::theme::WhiteSubtle::on());
                         if !bare || editing {
                             let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
                             row.horizontal(|ui| {
@@ -7470,6 +7558,8 @@ impl App {
                                 if running && compact {
                                     ui.spinner();
                                 } else {
+                                    let dot_color =
+                                        bar_grad.map_or(dot_color, |_| Color32::WHITE);
                                     ui.label(egui::RichText::new(dot).color(dot_color).strong());
                                 }
                                 // Title: normally a label (edit via bar double-click), dimmed when OFF
@@ -7495,6 +7585,7 @@ impl App {
                                         ui.data_mut(|d| d.insert_temp(before, title));
                                     }
                                     if edit.changed() {
+                                        text_typed = true;
                                         self.touched.insert(node_id);
                                         self.dirty = true;
                                     }
@@ -7588,6 +7679,7 @@ impl App {
                                         _ => None,
                                     };
                                     if let Some((word, color)) = ended {
+                                        let color = bar_grad.map_or(color, |_| Color32::WHITE);
                                         ui.label(
                                             egui::RichText::new(word).color(color).small().strong(),
                                         );
@@ -7602,7 +7694,7 @@ impl App {
                                         egui::RichText::new(
                                             t(lang, "재시도 {n}초").replace("{n}", &left.to_string()),
                                         )
-                                        .color(RUN_BLUE)
+                                        .color(bar_grad.map_or(RUN_BLUE, |_| Color32::WHITE))
                                         .small(),
                                     )
                                     .on_hover_text(t(
@@ -7664,6 +7756,7 @@ impl App {
                                 }
                             });
                         }
+                        drop(white);
                         // The picture. All of it is a handle like the title bar: a click
                         // selects, a drag moves the card.
                         let mut opened_by_picture = false;
@@ -8030,6 +8123,14 @@ impl App {
                                 if ui.small_button(t(lang, "거절")).clicked() {
                                     actions.push((node_id, NodeAction::Decide(false)));
                                 }
+                                if !held
+                                    && ui
+                                        .small_button(t(lang, "편집"))
+                                        .on_hover_text(t(lang, "승인 전에 초안을 글·표로 고칩니다"))
+                                        .clicked()
+                                {
+                                    actions.push((node_id, NodeAction::EditDraft));
+                                }
                             });
                             if auto_approve_line(ui, lang, auto_left) {
                                 actions.push((node_id, NodeAction::PauseAuto));
@@ -8192,17 +8293,21 @@ impl App {
                                 let toggle_fill = if node.enabled {
                                     accent
                                 } else {
-                                    Color32::from_rgb(148, 163, 184)
+                                    // White on it too, beside the gradient.
+                                    grad.map_or(Color32::from_rgb(148, 163, 184), |_| {
+                                        Color32::from_rgb(71, 85, 105)
+                                    })
                                 };
                                 // White or ink, whichever reads on the fill (white on Arctic's
                                 // accent and on the OFF grey was about 2:1).
-                                let toggle = egui::Button::new(
-                                    egui::RichText::new(toggle_text)
-                                        .color(crate::theme::on_fill(toggle_fill))
-                                        .strong(),
-                                )
-                                .fill(toggle_fill);
-                                if ui.add(toggle).clicked() {
+                                let label = egui::RichText::new(toggle_text)
+                                    .color(crate::theme::on_fill(toggle_fill))
+                                    .strong();
+                                let toggle =
+                                    crate::gradient::button(ui, toggle_fill, |ui, fill| {
+                                        ui.add(egui::Button::new(label).fill(fill))
+                                    });
+                                if toggle.clicked() {
                                     late_bits.push(LateBit::ToggleEnabled(node_id));
                                 }
                                 if waiting {
@@ -8221,7 +8326,7 @@ impl App {
                             // Mode and agent steps are saved settings: without this they were lost on exit.
                             if crate::inspector::mode_fields(
                                 ui,
-                                lang,
+                                &self.config,
                                 node,
                                 ("node-mode", node_id),
                                 |ui, combo| {
@@ -8286,6 +8391,14 @@ impl App {
                                     {
                                         actions.push((node_id, NodeAction::Decide(false)));
                                     }
+                                    if !held
+                                        && ui
+                                            .button(t(lang, "편집"))
+                                            .on_hover_text(t(lang, "승인 전에 초안을 글·표로 고칩니다"))
+                                            .clicked()
+                                    {
+                                        actions.push((node_id, NodeAction::EditDraft));
+                                    }
                                 });
                                 if auto_approve_line(ui, lang, auto_left) {
                                     actions.push((node_id, NodeAction::PauseAuto));
@@ -8341,15 +8454,15 @@ impl App {
                             let run_hint = run_hint(lang, node.enabled, waiting, busy);
                             // Run button right under the prompt: no need to scroll down.
                             ui.horizontal(|ui| {
-                                let quick = ui.add_enabled(
+                                let quick = crate::gradient::button(ui, pal.accent, |ui, fill| ui.add_enabled(
                                     node.enabled && !busy,
                                     egui::Button::new(
                                         egui::RichText::new(t(lang, "▶ 실행"))
                                             .color(on_fill(pal.accent))
                                             .strong(),
                                     )
-                                    .fill(pal.accent),
-                                );
+                                    .fill(fill),
+                                    ));
                                 if quick
                                     .on_hover_text(run_hint)
                                     .on_disabled_hover_text(run_hint)
@@ -8939,15 +9052,15 @@ impl App {
                                 } else {
                                     t(lang, "▶ 재실행")
                                 };
-                                let run = ui.add_enabled(
+                                let run = crate::gradient::button(ui, pal.accent, |ui, fill| ui.add_enabled(
                                     node.enabled && !busy,
                                     egui::Button::new(
                                         egui::RichText::new(run_text)
                                             .color(on_fill(pal.accent))
                                             .strong(),
                                     )
-                                    .fill(pal.accent),
-                                );
+                                    .fill(fill),
+                                    ));
                                 if run
                                     .on_hover_text(run_hint)
                                     .on_disabled_hover_text(run_hint)
@@ -9164,6 +9277,18 @@ impl App {
                                     )
                                     .on_hover_text(t(lang, "이 노드만 쓰는 AI 공급자"));
                                 }
+                                if node.output_edited && !node.output.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(t(lang, "고침"))
+                                            .small()
+                                            .strong()
+                                            .color(crate::theme::warn_ink(ui)),
+                                    )
+                                    .on_hover_text(t(
+                                        lang,
+                                        "손으로 고친 출력입니다. AI 답은 '이전 출력'에 있고, 다시 실행하면 고친 출력이 '이전 출력'으로 옮겨집니다.",
+                                    ));
+                                }
                                 if node.prev_output.as_ref().is_some_and(|p| !p.is_empty()) {
                                     let open = self.prev_open.contains(&node_id);
                                     if ui
@@ -9181,6 +9306,18 @@ impl App {
                                             self.prev_open.insert(node_id);
                                         }
                                     }
+                                }
+                                if node.kept_edit.is_some()
+                                    && !busy
+                                    && ui
+                                        .small_button(t(lang, "고친 글 되돌리기"))
+                                        .on_hover_text(t(
+                                            lang,
+                                            "실행으로 바뀐 출력 대신, 직접 고쳤던 글을 다시 넣습니다",
+                                        ))
+                                        .clicked()
+                                {
+                                    actions.push((node_id, NodeAction::PutBackEdit));
                                 }
                                 // Disable the copy button for empty output.
                                 let copy_btn = ui.add_enabled(
@@ -9203,6 +9340,46 @@ impl App {
                                     .clicked()
                                 {
                                     actions.push((node_id, NodeAction::OutputWindow));
+                                }
+                                let edit_btn = ui.add_enabled(
+                                    !node.output.is_empty() && !busy,
+                                    egui::Button::new(t(lang, "편집")),
+                                );
+                                if edit_btn
+                                    .on_hover_text(t(lang, "출력을 글·표로 고칩니다"))
+                                    .clicked()
+                                {
+                                    actions.push((node_id, NodeAction::EditOutput));
+                                }
+                                if node.output_edited
+                                    && !busy
+                                    && has_after
+                                    && ui
+                                        .button(t(lang, "뒤 노드만 실행"))
+                                        .on_hover_text(t(
+                                            lang,
+                                            "이 노드는 다시 실행하지 않고, 고친 출력으로 뒤 노드만 실행합니다",
+                                        ))
+                                        .clicked()
+                                {
+                                    actions.push((node_id, NodeAction::RunAfter));
+                                }
+                                if !busy
+                                    && matches!(
+                                        node.mode,
+                                        crate::node::NodeMode::FileWrite
+                                            | crate::node::NodeMode::SystemWrite
+                                    )
+                                    && crate::editwin::readable_file(&node.output).is_some()
+                                    && ui
+                                        .button(t(lang, "파일 다시 읽기"))
+                                        .on_hover_text(t(
+                                            lang,
+                                            "엑셀·워드에서 고친 저장 파일을 다시 읽어 이 노드의 출력으로 넣습니다",
+                                        ))
+                                        .clicked()
+                                {
+                                    actions.push((node_id, NodeAction::ReadBack));
                                 }
                                 // Generated audio plays in the default player.
                                 if let Some(apath) = node.audio_path.clone()
@@ -9247,6 +9424,12 @@ impl App {
                                 let stat_resp = ui.add(egui::Label::new(subtle(stat)).wrap());
                                 if let Some(u) = &node.last_usage {
                                     stat_resp.on_hover_text(usage_detail(lang, u));
+                                }
+                                let going = self.write_on.contains_key(&node_id);
+                                if let Some(on) =
+                                    crate::writeon::cut_row(ui, lang, node, going, busy)
+                                {
+                                    actions.push((node_id, NodeAction::WriteOn(on)));
                                 }
                             }
                             // While it runs, the answer so far (streaming providers send it in pieces).
@@ -9929,24 +10112,20 @@ impl App {
                 NodeAction::PauseAuto => self.pause_auto_approve(id),
                 NodeAction::Delete => self.delete_node(id),
                 NodeAction::OutputWindow => self.open_output_window(id),
+                NodeAction::EditOutput => self.open_edit(crate::editwin::Target::Output(id)),
+                NodeAction::EditDraft => self.open_edit(crate::editwin::Target::Draft(id)),
+                NodeAction::RunAfter => {
+                    self.run_after(id);
+                }
+                NodeAction::ReadBack => self.open_read_back(id),
+                NodeAction::PutBackEdit => self.put_back_edit(id),
+                NodeAction::WriteOn(true) => self.write_on(id),
+                NodeAction::WriteOn(false) => self.stop_write_on(id),
                 NodeAction::OpenTools => {
                     self.tool_menu_for = Some(id);
                     self.tool_args = "{}".to_string();
                 }
-                NodeAction::ZoomTo => {
-                    let center = self.zoom_center();
-                    let (canvas, zoom) = crate::zoom::step_zoom_at_point(
-                        self.canvas,
-                        self.zoom,
-                        1.0 / self.zoom.max(crate::zoom::MIN_ZOOM),
-                        center,
-                    );
-                    self.canvas = canvas;
-                    self.zoom = zoom;
-                    self.focus_node(id);
-                    // The rect above is still the old zoom's: center again on the real one.
-                    self.refocus = Some((id, 1));
-                }
+                NodeAction::ZoomTo => self.zoom_to_card(id),
                 NodeAction::Front => {
                     if let Some(i) = self.nodes.iter().position(|n| n.id == id) {
                         let node = self.nodes.remove(i);

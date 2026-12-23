@@ -17,8 +17,8 @@ use std::collections::HashSet;
 use eframe::egui;
 
 use crate::blueprint::{
-    BATCH_NODES, BUILTIN, BlueprintPlan, COL_W, ExistingNode, PlanEnv, check_plan, flow_layout,
-    keep_only, parse_batch, parse_plan, parse_plan_with, plan_to_json,
+    BATCH_NODES, BlueprintPlan, COL_W, ExistingNode, PlanEnv, check_plan, flow_layout, keep_only,
+    parse_batch, parse_plan, parse_plan_with, plan_to_json,
 };
 use crate::node::{NodeMode, PromptNode, creates_cycle, is_mutual_only};
 use crate::state::App;
@@ -747,9 +747,9 @@ fn ui_session(seed: u64, frames: usize) -> Vec<String> {
                         app.add_note(Some(p));
                     }
                     2 => {
-                        let (name, json) = *rng.pick(BUILTIN);
+                        let sample = rng.below(crate::samples::BUILTIN.len());
                         app.blueprint_extend = rng.coin();
-                        app.load_blueprint_json(name, json);
+                        app.load_sample(sample);
                         if rng.coin() {
                             app.add_blueprint_preview();
                         }
@@ -874,10 +874,8 @@ fn ui_session(seed: u64, frames: usize) -> Vec<String> {
         }
     }
     // Every canvas picture written is a whole picture of no more than the window.
-    for _ in 0..200 {
-        if app.canvas_save.is_none() {
-            break;
-        }
+    let start = std::time::Instant::now();
+    while app.canvas_save.is_some() && start.elapsed().as_secs() < 30 {
         let _ = run(&mut app, &mut frame, vec![]);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }

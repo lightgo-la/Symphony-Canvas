@@ -568,6 +568,11 @@ fn build_crawl_client(allow: bool, timeout: Duration) -> Result<reqwest::blockin
     b.build().map_err(|e| e.to_string())
 }
 
+/// Under a response longer than `HTTP_BODY_MAX`.
+pub const HTTP_CUT: &str = "[잘림] 응답이 커서 앞 200KB만 받았습니다.";
+/// The most of a response an HTTP step takes.
+const HTTP_BODY_MAX: u64 = 200 * 1024;
+
 /// Sends an HTTP node's request and returns `status` + body (text, at most 200 KB).
 /// Internal addresses are refused unless `allow_private`; redirects stay on the same
 /// origin, so headers carrying a key never follow to another host.
@@ -632,14 +637,22 @@ pub fn http_call(
     let ctype = content_type(&resp);
     use std::io::Read as _;
     let mut raw = Vec::new();
-    resp.take(200 * 1024).read_to_end(&mut raw).map_err(|e| {
-        format!(
-            "응답 읽기 실패: {}",
-            crate::llm::without_urls(&e.to_string())
-        )
-    })?;
+    resp.take(HTTP_BODY_MAX + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| {
+            format!(
+                "응답 읽기 실패: {}",
+                crate::llm::without_urls(&e.to_string())
+            )
+        })?;
+    let cut = raw.len() as u64 > HTTP_BODY_MAX;
+    raw.truncate(HTTP_BODY_MAX as usize);
     // The cut can land inside a character, and some servers send legacy encodings.
-    let body = decode_body(&raw, &ctype);
+    let mut body = decode_body(&raw, &ctype);
+    if cut {
+        // Passed on without a word, half a list was read as all of it (12-22, R15).
+        body = format!("{}\n\n{HTTP_CUT}", body.trim_end_matches('\u{FFFD}'));
+    }
     if status.is_success() {
         Ok(body)
     } else {
@@ -1240,6 +1253,22 @@ pub fn html_to_text(html: &str) -> (String, Vec<String>) {
                 .collect::<String>()
                 .to_ascii_lowercase();
             i = end + 1;
+            if !closing && matches!(name.as_str(), "script" | "style") {
+                // Its text is no HTML: `i<n` in a loop read as a tag that ended after the
+                // page's words, and those were gone (12-23, n1). Over it whole.
+                let from = i;
+                i = html[from..]
+                    .match_indices("</")
+                    .find(|(e, _)| {
+                        html[from + e + 2..]
+                            .get(..name.len())
+                            .is_some_and(|w| w.eq_ignore_ascii_case(&name))
+                    })
+                    .map(|(e, _)| from + e)
+                    .unwrap_or(b.len());
+                skip_until.get_or_insert(name);
+                continue;
+            }
             if let Some(stop) = &skip_until {
                 if closing && &name == stop {
                     skip_until = None;
@@ -1252,20 +1281,6 @@ pub fn html_to_text(html: &str) -> (String, Vec<String>) {
                     "title", "meta", "link", "style", "script", "base", "noscript", "template",
                 ];
                 if stop == "head" && !closing && !name.is_empty() {
-                    if matches!(name.as_str(), "script" | "style") {
-                        // Its text may hold tags ("<div>" in a string): over it whole.
-                        let from = i;
-                        i = html[from..]
-                            .match_indices("</")
-                            .find(|(e, _)| {
-                                html[from + e + 2..]
-                                    .get(..name.len())
-                                    .is_some_and(|w| w.eq_ignore_ascii_case(&name))
-                            })
-                            .map(|(e, _)| from + e)
-                            .unwrap_or(b.len());
-                        continue;
-                    }
                     if !HEAD_OK.contains(&name.as_str()) {
                         skip_until = None;
                         if name == "body" {
@@ -1951,5 +1966,26 @@ mod tests {
         // A normal head is still skipped whole.
         let (text, _) = html_to_text("<head><title>T</title><style>p{}</style></head><p>B</p>");
         assert_eq!(text.trim(), "B");
+    }
+
+    /// 2026-12-22, R15: a response longer than a step takes says that it was cut.
+    #[test]
+    fn a_long_response_says_it_was_cut() {
+        let base = local_site(2, |path| {
+            let n = if path == "/long" {
+                300 * 1024
+            } else {
+                200 * 1024
+            };
+            ("200 OK", String::new(), "a".repeat(n))
+        });
+        let ask = |path: &str| {
+            let spec = crate::exec::parse_http(&format!("GET {base}{path}")).unwrap();
+            http_call(&spec, true, Duration::from_secs(20)).unwrap()
+        };
+        let long = ask("/long");
+        assert!(long.ends_with(HTTP_CUT), "{}", &long[long.len() - 80..]);
+        assert!(long.len() < 201 * 1024);
+        assert!(!ask("/whole").contains(HTTP_CUT));
     }
 }

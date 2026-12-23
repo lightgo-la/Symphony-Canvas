@@ -14,7 +14,7 @@ use eframe::egui;
 
 use crate::i18n::{Lang, t};
 use crate::state::App;
-use crate::store::save_to;
+use crate::store::export_to;
 
 /// What the picked paths are for. Also says which dialog to show.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +46,8 @@ pub(crate) enum FileFor {
     /// view's center.
     ImportTable(Option<[f32; 2]>),
     AttachFiles(usize),
+    /// A company form for this save node (by id).
+    FormFile(usize),
     SkillDir,
     FileNodeDir,
     /// A folder for the knowledge base of this name. By name, not by place in the list:
@@ -181,6 +183,9 @@ impl FileFor {
                     .pick_files()
                     .unwrap_or_default();
             }
+            Self::FormFile(_) => new()
+                .add_filter(t(lang, "워드·엑셀 양식"), crate::formfill::FORM_EXTENSIONS)
+                .pick_file(),
             Self::SkillDir | Self::FileNodeDir | Self::KnowledgeDir(_) => new().pick_folder(),
         };
         picked.into_iter().collect()
@@ -319,7 +324,7 @@ impl App {
         std::thread::spawn(move || {
             // Whole in memory first: a failure leaves the file that was there.
             let saved = crate::resultimage::png(title, &sections, lang).and_then(|(png, cut)| {
-                std::fs::write(&path, png).map_err(|e| e.to_string())?;
+                crate::store::replace_file(&path, &png).map_err(|e| e.to_string())?;
                 Ok(cut)
             });
             let _ = tx.send(saved);
@@ -334,7 +339,7 @@ impl App {
             FileFor::OpenCanvas => self.request_open(path.to_path_buf()),
             FileFor::ExportCanvas => {
                 // A file meant for sharing: no saved key or alarm tokens.
-                self.status = match save_to(path, &self.snapshot().for_sharing()) {
+                self.status = match export_to(path, &self.snapshot().for_sharing()) {
                     Ok(()) => t(lang, "캔버스를 내보냈습니다.").to_string(),
                     Err(e) => t(lang, "내보내기 실패: {e}").replace("{e}", &e.to_string()),
                 };
@@ -373,7 +378,7 @@ impl App {
                         &crate::node::combined_results(&self.nodes),
                     ),
                 };
-                self.status = match std::fs::write(path, text) {
+                self.status = match crate::store::replace_file(path, text.as_bytes()) {
                     Ok(()) => t(lang, "문서를 저장했습니다.").to_string(),
                     Err(e) => t(lang, "문서 저장 실패: {e}").replace("{e}", &e.to_string()),
                 };
@@ -398,6 +403,7 @@ impl App {
                     self.attach_files(id, paths.iter().map(|p| p.display().to_string()).collect());
                 }
             }
+            FileFor::FormFile(id) => self.set_form_file(id, &path.display().to_string()),
             FileFor::SkillDir => {
                 self.config.skill_dirs.push(path.display().to_string());
                 self.mark_dirty();

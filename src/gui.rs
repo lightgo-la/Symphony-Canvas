@@ -597,27 +597,45 @@ pub(crate) fn fit_text(
     max_w: f32,
     size: f32,
 ) -> (String, f32) {
-    let width = |t: &str, s: f32| {
-        painter
-            .layout_no_wrap(t.to_string(), egui::FontId::proportional(s), Color32::WHITE)
-            .size()
-            .x
-    };
+    let font = egui::FontId::proportional;
     let mut s = size;
-    while s > TEXT_FIT_MIN && width(text, s) > max_w {
+    while s > TEXT_FIT_MIN && text_width(painter, text, &font(s)) > max_w {
         s -= 0.5;
     }
-    if width(text, s) <= max_w {
-        return (text.to_string(), s);
+    (cut_text(painter, text, max_w, &font(s)), s)
+}
+
+fn text_width(painter: &egui::Painter, text: &str, font: &egui::FontId) -> f32 {
+    painter
+        .layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE)
+        .size()
+        .x
+}
+
+/// `text`, cut with "…" where it is wider than `max_w`.
+pub(crate) fn cut_text(
+    painter: &egui::Painter,
+    text: &str,
+    max_w: f32,
+    font: &egui::FontId,
+) -> String {
+    if text_width(painter, text, font) <= max_w {
+        return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
-    for keep in (1..chars.len()).rev() {
-        let cut: String = chars[..keep].iter().collect::<String>() + "…";
-        if width(&cut, s) <= max_w {
-            return (cut, s);
-        }
-    }
-    ("…".to_string(), s)
+    (1..chars.len())
+        .rev()
+        .map(|keep| chars[..keep].iter().collect::<String>() + "…")
+        .find(|cut| text_width(painter, cut, font) <= max_w)
+        .unwrap_or_else(|| "…".to_string())
+}
+
+/// Words a number field shows in place of its 0 ("as in the settings"), no wider than what
+/// is left of the row: the field takes its text's whole width.
+pub(crate) fn field_words(ui: &egui::Ui, text: &str) -> String {
+    let font = ui.style().drag_value_text_style.resolve(ui.style());
+    let room = ui.available_width() - 2.0 * ui.spacing().button_padding.x - 2.0;
+    cut_text(ui.painter(), text, room, &font)
 }
 
 /// The smallest a fitted label gets before it is cut.
@@ -727,7 +745,11 @@ pub(crate) fn tile(
             vec2(TILE_ICON, TILE_ICON),
         );
         let icon_ink = if tone != Tone::Warn && enabled {
-            legible_on(pal.accent, fill)
+            if crate::gradient::here(ui.ctx()).is_some() {
+                Color32::WHITE
+            } else {
+                legible_on(pal.accent, fill)
+            }
         } else {
             ink
         };
@@ -827,7 +849,7 @@ pub(crate) fn action_row(
             pos2(rect.left() + TILE_PAD, rect.center().y - plate / 2.0),
             vec2(plate, plate),
         );
-        painter.rect_filled(plate_rect, CornerRadius::same(8), pal.accent);
+        crate::gradient::fill_rect(painter, plate_rect, 8, pal.accent);
         paint_icon(painter, plate_rect.shrink(8.0), icon, on_fill(pal.accent));
         let x = plate_rect.right() + 10.0;
         let top = rect.center().y - text_h / 2.0;
@@ -883,29 +905,314 @@ pub(crate) fn choice_row(
     resp
 }
 
-/// A rounded card holding one group of a page, with a small title.
-pub(crate) fn group<R>(
+/// The height of one row of a menu page.
+pub(crate) const MENU_ROW_H: f32 = 32.0;
+const MENU_ROW_PAD: f32 = 8.0;
+const MENU_ROW_ICON: f32 = 16.0;
+const MENU_ROW_GAP: f32 = 8.0;
+const MENU_ROW_TEXT: f32 = TEXT_BODY - 1.0;
+
+/// A small grey heading over a group of rows on a page: the page is one surface, with no
+/// cards inside it.
+pub(crate) fn menu_section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(8.0);
+    ui.add(
+        egui::Label::new(bold(RichText::new(title).size(TEXT_SMALL)).color(subtle_ink()))
+            .truncate(),
+    );
+    ui.add_space(1.0);
+}
+
+/// One action on a page: a grey line icon, its name and, at the right end, a value (a
+/// shortcut, a count, a state, "›"). What it does is its tooltip: always spelled out under
+/// each name, the settings page ran 300 px past an 840 px window.
+#[must_use = "a row does nothing until shown"]
+pub(crate) struct MenuRow<'a> {
+    icon: Icon,
+    label: &'a str,
+    value: &'a str,
+    tip: &'a str,
+    tone: Tone,
+    enabled: bool,
+}
+
+impl<'a> MenuRow<'a> {
+    pub(crate) fn new(icon: Icon, label: &'a str) -> Self {
+        Self {
+            icon,
+            label,
+            value: "",
+            tip: "",
+            tone: Tone::Plain,
+            enabled: true,
+        }
+    }
+
+    /// The value at the right end. It gives way first when the name needs the room.
+    pub(crate) fn value(mut self, value: &'a str) -> Self {
+        self.value = value;
+        self
+    }
+
+    pub(crate) fn tip(mut self, tip: &'a str) -> Self {
+        self.tip = tip;
+        self
+    }
+
+    /// Loses work, or something is wrong: in the warning colour.
+    pub(crate) fn warn(mut self) -> Self {
+        self.tone = Tone::Warn;
+        self
+    }
+
+    /// What it opens is open now: a light accent fill and a bar at the left.
+    pub(crate) fn open(mut self, open: bool) -> Self {
+        if open {
+            self.tone = Tone::Open;
+        }
+        self
+    }
+
+    pub(crate) fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Whether the value fits beside the whole name in `width`.
+    fn value_fits(ui: &egui::Ui, width: f32, label: &str, value: &str) -> bool {
+        if value.is_empty() {
+            return false;
+        }
+        let room = width - MENU_ROW_PAD * 2.0 - MENU_ROW_ICON - MENU_ROW_GAP;
+        let w = |text: &str, size: f32| {
+            egui::WidgetText::from(RichText::new(text).size(size))
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Body,
+                )
+                .size()
+                .x
+        };
+        w(label, MENU_ROW_TEXT) + MENU_ROW_GAP + w(value, TEXT_SMALL) <= room
+    }
+
+    pub(crate) fn show(self, ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
+        let w = ui.available_width();
+        let show_value = Self::value_fits(ui, w, self.label, self.value);
+        let sense = if self.enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, MENU_ROW_H), sense);
+        let open = self.tone == Tone::Open;
+        let mut cut = false;
+        let (enabled, label) = (self.enabled, self.label);
+        resp.widget_info(|| {
+            if open {
+                egui::WidgetInfo::selected(egui::Role::Button, enabled, true, label)
+            } else {
+                egui::WidgetInfo::labeled(egui::Role::Button, enabled, label)
+            }
+        });
+        if ui.is_rect_visible(rect) {
+            let under = pal.result;
+            let fill = if !self.enabled {
+                under
+            } else if resp.is_pointer_button_down_on() {
+                mix(under, pal.accent, 0.22)
+            } else if open {
+                mix(under, pal.accent, 0.14)
+            } else if resp.hovered() || resp.has_focus() {
+                mix(under, pal.accent, 0.08)
+            } else {
+                under
+            };
+            let painter = ui.painter();
+            if fill != under {
+                painter.rect_filled(rect, CornerRadius::same(8), fill);
+            }
+            if open {
+                let bar =
+                    Rect::from_min_size(rect.min + vec2(0.0, 6.0), vec2(3.0, rect.height() - 12.0));
+                painter.rect_filled(bar, CornerRadius::same(2), pal.accent);
+            }
+            let ink = match self.tone {
+                Tone::Warn => warn_ink(ui),
+                Tone::Plain | Tone::Open => ui.visuals().text_color(),
+            };
+            let fade = |c: Color32| {
+                if self.enabled {
+                    legible_on(c, fill)
+                } else {
+                    legible_on(c, fill).gamma_multiply(0.45)
+                }
+            };
+            let icon_ink = match self.tone {
+                Tone::Warn => fade(ink),
+                Tone::Plain | Tone::Open => fade(subtle_ink()),
+            };
+            let icon = Rect::from_min_size(
+                pos2(
+                    rect.left() + MENU_ROW_PAD,
+                    rect.center().y - MENU_ROW_ICON / 2.0,
+                ),
+                vec2(MENU_ROW_ICON, MENU_ROW_ICON),
+            );
+            if let Some(g) = crate::gradient::here(ui.ctx()) {
+                // A white picture on a plate of the gradient (amber for a warning).
+                let dim = if self.enabled { 1.0 } else { 0.45 };
+                let plate = icon.expand(4.0);
+                if self.tone == Tone::Warn {
+                    let amber = Color32::from_rgb(180, 83, 9).gamma_multiply(dim);
+                    painter.rect_filled(plate, CornerRadius::same(7), amber);
+                } else {
+                    painter.add(g.shape(plate, 7.0, 7.0, dim));
+                }
+                paint_icon(
+                    painter,
+                    icon.shrink(1.0),
+                    self.icon,
+                    Color32::WHITE.gamma_multiply(dim),
+                );
+            } else {
+                paint_icon(painter, icon, self.icon, icon_ink);
+            }
+            let text_left = icon.right() + MENU_ROW_GAP;
+            let mut right = rect.right() - MENU_ROW_PAD;
+            if show_value {
+                let g = egui::WidgetText::from(RichText::new(self.value).size(TEXT_SMALL))
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::TextStyle::Body,
+                    );
+                let at = pos2(right - g.size().x, rect.center().y - g.size().y / 2.0);
+                right = at.x - MENU_ROW_GAP;
+                painter.galley(at, g, fade(subtle_ink()));
+            }
+            let g = egui::WidgetText::from(RichText::new(self.label).size(MENU_ROW_TEXT))
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    (right - text_left).max(10.0),
+                    egui::TextStyle::Body,
+                );
+            cut = g.elided;
+            painter.galley(
+                pos2(text_left, rect.center().y - g.size().y / 2.0),
+                g,
+                fade(ink),
+            );
+            focus_ring(ui, &resp, rect, 8);
+        }
+        // A value with no room, and a name cut short, are read on hover.
+        let mut tip = self.tip.to_string();
+        if cut {
+            tip = if tip.is_empty() {
+                self.label.to_string()
+            } else {
+                format!("{}\n{tip}", self.label)
+            };
+        }
+        if !show_value && !self.value.is_empty() {
+            tip = if tip.is_empty() {
+                self.value.to_string()
+            } else {
+                format!("{tip} · {}", self.value)
+            };
+        }
+        let resp = if tip.is_empty() {
+            resp
+        } else if self.enabled {
+            resp.on_hover_text(tip)
+        } else {
+            resp.on_disabled_hover_text(tip)
+        };
+        if self.enabled {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            resp
+        }
+    }
+}
+
+/// An on/off setting as a row: its name, and a switch at the right end. The response is
+/// marked changed when it flipped.
+pub(crate) fn switch_row(
     ui: &mut egui::Ui,
     pal: &Palette,
-    title: &str,
-    add: impl FnOnce(&mut egui::Ui) -> R,
-) -> R {
-    let inner = egui::Frame::new()
-        .fill(pal.window)
-        .stroke(Stroke::new(1.0, mix(pal.faint, pal.accent, 0.2)))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if !title.is_empty() {
-                ui.label(bold(RichText::new(title).size(TEXT_SMALL + 0.5)).color(subtle_ink()));
-                ui.add_space(2.0);
-            }
-            add(ui)
-        })
-        .inner;
-    ui.add_space(8.0);
-    inner
+    on: &mut bool,
+    label: &str,
+    tip: &str,
+) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(w, MENU_ROW_H), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let state = *on;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, state, label));
+    let mut cut = false;
+    if ui.is_rect_visible(rect) {
+        let under = pal.result;
+        let fill = if resp.hovered() || resp.has_focus() {
+            mix(under, pal.accent, 0.08)
+        } else {
+            under
+        };
+        let painter = ui.painter();
+        if fill != under {
+            painter.rect_filled(rect, CornerRadius::same(8), fill);
+        }
+        let track = Rect::from_min_size(
+            pos2(rect.right() - MENU_ROW_PAD - 30.0, rect.center().y - 8.0),
+            vec2(30.0, 16.0),
+        );
+        let track_fill = if state {
+            pal.accent
+        } else {
+            mix(pal.faint, ui.visuals().text_color(), 0.25)
+        };
+        crate::gradient::fill_rect(painter, track, 8, track_fill);
+        let knob_x = if state {
+            track.right() - 8.0
+        } else {
+            track.left() + 8.0
+        };
+        painter.circle_filled(pos2(knob_x, track.center().y), 6.0, Color32::WHITE);
+        let g = egui::WidgetText::from(RichText::new(label).size(MENU_ROW_TEXT)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            (track.left() - MENU_ROW_GAP - rect.left() - MENU_ROW_PAD).max(10.0),
+            egui::TextStyle::Body,
+        );
+        cut = g.elided;
+        painter.galley(
+            pos2(
+                rect.left() + MENU_ROW_PAD,
+                rect.center().y - g.size().y / 2.0,
+            ),
+            g,
+            legible_on(ui.visuals().text_color(), fill),
+        );
+        focus_ring(ui, &resp, rect, 8);
+    }
+    let tip = match (cut, tip.is_empty()) {
+        (true, true) => label.to_string(),
+        (true, false) => format!("{label}\n{tip}"),
+        (false, _) => tip.to_string(),
+    };
+    let resp = if tip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tip)
+    };
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// How much a button weighs in a row of choices.
@@ -926,15 +1233,21 @@ pub(crate) fn weighted_button(
     weight: Weight,
     enabled: bool,
 ) -> egui::Response {
+    if weight == Weight::Primary {
+        return crate::gradient::button(ui, pal.accent, |ui, fill| {
+            let label = bold(RichText::new(text).color(on_fill(pal.accent)));
+            let button = egui::Button::new(label)
+                .fill(fill)
+                .stroke(Stroke::new(1.0, fill));
+            ui.add_enabled(enabled, button.min_size(vec2(0.0, 30.0)))
+        });
+    }
     let button = match weight {
-        Weight::Primary => egui::Button::new(bold(RichText::new(text).color(on_fill(pal.accent))))
-            .fill(pal.accent)
-            .stroke(Stroke::new(1.0, pal.accent)),
         Weight::Danger => {
             let ink = warn_ink(ui);
             egui::Button::new(RichText::new(text).color(ink)).stroke(Stroke::new(1.3, ink))
         }
-        Weight::Plain => egui::Button::new(text),
+        Weight::Primary | Weight::Plain => egui::Button::new(text),
     };
     ui.add_enabled(enabled, button.min_size(vec2(0.0, 30.0)))
 }
@@ -1136,8 +1449,7 @@ pub(crate) fn window_header(
     };
     ui.horizontal(|ui| {
         let (plate, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-        ui.painter()
-            .rect_filled(plate, CornerRadius::same(9), pal.accent);
+        crate::gradient::fill_rect(ui.painter(), plate, 9, pal.accent);
         paint_icon(ui.painter(), plate.shrink(7.5), icon, on_fill(pal.accent));
         if one_row {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1163,8 +1475,7 @@ pub(crate) fn window_header(
     ui.add_space(6.0);
     let w = ui.available_width();
     let (line, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
-    ui.painter()
-        .rect_filled(line, CornerRadius::ZERO, mix(pal.faint, pal.accent, 0.25));
+    crate::gradient::hairline(ui.painter(), line, pal);
     ui.add_space(6.0);
 }
 
@@ -1174,6 +1485,19 @@ pub(crate) fn segmented<T: PartialEq + Copy>(
     pal: &Palette,
     value: &mut T,
     items: &[(T, &str)],
+) -> bool {
+    segmented_with_tips(ui, pal, value, items, &[])
+}
+
+/// `segmented`, with a tooltip for each choice. Too wide for the room (a long language on
+/// a narrow page), the choices are rows one under another: in one line the last ones ran
+/// past the page's edge.
+pub(crate) fn segmented_with_tips<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    value: &mut T,
+    items: &[(T, &str)],
+    tips: &[&str],
 ) -> bool {
     let mut changed = false;
     let galleys: Vec<_> = items
@@ -1189,11 +1513,26 @@ pub(crate) fn segmented<T: PartialEq + Copy>(
         .collect();
     let h = galleys.iter().map(|g| g.size().y).fold(16.0_f32, f32::max) + 10.0;
     let w: f32 = galleys.iter().map(|g| g.size().x + 20.0).sum();
+    if w > ui.available_width() {
+        for (i, (item, label)) in items.iter().enumerate() {
+            let on = *value == *item;
+            let resp = choice_row(ui, pal, on, label);
+            let resp = match tips.get(i).filter(|t| !t.is_empty()) {
+                Some(tip) => resp.on_hover_text(*tip),
+                None => resp,
+            };
+            if resp.clicked() && !on {
+                *value = *item;
+                changed = true;
+            }
+        }
+        return changed;
+    }
     let (outer, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     ui.painter()
         .rect_filled(outer, CornerRadius::same(8), pal.soft);
     let mut x = outer.left();
-    for ((item, label), g) in items.iter().zip(galleys) {
+    for (i, ((item, label), g)) in items.iter().zip(galleys).enumerate() {
         let seg = Rect::from_min_size(pos2(x, outer.top()), vec2(g.size().x + 20.0, h));
         x = seg.right();
         let resp = ui.interact(seg, ui.scope_id().with(("segment", *label)), Sense::click());
@@ -1207,8 +1546,7 @@ pub(crate) fn segmented<T: PartialEq + Copy>(
             pal.soft
         };
         if on || resp.hovered() {
-            ui.painter()
-                .rect_filled(seg.shrink(2.0), CornerRadius::same(6), fill);
+            crate::gradient::fill_rect(ui.painter(), seg.shrink(2.0), 6, fill);
         }
         let ink = if on {
             on_fill(pal.accent)
@@ -1218,6 +1556,10 @@ pub(crate) fn segmented<T: PartialEq + Copy>(
         let size = g.size();
         ui.painter().galley(seg.center() - size / 2.0, g, ink);
         focus_ring(ui, &resp, seg.shrink(2.0), 6);
+        let resp = match tips.get(i).filter(|t| !t.is_empty()) {
+            Some(tip) => resp.on_hover_text(*tip),
+            None => resp,
+        };
         if resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
@@ -1325,7 +1667,7 @@ pub(crate) fn toggle_chip(
         } else {
             legible_on(ui.visuals().text_color(), fill)
         };
-        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+        crate::gradient::fill_rect(ui.painter(), rect, 8, fill);
         let icon_rect = Rect::from_center_size(
             pos2(rect.left() + 9.0 + 8.0, rect.center().y),
             vec2(15.0, 15.0),
@@ -1526,8 +1868,7 @@ impl<'a> Shell<'a> {
         let shown = win.show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let (plate, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(plate, CornerRadius::same(9), pal.accent);
+                crate::gradient::fill_rect(ui.painter(), plate, 9, pal.accent);
                 paint_icon(ui.painter(), plate.shrink(7.5), icon, on_fill(pal.accent));
                 // Painted, not labels: a drag on the header moves the window.
                 let room = if closable { 36.0 } else { 0.0 };
@@ -1572,8 +1913,7 @@ impl<'a> Shell<'a> {
             ui.add_space(6.0);
             let w = ui.available_width();
             let (line, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
-            ui.painter()
-                .rect_filled(line, CornerRadius::ZERO, mix(pal.faint, pal.accent, 0.25));
+            crate::gradient::hairline(ui.painter(), line, &pal);
             ui.add_space(6.0);
             add(ui)
         });
@@ -1717,6 +2057,196 @@ mod tests {
             let at = pos2(top.x + 55.0, top.y + 10.0 + 15.0 + i as f32 * row);
             assert_eq!(click(at), Some(i), "row {i}");
         }
+    }
+
+    /// One pass of an area `width` wide at (20, 20) on a 400 px screen.
+    fn narrow_pass(
+        ctx: &egui::Context,
+        width: f32,
+        events: Vec<egui::Event>,
+        mut add: impl FnMut(&mut egui::Ui),
+    ) {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0))),
+            events,
+            ..Default::default()
+        };
+        let _ = crate::theme::test_pass(ctx, raw, |ctx| {
+            egui::Area::new(egui::Id::unique("narrow-test"))
+                .fixed_pos(pos2(20.0, 20.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(width);
+                    ui.set_min_width(width);
+                    add(ui);
+                });
+        });
+    }
+
+    /// A click at `at`: the pointer moves there, then presses, then lets go, a pass each.
+    fn click_events(at: Pos2) -> [Vec<egui::Event>; 3] {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        [
+            vec![egui::Event::PointerMoved(at)],
+            vec![button(true)],
+            vec![button(false)],
+        ]
+    }
+
+    /// Choices too wide for their room are rows one under another, within it, and a click
+    /// on a row picks it; with room they stay one row.
+    #[test]
+    fn a_narrow_choice_stacks_its_segments() {
+        let ctx = egui::Context::default();
+        let pal = palette(Theme::Light);
+        let items = [
+            (0, "First choice"),
+            (1, "Second choice"),
+            (2, "Third choice"),
+        ];
+        let mut value = 0;
+        let mut rect = Rect::NOTHING;
+        for _ in 0..2 {
+            narrow_pass(&ctx, 360.0, vec![], |ui| {
+                rect = ui
+                    .scope(|ui| segmented(ui, &pal, &mut value, &items))
+                    .response
+                    .rect;
+            });
+        }
+        let one_row = rect.height();
+        assert!(rect.width() <= 360.0, "{rect:?}");
+        for _ in 0..2 {
+            narrow_pass(&ctx, 110.0, vec![], |ui| {
+                rect = ui
+                    .scope(|ui| segmented(ui, &pal, &mut value, &items))
+                    .response
+                    .rect;
+            });
+        }
+        assert!(rect.width() <= 110.5, "past the room: {rect:?}");
+        assert!(rect.height() > one_row * 2.0, "not stacked: {rect:?}");
+        let gap = ctx.global_style().spacing.item_spacing.y;
+        let row = (rect.height() + gap) / 3.0;
+        let second = pos2(rect.center().x, rect.top() + row * 1.5 - gap / 2.0);
+        for events in click_events(second) {
+            narrow_pass(&ctx, 110.0, events, |ui| {
+                segmented(ui, &pal, &mut value, &items);
+            });
+        }
+        assert_eq!(value, 1, "{second:?} in {rect:?}");
+    }
+
+    /// A row's value (a shortcut, a count) gives way before its name does.
+    #[test]
+    fn a_menu_row_gives_up_its_value_before_its_name() {
+        let ctx = egui::Context::default();
+        narrow_pass(&ctx, 300.0, vec![], |ui| {
+            assert!(MenuRow::value_fits(ui, 300.0, "Save", "Ctrl+S"));
+            assert!(!MenuRow::value_fits(
+                ui,
+                140.0,
+                "Save under another name",
+                "Ctrl+Shift+S"
+            ));
+            assert!(!MenuRow::value_fits(ui, 300.0, "Save", ""));
+        });
+    }
+
+    /// Text of every galley one pass of `narrow_pass` drew (a tooltip's too).
+    fn narrow_texts(
+        ctx: &egui::Context,
+        width: f32,
+        events: Vec<egui::Event>,
+        mut add: impl FnMut(&mut egui::Ui),
+    ) -> Vec<String> {
+        fn walk(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => texts.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts)),
+                _ => {}
+            }
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0))),
+            events,
+            ..Default::default()
+        };
+        let out = crate::theme::test_pass(ctx, raw, |ctx| {
+            egui::Area::new(egui::Id::unique("narrow-test"))
+                .fixed_pos(pos2(20.0, 20.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(width);
+                    ui.set_min_width(width);
+                    add(ui);
+                });
+        });
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// What a row could not show is read on hover: a value with no room, and the whole of
+    /// a name cut short; with room for both, the tip alone.
+    #[test]
+    fn a_row_tells_on_hover_what_it_could_not_show() {
+        let pal = palette(Theme::Light);
+        let drawn = |width: f32, label: &str, value: &str| -> Vec<String> {
+            let ctx = egui::Context::default();
+            ctx.all_styles_mut(|s| {
+                s.interaction.tooltip_delay = 0.0;
+                s.interaction.show_tooltips_only_when_still = false;
+            });
+            let at = pos2(30.0, 20.0 + MENU_ROW_H / 2.0);
+            let mut texts = Vec::new();
+            for events in [vec![], vec![egui::Event::PointerMoved(at)], vec![], vec![]] {
+                texts = narrow_texts(&ctx, width, events, |ui| {
+                    let _ = MenuRow::new(Icon::Save, label)
+                        .value(value)
+                        .tip("Saves it")
+                        .show(ui, &pal);
+                });
+            }
+            texts
+        };
+        let wide = drawn(300.0, "Save", "Ctrl+S");
+        assert!(wide.iter().any(|t| t == "Saves it"), "no tooltip: {wide:?}");
+        let narrow = drawn(150.0, "Save as", "Ctrl+Shift+S");
+        assert!(
+            narrow
+                .iter()
+                .any(|t| t.ends_with("Saves it · Ctrl+Shift+S")),
+            "the hidden value is not in the tooltip: {narrow:?}"
+        );
+        let cut = drawn(90.0, "Save under another name", "");
+        assert!(
+            cut.iter()
+                .any(|t| t.starts_with("Save under another name\nSaves it")),
+            "the cut name is not in the tooltip: {cut:?}"
+        );
+    }
+
+    /// A switch row flips its setting on a click and says it changed.
+    #[test]
+    fn a_switch_row_flips_on_a_click() {
+        let ctx = egui::Context::default();
+        let pal = palette(Theme::Light);
+        let mut on = false;
+        let mut changed = false;
+        let at = pos2(120.0, 20.0 + MENU_ROW_H / 2.0);
+        let [moved, down, up] = click_events(at);
+        for events in [vec![], vec![], moved, down, up] {
+            narrow_pass(&ctx, 200.0, events, |ui| {
+                changed |= switch_row(ui, &pal, &mut on, "Snap to grid", "").changed();
+            });
+        }
+        assert!(on && changed);
     }
 
     /// A rail label fits its width: a short one is left as it is, a long one gets smaller,

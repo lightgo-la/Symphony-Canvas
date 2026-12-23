@@ -89,6 +89,7 @@ impl eframe::App for App {
         if let Some(Err(_)) = self.autosaver.wait() {
             self.dirty = true;
         }
+        self.keep_open_edit();
         if self.dirty {
             self.save_now();
         }
@@ -109,9 +110,10 @@ impl App {
             || self.alarm_job.is_some()
             || self.blueprint_job.is_some()
             || self.live_ai.job.is_some()
+            || !self.write_on.is_empty()
         {
             Some(Duration::from_millis(33))
-        } else if !self.pending.is_empty() {
+        } else if !self.pending.is_empty() || !self.runctl.bills.is_empty() {
             Some(Duration::from_secs(1))
         } else {
             None
@@ -160,7 +162,9 @@ impl App {
         }
         // Start schedule: trigger a batch run when the time arrives.
         // If a batch is already running, defer to the next tick without consuming the schedule.
-        let batch_running = matches!(self.batch, crate::state::BatchState::Running { .. });
+        // A suite's rows too: a run between two of them was graded as a row (12-22, R4).
+        let batch_running = matches!(self.batch, crate::state::BatchState::Running { .. })
+            || self.suite_drive.is_some();
         if !batch_running && self.config.schedule.tick(chrono::Local::now()) {
             self.status = t(lang, "예약 시각이 되어 전체 실행을 시작합니다.").to_string();
             // A one-shot schedule just switched itself off: persist that, or it fires again next launch.
@@ -269,6 +273,7 @@ impl App {
             ctx.input(|i| i.pointer.any_pressed()),
             ctx.input(|i| i.pointer.any_down()),
         );
+        self.capture_key_fields(ctx.memory(|m| m.focused()));
         if ctx.input(|i| i.pointer.any_pressed()) {
             self.press_fields = self
                 .nodes
@@ -483,8 +488,15 @@ impl App {
                 self.central_rect
                     .is_some_and(|c| p.x >= c[0] && p.x <= c[2] && p.y >= c[1] && p.y <= c[3])
             });
+            // A drag that began on a window over the canvas is the window's.
+            let began = egui::Id::unique("middle-pan-on-canvas");
+            if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle)) {
+                let mine = !self.pointer_over_window(ctx);
+                ctx.data_mut(|d| d.insert_temp(began, mine));
+            }
+            let mine = ctx.data(|d| d.get_temp::<bool>(began)).unwrap_or(true);
             let d = ctx.input(|i| i.pointer.delta());
-            if over_canvas && d != egui::Vec2::ZERO {
+            if over_canvas && mine && d != egui::Vec2::ZERO {
                 self.canvas[0] += d.x;
                 self.canvas[1] += d.y;
                 self.mark_dirty();
@@ -927,6 +939,27 @@ impl App {
                 },
             );
         }
+        if self.edit_win.is_some() {
+            let title = self.edit_window_title();
+            ctx.show_viewport_immediate(
+                egui::ViewportId(egui::Id::unique("edit_window")),
+                egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size(ai_window_size(ctx))
+                    .with_min_inner_size([560.0, 380.0]),
+                |vui, _class| {
+                    let vctx = &vui.ctx().clone();
+                    let pal = palette(self.config.theme);
+                    let inner = crate::liveai::esc_is_inner(vctx);
+                    egui::CentralPanel::default()
+                        .frame(crate::gui::os_frame(pal.window))
+                        .show(vui, |ui| {
+                            self.render_edit_window(vctx, ui);
+                        });
+                    self.edit_window_keys(vctx, inner);
+                },
+            );
+        }
         // The AI analyses started from the right panel (report, summary, …).
         if self.live_ai.window {
             ctx.show_viewport_immediate(
@@ -1062,6 +1095,23 @@ impl App {
             self.fit_samples_to_view(c, tips);
             self.mark_dirty();
             ctx.request_repaint();
+        }
+        if ctx.input(|i| {
+            i.events
+                .iter()
+                // Korean comes from the input method, not as `Text` (12-23, u5).
+                .any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Text(_)
+                            | egui::Event::Key { .. }
+                            | egui::Event::Ime(egui::ImeEvent::Commit(_))
+                            | egui::Event::Paste(_)
+                            | egui::Event::Cut
+                    )
+                })
+        }) {
+            self.settle_keyed_undo();
         }
         self.typing_prev = text_focused(ctx);
         self.dragging_prev = ctx.dragged_id().is_some();
@@ -1255,11 +1305,13 @@ impl App {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod bugs1222;
     mod canvas_images;
     mod canvas_shot;
     mod canvas_tables;
     mod keys;
     mod panels;
+    mod repro1223;
     mod table_editing;
 
     use super::*;
@@ -2260,17 +2312,193 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// "100%, origin" puts the canvas's origin at the visible corner. The view page had it;
+    /// now the zoom bar's percent has it on a right click, and the palette too.
     #[test]
     fn fit_button_puts_the_origin_at_the_visible_corner() {
         let ctx = egui::Context::default();
         let (mut app, mut frame) = headless_app(&ctx);
         run_frame(&mut app, &mut frame, &ctx, vec![]);
-        open_page(&mut app, &mut frame, &ctx, crate::menupage::MenuPage::View);
+        app.add_node("A".to_string(), "p".to_string(), true);
         app.canvas = [777.0, 333.0];
+        app.zoom = 0.5;
+        settle(&mut app, &mut frame, &ctx);
+        let pct = any_widget(&mut app, &mut frame, &ctx, |n| n.label() == Some("50%"))
+            .expect("the zoom bar's percent");
+        run_frame(
+            &mut app,
+            &mut frame,
+            &ctx,
+            vec![egui::Event::PointerMoved(pct)],
+        );
+        run_frame(&mut app, &mut frame, &ctx, right_click_on(pct));
         settle(&mut app, &mut frame, &ctx);
         click_named(&mut app, &mut frame, &ctx, "100%·원점");
         let c = app.central_rect.unwrap();
         assert_eq!(app.canvas, [c[0], c[1]]);
+        assert_eq!(app.zoom, 1.0);
+        app.canvas = [5.0, 5.0];
+        app.run_command(crate::commands::Cmd::ZoomHome, true);
+        assert_eq!(app.canvas, [c[0], c[1]]);
+    }
+
+    /// The samples row opens the blueprint window with its library unfolded, on the plans.
+    #[test]
+    fn the_samples_row_unfolds_the_library() {
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        settle(&mut app, &mut frame, &ctx);
+        let plan = t(app.config.lang, crate::samples::BUILTIN[5].name).to_string();
+        open_page(&mut app, &mut frame, &ctx, crate::menupage::MenuPage::Node);
+        click_named(&mut app, &mut frame, &ctx, "샘플");
+        settle(&mut app, &mut frame, &ctx);
+        assert!(app.blueprint_open);
+        let shown = any_widget(&mut app, &mut frame, &ctx, |n| {
+            n.value() == Some(plan.as_str()) || n.label() == Some(plan.as_str())
+        });
+        assert!(shown.is_some(), "the library stayed folded");
+    }
+
+    /// Five pages on the rail, settings at its foot: with a short window too the settings
+    /// button stays in sight under the others.
+    #[test]
+    fn the_rail_has_five_pages_and_settings_at_its_foot() {
+        use crate::menupage::{MenuPage, RAIL_W};
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        settle(&mut app, &mut frame, &ctx);
+        let lang = app.config.lang;
+        let on_rail = |app: &mut App, frame: &mut eframe::Frame, page: MenuPage| {
+            all_widgets(app, frame, &ctx, |n| n.label() == Some(page.label(lang)))
+                .into_iter()
+                .find(|p| p.x < RAIL_W)
+        };
+        let mut ys = Vec::new();
+        for page in MenuPage::ALL {
+            ys.push(
+                on_rail(&mut app, &mut frame, page)
+                    .unwrap_or_else(|| panic!("{page:?}"))
+                    .y,
+            );
+        }
+        assert_eq!(MenuPage::ALL.len(), 5);
+        let settings = *ys.last().unwrap();
+        assert!(ys[..4].windows(2).all(|w| w[0] < w[1]), "{ys:?}");
+        // At the foot: well below the fourth page, near the window's bottom.
+        assert!(settings > ys[3] + 100.0, "{ys:?}");
+        assert!(settings > 700.0 - 120.0, "{ys:?}");
+        SCREEN_H.with(|h| h.set(330.0));
+        settle(&mut app, &mut frame, &ctx);
+        let foot =
+            on_rail(&mut app, &mut frame, MenuPage::Settings).expect("settings left the rail");
+        assert!(foot.y < 330.0, "settings below a short window: {foot:?}");
+        SCREEN_H.with(|h| h.set(700.0));
+    }
+
+    /// A layout kept by the seven-page rail opens the page it meant: its fifth page was
+    /// editing, on the node page now (the fifth of five is the settings). Kept again, it
+    /// counts in the new order.
+    #[test]
+    fn a_layout_kept_by_the_old_rail_opens_the_page_it_meant() {
+        use crate::menupage::MenuPage;
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("side-layout"), [4u8, 1, 0]));
+        app.restore_side_layout(&ctx);
+        assert_eq!(app.menu_page, Some(MenuPage::Node));
+        app.keep_side_layout(&ctx);
+        app.menu_page = None;
+        app.restore_side_layout(&ctx);
+        assert_eq!(app.menu_page, Some(MenuPage::Node), "kept in the new order");
+        app.menu_page = Some(MenuPage::Settings);
+        app.keep_side_layout(&ctx);
+        app.menu_page = None;
+        app.restore_side_layout(&ctx);
+        assert_eq!(app.menu_page, Some(MenuPage::Settings));
+    }
+
+    /// The node page holds what the make and edit pages had: a new node, the samples,
+    /// undo, clearing the outputs.
+    #[test]
+    fn the_node_page_holds_making_and_editing() {
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        settle(&mut app, &mut frame, &ctx);
+        open_page(&mut app, &mut frame, &ctx, crate::menupage::MenuPage::Node);
+        for name in [
+            "노드 추가",
+            "블루프린트",
+            "샘플",
+            "바둑판 정렬",
+            "되돌리기",
+            "출력 지우기",
+        ] {
+            assert!(
+                any_widget(&mut app, &mut frame, &ctx, labelled(name)).is_some(),
+                "no {name} on the node page"
+            );
+        }
+        let before = app.nodes.len();
+        click_named(&mut app, &mut frame, &ctx, "노드 추가");
+        assert_eq!(app.nodes.len(), before + 1);
+    }
+
+    /// At the menu's least width, in every language with its own fonts, no page is wider
+    /// than its room: names cut short, values hidden, choices stacked, nothing pushed past
+    /// the edge.
+    #[test]
+    fn every_menu_page_fits_the_narrowest_menu_in_every_language() {
+        let small = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 840.0));
+        for lang in crate::i18n::Lang::ALL {
+            let ctx = egui::Context::default();
+            crate::fonts::install_for(&ctx, lang);
+            let (mut app, mut frame) = headless_app(&ctx);
+            app.config.lang = lang;
+            app.results_open = true;
+            for page in crate::menupage::MenuPage::ALL {
+                app.menu_page = Some(page);
+                for _ in 0..3 {
+                    run_frame_with(&mut app, &mut frame, &ctx, frame_input(small, vec![]));
+                }
+                let width = app.central_rect.unwrap()[0] - crate::menupage::RAIL_W;
+                assert!(
+                    (width - crate::cards::MENU_NARROWEST).abs() < 1.0,
+                    "{lang:?}: the menu is {width} wide"
+                );
+                let (_, _, content, room): (f32, f32, f32, f32) = ctx
+                    .data(|d| d.get_temp(egui::Id::unique(crate::menupage::MENU_FIT_ID)))
+                    .expect("the page measured itself");
+                assert!(
+                    content <= room + 0.5,
+                    "{page:?} in {lang:?}: {content} px wide in {room}"
+                );
+            }
+        }
+    }
+
+    /// With the schedule editor shut, every page of the left menu fits an 840 px window
+    /// without scrolling, in Korean and in English: every action's description spelled out
+    /// under its name, the settings page ran 300 px past it.
+    #[test]
+    fn every_menu_page_fits_a_default_window() {
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        SCREEN_H.with(|h| h.set(840.0));
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            app.config.lang = lang;
+            for page in crate::menupage::MenuPage::ALL {
+                app.menu_page = Some(page);
+                settle(&mut app, &mut frame, &ctx);
+                let (content, room, _, _): (f32, f32, f32, f32) = ctx
+                    .data(|d| d.get_temp(egui::Id::unique(crate::menupage::MENU_FIT_ID)))
+                    .expect("the page measured itself");
+                assert!(
+                    content <= room + 0.5,
+                    "{page:?} in {lang:?}: {content} px in {room}"
+                );
+            }
+        }
+        SCREEN_H.with(|h| h.set(700.0));
     }
 
     #[test]
@@ -3590,6 +3818,31 @@ pub(crate) mod tests {
         assert!(a.error.is_none() && !a.text.is_empty(), "{:?}", a.error);
     }
 
+    /// The share page is rows like the left menu's, under small headings: "copy all"
+    /// copies, "live results" opens its window and then shows it is open.
+    #[test]
+    fn the_share_page_rows_copy_and_open() {
+        let _tall = TallWindow::new();
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.add_node("a".to_string(), "p".to_string(), true);
+        app.nodes[0].output = "첫 결과".to_string();
+        app.results_open = true;
+        app.results_tab = crate::rightpage::RightPage::Share;
+        settle(&mut app, &mut frame, &ctx);
+        for heading in ["보기·복사", "보내기", "합친 결과 미리보기"] {
+            assert!(
+                !in_panel(&mut app, &mut frame, &ctx, heading).is_empty(),
+                "no {heading}"
+            );
+        }
+        click_in_panel(&mut app, &mut frame, &ctx, "전체 복사");
+        assert_eq!(app.status, "전체 결과를 복사했습니다.");
+        assert!(!app.show_results_window);
+        click_in_panel(&mut app, &mut frame, &ctx, "라이브 결과창");
+        assert!(app.show_results_window, "the live window did not open");
+    }
+
     /// The share page's Mail and X rows hand their link to the system and go on: the window
     /// waited for the launcher, and the UI QC froze on a runner with no mail program.
     #[test]
@@ -3612,7 +3865,8 @@ pub(crate) mod tests {
             "the result is in the mail: {opened:?}"
         );
         assert_eq!(app.status, "메일 앱을 열었습니다.");
-        click_in_panel(&mut app, &mut frame, &ctx, "X");
+        click_in_panel(&mut app, &mut frame, &ctx, "SNS에 올리기");
+        click_named(&mut app, &mut frame, &ctx, "X");
         let opened = crate::gui::opened_in_test();
         assert_eq!(opened.len(), 1, "{opened:?}");
         assert!(opened[0].starts_with("https://"), "{opened:?}");
@@ -4414,6 +4668,151 @@ pub(crate) mod tests {
             );
         }
         img
+    }
+
+    /// The left menu's pages side by side (rail and page), at 1360×840 and 125 %, in a
+    /// light, a dark and an English sheet, painted in software (to look at; run on demand).
+    #[test]
+    #[ignore]
+    fn snapshot_the_left_menu_pages() {
+        let out_dir = std::path::PathBuf::from(
+            std::env::var("SYMPHONY_SNAP_DIR").unwrap_or("target/report_samples".into()),
+        );
+        let _ = std::fs::create_dir_all(&out_dir);
+        let ppp = 1.25;
+        let (w, h) = (1360.0, 840.0);
+        let crop_w = ((crate::menupage::RAIL_W + 236.0) * ppp) as u32;
+        for (theme, lang, name) in [
+            (
+                crate::theme::Theme::Light,
+                crate::i18n::Lang::Ko,
+                "menu_ko_light.png",
+            ),
+            (
+                crate::theme::Theme::Dark,
+                crate::i18n::Lang::Ko,
+                "menu_ko_dark.png",
+            ),
+            (
+                crate::theme::Theme::Light,
+                crate::i18n::Lang::En,
+                "menu_en_light.png",
+            ),
+        ] {
+            let pages = crate::menupage::MenuPage::ALL;
+            let mut sheet = image::RgbImage::new(crop_w * pages.len() as u32, (h * ppp) as u32);
+            for (i, page) in pages.into_iter().enumerate() {
+                let ctx = egui::Context::default();
+                let (mut app, mut frame) = headless_app(&ctx);
+                app.config.theme = theme;
+                app.config.lang = lang;
+                crate::theme::apply_meta_theme(&ctx, theme);
+                crate::fonts::install(&ctx);
+                ctx.set_pixels_per_point(ppp);
+                for title in ["요약", "번역", "검수"] {
+                    app.add_node(title.to_string(), "p".to_string(), true);
+                }
+                app.menu_page = Some(page);
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+                let img = snap_shot(&ctx, screen, ppp, 6, |ctx| app.update(ctx, &mut frame));
+                let part = image::imageops::crop_imm(&img, 0, 0, crop_w, img.height());
+                image::imageops::replace(
+                    &mut sheet,
+                    &part.to_image(),
+                    (i as u32 * crop_w).into(),
+                    0,
+                );
+            }
+            sheet.save(out_dir.join(name)).unwrap();
+        }
+    }
+
+    /// The whole window in each gradient design, and the picker (to look at; run on demand).
+    #[test]
+    #[ignore]
+    fn snapshot_the_gradient_designs() {
+        let out_dir = std::path::PathBuf::from(
+            std::env::var("SYMPHONY_SNAP_DIR").unwrap_or("target/report_samples".into()),
+        );
+        let _ = std::fs::create_dir_all(&out_dir);
+        let only = std::env::var("SNAP_ONLY").ok();
+        for theme in crate::gradient::themes() {
+            let name = format!("gradient_{theme:?}.png");
+            if only.as_deref().is_some_and(|o| !name.contains(o)) {
+                continue;
+            }
+            let ctx = egui::Context::default();
+            let (mut app, mut frame) = headless_app(&ctx);
+            app.config.theme = theme;
+            crate::theme::apply_meta_theme(&ctx, theme);
+            crate::fonts::install(&ctx);
+            for title in ["시장 조사", "요약", "그림"] {
+                app.add_node(title.to_string(), "p".to_string(), true);
+            }
+            for (i, n) in app.nodes.iter_mut().enumerate() {
+                n.pos = [40.0 + 330.0 * i as f32, 60.0];
+            }
+            app.nodes[0].output = "올해 커피 시장은 7% 성장했습니다.".into();
+            app.nodes[1].inputs = vec![1];
+            app.nodes[2].enabled = false;
+            app.menu_page = Some(crate::menupage::MenuPage::Settings);
+            if std::env::var("SNAP_RUN").is_ok() {
+                app.menu_page = Some(crate::menupage::MenuPage::Run);
+                app.selected.insert(app.nodes[1].id);
+            }
+            app.show_settings = std::env::var("SNAP_SETTINGS").is_ok();
+            app.settings_tab = crate::state::SettingsTab::View;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500.0, 860.0));
+            let img = snap_shot(&ctx, screen, 1.0, 30, |ctx| app.update(ctx, &mut frame));
+            img.save(out_dir.join(name)).unwrap();
+        }
+    }
+
+    /// The right pages made of rows (share, AI) side by side, cut from the window's right
+    /// side at 1360×840 and 125 %, light and dark (to look at; run on demand).
+    #[test]
+    #[ignore]
+    fn snapshot_the_right_pages() {
+        use crate::rightpage::RightPage;
+        let out_dir = std::path::PathBuf::from(
+            std::env::var("SYMPHONY_SNAP_DIR").unwrap_or("target/report_samples".into()),
+        );
+        let _ = std::fs::create_dir_all(&out_dir);
+        let ppp = 1.25;
+        let (w, h) = (1360.0, 840.0);
+        let crop_w = ((crate::rightpage::RIGHT_RAIL_W + 470.0) * ppp) as u32;
+        for (theme, name) in [
+            (crate::theme::Theme::Light, "right_light.png"),
+            (crate::theme::Theme::Dark, "right_dark.png"),
+        ] {
+            let pages = [RightPage::Share, RightPage::Ai];
+            let mut sheet = image::RgbImage::new(crop_w * pages.len() as u32, (h * ppp) as u32);
+            for (i, page) in pages.into_iter().enumerate() {
+                let ctx = egui::Context::default();
+                let (mut app, mut frame) = headless_app(&ctx);
+                app.config.theme = theme;
+                crate::theme::apply_meta_theme(&ctx, theme);
+                crate::fonts::install(&ctx);
+                ctx.set_pixels_per_point(ppp);
+                for title in ["요약", "번역", "검수"] {
+                    app.add_node(title.to_string(), "p".to_string(), true);
+                    app.nodes.last_mut().unwrap().output = format!("{title} 결과");
+                }
+                app.results_open = true;
+                app.results_tab = page;
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+                let img = snap_shot(&ctx, screen, ppp, 6, |ctx| app.update(ctx, &mut frame));
+                let x = img.width().saturating_sub(crop_w);
+                let part = image::imageops::crop_imm(&img, x, 0, crop_w, img.height());
+                image::imageops::replace(
+                    &mut sheet,
+                    &part.to_image(),
+                    (i as u32 * crop_w).into(),
+                    0,
+                );
+            }
+            sheet.save(out_dir.join(name)).unwrap();
+        }
     }
 
     /// A sample report as the AI window's table view draws it, in a light and a dark
@@ -5646,7 +6045,8 @@ pub(crate) mod tests {
         run_frame(&mut app, &mut frame, &ctx, vec![]);
         app.add_node("밑에 깔린 카드".to_string(), "p".to_string(), true);
         settle(&mut app, &mut frame, &ctx);
-        let brand = "Symphony Canvas";
+        // The run page's count (the header's brand it read is gone).
+        let brand = "전체 1 · ON 1";
         let at = any_widget(&mut app, &mut frame, &ctx, |n| {
             n.value() == Some(brand) || n.label() == Some(brand)
         })
@@ -6053,6 +6453,70 @@ pub(crate) mod tests {
             "panel edge {edge} -> {}",
             app.central_rect.unwrap()[2]
         );
+    }
+
+    /// No row of the editor runs past its card, in any language: a long choice or a form's
+    /// name is cut short, and the button beside it stays in.
+    #[test]
+    fn no_row_of_the_editor_runs_out_of_its_card() {
+        let mut wide: Vec<String> = Vec::new();
+        let sets = [None, Some(32768)];
+        for (lang, tokens) in crate::i18n::Lang::ALL
+            .into_iter()
+            .flat_map(|l| sets.map(|s| (l, s)))
+        {
+            let ctx = egui::Context::default();
+            let (mut app, mut frame) = headless_app(&ctx);
+            app.config.lang = lang;
+            crate::fonts::install(&ctx);
+            inspector_on(&mut app, &mut frame, &ctx);
+            app.nodes[0].mode = NodeMode::FileWrite;
+            app.nodes[0].max_tokens = tokens;
+            app.nodes[0].temperature = tokens.map(|_| 1.25);
+            app.nodes[0].form_file =
+                Some(format!("C:/none/{}.xlsx", "아주 긴 양식 이름 ".repeat(6)));
+            settle(&mut app, &mut frame, &ctx);
+            for key in crate::inspector::SECTION_KEYS {
+                app.insp_jump = Some(key);
+                settle(&mut app, &mut frame, &ctx);
+            }
+            let edge = app.central_rect.unwrap()[2];
+            let button = t(lang, "양식 고르기");
+            let mut seen = false;
+            ctx.enable_accesskit();
+            let _ = crate::theme::test_pass(&ctx, frame_input(screen_rect(), vec![]), |c| {
+                App::update(&mut app, c, &mut frame);
+                let widgets: Vec<(egui::Id, egui::Rect)> = c.viewport(|v| {
+                    v.this_pass
+                        .widgets
+                        .get_layer(egui::LayerId::background())
+                        .map(|w| (w.id, w.rect))
+                        .collect()
+                });
+                // Where the full-width "run" button ends, the card's rows end.
+                let run = t(lang, "실행");
+                let label = |id| c.accesskit_node_builder(id, |n| n.label().map(str::to_string));
+                let end = widgets
+                    .iter()
+                    .filter(|(id, r)| {
+                        r.min.x > edge && label(*id).flatten().is_some_and(|l| l.contains(run))
+                    })
+                    .map(|(_, r)| r.max.x)
+                    .fold(0.0, f32::max);
+                for (id, r) in widgets {
+                    let Some(name) = label(id).flatten() else {
+                        continue;
+                    };
+                    seen |= name == button;
+                    if r.min.x > edge && r.min.x < end && r.max.x > end + 1.0 {
+                        wide.push(format!("{lang:?} {:.0}>{end:.0} {name}", r.max.x));
+                    }
+                }
+            });
+            ctx.disable_accesskit();
+            assert!(seen, "{lang:?}: the form's row is not there");
+        }
+        assert!(wide.is_empty(), "{wide:#?}");
     }
 
     /// With every section open the editor is at its full height, and the panel's own scroll
@@ -7451,7 +7915,7 @@ pub(crate) mod tests {
         app.config.saved_key = "META-SAVED".to_string();
         app.switch_provider(Provider::Claude);
         assert_eq!(app.config.endpoint, "https://api.anthropic.com/v1/messages");
-        assert_eq!(app.config.model, "claude-opus-5-5");
+        assert_eq!(app.config.model, "claude-opus-5-6");
         assert!(app.session_key.is_empty() && app.config.saved_key.is_empty());
         assert_eq!(app.api_key_value(), None, "Meta key would go to Anthropic");
         app.session_key = "CLAUDE".to_string();
@@ -7464,7 +7928,7 @@ pub(crate) mod tests {
             app.config.endpoint,
             "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         );
-        assert_eq!(app.config.model, "gemini-3.8-flash");
+        assert_eq!(app.config.model, "gemini-helium");
         assert_eq!(app.api_key_value(), None, "DeepSeek key would go to Google");
         assert_eq!(
             Provider::owning_endpoint(&app.config.endpoint),
@@ -13630,7 +14094,7 @@ for line in sys.stdin:
         app.nodes[0].provider = Some(Provider::Claude);
         app.nodes[1].provider = Some(Provider::Gemini);
         app.nodes[1].model = Some("gemini-3.6-flash".to_string());
-        assert_eq!(app.node_model(&app.nodes[0]), "claude-opus-5-5");
+        assert_eq!(app.node_model(&app.nodes[0]), "claude-opus-5-6");
         assert_eq!(app.node_model(&app.nodes[2]), "muse-spark-1.3");
         let timeout = std::time::Duration::from_secs(20);
         run_node_to_end(&mut app, 1);
@@ -16147,6 +16611,23 @@ for line in sys.stdin:
         app.nodes[1].inputs = vec![1];
         app.nodes[1].output =
             serde_json::json!({"winner_title": "답", "best_output": "좋은 답"}).to_string();
+        // One over the limit for a run is not asked for.
+        app.config.provider = crate::store::Provider::DeepSeek;
+        app.config.budget_tokens = 1;
+        app.spawn_skill_draft(2);
+        assert!(
+            app.skill_job.is_none() && app.status.contains("상한"),
+            "{}",
+            app.status
+        );
+        app.config.budget_tokens = 0;
+        app.config.model = "deepseek-flash".to_string();
+        app.config.endpoint = scripted_chat(vec![
+            serde_json::json!({"name": "report", "description": "d", "instructions": "# i",
+                "assertions": ["a"]})
+            .to_string(),
+        ]);
+        app.session_key = "test-key".to_string();
         app.spawn_skill_draft(2);
         let start = std::time::Instant::now();
         while app.skill_job.is_some() {
@@ -16155,6 +16636,9 @@ for line in sys.stdin:
             app.poll_jobs();
         }
         assert!(app.skill_report.contains("승인 전"), "{}", app.skill_report);
+        let judge = &app.nodes[1];
+        assert_eq!(judge.last_usage.map(|u| u.calls), Some(1), "paid for");
+        assert!(judge.last_cost.is_some_and(|c| c > 0.0));
         let draft = app
             .skills
             .iter()
@@ -16674,6 +17158,85 @@ for line in sys.stdin:
         assert!(app.blueprint_preview.is_none());
     }
 
+    /// A built-in plan is loaded by a press anywhere on its row (its words included), and
+    /// the window first opens at the side of the canvas with fewer cards on it.
+    #[test]
+    fn a_sample_is_picked_by_its_row_beside_the_cards() {
+        for (x, left) in [(20.0, false), (760.0, true)] {
+            let ctx = egui::Context::default();
+            let (mut app, mut frame) = headless_app(&ctx);
+            app.results_open = false;
+            app.menu_page = None;
+            app.add_node("A".to_string(), "p".to_string(), true);
+            app.nodes[0].pos = [x, 40.0];
+            for _ in 0..3 {
+                run_frame(&mut app, &mut frame, &ctx, vec![]);
+            }
+            app.blueprint_open = true;
+            app.blueprint_show_library = true;
+            // The list scrolls into view over some frames; a place found meanwhile moves.
+            for _ in 0..15 {
+                run_frame(&mut app, &mut frame, &ctx, vec![]);
+            }
+            let canvas = app.central_rect.unwrap();
+            let window = ctx
+                .memory(|m| m.area_rect(egui::Id::unique("modal-blueprint")))
+                .unwrap();
+            assert!(window.left() >= canvas[0] && window.right() <= canvas[2]);
+            let on_left = window.center().x < (canvas[0] + canvas[2]) / 2.0;
+            assert_eq!(on_left, left, "card at {x}: {window:?} on {canvas:?}");
+            if left {
+                continue;
+            }
+            // The row's description, not its name.
+            let name = t(app.config.lang, crate::samples::BUILTIN[0].name);
+            let about = t(app.config.lang, crate::samples::BUILTIN[0].about);
+            let row = any_widget(&mut app, &mut frame, &ctx, |n| {
+                n.label() == Some(name) && n.role() == egui::accesskit::Role::Button
+            });
+            assert!(row.is_some(), "the row is a button by the plan's name");
+            let at = any_widget(&mut app, &mut frame, &ctx, |n| {
+                n.label() == Some(about) || n.value() == Some(about)
+            })
+            .expect("the description");
+            press(&mut app, &mut frame, &ctx, at);
+            run_frame(&mut app, &mut frame, &ctx, vec![left_button(at, false)]);
+            run_frame(&mut app, &mut frame, &ctx, vec![]);
+            let loaded = &app.blueprint_preview.as_ref().expect("loaded").plan.title;
+            assert_eq!(loaded, "기사 요약·번역");
+        }
+    }
+
+    /// The five sites are one row; a press on one opens its page and copies the text where
+    /// the page takes none.
+    #[test]
+    fn the_sites_are_behind_one_row() {
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.add_node("A".to_string(), "p".to_string(), true);
+        app.nodes[0].output = "결과 글".to_string();
+        app.results_open = true;
+        app.results_tab = crate::rightpage::RightPage::Share;
+        for _ in 0..3 {
+            run_frame(&mut app, &mut frame, &ctx, vec![]);
+        }
+        let seen = |app: &mut App, frame: &mut eframe::Frame| {
+            any_widget(app, frame, &ctx, |n| n.label() == Some("LinkedIn"))
+        };
+        assert!(seen(&mut app, &mut frame).is_none(), "folded away");
+        let row = t(app.config.lang, "SNS에 올리기");
+        click_named(&mut app, &mut frame, &ctx, row);
+        assert!(seen(&mut app, &mut frame).is_some());
+        let copied = canvas_tables::click_named(&mut app, &mut frame, &ctx, "LinkedIn");
+        assert!(copied.concat().contains("결과 글"), "{copied:?}");
+        let opened = crate::gui::opened_in_test();
+        assert!(
+            opened.iter().any(|u| u.contains("linkedin.com")),
+            "{opened:?}"
+        );
+        assert!(seen(&mut app, &mut frame).is_none(), "folded again");
+    }
+
     /// An unusable answer is asked for once more; a second one fails without a preview.
     #[test]
     fn blueprint_unusable_answer_is_retried_once() {
@@ -16737,8 +17300,7 @@ for line in sys.stdin:
         let ctx = egui::Context::default();
         let (mut app, _frame) = headless_app(&ctx);
         let _ = std::fs::remove_file(crate::blueprint::library_path().unwrap());
-        let (name, json) = crate::blueprint::BUILTIN[0];
-        app.load_blueprint_json(name, json);
+        app.load_sample(0);
         let n = app.blueprint_preview.as_ref().unwrap().plan.nodes.len();
         app.blueprint_save_name = "내 계획".to_string();
         app.save_blueprint_preview();
@@ -16759,8 +17321,7 @@ for line in sys.stdin:
     fn blueprint_revision_needs_feedback_and_a_real_model() {
         let ctx = egui::Context::default();
         let (mut app, _frame) = headless_app(&ctx);
-        let (name, json) = crate::blueprint::BUILTIN[0];
-        app.load_blueprint_json(name, json);
+        app.load_sample(0);
         app.blueprint_feedback = "검수 단계 추가".to_string();
         app.spawn_blueprint_revise();
         assert!(app.blueprint_job.is_none(), "Mock cannot plan");
@@ -16859,14 +17420,13 @@ for line in sys.stdin:
     fn blueprint_preview_is_safe_while_a_request_runs() {
         let ctx = egui::Context::default();
         let (mut app, _frame) = headless_app(&ctx);
-        let (name, json) = crate::blueprint::BUILTIN[0];
-        app.load_blueprint_json(name, json);
+        app.load_sample(0);
+        let name = app.blueprint_preview.as_ref().unwrap().desc.clone();
         app.take_blueprint_part(new_batch(25), &chain_plan_json(0..10));
         assert!(app.blueprint_job.is_some());
         assert_eq!(app.add_blueprint_preview(), 0);
         assert!(app.blueprint_preview.is_some(), "the preview stays");
-        let (name2, json2) = crate::blueprint::BUILTIN[1];
-        app.load_blueprint_json(name2, json2);
+        app.load_sample(1);
         assert_eq!(app.blueprint_preview.as_ref().unwrap().desc, name);
     }
 
@@ -17302,7 +17862,12 @@ for line in sys.stdin:
             "{}",
             app.nodes[1].output
         );
-        // A template answers at once: it ran in the same poll.
+        // A template costs nothing: the spent budget does not skip it. It answers at once,
+        // but one frame takes such answers for 4 ms only: on a busy PC it is the next one.
+        let start = std::time::Instant::now();
+        while app.nodes[2].output.is_empty() && start.elapsed() < Duration::from_secs(5) {
+            app.poll_jobs();
+        }
         assert_eq!(
             app.nodes[2].output, "답",
             "a local step costs nothing and still runs"
@@ -18151,6 +18716,15 @@ for line in sys.stdin:
         assert!(!app.batch.is_active());
         assert_eq!(app.nodes[0].output, first);
         assert!(app.status.contains("녹화에서 재생 2개"), "{}", app.status);
+        assert!(!app.nodes[0].answer_cut());
+        // One cut off at the output limit still says so.
+        let mut cut = rec.clone();
+        cut.nodes[0].usage = Some(crate::llm::Usage {
+            cut: 1,
+            ..Default::default()
+        });
+        app.replay_run(cut, false);
+        assert!(app.nodes[0].reused && app.nodes[0].answer_cut());
         assert!(app.runctl.replay.is_none(), "over with the batch");
         // A changed prompt runs for real; the node after it is given something new too.
         app.nodes[0].prompt = "다른 질문".to_string();
@@ -21432,9 +22006,11 @@ for line in sys.stdin:
         app.add_node("하위".to_string(), "x".to_string(), true);
         let mut runner = crate::subcanvas::SubRunner {
             clients: Default::default(),
+            timed: None,
             models: Default::default(),
             default_provider: crate::store::Provider::Mock,
             cfg: app.job_config(),
+            media: Default::default(),
             vars: Vec::new(),
             stack: Vec::new(),
             outside: false,
@@ -21445,6 +22021,7 @@ for line in sys.stdin:
             mcp: Vec::new(),
             tools: Vec::new(),
             memory: Vec::new(),
+            skills: Default::default(),
         };
         runner.kb_names = app
             .config
@@ -21776,6 +22353,33 @@ for line in sys.stdin:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Who used the seven-page rail hears once where its make and edit pages went, and a
+    /// key they gave either page opens the node page; new settings never hear it.
+    #[test]
+    fn the_old_rail_is_told_once_and_its_keys_kept() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        assert!(app.config.rail5_noted, "new settings start told");
+        app.add_node("n".to_string(), "p".to_string(), true);
+        app.config.rail5_noted = false;
+        app.config
+            .keymap
+            .insert("page-edit".into(), "Ctrl+Shift+E".into());
+        assert!(app.save_now());
+        assert!(app.restore());
+        let node = crate::menupage::MenuPage::Node.label(app.config.lang);
+        assert!(app.status.contains(node), "{}", app.status);
+        assert!(app.status.contains("Alt+"), "{}", app.status);
+        assert_eq!(
+            app.config.keymap.get("page-node").map(String::as_str),
+            Some("Ctrl+Shift+E")
+        );
+        assert!(!app.config.keymap.contains_key("page-edit"));
+        assert!(app.save_now());
+        assert!(app.restore());
+        assert!(!app.status.contains(node), "told twice: {}", app.status);
+    }
+
     /// The "not saved to the document" mark survives a restart with the edits.
     #[test]
     fn the_document_change_mark_survives_a_restart() {
@@ -21939,7 +22543,7 @@ for line in sys.stdin:
         app.nodes[0].provider = Some(p);
         let refused = t(
             app.config.lang,
-            "API 키가 없어 실행하지 않았습니다: {names}. AI·키 설정에서 키를 넣으세요.",
+            "API 키가 없어 실행하지 않았습니다: {names}. {where}에서 키를 넣으세요.",
         )
         .split("{names}")
         .next()
@@ -21947,6 +22551,10 @@ for line in sys.stdin:
         .to_string();
         app.run_batch();
         assert!(app.status.starts_with(&refused), "{}", app.status);
+        // It names where the key goes, the settings' key tab (a header button it named
+        // is gone).
+        let tab = crate::state::SettingsTab::Model.label(app.config.lang);
+        assert!(app.status.contains(tab), "{}", app.status);
         assert_eq!(app.key_missing, vec![p]);
         // The key tab offers a box for that provider (the active one is Mock).
         let _ = crate::theme::test_pass(&ctx, frame_input(screen_rect(), vec![]), |ctx| {
@@ -22026,6 +22634,29 @@ for line in sys.stdin:
         };
         assert!(crate::run::usage_compact(&app.nodes, app.batch.done()).is_none());
         app.batch = crate::state::BatchState::Idle;
+    }
+
+    /// No key for what would run: one warning row at the top of the run page that opens
+    /// the key box (the header's chip and button it replaced are gone).
+    #[test]
+    fn a_missing_key_is_one_row_that_opens_the_key_box() {
+        let Some(p) = keyless_provider() else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        app.session_keys.clear();
+        app.session_key.clear();
+        app.config.profiles.clear();
+        app.config.provider = p;
+        settle(&mut app, &mut frame, &ctx);
+        let lang = app.config.lang;
+        let row = crate::menupage::unmarked(t(lang, "○ 키 없음: {names}"))
+            .replace("{names}", p.label(lang));
+        click_named(&mut app, &mut frame, &ctx, &row);
+        assert!(app.show_settings, "the key box did not open");
+        assert_eq!(app.settings_tab, crate::state::SettingsTab::Model);
+        assert_eq!(app.key_missing, vec![p]);
     }
 
     /// The default provider with no key is never "key OK", even with no ON node.

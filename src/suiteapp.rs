@@ -67,6 +67,8 @@ impl App {
                 // send and a node fed outside text ran past its check).
                 c.output = now.output.clone();
                 c.prev_output = now.prev_output.clone();
+                c.output_edited = now.output_edited;
+                c.kept_edit = now.kept_edit.clone();
                 c.run_count = now.run_count;
                 c.last_done = now.last_done;
                 c.last_secs = now.last_secs;
@@ -204,6 +206,17 @@ impl App {
             self.status = t(lang, "평가할 노드가 없습니다.").to_string();
             return;
         };
+        // One that does not run: its answer from before passed as every row's (12-22, R5).
+        if let Some(n) = self.nodes.iter().find(|n| n.id == target)
+            && (!n.enabled || n.lacks_prompt())
+        {
+            self.status = t(
+                lang,
+                "평가할 노드 '{title}'이(가) 꺼져 있거나 비어 있어 시작하지 않았습니다.",
+            )
+            .replace("{title}", &n.title);
+            return;
+        }
         // The whole suite against the limits: one canvas run per row.
         if self.config.budget_usd > 0.0 || self.config.budget_tokens > 0 {
             let ids: Vec<usize> = crate::node::runnable_ids(&self.nodes, &[]);
@@ -263,10 +276,27 @@ impl App {
             self.suite_drive = Some(drive);
             return;
         }
+        // A row stopped on the way was not graded: it counted as a failed one, and the next
+        // comparison said the canvas had got worse (12-23, r10).
+        let cut = drive.running
+            && drive.stop
+            && self.runctl.finished.as_ref().is_some_and(|rec| {
+                Some(&rec.id) == self.runctl.last_run_id.as_ref()
+                    && rec.state == crate::runctl::RunState::Cancelled
+            });
+        if cut {
+            drive.running = false;
+        }
         if drive.running {
             drive.running = false;
             let index = drive.next - 1;
-            let node = self.nodes.iter().find(|n| n.id == drive.target);
+            // Only what this row's run answered: a node it did not reach still has the
+            // answer of the row before.
+            let ran = self.runctl.finished.as_ref().is_some_and(|rec| {
+                Some(&rec.id) == self.runctl.last_run_id.as_ref()
+                    && rec.nodes.iter().any(|n| n.id == drive.target && !n.skipped)
+            });
+            let node = self.nodes.iter().find(|n| ran && n.id == drive.target);
             let output = node.map(|n| n.output.clone()).unwrap_or_default();
             let failed = node.is_none_or(|n| {
                 crate::node::is_failed_output(&n.output) || n.output.trim().is_empty()
@@ -290,20 +320,26 @@ impl App {
             drive.out.rows.push(row);
         }
         if drive.stop || drive.next >= drive.rows.len() {
-            drive.out.stopped = drive.next < drive.rows.len();
+            drive.out.stopped = cut || drive.next < drive.rows.len();
             self.finish_suite(drive.out);
             return;
         }
         self.runctl.vars_override = Some(evals::row_vars(&drive.rows[drive.next]));
         self.runctl.vars_from_suite = true;
         let before = self.runctl.last_run_id.clone();
+        // In link order whatever the run mode: side by side, each node read what the row
+        // before had left in its inputs (12-22, R6).
+        self.runctl.force_chain = true;
         self.run_batch();
         let started = self.runctl.last_run_id != before;
+        self.runctl.force_chain = started && self.batch.is_active();
         drive.next += 1;
         if !started {
             // Refused (a limit, an untrusted canvas, nothing to run): the suite ends here.
             self.runctl.vars_override = None;
             self.runctl.vars_from_suite = false;
+            // "Run anyway" would run this one row, outside the suite.
+            self.runctl.blocked = None;
             drive.out.stopped = true;
             let why = self.status.clone();
             self.finish_suite(drive.out);

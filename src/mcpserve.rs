@@ -40,11 +40,18 @@ pub struct CanvasServer {
     pub port: u16,
     pub calls: mpsc::Receiver<CanvasCall>,
     stop: Arc<AtomicBool>,
+    listener: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for CanvasServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Until its thread is done the port is taken: the server a new token started right
+        // after could not open it, and nothing tried again (12-22, N7). It looks at `stop`
+        // every 50 ms.
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.join();
+        }
     }
 }
 
@@ -163,7 +170,7 @@ pub fn start(
     let worker_stop = Arc::clone(&stop);
     let wake = Arc::new(wake);
     let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    std::thread::Builder::new()
+    let listener = std::thread::Builder::new()
         .name("canvas-mcp".to_string())
         .spawn(move || {
             while !worker_stop.load(Ordering::Relaxed) {
@@ -202,6 +209,7 @@ pub fn start(
         port,
         calls: rx,
         stop,
+        listener: Some(listener),
     })
 }
 
@@ -265,6 +273,27 @@ fn read_request(stream: &mut TcpStream) -> Result<(String, String), String> {
         buf.extend_from_slice(&chunk[..n]);
         if let Some(split) = find(&buf, b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&buf[..split]).to_string();
+            // A body sent in pieces, with no length: read as none, the call was refused as
+            // not JSON (12-22, N3).
+            if header(&head, "transfer-encoding")
+                .is_some_and(|v| v.to_ascii_lowercase().ends_with("chunked"))
+            {
+                let mut sent = buf.split_off(split + 4);
+                loop {
+                    if let Some(body) = whole_chunks(&sent)? {
+                        return Ok((head, String::from_utf8_lossy(&body).to_string()));
+                    }
+                    // Each piece has its size line on top of what it carries.
+                    if sent.len() > 2 * MAX_BODY {
+                        return Err("the request is too large".to_string());
+                    }
+                    let n = read(stream, &mut chunk)?;
+                    if n == 0 {
+                        return Err("the connection closed before the request ended".to_string());
+                    }
+                    sent.extend_from_slice(&chunk[..n]);
+                }
+            }
             let len = header(&head, "content-length")
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(0);
@@ -290,6 +319,36 @@ fn read_request(stream: &mut TcpStream) -> Result<(String, String), String> {
         if buf.len() > 64 * 1024 {
             return Err("the header is too large".to_string());
         }
+    }
+}
+
+/// The body of `sent`, a chunked one (size in hex, the bytes, a line end, … a size of 0):
+/// None while more is to come.
+fn whole_chunks(mut sent: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let mut body = Vec::new();
+    loop {
+        let Some(line) = find(sent, b"\r\n") else {
+            return Ok(None);
+        };
+        let size = String::from_utf8_lossy(&sent[..line]);
+        // `;name=value` after the size is an extension nobody here reads.
+        let size = size.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size, 16)
+            .map_err(|_| "the request body is not chunked as its header says".to_string())?;
+        if size == 0 {
+            return Ok(Some(body));
+        }
+        if size > MAX_BODY || body.len() + size > MAX_BODY {
+            return Err("the request is too large".to_string());
+        }
+        let Some(piece) = sent.get(line + 2..line + 2 + size) else {
+            return Ok(None);
+        };
+        body.extend_from_slice(piece);
+        sent = match sent.get(line + 2 + size + 2..) {
+            Some(rest) => rest,
+            None => return Ok(None),
+        };
     }
 }
 
@@ -1043,5 +1102,42 @@ mod tests {
             serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "nope/x"}),
         );
         assert_eq!(status, 200, "the older era keeps 200 + error");
+    }
+
+    /// 2026-12-22, N3: a body sent in chunks is read, whatever pieces it comes in. N7: once
+    /// a server is dropped its port is free at once.
+    #[test]
+    fn a_chunked_request_is_read() {
+        use std::io::{Read as _, Write as _};
+        let server = start(0, "tok".into(), || {}).unwrap();
+        let port = server.port;
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+        let ask = |sent: &str| {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                .unwrap();
+            let head = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n";
+            s.write_all(format!("{head}{sent}").as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        };
+        let whole = ask(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+        assert!(whole.starts_with("HTTP/1.1 200"), "{whole}");
+        let (a, b) = body.split_at(40);
+        let chunked = ask(&format!(
+            "Transfer-Encoding: chunked\r\n\r\n{:x};x=1\r\n{a}\r\n{:X}\r\n{b}\r\n0\r\n\r\n",
+            a.len(),
+            b.len()
+        ));
+        assert!(chunked.starts_with("HTTP/1.1 200"), "{chunked}");
+        assert_eq!(whole_chunks(b"4\r\nab"), Ok(None), "more is to come");
+        assert!(whole_chunks(b"zz\r\nab").is_err());
+        assert!(whole_chunks(format!("{:x}\r\n", MAX_BODY + 1).as_bytes()).is_err());
+        for _ in 0..5 {
+            drop(start(0, "t".into(), || {}).unwrap());
+        }
+        drop(server);
+        assert!(start(port, "new".into(), || {}).is_ok(), "the port is free");
     }
 }

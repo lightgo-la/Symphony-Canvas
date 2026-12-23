@@ -225,7 +225,7 @@ pub(crate) fn write_picture(image: &egui::ColorImage, path: &Path) -> Result<[u3
     picture
         .write_to(&mut bytes, format)
         .map_err(|e| e.to_string())?;
-    std::fs::write(path, bytes.into_inner()).map_err(|e| e.to_string())?;
+    crate::knowledge::write_atomic(path, &bytes.into_inner())?;
     Ok([w, h])
 }
 

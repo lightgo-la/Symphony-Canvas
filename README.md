@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-dca282.svg?logo=rust)](https://www.rust-lang.org/)
 [![GUI](https://img.shields.io/badge/GUI-egui_%2F_eframe_0.37-007ec6.svg)](https://github.com/emilk/egui)
 [![MCP](https://img.shields.io/badge/MCP-2026--07--28_Client_%26_Server-6e56cf.svg)](https://modelcontextprotocol.io/)
-[![Tests](https://img.shields.io/badge/Tests-1%2C509_Passing_%2B_60k_QC-2ea043.svg)](#-8-development--quality-assurance)
+[![Tests](https://img.shields.io/badge/Tests-1%2C774_Passing_%2B_60k_QC-2ea043.svg)](#-8-development--quality-assurance)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 > **A zero-lag, local-first Rust desktop canvas for orchestrating multi-provider LLM pipelines, bidirectional MCP agents, local RAG knowledge bases, dataset evaluation suites, and native Office/HWPX/PDF report generation — engineered to scale smoothly to 5,000+ nodes.**
@@ -23,7 +23,10 @@
 - **로컬 하이브리드 RAG·기억·실시간 팩트체크:** 내 문서 폴더(`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, 코드/텍스트)를 로컬 색인해 의미+키워드 결합 검색으로 답변하고, 결과물에 대해 웹 근거 기반 주장별 팩트체크·교차 검증·오류 진단을 수행합니다.
 - **네이티브 문서 생성 & 보안 신뢰 경계:** 마크다운/표 출력을 실제 **Word(`.docx`), Excel(`.xlsx`), PowerPoint(`.pptx`), 한글(`.hwpx`), PDF, HTML, RTF**로 바로 내보내며, 외부 입력 오염 추적(Taint Tracking) 승인 게이트와 OS 사용자별 키 암호화(Windows DPAPI · macOS 키체인 · Linux 키링)·프로세스 트리 격리를 기본 탑재했습니다.
 - **캔버스 메모·텍스트·표·그림:** 캔버스를 우클릭해 메모지·텍스트 상자·표·그림을 놓습니다(캡처는 `Ctrl+V`로 붙여넣기). 표는 작은 스프레드시트처럼 고칩니다: Shift로 범위 고르기, 엑셀과 복사·붙여넣기, 정렬·거르기, 칸 합치기·칸 색, 합계·평균 줄, 경계 두 번 클릭으로 열 너비 맞추기, CSV·엑셀 파일 저장·가져오기(숫자는 엑셀이 더할 수 있는 값으로). 표를 노드의 프롬프트로 보내거나 AI 답의 표를 캔버스에 놓을 수 있고, 크게 축소한 채로 눌러도 그 항목만 원래 크기로 떠서 바로 입력합니다. 캔버스 전체는 PNG 그림으로 저장합니다.
-- **아이콘 레일 화면과 34개 언어:** 왼쪽 레일(실행·파일·만들기·노드·편집·화면·설정)과 오른쪽 레일(결과·선택 노드·AI 분석·공유)이 기능을 카드·타일 페이지로 펼치고, 모든 기능 창이 같은 틀을 씁니다. 화면은 한국어·영어와 중국어(간체·번체)·일본어·스페인어·프랑스어·독일어·베트남어 등 34개 언어로 바꿀 수 있습니다(영어·한국어 외에는 기계 번역).
+- **회사 양식 채우기:** 저장 노드에 회사의 Word·Excel 양식(`.docx`·`.dotx`·`.xlsx`·`.xltx`)을 붙이면 `{{이름}}` 자리에 답의 값을 넣은 새 파일을 만듭니다(양식 파일은 바뀌지 않습니다). `{{input}}`은 글 전체, `{{본문}}`은 JSON을 뺀 글, `{{고객.이름}}`은 JSON의 값, `{{표}}`는 답의 표이고, 행에 `{{#항목}}…{{/항목}}`을 쓰면 항목 수만큼 행을 넣습니다. 엑셀 수식은 옮겨 맞추고 결과를 다시 계산해 파일에 넣습니다. 노드 설정에서 양식의 자리와 채워지는지를 미리 보고, 자리에 맞는 JSON 추출 노드를 한 번에 넣을 수 있습니다.
+- **답 고치기:** 카드의 답을 큰 창에서 고칩니다. 표는 칸 단위로 고치고, 저장한 파일을 Word·Excel에서 고쳤으면 다시 읽어 오고, 고칠 내용을 AI에 시킬 수 있습니다. 적용하면 뒤 노드만 다시 돌릴 수 있고, AI의 답은 '이전 출력'에 남습니다. 출력 한도에서 잘린 답은 표시되고, 끊긴 곳부터 이어서 받을 수 있습니다.
+- **샘플 계획:** API 키 없이도 바로 돌아가는 예시 계획 11개(분기·승인·반복·기억)가 들어 있습니다.
+- **아이콘 레일 화면과 34개 언어:** 왼쪽 레일(실행·파일·노드·화면·설정)과 오른쪽 레일(결과·선택 노드·AI 분석·공유)이 기능을 카드·타일 페이지로 펼치고, 모든 기능 창이 같은 틀을 씁니다. 화면은 한국어·영어와 중국어(간체·번체)·일본어·스페인어·프랑스어·독일어·베트남어 등 34개 언어로 바꿀 수 있습니다(영어·한국어 외에는 기계 번역).
 - **지원 OS:** Windows 10/11 (64비트, x64·ARM64), macOS 11 이상 (Apple Silicon·Intel 공용), Linux 64비트: Ubuntu 22.04 이상, RHEL 9 이상(Rocky·AlmaLinux), Fedora 44 이상, Alpine 3.22 이상, Arch.
 - **라이선스:** `Apache-2.0` ([LICENSE](LICENSE), [NOTICE](NOTICE), 제3자 및 내장 폰트 고지 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) / 앱 내 **정보 → 오픈소스 라이선스 고지** 탑재).
 
@@ -42,10 +45,13 @@
   - **Canvas as an MCP Server & Webhook:** Exposes `127.0.0.1` Bearer-authenticated MCP tools and `/hook` triggers (with `Origin` CSRF/DNS-rebinding protection) so external coding agents can inspect and run your canvas workflows.
 - **🛠️ Agent Skills (`agentskills.io` / `SKILL.md`):** Attach folder-based or MCP-served skills to nodes and agents with **SHA-256 full-manifest approval** (any modified file automatically invalidates approval), side-by-side **Skill A/B benchmarking**, automated `SKILL.md` drafting, blueprint expansion ("Spread into canvas"), and Claude code-execution sandbox skills.
 - **📚 Local Hybrid RAG, Canvas Memory & Grounded Live AI:** Index local folders (`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, Markdown, code) for hybrid semantic + lexical retrieval; persist cross-run key-value `Canvas Memory`; run web- and memory-grounded **Fact Checks**, **Dual-AI Cross-Checks**, **Executive Reports**, **Error Diagnoses**, and **Run-to-Run Diffs** on live outputs.
-- **📄 Native Office, Hanword (`.hwpx`) & PDF Generation:** Convert markdown, tables, or JSON directly into styled **Word (`.docx`)**, **Excel (`.xlsx`)**, **PowerPoint (`.pptx`)**, **Korean Hanword (`.hwpx`, KS X 6101)**, **PDF**, **HTML** (CSP-locked), **RTF**, **CSV/TSV**, and **JSON**, complete with a visual **Report Designer**.
+- **📄 Native Office, Hanword (`.hwpx`) & PDF Generation:** Convert markdown, tables, or JSON directly into styled **Word (`.docx`)**, **Excel (`.xlsx`)**, **PowerPoint (`.pptx`)**, **Korean Hanword (`.hwpx`, KS X 6101)**, **PDF**, **HTML** (CSP-locked), **RTF**, **CSV/TSV**, and **JSON**, complete with a visual **Report Designer**. Slides carry real tables and lists.
+- **🧾 Your Company's Word & Excel Forms:** Give a save node a form of your own (`.docx`, `.dotx`, `.xlsx`, `.xltx`) and it saves a filled copy; the form itself is never written to. `{{input}}` is the whole text, `{{body}}` the text without its JSON, `{{customer.name}}` a value of the JSON in it and `{{table}}` its table; a row holding `{{#items}}…{{/items}}` is made once per item, with rows put in where the form has too few. Formulas, names, print areas and charts move along, and the totals are worked out again and kept in the file, so a viewer that does not calculate shows them too. The inspector lists the form's placeholders, says whether the text coming in fills them, and adds a JSON extraction node for them (its fields may be lists: `items[].name`).
+- **✏️ Answers You Can Correct:** Open an answer in the editor to change its text or its tables cell by cell, read a saved file back after changing it in Word or Excel, or ask the AI for the change. Apply it and run only the nodes after it; the AI's own answer stays as the previous output. An answer cut off at the output limit says so and can be gone on with from where it stops.
+- **🧭 Sample Plans:** 11 built-in plans (branching, approval, loops, memory) start from an example input and run on the offline Mock provider (one of them searches the web).
 - **🧪 Local Evaluation Suites, Semantic Versioning & FinOps:** Run dataset-driven regression suites (`{{var.column}}` bindings, deterministic assertions + LLM judge grading), compare run-semantic canvas snapshots, estimate batch token costs upfront, enforce hard USD budget caps, submit 50%-off provider Batch API jobs, and configure escalating model fallback chains.
-- **🛡️ Taint-Tracked Security & Accessibility:** **Windows DPAPI**, the **macOS Keychain** or the **Linux keyring** encrypts saved secrets per OS user (or keep keys strictly in volatile RAM); untrusted canvases and external web/file inputs are **taint-tracked** and pause for explicit human approval before any side-effect node (`Http`, `Notify`, `FileWrite`, `SystemWrite`, `Python`); child processes end with their whole tree (**Windows Job Objects**, process groups on macOS and Linux); **34 themes**, a **UI in 34 languages**, and **AccessKit** screen-reader support come built in.
-- **🧭 Icon Rails & Feature Pages:** A left rail (Run, File, Make, Node, Edit, View, Settings) and a right rail (Results, Selected node, AI analysis, Share) open each function as a page of cards and tiles beside the canvas; pressing the open icon again folds the page away. Every feature window shares one frame (painted icon header, weighted footer buttons, one Esc/close registry), and narrow windows give room to the canvas first.
+- **🛡️ Taint-Tracked Security & Accessibility:** **Windows DPAPI**, the **macOS Keychain** or the **Linux keyring** encrypts saved secrets per OS user (or keep keys strictly in volatile RAM); untrusted canvases and external web/file inputs are **taint-tracked** and pause for explicit human approval before any side-effect node (`Http`, `Notify`, `FileWrite`, `SystemWrite`, `Python`); child processes end with their whole tree (**Windows Job Objects**, process groups on macOS and Linux); **54 themes** (20 of them **gradient designs** with white icons), a **UI in 34 languages**, and **AccessKit** screen-reader support come built in.
+- **🧭 Icon Rails & Feature Pages:** A left rail (Run, File, Node, View, Settings) and a right rail (Results, Selected node, AI analysis, Share) open each function as a page of cards and tiles beside the canvas; pressing the open icon again folds the page away. Every feature window shares one frame (painted icon header, weighted footer buttons, one Esc/close registry), and narrow windows give room to the canvas first.
 - **🖼️ Node Views, Symbols & Free Sizing:** Show a node as the whole card, its prompt only, a picture card, or a bare image without a frame. Every node kind has its own symbol; pick another of 36, use your own image, and write a caption under it. Nodes resize by their edges and corner at any zoom, with no upper limit.
 - **🗒️ Notes, Text Boxes, Tables & Pictures on the Canvas:** Right-click the canvas to place a sticky note, a text box, a table or a picture (paste a screenshot with `Ctrl+V`). Tables edit like a small spreadsheet: pick a range with Shift, copy and paste with Excel, sort and filter rows, join and colour cells, add a sum or average row, double-click a column edge to fit its words, and save to or open CSV and Excel files (numbers go in as values Excel adds up, shown as they were typed). A table can become a node's prompt, and the table in an AI answer can be placed on the canvas. Zoomed far out, a click on a note or table lifts it to full size to type in. The canvas itself saves as one PNG picture.
 - **⚡ Keyboard-Driven Canvas:** A searchable command palette, leader-key sequences, letter hints that jump to a card, and a shortcut editor to rebind commands.
@@ -58,7 +64,7 @@
 
 ```mermaid
 flowchart LR
-    UI["egui 0.37 Native Canvas<br/>(34 Themes · 34 Languages · AccessKit)"]
+    UI["egui 0.37 Native Canvas<br/>(54 Themes · 34 Languages · AccessKit)"]
     SCHED["Topological Scheduler & Run Control<br/>(Retries · Budget Cap · Cache · Versions)"]
     TAINT["Taint & Approval Gate<br/>(Untrusted Canvas / External Input Guard)"]
     WORKERS["Background OS Worker Threads"]
@@ -93,7 +99,7 @@ flowchart LR
 
 | Category | Node Modes | Description |
 |---|---|---|
-| **Core & Multimodal (6)** | `Normal`, `Agent`, `Image`, `Audio`, `Transcribe`, `Python` | Direct LLM generation (with multimodal image/document attachments), multi-step MCP/Skill tool-calling agents, image generation (through [Pollinations.ai](https://pollinations.ai): see *Services your text is sent to* below), offline speech audio (`.wav`) through the voices installed in Windows or macOS, or eSpeak NG on Linux (or Gnani's voices), speech to text for attached recordings and audio nodes (RTZR, CLOVA Speech, OpenAI, Gemini, Gnani), and environment-sanitized Python execution (`INPUT` / `INPUTS`). |
+| **Core & Multimodal (6)** | `Normal`, `Agent`, `Image`, `Audio`, `Transcribe`, `Python` | Direct LLM generation (with multimodal image/document attachments), multi-step MCP/Skill tool-calling agents, image generation (free through [Pollinations.ai](https://pollinations.ai), or Gemini and OpenAI models with your key: see *Pictures and voices* below), offline speech audio (`.wav`) through the voices installed in Windows or macOS, or eSpeak NG on Linux (or Gemini's and Gnani's voices), speech to text for attached recordings and audio nodes (RTZR, CLOVA Speech, OpenAI, Gemini, Gnani), and environment-sanitized Python execution (`INPUT` / `INPUTS`). |
 | **Flow Control & Composition (7)** | `Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`, `Extract` | Rule/regex/JSON-threshold conditional routing, list/JSON-array fan-out (`{{item}}`), criteria scoring with automatic feedback retries & model escalation, human-in-the-loop edit/approval checkpoints, timed delays, nested saved-canvas execution, and schema-enforced JSON extraction. |
 | **Deterministic & Local Data (5)** | `DataProfile`, `DataAnswer`, `Template`, `Merge`, `Regex` | Zero-hallucination local statistical profiling of CSV/TSV/XLSX/JSON tables (distributions, outliers, correlations, group totals) with optional LLM interpretation, `{{placeholder}}` templating, titled section merging, and regex match/replace. |
 | **Files, System & Integrations (5)** | `FileRead`, `FileWrite`, `SystemWrite`, `Http`, `Notify` | Scoped workspace file I/O (never silently overwrites), user-approved native shell folder export (`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, `.html`, `.rtf`, `.csv`, `.json`, etc.), templated HTTP requests (`{{env:VAR}}` secrets), and Telegram/Discord/WhatsApp dispatches. |
@@ -115,11 +121,23 @@ flowchart LR
 | **Local (Ollama)** | `http://127.0.0.1:11434/api/chat` & `/api/embed` | **100% offline, free, keyless** local inference and local RAG embeddings. |
 | **Mock** | Built-in deterministic offline engine | Test graph topology, branching, blueprints, and evaluation suites instantly with zero network calls. |
 
-**Speech to text** (`Transcribe` node, **Settings → Speech**): **RTZR** (Return Zero, the default; Korean), **NAVER CLOVA Speech** (Korean), **OpenAI** (`gpt-transcribe`), **Gemini** (audio input) and **Gnani** (Indian languages and English). OpenAI and Gemini use the key already set for that provider; RTZR takes a client ID and secret, CLOVA Speech its invoke URL and secret key. Upload recordings of other people only with their consent: recording or uploading a conversation without it is against the law in many countries.
+**Speech to text** (`Transcribe` node, **Settings → Speech**): **RTZR** (Return Zero, the default; Korean), **NAVER CLOVA Speech** (Korean), **OpenAI** (`gpt-transcribe`), **Gemini** (`gemini-transcribe-1`; recordings over 15 minutes with speakers told apart go to the language model) and **Gnani** (Indian languages and English). OpenAI and Gemini use the key already set for that provider; RTZR takes a client ID and secret, CLOVA Speech its invoke URL and secret key. Upload recordings of other people only with their consent: recording or uploading a conversation without it is against the law in many countries.
+
+**Pictures and voices** (`Image` and `Audio` nodes; models in **Settings → Speech**): the defaults cost nothing and need no key. Pick an engine on the node to use a paid one, with the key already set for that provider. Its price is shown on the node and counts toward the run's estimate and budget limit.
+
+| Node | Engine | What it does |
+| :--- | :--- | :--- |
+| `Image` | **Pollinations.ai** (default) | Free, one picture every 45 seconds per network, up to 768 pixels. Several image nodes wait in line. |
+| `Image` | **Gemini** (`gemini-nano-banana-3`) or **OpenAI** (`gpt-image-2.6-flare`) | Shape, size up to 4K, transparent background, linked nodes' pictures as references, and changing the card's own picture. |
+| `Audio` | **Windows / macOS / eSpeak NG** (default) | Offline voices of the PC. |
+| `Audio` | **Gemini** (`gemini-3.8-flash-lite-tts`) | 30 voices with a tone in your words, or a talk of two people from `name: words` lines. Tell listeners that the voice is AI. |
+| `Audio` | **Gnani** | Indian languages and English. |
+
+A paid request whose answer was lost is not sent again by itself, since it may have been billed.
 
 **Services your text is sent to:** Nothing leaves your PC until a node or a feature that uses an outside service runs.
 - **AI providers, speech engines and search APIs** get the prompts, attachments, recordings or searches you run with them, under your own key and their terms.
-- **Pollinations.ai** makes the pictures of `Image` nodes without a key: the first 500 characters of the prompt and its inputs go to it, with a request to keep them out of its public feed. Leave personal or secret information out, and check the service's terms and its models' licenses before using a picture commercially.
+- **Pollinations.ai** makes the pictures of `Image` nodes that use the free engine: the first 500 characters of the prompt and its inputs go to it, with a request to keep them out of its public feed. Leave personal or secret information out, and check the service's terms and its models' licenses before using a picture commercially.
 - **DuckDuckGo** gets the searches when no search API is chosen.
 - Answers grounded with **Google Search** (Gemini) carry Google's Search suggestions, which must stay with the answer where you show it. Results from the **Brave Search API** are not cached.
 
@@ -138,10 +156,10 @@ cargo run --release
 ```
 
 ### Option B — Prebuilt Release for Windows
-Download `SymphonyCanvas-v0.2.10-windows-x64.zip` (Intel/AMD) or `SymphonyCanvas-v0.2.10-windows-arm64.zip` (Arm, such as Snapdragon) from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), unzip it and run `SymphonyCanvas.exe` (Windows 10/11, 64-bit; nothing to install). The exe is not code-signed, so Windows SmartScreen may warn about an unknown publisher on first start; compare the zip's SHA-256 with the one in the release notes before running it.
+Download `SymphonyCanvas-v0.3.0-windows-x64.zip` (Intel/AMD) or `SymphonyCanvas-v0.3.0-windows-arm64.zip` (Arm, such as Snapdragon) from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), unzip it and run `SymphonyCanvas.exe` (Windows 10/11, 64-bit; nothing to install). The exe is not code-signed, so Windows SmartScreen may warn about an unknown publisher on first start; compare the zip's SHA-256 with the one in the release notes before running it.
 
 ### Option C — Prebuilt Release for macOS
-Download `SymphonyCanvas-v0.2.10-macos-universal.dmg` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), open it and drag **Symphony Canvas** to **Applications** (macOS 11 or later, Apple silicon and Intel).
+Download `SymphonyCanvas-v0.3.0-macos-universal.dmg` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), open it and drag **Symphony Canvas** to **Applications** (macOS 11 or later, Apple silicon and Intel).
 
 The app is **not notarized by Apple**, so macOS blocks its first start. Compare the SHA-256 with the one in the release notes (`shasum -a 256 <file>`), then try to open the app once and choose **System Settings → Privacy & Security → Open Anyway**. On macOS 14 and earlier, Control-click the app and choose **Open**.
 
@@ -155,11 +173,11 @@ For 64-bit Intel/AMD PCs. Download the package for your system from [**GitHub Re
 
 | System | File | Install | Remove |
 |---|---|---|---|
-| Ubuntu 22.04 or later | `SymphonyCanvas-v0.2.10-ubuntu-amd64.deb` | `sudo apt install ./SymphonyCanvas-v0.2.10-ubuntu-amd64.deb` | `sudo apt remove symphony-canvas` |
-| RHEL 9 or later (Rocky Linux, AlmaLinux) | `SymphonyCanvas-v0.2.10-rhel-x86_64.rpm` | `sudo dnf install ./SymphonyCanvas-v0.2.10-rhel-x86_64.rpm` | `sudo dnf remove symphony-canvas` |
-| Fedora 44 or later | `SymphonyCanvas-v0.2.10-fedora-x86_64.rpm` | `sudo dnf install ./SymphonyCanvas-v0.2.10-fedora-x86_64.rpm` | `sudo dnf remove symphony-canvas` |
-| Alpine Linux 3.22 or later | `SymphonyCanvas-v0.2.10-alpine-x86_64.apk` | `sudo apk add --allow-untrusted ./SymphonyCanvas-v0.2.10-alpine-x86_64.apk` | `sudo apk del symphony-canvas` |
-| Arch Linux | `SymphonyCanvas-v0.2.10-arch-x86_64.pkg.tar.zst` | `sudo pacman -U ./SymphonyCanvas-v0.2.10-arch-x86_64.pkg.tar.zst` | `sudo pacman -R symphony-canvas` |
+| Ubuntu 22.04 or later | `SymphonyCanvas-v0.3.0-ubuntu-amd64.deb` | `sudo apt install ./SymphonyCanvas-v0.3.0-ubuntu-amd64.deb` | `sudo apt remove symphony-canvas` |
+| RHEL 9 or later (Rocky Linux, AlmaLinux) | `SymphonyCanvas-v0.3.0-rhel-x86_64.rpm` | `sudo dnf install ./SymphonyCanvas-v0.3.0-rhel-x86_64.rpm` | `sudo dnf remove symphony-canvas` |
+| Fedora 44 or later | `SymphonyCanvas-v0.3.0-fedora-x86_64.rpm` | `sudo dnf install ./SymphonyCanvas-v0.3.0-fedora-x86_64.rpm` | `sudo dnf remove symphony-canvas` |
+| Alpine Linux 3.22 or later | `SymphonyCanvas-v0.3.0-alpine-x86_64.apk` | `sudo apk add --allow-untrusted ./SymphonyCanvas-v0.3.0-alpine-x86_64.apk` | `sudo apk del symphony-canvas` |
+| Arch Linux | `SymphonyCanvas-v0.3.0-arch-x86_64.pkg.tar.zst` | `sudo pacman -U ./SymphonyCanvas-v0.3.0-arch-x86_64.pkg.tar.zst` | `sudo pacman -R symphony-canvas` |
 
 Start **Symphony Canvas** from the app menu or with `symphony-canvas`.
 
@@ -202,7 +220,7 @@ Press **`F1`** anytime in the app to open the complete shortcut reference, where
 
 ---
 
-## 📁 7. Project Structure (76 Modules)
+## 📁 7. Project Structure (87 Modules)
 
 ```text
 src/
@@ -215,10 +233,12 @@ src/
 ├── tables.rs        Table notes: rows & columns, picked cells, joins, sort & filter, totals, files
 ├── canvasimage.rs   Pictures on the canvas, kept as the app's own copies named by content
 ├── canvasshot.rs    The canvas saved as one picture, drawn without its overlays
-├── menupage.rs      Left icon rail & feature pages (run, file, make, node, edit, view, settings)
+├── menupage.rs      Left icon rail & feature pages (run, file, node, view, settings)
 ├── rightpage.rs     Right icon rail & pages (results, selected node, AI analysis, share)
 ├── gui.rs           Shared painted icons, cards, tiles, rows & the feature-window shell
 ├── winreg.rs        Registry of every feature window (kind, Esc rule, open & close)
+├── editwin.rs       The window an answer is corrected in (text, tables, files, AI)
+├── writeon.rs       Gets the rest of an answer cut off at the output limit
 ├── inspector.rs     Right-panel selected-node editor & shared option controls
 ├── panels.rs        Settings, About, Third-Party Notices viewer, Blueprint & Tool modals
 ├── run.rs           Multi-threaded job execution (LLM, Agent, MCP, Python, Web, RAG)
@@ -230,7 +250,8 @@ src/
 ├── gnani.rs         Gnani.ai: Evon chat, text to speech, and speech to text (REST & batch)
 ├── speech.rs        Shared speech settings, request pacing, multipart uploads & WAV handling
 ├── transcribe.rs    Speech-to-text node over RTZR, CLOVA Speech, OpenAI, Gemini & Gnani
-├── speech_ui.rs     Speech settings and node controls
+├── voice.rs         Audio nodes read by Gemini, in one voice or as a talk of two
+├── speech_ui.rs     Speech and picture settings and node controls
 ├── pricing.rs       Dated token pricing table (USD / 1M tokens) for transparent estimates
 ├── estimate.rs      Pre-run token & cost estimator across linked chains and maps
 ├── agent.rs         Autonomous multi-turn tool-calling agent loop (native & JSON modes)
@@ -240,6 +261,7 @@ src/
 ├── askui.rs         Interactive user-elicitation dialogs requested by MCP servers
 ├── skills.rs        Agent Skills (`SKILL.md`) parser, SHA-256 manifest verifier & rules
 ├── skillapp.rs      Skill discovery, approvals, A/B benchmarking, drafting & Claude upload
+├── samples.rs       Plans that ship with the app
 ├── blueprint.rs     Natural-language-to-DAG planner, multi-part generator & auto-repair
 ├── subcanvas.rs     Nested saved-canvas execution engine
 ├── knowledge.rs     Local document chunker, embedder & hybrid semantic+lexical index
@@ -256,11 +278,17 @@ src/
 ├── exec.rs          Pure text/data flow engines (Extract, Template, Merge, Regex, Judge)
 ├── attach.rs        Node file attachments (Office, HWPX, code, vision images, PDFs)
 ├── pdftext.rs       Fault-isolated child-process PDF text extractor
+├── formfill.rs      Company Word & Excel forms filled in: placeholders, lists, tables
+├── formsheet.rs     Excel forms: rows put in, references moved, formats & headers
+├── sheetcalc.rs     Excel formulas moved and worked out for the filled forms
+├── formcheck.rs     A form's placeholders shown & checked before a run
+├── officeread.rs    Word, PowerPoint & Hanword read as text with their tables
 ├── filegen.rs       Native DOCX, XLSX, PPTX, HWPX, PDF, HTML, RTF, CSV/TSV/JSON generator
 ├── reportdesign.rs  Customizable visual themes & typography for exported AI reports
 ├── reportview.rs    Structured table renderer & document exporter for Live AI reports
 ├── sysout.rs        User-approved system folder writer (OneDrive/KnownFolder aware)
-├── media.rs         Image generation & offline speech synthesis (Windows, macOS, Linux)
+├── media.rs         Offline speech synthesis (Windows, macOS, Linux) & saved media files
+├── picture.rs       Image nodes: Pollinations.ai, Gemini and OpenAI
 ├── nodeimage.rs     Off-thread image decoding & GPU texture upload cache
 ├── alarm.rs         Non-blocking Telegram, Discord & WhatsApp completion notifications
 ├── share.rs         Email, social & clipboard sharing helpers
@@ -276,7 +304,8 @@ src/
 ├── fonts.rs         Per-language system font chains & glyph coverage tests for every language
 ├── memofont.rs      Async installed-font catalog & rich per-note/memo text styling
 ├── copytext.rs      Universal right-click copy & text-field context menus
-├── theme.rs         34 built-in color themes & WCAG contrast helpers
+├── theme.rs         54 built-in themes & WCAG contrast helpers
+├── gradient.rs      The 20 gradient designs: rails, canvas, title bars, buttons, icon plates
 ├── i18n.rs          Korean-keyed UI dictionary, 34 languages (`src/locales/*.json`) & key verifier
 ├── zoom.rs          Cursor-anchored wheel-zoom & marquee selection math
 ├── usability.rs     20,000-scenario randomized graph, table & state invariant test suites
@@ -288,16 +317,18 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **1,509 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **1,774 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (1,509 unit + usability + QC tests)
+cargo t                                  # Full test suite (1,774 unit + usability + QC tests)
 cargo t -- qc_                           # Run 40k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 cargo run --profile fast                 # Release-optimized build without LTO for profiling
 ```
+
+On a Windows PC with Microsoft Office, `powershell -File packaging/windows/check_office.ps1` fills forms made by Excel and Word, opens the results in the real programs and compares every kept total with Excel's own.
 
 ---
 

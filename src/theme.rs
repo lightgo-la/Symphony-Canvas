@@ -1,4 +1,5 @@
-//! 34 premium design themes: switch accent, menu, result pane, and canvas at once.
+//! 54 design themes: switch accent, menu, result pane, and canvas at once. 34 are flat; 20
+//! are gradients (`gradient.rs`), with white pictures on them.
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Visuals};
 
@@ -43,11 +44,32 @@ pub enum Theme {
     Dusk,
     Storm,
     Charcoal,
+    // The gradients.
+    Aurora,
+    Nebula,
+    RoyalPurple,
+    Sapphire,
+    Ruby,
+    Amethyst,
+    Jade,
+    Champagne,
+    RoseGold,
+    Opal,
+    Topaz,
+    Galaxy,
+    Hologram,
+    Flamingo,
+    Lava,
+    DeepSea,
+    Velvet,
+    Titanium,
+    Tropical,
+    BlackPearl,
 }
 
 impl Theme {
-    /// Full list of 34 (for the settings combo box).
-    pub const ALL: [Theme; 34] = [
+    /// Full list of 54 (for the settings combo box), the gradients last.
+    pub const ALL: [Theme; 54] = [
         Theme::Light,
         Theme::Dark,
         Theme::Midnight,
@@ -82,6 +104,26 @@ impl Theme {
         Theme::Dusk,
         Theme::Storm,
         Theme::Charcoal,
+        Theme::Aurora,
+        Theme::Nebula,
+        Theme::RoyalPurple,
+        Theme::Sapphire,
+        Theme::Ruby,
+        Theme::Amethyst,
+        Theme::Jade,
+        Theme::Champagne,
+        Theme::RoseGold,
+        Theme::Opal,
+        Theme::Topaz,
+        Theme::Galaxy,
+        Theme::Hologram,
+        Theme::Flamingo,
+        Theme::Lava,
+        Theme::DeepSea,
+        Theme::Velvet,
+        Theme::Titanium,
+        Theme::Tropical,
+        Theme::BlackPearl,
     ];
 
     pub fn label(&self, lang: crate::i18n::Lang) -> &'static str {
@@ -121,6 +163,26 @@ impl Theme {
             Self::Dusk => t(lang, "더스크"),
             Self::Storm => t(lang, "스톰"),
             Self::Charcoal => t(lang, "차콜"),
+            Self::Aurora => t(lang, "오로라"),
+            Self::Nebula => t(lang, "네뷸라"),
+            Self::RoyalPurple => t(lang, "로열 퍼플"),
+            Self::Sapphire => t(lang, "사파이어"),
+            Self::Ruby => t(lang, "루비"),
+            Self::Amethyst => t(lang, "자수정"),
+            Self::Jade => t(lang, "비취"),
+            Self::Champagne => t(lang, "샴페인 골드"),
+            Self::RoseGold => t(lang, "로즈 골드"),
+            Self::Opal => t(lang, "오팔"),
+            Self::Topaz => t(lang, "토파즈"),
+            Self::Galaxy => t(lang, "은하수"),
+            Self::Hologram => t(lang, "홀로그램"),
+            Self::Flamingo => t(lang, "플라밍고"),
+            Self::Lava => t(lang, "용암"),
+            Self::DeepSea => t(lang, "심해"),
+            Self::Velvet => t(lang, "벨벳"),
+            Self::Titanium => t(lang, "티타늄"),
+            Self::Tropical => t(lang, "열대"),
+            Self::BlackPearl => t(lang, "흑진주"),
         }
     }
 }
@@ -146,6 +208,9 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
 }
 
 pub fn palette(theme: Theme) -> Palette {
+    if let Some(g) = crate::gradient::of(theme) {
+        return g.palette;
+    }
     match theme {
         Theme::Light => Palette {
             dark: false,
@@ -555,6 +620,8 @@ pub fn palette(theme: Theme) -> Palette {
             faint: rgb(54, 54, 60),
             brand: rgb(255, 180, 60),
         },
+        // The gradients, answered above.
+        _ => palette(Theme::Dark),
     }
 }
 
@@ -572,6 +639,7 @@ pub const STOP_RED: Color32 = rgb(200, 30, 30);
 /// Called at app startup and on theme change.
 pub fn apply_meta_theme(ctx: &egui::Context, theme: Theme) {
     let pal = palette(theme);
+    crate::gradient::set(ctx, theme);
     let mut v = if pal.dark {
         Visuals::dark()
     } else {
@@ -643,6 +711,14 @@ pub fn apply_meta_theme(ctx: &egui::Context, theme: Theme) {
     v.window_corner_radius = CornerRadius::same(12);
     v.menu_corner_radius = CornerRadius::same(8);
     v.button_frame = true;
+    if crate::gradient::of(theme).is_some() {
+        // Plain buttons in the gradient's tint, not egui's grey.
+        let glass = |t: f32| mix(pal.window, pal.accent_dark, t);
+        v.widgets.inactive.weak_bg_fill = glass(0.14);
+        v.widgets.hovered.weak_bg_fill = glass(0.26);
+        v.widgets.active.weak_bg_fill = glass(0.32);
+        v.widgets.open.weak_bg_fill = glass(0.20);
+    }
     ctx.set_visuals(v);
     let sub = subtle_color(&pal);
     SUBTLE.store(
@@ -785,7 +861,9 @@ pub fn on_fill(fill: Color32) -> Color32 {
 
 /// Theme accent button (bold text in white or ink, whichever reads on the accent).
 pub fn theme_button(ui: &mut egui::Ui, text: &str, accent: Color32) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(text).color(on_fill(accent)).strong()).fill(accent))
+    crate::gradient::button(ui, accent, |ui, fill| {
+        ui.add(egui::Button::new(RichText::new(text).color(on_fill(accent)).strong()).fill(fill))
+    })
 }
 
 /// HUD panel frame: flat fill + 1px hairline + square corners.
@@ -804,6 +882,14 @@ pub fn hud_rule(ui: &mut egui::Ui, accent: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 10.0), egui::Sense::hover());
     let base = ui.visuals().widgets.noninteractive.bg_stroke.color;
     let y = rect.center().y;
+    if crate::gradient::here(ui.ctx()).is_some_and(|g| g.palette.accent == accent) {
+        let line = egui::Rect::from_min_max(
+            egui::pos2(rect.min.x, y - 1.25),
+            egui::pos2(rect.max.x, y + 1.25),
+        );
+        crate::gradient::fill_rect(ui.painter(), line, 1, accent);
+        return;
+    }
     ui.painter().line_segment(
         [
             egui::Pos2::new(rect.min.x, y),
@@ -842,25 +928,14 @@ pub fn pill(ui: &mut egui::Ui, text: impl Into<String>, fill: Color32, fg: Color
 
 /// Full-width HUD primary button.
 pub fn hud_button(ui: &mut egui::Ui, text: &str, fill: Color32) -> egui::Response {
-    ui.add_sized(
-        [ui.available_width(), 30.0],
-        egui::Button::new(bold(RichText::new(text).color(on_fill(fill))))
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, fill)),
-    )
-}
-
-/// Full-width secondary button: the width of `hud_button`, lower and unfilled, for the
-/// variants of an action whose main form is a `hud_button`.
-pub fn side_button(
-    ui: &mut egui::Ui,
-    enabled: bool,
-    text: impl Into<egui::WidgetText>,
-) -> egui::Response {
-    ui.add_enabled_ui(enabled, |ui| {
-        ui.add_sized([ui.available_width(), 26.0], egui::Button::new(text))
+    crate::gradient::button(ui, fill, |ui, under| {
+        ui.add_sized(
+            [ui.available_width(), 30.0],
+            egui::Button::new(bold(RichText::new(text).color(on_fill(fill))))
+                .fill(under)
+                .stroke(Stroke::new(1.0_f32, under)),
+        )
     })
-    .inner
 }
 
 /// Whether `fonts::install` registered a bold face. Never set in tests: their contexts may
@@ -900,8 +975,7 @@ pub const TEXT_MONO: f32 = 14.0;
 /// Brand logo plate: accent square + one contrasting glyph.
 pub fn logo_plate(ui: &mut egui::Ui, accent: Color32, glyph: &str) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(7), accent);
+    crate::gradient::fill_rect(ui.painter(), rect, 9, accent);
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -949,11 +1023,6 @@ pub fn output_frame(ctx: &egui::Context) -> egui::Frame {
         .fill(ctx.global_style().visuals.code_bg_color)
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(8))
-}
-
-/// Brand title.
-pub fn brand_title(text: &str, color: Color32) -> RichText {
-    bold(RichText::new(text).size(TEXT_BRAND).color(legible(color)))
 }
 
 /// Section subtitle: above body text (15 px), not below it. Color comes from the theme.
@@ -1021,6 +1090,21 @@ pub fn with_subtle_on<R>(fill: Option<(Color32, Color32)>, f: impl FnOnce() -> R
     let out = f();
     SUBTLE_HERE.with(|c| c.set(before));
     out
+}
+
+/// White secondary text until it is dropped: on a gradient bar.
+pub struct WhiteSubtle(Option<Color32>);
+
+impl WhiteSubtle {
+    pub fn on() -> Self {
+        Self(SUBTLE_HERE.with(|c| c.replace(Some(Color32::WHITE))))
+    }
+}
+
+impl Drop for WhiteSubtle {
+    fn drop(&mut self) {
+        SUBTLE_HERE.with(|c| c.set(self.0));
+    }
 }
 
 /// Secondary-text color for the active theme, set by `apply_meta_theme`. A fixed gray 136
@@ -1183,6 +1267,17 @@ mod tests {
                 v.widgets.hovered.bg_fill,
                 4.5,
             );
+            if crate::gradient::of(th).is_some() {
+                for (name, w) in [
+                    ("plain", v.widgets.inactive),
+                    ("hovered plain", v.widgets.hovered),
+                    ("pressed plain", v.widgets.active),
+                    ("open", v.widgets.open),
+                ] {
+                    let text = w.fg_stroke.color;
+                    check(&format!("{name} button"), text, w.weak_bg_fill, 4.5);
+                }
+            }
             // What `legible`, `ok_ink` and `err_ink` give in this theme (computed from the
             // palette here: the active theme is shared with tests running alongside).
             let fills = panel_fills(&pal);
@@ -1233,8 +1328,8 @@ mod tests {
     }
 
     #[test]
-    fn all_thirty_four_themes_roundtrip() {
-        assert_eq!(Theme::ALL.len(), 34);
+    fn all_themes_roundtrip() {
+        assert_eq!(Theme::ALL.len(), 54);
         for th in Theme::ALL {
             let s = serde_json::to_string(&th).unwrap();
             let back: Theme = serde_json::from_str(&s).unwrap();
@@ -1263,14 +1358,14 @@ mod tests {
     }
 
     /// I8: the theme picker reads in every language (the names were Korean, else English),
-    /// with 34 different names in each.
+    /// with 54 different names in each.
     #[test]
     fn theme_names_read_in_every_language() {
         use crate::i18n::Lang;
         for lang in Lang::ALL {
             let names: std::collections::HashSet<&str> =
                 Theme::ALL.iter().map(|th| th.label(lang)).collect();
-            assert_eq!(names.len(), 34, "{lang:?}: two themes share a name");
+            assert_eq!(names.len(), 54, "{lang:?}: two themes share a name");
             if lang != Lang::Ko {
                 for name in &names {
                     assert!(
@@ -1287,7 +1382,7 @@ mod tests {
                 .count()
         };
         assert!(
-            own(Lang::Ja) >= 30 && own(Lang::Ru) >= 30,
+            own(Lang::Ja) >= 50 && own(Lang::Ru) >= 50,
             "names left in English"
         );
         assert_eq!(Theme::Contrast.label(Lang::En), "High Contrast");

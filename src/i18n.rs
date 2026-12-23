@@ -631,6 +631,30 @@ fn from_template(lang: Lang, text: &str) -> Option<String> {
 /// Text that reaches the screen from worker threads, which have no UI language: job errors
 /// and the like. `{...}` holes are filled from the message, see `translated`.
 const EN_RUNTIME: &[(&str, &str)] = &[
+    (
+        "답을 받기 전에 연결이 끊겼거나 시간이 지났습니다. 이미 청구됐을 수 있어 자동으로 다시 보내지 않았습니다",
+        "The connection was lost or timed out before the answer. It may have been billed already, so it was not sent again automatically",
+    ),
+    (
+        "참고 그림이 너무 큽니다 (모두 합쳐 14MB까지)",
+        "The reference pictures are too large (up to 14 MB together)",
+    ),
+    (
+        "그림을 만들지 않았습니다 ({why})",
+        "No picture was made ({why})",
+    ),
+    (
+        "두 목소리로 읽으려면 글이 두 사람의 '이름: 말' 줄이어야 합니다 (찾은 이름 {n}개)",
+        "Two voices need the text as 'name: words' lines of two people (names found: {n})",
+    ),
+    (
+        "소리가 출력 한도에서 끊겼습니다 — 글을 나누어 실행하세요",
+        "The sound was cut at the output limit — split the text and run the parts",
+    ),
+    (
+        "소리를 만들지 않았습니다 ({why})",
+        "No sound was made ({why})",
+    ),
     // 12-19 i18n-text
     (
         "{name}: 파일을 읽지 못했습니다 ({e})",
@@ -1759,8 +1783,65 @@ const EN_RUNTIME: &[(&str, &str)] = &[
         "The output limit cut the JSON before it was complete. Raise the max tokens or lower the reasoning effort",
     ),
     (
+        "모델이 정해진 JSON 형식에 맞는 답을 만들지 못했습니다. 다시 실행하거나, 프롬프트와 형식이 같은 항목을 요구하는지 확인하세요",
+        "The model could not make an answer that fits the required JSON format. Run it again, or check that the prompt and the format ask for the same fields",
+    ),
+    (
         "일괄 처리 결과가 JSON 줄이 아닙니다",
         "The batch results are not JSON lines",
+    ),
+    (
+        "양식 파일이 네트워크·장치 경로에 있어 쓰지 않습니다",
+        "The form file is on a network or device path, so it is not used",
+    ),
+    (
+        "매크로가 든 양식(.docm·.xlsm·.dotm·.xltm)은 쓰지 않습니다",
+        "Forms with macros (.docm, .xlsm, .dotm, .xltm) are not used",
+    ),
+    (
+        "양식은 .docx·.dotx·.xlsx·.xltx 파일만 쓸 수 있습니다",
+        "A form must be a .docx, .dotx, .xlsx or .xltx file",
+    ),
+    (
+        "양식 파일을 읽지 못했습니다: {e}",
+        "Could not read the form file: {e}",
+    ),
+    ("양식 파일이 너무 큽니다", "The form file is too large"),
+    (
+        "양식 파일을 열지 못했습니다 (암호가 걸렸거나 손상된 파일)",
+        "Could not open the form file (password-protected or damaged)",
+    ),
+    (
+        "양식 파일의 내용이 너무 큽니다",
+        "The form file unpacks to too much",
+    ),
+    (
+        "양식에 데이터 연결이 있어 쓰지 않습니다",
+        "The form has a data connection, so it is not used",
+    ),
+    (
+        "양식에 바깥 연결이 있어 쓰지 않습니다: {target}",
+        "The form links to something outside it, so it is not used: {target}",
+    ),
+    (
+        "양식에 모르는 자리가 있습니다: {names}",
+        "The form has placeholders the text cannot fill: {names}",
+    ),
+    (
+        "양식에 채울 자리가 하나도 없습니다",
+        "The form has no placeholders to fill",
+    ),
+    (
+        "반복 표시 '{open}'는 표의 한 행 안에 '{close}'와 함께 써야 합니다",
+        "The repeat mark '{open}' must be in one table row together with '{close}'",
+    ),
+    (
+        "양식의 '{place}' 칸 오른쪽·아래에 빈 칸이 모자랍니다",
+        "Not enough empty cells to the right of and below the form's '{place}' cell",
+    ),
+    (
+        "양식({ext})에 맞는 저장 파일이 없습니다. 저장할 파일 이름을 {ext}로 쓰세요",
+        "No file to save fits the form ({ext}). Name the file to save with {ext}",
     ),
 ];
 
@@ -1880,6 +1961,28 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("더스크", "Dusk"),
     ("스톰", "Storm"),
     ("차콜", "Charcoal"),
+    ("오로라", "Aurora"),
+    ("네뷸라", "Nebula"),
+    ("루비", "Ruby"),
+    ("자수정", "Amethyst"),
+    ("비취", "Jade"),
+    ("샴페인 골드", "Champagne Gold"),
+    ("오팔", "Opal"),
+    ("토파즈", "Topaz"),
+    ("은하수", "Galaxy"),
+    ("홀로그램", "Hologram"),
+    ("플라밍고", "Flamingo"),
+    ("용암", "Lava"),
+    ("심해", "Deep Sea"),
+    ("벨벳", "Velvet"),
+    ("티타늄", "Titanium"),
+    ("열대", "Tropical"),
+    ("흑진주", "Black Pearl"),
+    ("그라디언트 디자인", "Gradient designs"),
+    (
+        "그라디언트 디자인을 입혔습니다. 설정 › 화면에서 20가지 중에 고르거나 이전 테마로 되돌릴 수 있습니다.",
+        "The app now wears a gradient design. Pick one of 20, or go back to your earlier theme, in Settings › View.",
+    ),
     ("거절됨", "Rejected"),
     ("건너뜀", "Skipped"),
     ("결론", "Conclusion"),
@@ -2676,13 +2779,43 @@ const EN_TABLE: &[(&str, &str)] = &[
         "Uses the OpenAI key from the language model settings · $0.0045 a minute · up to 25 MB (long WAVs are sent in pieces) · no speaker labels.",
     ),
     (
-        "비우면 언어 모델 설정의 Gemini 모델",
-        "empty: the Gemini model of the language model settings",
+        "무료 · 45초에 한 장 · 768픽셀까지",
+        "Free · one picture every 45 seconds · up to 768 pixels",
     ),
     (
-        "언어 모델 설정의 Gemini 키를 씁니다 · 오디오 1초에 32토큰으로 과금 · 20MB가 넘으면 Files API로 올린 뒤 지웁니다.",
-        "Uses the Gemini key from the language model settings · billed at 32 tokens per second of audio · over 20 MB the file goes through the Files API and is deleted after.",
+        "프롬프트, 입력 글, 함께 보내는 그림이 {engine}로 나갑니다. 한 장에 약 {usd}입니다.",
+        "The prompt, its inputs and the pictures sent along go to {engine}. About {usd} a picture.",
     ),
+    (
+        "글이 Google Gemini로 나갑니다. 소리 10분에 약 {usd}입니다. 듣는 사람에게 AI 목소리라고 알려 주세요.",
+        "The text goes to Google Gemini. About {usd} for 10 minutes of sound. Tell listeners that the voice is AI.",
+    ),
+    (
+        "언어 모델 설정의 Gemini 키를 씁니다 · 1분에 약 $0.0032 · 15분이 넘거나 길이를 모르는 녹음의 화자 구분은 언어 모델이 합니다 · 20MB가 넘으면 Files API로 올린 뒤 지웁니다.",
+        "Uses the Gemini key from the language model settings · about $0.0032 a minute · speakers in recordings over 15 minutes or of unknown length are told apart by the language model · over 20 MB the file goes through the Files API and is deleted after.",
+    ),
+    (
+        "그림·음성 모델 (언어 모델 설정의 키 사용)",
+        "Picture and voice models (with the language model settings' keys)",
+    ),
+    ("그림 엔진:", "Picture engine:"),
+    ("비율:", "Shape:"),
+    ("품질:", "Quality:"),
+    ("투명 배경", "Transparent background"),
+    (
+        "연결된 노드의 그림도 보내기",
+        "Also send linked nodes' pictures",
+    ),
+    (
+        "이 카드의 그림을 프롬프트대로 고치기",
+        "Change this card's picture as the prompt says",
+    ),
+    ("둘째 목소리:", "Second voice:"),
+    (
+        "둘째 목소리를 고르면 두 사람의 대화로 읽습니다. 글을 '이름: 말' 줄로 쓰세요.",
+        "With a second voice the text is read as a talk of two people. Write it as 'name: words' lines.",
+    ),
+    ("말투 (예: 차분하게):", "Tone (e.g. calm):"),
     (
         "Gnani.ai 음성 (읽기·받아 적기)",
         "Gnani.ai speech (reading out and transcribing)",
@@ -2889,8 +3022,8 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("전체 결과를 복사했습니다.", "Copied all results."),
     ("전체 복사", "Copy all"),
     (
-        "전체 실행 완료. 전체 결과 버튼으로 모아보세요.",
-        "Batch complete. See All results.",
+        "전체 실행 완료. 오른쪽 '결과'에서 모아보세요.",
+        "Batch complete. See them together under Results on the right.",
     ),
     ("제공자", "Provider"),
     ("제목", "Title"),
@@ -3175,6 +3308,10 @@ const EN_TABLE: &[(&str, &str)] = &[
     (
         "출력 한도에 닿아 답이 비었습니다: 생각(추론)에 한도를 다 썼습니다. 최대 토큰을 늘리거나(예: 32000) 노력(effort)을 낮추세요. 앱은 이미 한 번 낮은 노력으로 다시 물었습니다.",
         "The output limit ran out with no answer: thinking used it all. Raise max tokens (e.g. 32000) or lower the effort. The app already asked once more with low effort.",
+    ),
+    (
+        "최대 토큰이 이 모델이 낼 수 있는 양보다 큽니다. 노드의 최대 토큰을 오류에 적힌 최댓값 이하로 낮추거나 비우세요.",
+        "Max tokens is more than this model can write. Lower the node's max tokens to the maximum the error names, or leave it empty.",
     ),
     (
         "이번 실패에 쓴 토큰: 입력 {input}, 출력 {output}",
@@ -4093,8 +4230,8 @@ const EN_TABLE: &[(&str, &str)] = &[
         "Skipped '{}' (earlier failure).",
     ),
     (
-        "전체 실행 완료 (실패 {failed}개). 전체 결과 버튼으로 모아보세요.",
-        "Batch done ({failed} failed). See Combined results.",
+        "전체 실행 완료 (실패 {failed}개). 오른쪽 '결과'에서 모아보세요.",
+        "Batch done ({failed} failed). See them together under Results on the right.",
     ),
     (" 다시 실행해 보세요.", " Try again."),
     ("[오류] {e}{hint}", "[error] {e}{hint}"),
@@ -4243,12 +4380,12 @@ const EN_TABLE: &[(&str, &str)] = &[
         "Nothing runnable in the selection (OFF, empty or busy nodes excluded).",
     ),
     (
-        "선택 실행 완료. 전체 결과 버튼으로 모아보세요.",
-        "Selected run complete. See All results.",
+        "선택 실행 완료. 오른쪽 '결과'에서 모아보세요.",
+        "Selected run complete. See them together under Results on the right.",
     ),
     (
-        "선택 실행 완료 (실패 {failed}개). 전체 결과 버튼으로 모아보세요.",
-        "Selected run done ({failed} failed). See Combined results.",
+        "선택 실행 완료 (실패 {failed}개). 오른쪽 '결과'에서 모아보세요.",
+        "Selected run done ({failed} failed). See them together under Results on the right.",
     ),
     ("← 이 노드에 연결", "← Link to this node"),
     ("누르면 바로 연결됩니다", "Click to link immediately"),
@@ -5289,8 +5426,8 @@ const EN_TABLE: &[(&str, &str)] = &[
         "Run variables given by whoever started this run over MCP go into this node. Approving runs it this once.",
     ),
     (
-        "[잘림] Gemini가 여기서 답을 끊고 이어받기(CONTINUATION)를 요청했습니다. 이 앱은 아직 이어받지 않으니 나누어 요청하세요.",
-        "[cut] Gemini stopped the answer here and asked to continue (CONTINUATION). This app does not continue yet, so ask in smaller parts.",
+        "[잘림] Gemini가 여기서 답을 끊고 이어받기(CONTINUATION)를 요청했습니다. 카드의 '이어서 받기'를 누르거나 나누어 요청하세요.",
+        "[cut] Gemini stopped the answer here and asked to continue (CONTINUATION). Press 'Get the rest' on the card, or ask in smaller parts.",
     ),
     (
         "노드형 멀티 프롬프트 캔버스 (Claude·OpenAI·Gemini·DeepSeek·Meta·Ollama + MCP)",
@@ -5793,6 +5930,10 @@ const EN_TABLE: &[(&str, &str)] = &[
     (
         "API 키가 없어 실행하지 않았습니다: {names}. AI·키 설정에서 키를 넣으세요.",
         "Did not run: no API key for {names}. Enter one in AI & key settings.",
+    ),
+    (
+        "API 키가 없어 실행하지 않았습니다: {names}. {where}에서 키를 넣으세요.",
+        "Did not run: no API key for {names}. Enter one in {where}.",
     ),
     ("축소 · Ctrl+−", "Zoom out · Ctrl+−"),
     ("확대 · Ctrl+＋", "Zoom in · Ctrl+＋"),
@@ -6324,6 +6465,361 @@ const EN_TABLE: &[(&str, &str)] = &[
         "'기억 쓰기' 노드와 에이전트가 남긴 것입니다. 다음 실행에서 '기억 읽기' 노드가 꺼내 씁니다. 경고 표시는 웹·HTTP·에이전트 글에서 온 것이라, 그것을 읽은 노드 뒤의 전송·실행 노드는 승인을 기다립니다.",
         "Left by 'write memory' nodes and agents; 'read memory' nodes use them in the next run. The warning sign marks ones from web, HTTP or agent text: send and run nodes after a node that read one wait for approval.",
     ),
+    ("출력 편집", "Edit output"),
+    ("뒤 노드만 실행", "Run the nodes after"),
+    (
+        "승인 전에 초안을 글·표로 고칩니다",
+        "Correct the draft as text or a table before approving it",
+    ),
+    ("고침", "Edited"),
+    (
+        "손으로 고친 출력입니다. AI 답은 '이전 출력'에 있고, 다시 실행하면 고친 출력이 '이전 출력'으로 옮겨집니다.",
+        "Output corrected by hand. The AI's answer is under 'Previous'; running again moves the corrected output there.",
+    ),
+    (
+        "출력을 글·표로 고칩니다",
+        "Correct the output as text or a table",
+    ),
+    (
+        "이 노드는 다시 실행하지 않고, 고친 출력으로 뒤 노드만 실행합니다",
+        "Runs only the nodes after this one, on the corrected output, without running this one again",
+    ),
+    ("파일 다시 읽기", "Read the file back"),
+    (
+        "엑셀·워드에서 고친 저장 파일을 다시 읽어 이 노드의 출력으로 넣습니다",
+        "Reads back the saved file changed in Excel or Word and puts it in as this node's output",
+    ),
+    ("열 {n}", "Column {n}"),
+    ("바뀐 곳 없음", "No changes"),
+    ("줄 {n}개 바뀜", "{n} lines changed"),
+    ("칸 {n}개 바뀜", "{n} cells changed"),
+    (
+        "고치던 창을 먼저 적용하거나 닫으세요.",
+        "Apply or close the correction you have open first.",
+    ),
+    (
+        "다시 읽을 저장 파일이 없습니다.",
+        "There is no saved file to read back.",
+    ),
+    ("다시 읽지 못했습니다: {e}", "Could not read it back: {e}"),
+    (
+        "저장한 파일에서 읽었습니다: {path} · {change}",
+        "Read from the saved file: {path} · {change}",
+    ),
+    (
+        "이 노드 뒤에 실행할 노드가 없습니다.",
+        "No nodes come after this one.",
+    ),
+    ("바뀐 것이 없습니다.", "Nothing changed."),
+    ("고친 출력을 넣었습니다.", "Corrected output applied."),
+    (
+        "고친 출력을 넣었습니다. 뒤 노드 {n}개는 고치기 전 출력으로 만들어졌습니다 — '뒤 노드만 실행'으로 다시 만드세요.",
+        "Corrected output applied. {n} nodes after it were made from the output before the correction: make them again with 'Run the nodes after'.",
+    ),
+    (
+        "고친 글을 승인 초안에 넣었습니다.",
+        "Corrected text put in the approval draft.",
+    ),
+    (
+        "승인 대기가 끝나 초안에 넣지 못했습니다.",
+        "The approval is no longer waiting; the draft was not changed.",
+    ),
+    (
+        "출력 한도에서 잘린 답 {n}개",
+        "{n} answers cut off at the output limit",
+    ),
+    (
+        "직접 고친 출력 {n}개가 새 답으로 바뀜 (카드에서 되돌리기)",
+        "{n} hand-corrected outputs replaced by new answers (put back from the card)",
+    ),
+    ("고친 글 되돌리기", "Put my correction back"),
+    (
+        "실행으로 바뀐 출력 대신, 직접 고쳤던 글을 다시 넣습니다",
+        "Puts the text you corrected back in place of the answer the run made",
+    ),
+    ("고친 글을 다시 넣었습니다.", "Your corrected text is back."),
+    (
+        "고치는 동안 새 답이 나와 아직 넣지 않았습니다.",
+        "A new answer came while you were correcting: not applied yet.",
+    ),
+    (
+        "고치는 동안 이 노드가 새 답을 받았습니다. 적용하면 새 답은 '이전 출력'으로 갑니다.",
+        "This node got a new answer while you were correcting. Applied, your text takes its place and the new answer goes under 'Previous'.",
+    ),
+    ("그래도 적용", "Apply anyway"),
+    ("버리고 새 답 보기", "Discard mine and open the new answer"),
+    (
+        "데모(Mock) 모델은 글을 고치지 못합니다. 설정에서 AI를 연결한 뒤 쓰세요.",
+        "The demo (Mock) model cannot correct text. Connect an AI in Settings first.",
+    ),
+    (
+        "AI 답이 출력 한도에서 잘려 넣지 않았습니다. 노드의 최대 토큰을 늘리거나 글을 나누어 고치세요.",
+        "Not put in: the AI's answer was cut off at the output limit. Raise the node's max tokens, or correct the text in parts.",
+    ),
+    (
+        "AI가 고친 글이 왔지만, 그동안 글을 더 고쳐서 바로 넣지 않았습니다.",
+        "The AI's correction came, but you changed the text meanwhile: not put in yet.",
+    ),
+    ("AI가 고친 글로 바꾸기", "Replace with the AI's text"),
+    ("지금 글 두기", "Keep my text"),
+    (
+        "보내지 않았습니다: 예상 비용(약 {usd}, 약 {tokens}토큰)이 실행당 상한을 넘습니다.",
+        "Not sent: the estimate (about {usd}, about {tokens} tokens) is over the limit per run.",
+    ),
+    (
+        "'{title}'의 답을 이어 받았습니다.",
+        "Got the rest of the answer for '{title}'.",
+    ),
+    ("이어 받지 못했습니다: {e}", "Could not get the rest: {e}"),
+    (
+        "출력 한도에서 잘린 답",
+        "Answer cut off at the output limit",
+    ),
+    (
+        "모델이 최대 토큰에 닿아 글을 끝내지 못했습니다. 노드의 최대 토큰을 늘려 다시 실행하면 한 번에 받습니다.",
+        "The model reached the max tokens before it finished. Raise the node's max tokens and run again to get it whole.",
+    ),
+    ("이어서 받기", "Get the rest"),
+    (
+        "끊긴 곳부터 나머지를 받아 붙입니다",
+        "Asks for the rest from where it stops and joins it",
+    ),
+    ("AI가 고치는 중…", "The AI is correcting it…"),
+    (
+        "AI가 고친 글을 넣었습니다. 마음에 들지 않으면 '되돌리기'를 누르세요.",
+        "The AI's correction is in. If you don't like it, press 'Undo'.",
+    ),
+    (
+        "AI로 고치지 못했습니다: {e}",
+        "The AI could not correct it: {e}",
+    ),
+    ("빈 응답", "Empty response"),
+    ("고치기 — {title}", "Correct — {title}"),
+    ("승인 초안", "Approval draft"),
+    ("고친 내용을 버릴까요?", "Discard the changes?"),
+    ("계속 고치기", "Keep editing"),
+    ("적용", "Apply"),
+    (
+        "고친 글을 이 노드의 출력으로 넣습니다 (AI 답은 '이전 출력'에 남습니다)",
+        "Puts the corrected text in as this node's output (the AI's answer stays under 'Previous')",
+    ),
+    (
+        "고친 글을 승인 초안으로 넣습니다",
+        "Puts the corrected text in as the approval draft",
+    ),
+    (
+        "AI에게 고칠 내용 (예: 인상률 열을 추가해)",
+        "What the AI should change (e.g. add a raise column)",
+    ),
+    ("AI로 고치기", "Correct with AI"),
+    (
+        "지금 글과 지시를 이 노드의 AI에게 보내 전체를 고쳐 받습니다",
+        "Sends the text and the instruction to this node's AI and gets the whole text back corrected",
+    ),
+    ("표 넣기", "Insert table"),
+    (
+        "이 글에는 표가 없습니다. '표 넣기'로 새 표를 만들 수 있습니다.",
+        "This text has no table. 'Insert table' makes a new one.",
+    ),
+    ("정렬한 순서로 바꾸기", "Keep this order"),
+    ("정렬 해제", "Clear sort"),
+    (
+        "엑셀에서 복사한 범위를 칸에 붙여 넣을 수 있습니다 · Enter·↑↓로 칸 이동 · 열 이름·행 번호를 누르면 메뉴",
+        "A range copied from Excel can be pasted into a cell · Enter and ↑↓ move between cells · Click a column name or row number for its menu",
+    ),
+    ("제목 1", "Heading 1"),
+    ("제목 2", "Heading 2"),
+    ("제목 3", "Heading 3"),
+    ("글머리표", "Bullets"),
+    ("번호 목록", "Numbered list"),
+    ("구분선", "Divider"),
+    ("양식 파일", "Form file"),
+    ("양식 빼기", "Remove form"),
+    ("양식 고르기", "Pick form"),
+    ("워드·엑셀 양식", "Word or Excel form"),
+    ("양식 파일을 정했습니다: {name}", "Form file set: {name}"),
+    (
+        "회사의 워드·엑셀 양식에 {{이름}} 자리를 두면, 저장할 글의 값으로 채운 새 파일을 만듭니다. {{input}}은 글 전체, {{본문}}은 JSON을 뺀 글, {{고객.이름}}은 글 속 JSON의 값, {{표}}는 글의 표이고, 표 한 행에 {{#항목}}…{{/항목}}을 쓰면 항목마다 그 행을 만듭니다. 양식 파일은 바뀌지 않습니다.",
+        "Put {{name}} placeholders in your company's Word or Excel form and the node saves a new file with them filled from the text it saves. {{input}} is the whole text, {{body}} the text without its JSON, {{customer.name}} a value of the JSON in it, {{table}} its table; a table row holding {{#items}}…{{/items}} is made once per item. The form file is never changed.",
+    ),
+    (
+        "기사 요약 → 번역 → 검수",
+        "Article summary → translation → check",
+    ),
+    (
+        "문의 분류 → 승인 → 답장",
+        "Sort inquiries → approval → reply",
+    ),
+    (
+        "판매 데이터 → 정확한 통계 → 해석",
+        "Sales data → exact statistics → interpretation",
+    ),
+    (
+        "메일에서 정보 뽑아 답장 채우기",
+        "Pull details from an email into a reply",
+    ),
+    (
+        "목록 펼쳐 항목마다 처리",
+        "Work through a list item by item",
+    ),
+    ("평가하고 다시 쓰기", "Judge and rewrite"),
+    ("지난번과 비교", "Compare with last time"),
+    (
+        "예시 기사를 요약하고 번역한 뒤 번역을 검수합니다",
+        "Summarizes an example article, translates it and checks the translation",
+    ),
+    (
+        "웹에서 근거를 찾아 불릿으로 정리하고 출처를 단 보고서를 씁니다",
+        "Finds evidence on the web, lists it as bullets and writes a report with sources",
+    ),
+    (
+        "예시 주제로 아이디어를 넓히고 비교해 실행 계획을 세웁니다",
+        "Widens ideas on an example topic, compares them and makes an action plan",
+    ),
+    (
+        "같은 제품의 홍보 문구 세 가지를 써서 평가로 가장 나은 것을 고릅니다",
+        "Writes three ad copies for one product and lets a judge pick the best",
+    ),
+    (
+        "용건으로 이메일 초안을 쓰고 다듬은 뒤 사람이 확인하고 넘깁니다",
+        "Drafts an email from a request, polishes it and passes it on after a person checks it",
+    ),
+    (
+        "받은 문의를 규칙으로 나눠 급한 것만 답장 초안을 쓰고, 보내기 전에 사람이 확인합니다",
+        "Sorts an inquiry by rules, drafts a reply only to urgent ones, and a person checks it before it goes",
+    ),
+    (
+        "표의 합계·평균을 모델 없이 정확히 계산하고, 그 숫자로만 해석합니다",
+        "Works out a table's totals and averages exactly without a model, then interprets only those numbers",
+    ),
+    (
+        "메일에서 이름·날짜·인원을 JSON으로 뽑아 정해진 확인 문자에 채웁니다",
+        "Pulls the name, date and guests out of an email as JSON and fills them into a fixed confirmation",
+    ),
+    (
+        "목록의 항목마다 같은 지시를 동시에 돌리고 결과를 표로 모읍니다",
+        "Runs the same instruction on every item of a list at once and gathers the results in a table",
+    ),
+    (
+        "초안을 평가해 통과 점수에 못 미치면 평가 의견을 붙여 다시 쓰게 합니다",
+        "Judges a draft and, below the pass score, has it rewritten with the judge's feedback",
+    ),
+    (
+        "지난 실행에서 기억한 요약과 오늘 글을 비교해 달라진 점만 뽑고, 오늘 요약을 기억합니다",
+        "Compares the summary kept by the last run with today's text, picks out only what changed and keeps today's summary",
+    ),
+    ("바로 실행", "Runs as is"),
+    ("인터넷 필요", "Needs the internet"),
+    ("단계 잇기", "Chained steps"),
+    ("분기", "Branching"),
+    ("정확한 계산", "Exact figures"),
+    ("추출", "Extraction"),
+    ("항목별 반복", "One run per item"),
+    ("다시 쓰기", "Rewrite"),
+    ("기억", "Memory"),
+    ("샘플", "Samples"),
+    (
+        "앱에 든 예시 계획 {n}개 · 분기·승인·반복·기억 · 모델 없이 불러오기",
+        "{n} example plans in the app · branching, approval, loops, memory · load without a model",
+    ),
+    (
+        "예시 입력으로 시작해 넣자마자 돌아갑니다. 데모(Mock)에서는 흐름은 그대로, 글은 데모 글입니다",
+        "They start from an example input and run as soon as they are added. On the demo (Mock) the flow is real and the text is demo text",
+    ),
+    ("저장하지 않은 새 문서", "New document, not saved yet"),
+    ("연결 순서", "Chain"),
+    ("병렬", "Parallel"),
+    ("모든 카드를", "All cards"),
+    (
+        "노드 만들기·찾기·정렬·되돌리기",
+        "Make, find, arrange and undo nodes",
+    ),
+    (
+        "왼쪽 메뉴를 다섯 칸으로 줄였습니다. {make}·{edit}은 이제 {node} 페이지에 있고, Alt+숫자도 새 순서를 따릅니다.",
+        "The left menu now has five items. {make} and {edit} are on the {node} page now, and Alt+number follows the new order.",
+    ),
+    ("SNS에 올리기", "Post to a social network"),
+    ("속성", "Details"),
+    ("양식 값 추출", "Form values"),
+    (
+        "'{title}' 노드를 저장 앞에 넣었습니다. 실행하면 양식의 자리에 들어갈 값을 뽑습니다.",
+        "'{title}' was put before the save. When it runs, it takes out the values for the form's placeholders.",
+    ),
+    ("양식을 읽는 중…", "Reading the form…"),
+    ("채울 자리: {names}", "Placeholders to fill: {names}"),
+    (
+        "지금 들어오는 글로 모두 채워집니다",
+        "The text coming in now fills them all",
+    ),
+    ("양식 다시 읽기", "Read the form again"),
+    (
+        "양식 파일을 고쳤으면 다시 읽어, 지금 들어오는 글로 채워지는지 봅니다",
+        "Reads the form file again after you change it, and checks whether the text coming in now fills it",
+    ),
+    (
+        "자리에 맞는 JSON 추출 노드 넣기",
+        "Add a JSON node for these placeholders",
+    ),
+    (
+        "양식의 자리 이름을 필드로 하는 JSON 추출 노드를 이 노드 앞에 넣습니다",
+        "Puts a JSON extraction whose fields are the form's placeholder names before this node",
+    ),
+    (
+        "양식의 '{place}' 행에 아래로 합친 칸이 있어 채우지 못합니다",
+        "The form's '{place}' row has a cell joined downwards and cannot be filled",
+    ),
+    (
+        "양식의 '{cell}' 칸에 넣을 글이 너무 깁니다 ({units}자, 엑셀 한 칸은 32,767자까지)",
+        "The text for the form's '{cell}' cell is too long ({units} characters; an Excel cell holds 32,767)",
+    ),
+    (
+        "양식의 머리글·바닥글에 넣을 글이 너무 깁니다 (255자까지)",
+        "The text for the form's page header or footer is too long (255 characters at most)",
+    ),
+    (
+        "시트 이름의 자리는 채우지 못합니다: {names}",
+        "Placeholders in a sheet's name cannot be filled: {names}",
+    ),
+    (
+        "양식의 수식을 계산하지 못했습니다",
+        "The form's formulas could not be worked out",
+    ),
+    (
+        "폴더를 읽지 못해 색인을 그대로 두었습니다: {folder} ({e})",
+        "Could not read a folder, so the index is unchanged: {folder} ({e})",
+    ),
+    (
+        "폴더에서 읽을 파일을 찾지 못해 색인을 그대로 두었습니다",
+        "No readable file was found in the folders, so the index is unchanged",
+    ),
+    (
+        "파일을 읽지 못해 이전 저장본(.bak)을 열었습니다. 원래 파일은 그대로 있고, 저장하면 새 이름을 묻습니다: {e}",
+        "The file could not be read, so its earlier save (.bak) was opened. The file itself is unchanged, and saving asks for a new name: {e}",
+    ),
+    (
+        "'{rel}': 윈도우에서 파일 이름으로 쓸 수 없습니다 (: * ? \" < > | , 끝의 점, CON·NUL 같은 이름)",
+        "'{rel}': Windows cannot use this as a file name (: * ? \" < > | , a dot at the end, names like CON and NUL)",
+    ),
+    (
+        "실패했거나 너무 길어 잘린 답 {n}개는 그대로 두었습니다.",
+        "{n} answers that failed or were cut for length were left as they are.",
+    ),
+    (
+        "평가할 노드 '{title}'이(가) 꺼져 있거나 비어 있어 시작하지 않았습니다.",
+        "Not started: the node to grade, '{title}', is off or empty.",
+    ),
+    (
+        "'{title}': 하위 캔버스의 '{file}'은(는) 그 캔버스가 있는 폴더나 파일 폴더 밖에 있어 읽지 않았습니다. 그 폴더로 옮기거나 바깥 캔버스에서 붙이세요",
+        "'{title}': '{file}' in the sub-canvas is outside that canvas's folder and the file folder, so it was not read. Move it there, or attach it on the outer canvas",
+    ),
+    (
+        "'{title}': 샌드박스 스킬은 하위 캔버스 안에서 실행할 수 없습니다",
+        "'{title}': sandbox skills cannot run inside a sub-canvas",
+    ),
+    (
+        "[잘림] 응답이 커서 앞 200KB만 받았습니다.",
+        "[Cut] The response is large, so only the first 200 KB was received.",
+    ),
 ];
 
 fn en(key: &str) -> Option<&'static str> {
@@ -6643,7 +7139,10 @@ mod tests {
         // start, below) the XML of a generated file and the demo model's answer.
         const NOT_A_MESSAGE: &[&str] = &[
             "[시트 {name}]\n",
+            "[글 {name}]\n",
             "화자 {n}: {t}",
+            // A number format of a workbook.
+            "{code}\"원\"",
             " .,%+-−~$₩€£¥원만억천개명건배회x×()",
         ];
         let not_a_message = |m: &str| {

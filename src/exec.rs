@@ -2,14 +2,15 @@
 //! schemas, filling templates, matching patterns, splitting lists, judging verdicts.
 //! Everything here is plain functions on text so it can be tested without a window.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 // ── JSON extraction ─────────────────────────────────────────────
 
 /// JSON Schema for an extraction spec. The spec is either a JSON Schema itself (starts with
 /// `{`) or one field per line: `name: what it is`, optionally typed as
-/// `name (number|integer|boolean|list): what it is`. Every field is required and nothing
-/// else is allowed, which is what Claude's and Gemini's schema modes expect.
+/// `name (number|integer|boolean|list): what it is`; `items[].name` is a field of each item
+/// of a list. Every field is required and nothing else is allowed, which is what Claude's
+/// and Gemini's schema modes expect.
 pub fn field_schema(spec: &str) -> Result<Value, String> {
     let spec = spec.trim();
     if spec.starts_with(['{', '[']) {
@@ -20,8 +21,7 @@ pub fn field_schema(spec: &str) -> Result<Value, String> {
         }
         return Ok(schema);
     }
-    let mut props = Map::new();
-    let mut required = Vec::new();
+    let mut fields = ClosedObject::new();
     for line in spec.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let (head, desc) = match line.split_once(':') {
             Some((h, d)) => (h.trim(), d.trim()),
@@ -49,19 +49,59 @@ pub fn field_schema(spec: &str) -> Result<Value, String> {
         if !desc.is_empty() {
             field["description"] = Value::String(desc.to_string());
         }
-        if props.insert(name.to_string(), field).is_none() {
-            required.push(Value::String(name.to_string()));
+        match name.split_once("[].") {
+            Some((list, item)) if !list.trim().is_empty() && !item.trim().is_empty() => {
+                fields.put_in_items(list.trim(), item.trim(), field);
+            }
+            _ => fields.put(name, field),
         }
     }
-    if props.is_empty() {
+    let schema = fields.done();
+    if schema["required"] == json!([]) {
         return Err("추출할 필드를 한 줄에 하나씩 쓰세요 (예: 회사명: 계약 상대 회사)".to_string());
     }
-    Ok(json!({
-        "type": "object",
-        "properties": props,
-        "required": required,
-        "additionalProperties": false,
-    }))
+    Ok(schema)
+}
+
+/// An object with these fields, all of them and no other, in the order they are put in.
+pub(crate) struct ClosedObject(Value);
+
+impl ClosedObject {
+    pub(crate) fn new() -> Self {
+        Self(json!({
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": false,
+        }))
+    }
+
+    pub(crate) fn put(&mut self, name: &str, field: Value) {
+        if self.0["properties"].get(name).is_none()
+            && let Some(required) = self.0["required"].as_array_mut()
+        {
+            required.push(Value::String(name.to_string()));
+        }
+        self.0["properties"][name] = field;
+    }
+
+    /// Puts `field` in the items of the list `list`, which is a list of objects then.
+    pub(crate) fn put_in_items(&mut self, list: &str, item: &str, field: Value) {
+        let had = self.0["properties"]
+            .get(list)
+            .map_or(&Value::Null, |l| &l["items"]);
+        let mut items = if had["properties"].is_object() {
+            Self(had.clone())
+        } else {
+            Self::new()
+        };
+        items.put(item, field);
+        self.put(list, json!({"type": "array", "items": items.0}));
+    }
+
+    pub(crate) fn done(self) -> Value {
+        self.0
+    }
 }
 
 /// The instruction an extraction node sends with its spec.
@@ -119,22 +159,23 @@ fn input_named<'a>(inputs: &'a [InputDoc], name: &str) -> Option<&'a InputDoc> {
 /// `{{input}}` all inputs, `{{1}}` the first link, `{{제목}}` the input with that title,
 /// `{{1.field}}` / `{{제목.a.b}}` a field of an input that is a JSON object (lists become
 /// one item per line). Every unknown name is reported, not left in the text.
+#[cfg(test)]
 pub fn render_template(template: &str, inputs: &[InputDoc]) -> Result<String, String> {
-    render_template_with(template, inputs, &|s: &str| s.to_string())
+    render_template_vars(template, inputs, &[])
 }
 
-/// `render_template` with every filled-in value passed through `escape` (the template's own
-/// text is kept as written).
-pub fn render_template_with(
+/// `render_template` that fills the run variables too, in the same pass: a value holding
+/// `{{1}}` is those words, not the first input (12-22, R12).
+pub fn render_template_vars(
     template: &str,
     inputs: &[InputDoc],
-    escape: &dyn Fn(&str) -> String,
+    vars: &[crate::store::RunVar],
 ) -> Result<String, String> {
-    render_with_vars(template, inputs, &[], escape)
+    render_with_vars(template, inputs, vars, &|s: &str| s.to_string())
 }
 
-/// `render_template_with` that also fills `{{var.NAME}}` from `vars`, in the same pass:
-/// a value is escaped like an input and never read again for placeholders.
+/// `render_template_vars` with every filled-in value passed through `escape` (the
+/// template's own text is kept as written).
 fn render_with_vars(
     template: &str,
     inputs: &[InputDoc],
@@ -397,6 +438,17 @@ pub fn safe_path(dir: &std::path::Path, rel: &str) -> Result<std::path::PathBuf,
             "'{rel}': 폴더 안의 상대 경로만 쓸 수 있습니다 (.. 과 절대 경로 금지)"
         ));
     }
+    // Windows writes "회의록 10:30.md" into a hidden stream of an empty file "회의록 10", with
+    // no error (12-22, L3); the names below reach a device, or a file Explorer cannot open.
+    if cfg!(windows)
+        && rel_path
+            .components()
+            .any(|c| !name_fits_windows(c.as_os_str()))
+    {
+        return Err(format!(
+            "'{rel}': 윈도우에서 파일 이름으로 쓸 수 없습니다 (: * ? \" < > | , 끝의 점, CON·NUL 같은 이름)"
+        ));
+    }
     let root = dir
         .canonicalize()
         .map_err(|e| format!("허용 폴더를 찾을 수 없습니다: {e}"))?;
@@ -413,6 +465,17 @@ pub fn safe_path(dir: &std::path::Path, rel: &str) -> Result<std::path::PathBuf,
         return Err(format!("'{rel}': 링크 파일은 읽거나 쓸 수 없습니다"));
     }
     Ok(file)
+}
+
+/// Whether Windows can hold a file or folder of this name as it is written.
+fn name_fits_windows(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    let stem = name.split('.').next().unwrap_or("").trim_end();
+    name == "."
+        || !(name.contains([':', '*', '?', '"', '<', '>', '|'])
+            || name.chars().any(|c| c < ' ')
+            || name.ends_with(['.', ' '])
+            || crate::sysout::is_device_name(stem))
 }
 
 /// Reads the files listed one per line (relative to `dir`); several come back under

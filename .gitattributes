@@ -4,3 +4,4 @@
 *.desktop  text eol=lf
 *.plist    text eol=lf
 *.yml      text eol=lf
+src/excel_answers.txt text eol=lf

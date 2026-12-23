@@ -41,6 +41,54 @@ const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// Who licenses it, and where to write.
 const LICENSOR: &str = "yhlee / lightgo1230@gmail.com";
 
+/// The blueprint window as it first opens.
+const BLUEPRINT_SIZE: [f32; 2] = [580.0, 620.0];
+
+/// A row of a list pressed anywhere on it, as the menus' rows are: `add` draws what it says.
+fn pick_row(
+    ui: &mut egui::Ui,
+    pal: &crate::theme::Palette,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    name: &str,
+    enabled: bool,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let row = ui.scope_builder(egui::UiBuilder::new().id_salt(salt).sense(sense), |ui| {
+        let resp = ui.response();
+        let ink = if !enabled {
+            0.0
+        } else if resp.is_pointer_button_down_on() {
+            0.22
+        } else if resp.hovered() || resp.has_focus() {
+            0.1
+        } else {
+            0.0
+        };
+        egui::Frame::new()
+            .fill(crate::theme::mix(pal.window, pal.accent, ink))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // A press on the words is a press on the row.
+                ui.style_mut().interaction.selectable_labels = false;
+                add(ui);
+            });
+    });
+    let resp = row.response;
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
 impl App {
     /// Settings → skills: folders, the skills found, approval and the skill tools.
     pub(crate) fn settings_skills(&mut self, ui: &mut egui::Ui) {
@@ -418,6 +466,13 @@ impl App {
                 self.mark_dirty();
             }
         });
+        ui.add_space(6.0);
+        ui.label(section_title(t(lang, "그라디언트 디자인")));
+        ui.add_space(2.0);
+        if crate::gradient::swatches(ui, lang, &mut self.config.theme) {
+            crate::theme::apply_meta_theme(ctx, self.config.theme);
+            self.mark_dirty();
+        }
         ui.separator();
         ui.label(section_title(t(lang, "화면 크기")));
         let mut pct = (self.config.ui_scale * 100.0).round();
@@ -1854,6 +1909,35 @@ impl App {
         }
     }
 
+    /// Where a window of `size` first opens over the canvas: at the side that covers fewer
+    /// cards, clear of the menu and the results. In the middle it hid what it adds to.
+    fn free_side(&self, size: [f32; 2]) -> egui::Pos2 {
+        let Some([left, top, right, bottom]) = self.central_rect else {
+            return egui::pos2(80.0, 80.0);
+        };
+        let at = |x: f32| {
+            let min = egui::pos2(x.max(left + 12.0), top + 12.0);
+            let max = egui::pos2(min.x + size[0], (min.y + size[1]).min(bottom));
+            egui::Rect::from_min_max(min, max)
+        };
+        let covered = |window: egui::Rect| -> f32 {
+            self.nodes
+                .iter()
+                .filter_map(|n| n.last_rect)
+                .map(|r| egui::Rect::from_min_max([r[0], r[1]].into(), [r[2], r[3]].into()))
+                .map(|card| window.intersect(card))
+                .filter(|hit| hit.is_positive())
+                .map(|hit| hit.area())
+                .sum()
+        };
+        let sides = [at(right - size[0] - 12.0), at(left + 12.0)];
+        if covered(sides[1]) < covered(sides[0]) {
+            sides[1].min
+        } else {
+            sides[0].min
+        }
+    }
+
     /// Blueprint window: describe → plan → check and edit the preview → add to the canvas.
     /// Saved and built-in plans load into the same preview without a model.
     pub(crate) fn render_blueprint_window(&mut self, ctx: &egui::Context) {
@@ -1875,8 +1959,9 @@ impl App {
             self.config.theme,
         )
         .subtitle(t(lang, "프롬프트로 노드 여러 개 만들기"))
-        .size(580.0, 620.0)
+        .size(BLUEPRINT_SIZE[0], BLUEPRINT_SIZE[1])
         .min_size(380.0, 300.0)
+        .at(self.free_side(BLUEPRINT_SIZE))
         .show(ctx, &mut open, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("blueprint-scroll")
@@ -2205,6 +2290,7 @@ impl App {
     fn blueprint_library_ui(&mut self, ui: &mut egui::Ui) {
         let lang = self.config.lang;
         enum Pick {
+            Sample(usize),
             Load(String, String),
             Delete(String),
             Save,
@@ -2216,39 +2302,64 @@ impl App {
         let has_preview = self.blueprint_preview.is_some();
         // A request's answer would replace what is loaded now.
         let idle = self.blueprint_job.is_none();
-        egui::CollapsingHeader::new(t(lang, "블루프린트 라이브러리"))
+        let unfold = std::mem::take(&mut self.blueprint_show_library);
+        let pal = palette(self.config.theme);
+        let shown = egui::CollapsingHeader::new(t(lang, "블루프린트 라이브러리"))
             .id_salt("blueprint-library")
+            .open(unfold.then_some(true))
             .show(ui, |ui| {
                 ui.label(subtle(t(
                     lang,
                     "API 없이 불러와 미리보기로 엽니다 (Mock에서도 됩니다)",
                 )));
+                ui.label(subtle(t(
+                    lang,
+                    "예시 입력으로 시작해 넣자마자 돌아갑니다. 데모(Mock)에서는 흐름은 그대로, 글은 데모 글입니다",
+                )));
                 ui.label(egui::RichText::new(t(lang, "기본 제공")).strong());
-                for (name, json) in crate::blueprint::BUILTIN {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(idle, egui::Button::new(t(lang, "불러오기")).small())
-                            .clicked()
-                        {
-                            pick = Some(Pick::Load(t(lang, name).to_string(), json.to_string()));
-                        }
-                        ui.label(t(lang, name));
+                for (i, b) in crate::samples::BUILTIN.iter().enumerate() {
+                    let name = t(lang, b.name);
+                    let row = pick_row(ui, &pal, ("sample", i), name, idle, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(name).strong());
+                            let ready = match b.ready {
+                                crate::samples::Ready::Now => ui.visuals().weak_text_color(),
+                                crate::samples::Ready::Internet => ui.visuals().warn_fg_color,
+                            };
+                            ui.label(
+                                egui::RichText::new(t(lang, b.ready.label()))
+                                    .small()
+                                    .color(ready),
+                            );
+                            for tag in b.tags {
+                                let tag = format!("#{}", t(lang, tag));
+                                ui.label(egui::RichText::new(tag).small());
+                            }
+                        });
+                        ui.label(subtle(t(lang, b.about)));
                     });
+                    if row.clicked() {
+                        pick = Some(Pick::Sample(i));
+                    }
                 }
                 if !saved.is_empty() {
                     ui.label(egui::RichText::new(t(lang, "저장한 계획")).strong());
-                    for s in &saved {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(idle, egui::Button::new(t(lang, "불러오기")).small())
-                                .clicked()
-                            {
-                                pick = Some(Pick::Load(s.name.clone(), s.plan.clone()));
-                            }
+                    for (i, s) in saved.iter().enumerate() {
+                        let right = egui::Layout::right_to_left(egui::Align::Center);
+                        let size = egui::vec2(ui.available_width(), 32.0);
+                        ui.allocate_ui_with_layout(size, right, |ui| {
                             if ui.small_button(t(lang, "삭제")).clicked() {
                                 pick = Some(Pick::Delete(s.name.clone()));
                             }
-                            ui.label(&s.name);
+                            let left = egui::Layout::top_down(egui::Align::Min);
+                            ui.with_layout(left, |ui| {
+                                let row = pick_row(ui, &pal, ("saved", i), &s.name, idle, |ui| {
+                                    ui.add(egui::Label::new(&s.name).truncate());
+                                });
+                                if row.clicked() {
+                                    pick = Some(Pick::Load(s.name.clone(), s.plan.clone()));
+                                }
+                            });
                         });
                     }
                 }
@@ -2274,7 +2385,11 @@ impl App {
                     pick = Some(Pick::Import);
                 }
             });
+        if unfold {
+            shown.header_response.scroll_to_me(Some(egui::Align::Min));
+        }
         match pick {
+            Some(Pick::Sample(i)) => self.load_sample(i),
             Some(Pick::Load(name, json)) => self.load_blueprint_json(&name, &json),
             Some(Pick::Delete(name)) => self.delete_saved_blueprint(&name),
             Some(Pick::Save) => self.save_blueprint_preview(),
@@ -2347,6 +2462,13 @@ impl App {
                     ctx.copy_text(n.output.clone());
                 }
                 self.status = t(lang, "출력을 클립보드에 복사했습니다.").to_string();
+            }
+            if ui
+                .button(t(lang, "편집"))
+                .on_hover_text(t(lang, "출력을 글·표로 고칩니다"))
+                .clicked()
+            {
+                self.open_edit(crate::editwin::Target::Output(id));
             }
             if ui.button(t(lang, "닫기")).clicked() {
                 self.output_window = None;

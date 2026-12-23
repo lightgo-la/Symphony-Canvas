@@ -8,7 +8,8 @@ use eframe::egui::{
     text::LayoutJob,
 };
 
-use crate::filegen::{Block, blocks, plain, runs};
+use crate::filegen::{Block, blocks, broken_lines, plain, runs};
+use crate::node::CellAlign;
 use crate::reportdesign::{Band, Design, c32, hex};
 use crate::theme::Palette;
 
@@ -535,7 +536,7 @@ fn block(ui: &mut egui::Ui, look: &Look, b: &Block) {
 }
 
 /// A figure, so it lines up on the right.
-fn is_figure(cell: &str) -> bool {
+pub(crate) fn is_figure(cell: &str) -> bool {
     let t = cell.trim();
     !t.is_empty()
         && t.chars().any(|c| c.is_ascii_digit())
@@ -579,7 +580,7 @@ fn unverified_words() -> &'static [&'static str] {
 }
 
 /// Column widths by how long each column's cells run, within `width`.
-fn column_widths(rows: &[Vec<String>], width: f32) -> Vec<f32> {
+pub(crate) fn column_widths(rows: &[Vec<String>], width: f32) -> Vec<f32> {
     let cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
     let weight: Vec<f32> = (0..cols)
         .map(|c| {
@@ -706,6 +707,8 @@ pub(crate) struct WordReport {
 }
 
 /// Page margin (2 cm) and the width inside the margins (A4), in twips.
+/// The paragraph style of a code block's lines.
+pub(crate) const CODE_STYLE: &str = "Code";
 const PAGE_MARGIN: u32 = 1134;
 const PAGE_W: u32 = 11906 - 2 * PAGE_MARGIN;
 
@@ -715,7 +718,7 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 /// A design's colours as hex, and its measures, for the files.
-struct Ink {
+pub(crate) struct Ink {
     band: String,
     band_text: String,
     header: String,
@@ -736,7 +739,7 @@ struct Ink {
 }
 
 impl Ink {
-    fn new(d: &Design) -> Self {
+    pub(crate) fn new(d: &Design) -> Self {
         let half = |pt: f32| (pt * 2.0).round().max(8.0) as u32;
         Self {
             band: hex(d.band),
@@ -777,16 +780,23 @@ impl Ink {
     }
 }
 
-/// Runs of `text` (its `**bold**` read), `props` on each.
-fn word_runs(text: &str, props: &str) -> String {
-    runs(text)
+/// Runs of `text` (its `**bold**` read, its `<br>` a line break), `props` on each.
+pub(crate) fn word_runs(text: &str, props: &str) -> String {
+    runs(&broken_lines(text))
         .into_iter()
         .map(|(t, bold)| {
             let b = if bold { "<w:b/>" } else { "" };
-            format!(
-                "<w:r><w:rPr>{b}{props}</w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r>",
-                crate::filegen::xml(&t)
-            )
+            let words = t
+                .split('\n')
+                .map(|l| {
+                    format!(
+                        "<w:t xml:space=\"preserve\">{}</w:t>",
+                        crate::filegen::xml(l)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("<w:br/>");
+            format!("<w:r><w:rPr>{b}{props}</w:rPr>{words}</w:r>")
         })
         .collect()
 }
@@ -1068,13 +1078,77 @@ pub(crate) fn report_docx(r: &WordReport) -> Result<Vec<u8>, String> {
         body.push_str("</w:tbl>");
     }
     body.push_str("<w:p/>");
-    crate::filegen::word_package(
-        &body,
-        &links,
-        PAGE_MARGIN,
-        r.design.typeface.word(),
-        ink.body,
-    )
+    crate::filegen::word_package(&body, &links, PAGE_MARGIN, &r.design, &[])
+}
+
+/// A document's margin and the width between its margins, twips.
+const DOC_MARGIN: u32 = 1440;
+pub(crate) const DOC_W: u32 = 11906 - 2 * DOC_MARGIN;
+
+/// Any text as a Word document in the design: headings Word knows as headings, real lists
+/// (numbered on from the number each starts at), tables with their columns as wide as
+/// their words need, aligned, the header repeated on every page.
+pub(crate) fn document_docx(text: &str, design: &Design) -> Result<Vec<u8>, String> {
+    let ink = Ink::new(design);
+    let mut body = String::new();
+    // Each numbered list with the number and level it starts at.
+    let mut starts: Vec<(u32, usize)> = Vec::new();
+    // The list open on each level, and the number its last item had.
+    let mut open: Vec<Option<(usize, u32)>> = vec![None; 9];
+    let styled = |style: &str, more: &str, runs: &str| {
+        format!("<w:p><w:pPr><w:pStyle w:val=\"{style}\"/>{more}</w:pPr>{runs}</w:p>")
+    };
+    let listed = |list: usize, level: usize| {
+        format!("<w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"{list}\"/></w:numPr>")
+    };
+    for p in crate::filegen::placed(text) {
+        // Two to four spaces a level, as models write lists.
+        let level = (p.indent / 2).min(8);
+        match &p.block {
+            Block::Heading(n, t) => body.push_str(&styled(
+                &format!("Heading{}", (*n).min(3)),
+                "",
+                &word_runs(t, ""),
+            )),
+            Block::Bullet(t) => {
+                body.push_str(&styled("ListBullet", &listed(1, level), &word_runs(t, "")));
+            }
+            Block::Numbered(t) => {
+                let (n, rest) = t.split_once(". ").unwrap_or(("1", t));
+                let n: u32 = n.parse().unwrap_or(1);
+                // The next number goes on in its list; any other starts one, so what the
+                // text counts is what Word counts.
+                let list = match open[level] {
+                    Some((list, last)) if n == last + 1 => list,
+                    _ => {
+                        starts.push((n, level));
+                        starts.len() + 1
+                    }
+                };
+                open[level] = Some((list, n));
+                open[level + 1..].fill(None);
+                body.push_str(&styled(
+                    "ListBullet",
+                    &listed(list, level),
+                    &word_runs(rest, ""),
+                ));
+            }
+            Block::Table(rows) => {
+                body.push_str(&word_table(rows, &p.aligns, &ink, DOC_W, true));
+            }
+            Block::Code(lines) => {
+                for line in lines {
+                    body.push_str(&styled(CODE_STYLE, "", &run(line, "")));
+                }
+            }
+            Block::Para(t) => body.push_str(&styled("Normal", "", &word_runs(t, ""))),
+            Block::Rule => body.push_str(&format!(
+                "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"1\" w:color=\"{}\"/></w:pBdr></w:pPr></w:p>",
+                ink.line
+            )),
+        }
+    }
+    crate::filegen::word_package(&body, &[], DOC_MARGIN, design, &starts)
 }
 
 /// One piece of a section's content, `width` twips wide.
@@ -1107,7 +1181,7 @@ fn word_block(b: &Block, ink: &Ink, width: u32) -> String {
                 "<w:tabs><w:tab w:val=\"left\" w:pos=\"400\"/></w:tabs><w:ind w:left=\"400\" w:hanging=\"400\"/>",
             )
         }
-        Block::Table(rows) => word_inner_table(rows, ink, width),
+        Block::Table(rows) => word_table(rows, &[], ink, width, false),
         Block::Code(lines) => lines
             .iter()
             .map(|l| {
@@ -1127,17 +1201,52 @@ fn word_block(b: &Block, ink: &Ink, width: u32) -> String {
     }
 }
 
-/// A Markdown table inside a section: header tinted, stripes, figures on the right,
-/// warnings tinted.
-fn word_inner_table(rows: &[Vec<String>], ink: &Ink, width: u32) -> String {
+/// A Markdown table: its header repeated on each page, stripes, each column where `aligns`
+/// puts it (else figures on the right), warnings tinted. `own` gives it the header's full
+/// colour, for a table standing in the document; inside a section it is only tinted.
+pub(crate) fn word_table(
+    rows: &[Vec<String>],
+    aligns: &[CellAlign],
+    ink: &Ink,
+    width: u32,
+    own: bool,
+) -> String {
     let Some((head, rest)) = rows.split_first() else {
         return String::new();
     };
-    let widths: Vec<u32> = column_widths(rows, width as f32)
+    let words: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| r.iter().map(|c| plain(c)).collect())
+        .collect();
+    let widths: Vec<u32> = column_widths(&words, width as f32)
         .into_iter()
         .map(|w| w as u32)
         .collect();
     let small = ink.small("");
+    let side = |i: usize, cell: Option<&str>| match aligns.get(i).copied().unwrap_or_default() {
+        CellAlign::Center => "<w:jc w:val=\"center\"/>",
+        CellAlign::Right => "<w:jc w:val=\"right\"/>",
+        CellAlign::Auto if cell.is_some_and(is_figure) => "<w:jc w:val=\"right\"/>",
+        _ => "",
+    };
+    // A header goes with its column: over figures, on the right.
+    let figures = |i: usize| {
+        let mut cells = rest
+            .iter()
+            .filter_map(|r| r.get(i))
+            .filter(|c| !c.trim().is_empty())
+            .peekable();
+        cells.peek().is_some() && cells.all(|c| is_figure(c))
+    };
+    let (head_fill, head_run) = if own {
+        let run = format!(
+            "<w:b/><w:color w:val=\"{}\"/><w:sz w:val=\"{}\"/>",
+            ink.header_text, ink.small
+        );
+        (&ink.header, run)
+    } else {
+        (&ink.tint, ink.small("<w:b/>"))
+    };
     let pad = (ink.pad.0 * 3 / 4, ink.pad.1 * 3 / 4, ink.pad.2 * 3 / 4);
     let mut out = table_open(&widths, Some(&ink.line), pad);
     let heads: String = widths
@@ -1145,8 +1254,9 @@ fn word_inner_table(rows: &[Vec<String>], ink: &Ink, width: u32) -> String {
         .enumerate()
         .map(|(i, w)| {
             let t = head.get(i).map(|h| plain(h)).unwrap_or_default();
-            let t = cell_para(&run(&t, &ink.small("<w:b/>")), "");
-            cell(*w, &ink.tint, &t, None)
+            let over = if own && figures(i) { Some("1") } else { None };
+            let t = cell_para(&word_runs(&t, &head_run), side(i, over));
+            cell(*w, head_fill, &t, None)
         })
         .collect();
     out.push_str(&tr(&heads, true));
@@ -1166,11 +1276,7 @@ fn word_inner_table(rows: &[Vec<String>], ink: &Ink, width: u32) -> String {
                 } else {
                     base
                 };
-                let align = if is_figure(c) {
-                    "<w:jc w:val=\"right\"/>"
-                } else {
-                    ""
-                };
+                let align = side(i, Some(c));
                 cell(*w, fill, &cell_para(&word_runs(c, &small), align), None)
             })
             .collect();

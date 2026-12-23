@@ -149,6 +149,11 @@ const RESERVED_NAMES: &[&str] = &[
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
+/// Whether a file name without its ending is one Windows keeps for a device.
+pub(crate) fn is_device_name(stem: &str) -> bool {
+    RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem))
+}
+
 /// The user's shell folders as Explorer shows them.
 #[derive(Clone, Debug, PartialEq)]
 struct KnownFolders {
@@ -313,9 +318,16 @@ pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Where Windows keeps what is deleted while something has it open.
+fn is_deleted(path: &Path) -> bool {
+    cfg!(windows) && lower(path).contains(r"\$extend\$deleted\")
+}
+
 /// `.` and `..` folded the way Win32 folds them (by name, before any folder is looked at),
 /// then the longest existing part resolved: 8.3 short names, junctions and letter case come
-/// out as Windows stores them.
+/// out as Windows stores them. A folder being deleted at that moment counts as gone: it
+/// came out as `C:\$Extend\$Deleted\…`, and a save next to it was refused as one outside
+/// the folder it names.
 pub(crate) fn real_path(path: &Path) -> PathBuf {
     let mut folded = PathBuf::new();
     for component in path.components() {
@@ -335,7 +347,9 @@ pub(crate) fn real_path(path: &Path) -> PathBuf {
     let mut existing = folded.clone();
     let mut rest = Vec::new();
     loop {
-        if let Ok(canonical) = existing.canonicalize() {
+        if let Ok(canonical) = existing.canonicalize()
+            && !is_deleted(&canonical)
+        {
             let mut real = strip_verbatim(canonical);
             for name in rest.iter().rev() {
                 real.push(name);
@@ -934,20 +948,47 @@ pub fn own_media(text: &str) -> Option<PathBuf> {
 
 /// Saves `text` in the form each file's name asks for. Stops at the first failure and says
 /// what was already saved.
+#[cfg(test)]
 pub fn save_all(
     lang: crate::i18n::Lang,
     paths: &[PathBuf],
     text: &str,
     title: &str,
+    design: &crate::reportdesign::Design,
+) -> Result<String, String> {
+    save_all_form(lang, paths, text, title, design, None)
+}
+
+/// `save_all` with the node's company form: each file of the form's kind is the form
+/// filled in from `text` (`formfill`).
+pub fn save_all_form(
+    lang: crate::i18n::Lang,
+    paths: &[PathBuf],
+    text: &str,
+    title: &str,
+    design: &crate::reportdesign::Design,
+    form: Option<&str>,
 ) -> Result<String, String> {
     let media = own_media(text);
+    if let Some(form) = form
+        && media.is_none()
+        && !paths.iter().any(|p| crate::formfill::fills(form, p))
+    {
+        let ext = format!(".{}", crate::formfill::made_extension(form));
+        return Err(format!(
+            "양식({ext})에 맞는 저장 파일이 없습니다. 저장할 파일 이름을 {ext}로 쓰세요"
+        ));
+    }
     let mut written: Vec<String> = Vec::new();
     for path in paths {
-        let made = match &media {
-            Some(source) => copy_media(source, path),
+        let made = match (&media, form) {
+            (Some(source), _) => copy_media(source, path),
+            (None, Some(form)) if crate::formfill::fills(form, path) => {
+                crate::formfill::fill_file(form, text, design).and_then(|bytes| write(path, &bytes))
+            }
             // Laid out by the app: a model's HTML, SVG or XHTML kept as written ran its
             // scripts when opened, and what the model wrote may come from a web page.
-            None => crate::filegen::render_as_text(lang, path, text, title)
+            (None, _) => crate::filegen::render_as_text(lang, path, text, title, design)
                 .and_then(|bytes| write(path, &bytes)),
         };
         match made {
@@ -998,6 +1039,35 @@ pub fn approve_folder(approved: &mut Vec<String>, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder deleted and made again by something else while a place in it is looked at.
+    #[test]
+    fn a_folder_being_deleted_is_not_somewhere_else() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = std::env::temp_dir().join(format!("symphony-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = real_path(&root);
+        let docs = root.join("documents");
+        let want = docs.join("x").join("a.docx");
+        let stop = AtomicBool::new(false);
+        let odd = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::fs::create_dir_all(docs.join("x"));
+                    let _ = std::fs::remove_dir_all(&docs);
+                }
+            });
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            let mut odd = None;
+            while odd.is_none() && std::time::Instant::now() < end {
+                odd = Some(real_path(&want)).filter(|got| *got != want);
+            }
+            stop.store(true, Ordering::Relaxed);
+            odd
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(odd, None);
+    }
 
     fn cleanup(path: &Path) {
         let _ = std::fs::remove_dir_all(path);
@@ -1212,6 +1282,7 @@ mod tests {
                 std::slice::from_ref(&path),
                 text,
                 "제목",
+                &crate::reportdesign::Design::plain(),
             )
             .unwrap();
             let saved = std::fs::read_to_string(&path).unwrap();
@@ -1507,6 +1578,7 @@ mod tests {
             &[docx.clone(), txt.clone()],
             "# 글",
             "제목",
+            &crate::reportdesign::Design::plain(),
         )
         .unwrap();
         assert_eq!(
@@ -1523,6 +1595,7 @@ mod tests {
             &[root.join("b.txt"), bad],
             "글",
             "제목",
+            &crate::reportdesign::Design::plain(),
         )
         .unwrap_err();
         assert!(err.contains("저장 실패") && err.contains("b.txt"), "{err}");
@@ -1545,6 +1618,7 @@ mod tests {
             std::slice::from_ref(&wanted),
             &source.display().to_string(),
             "제목",
+            &crate::reportdesign::Design::plain(),
         )
         .unwrap();
         assert!(done.ends_with("그림.png"), "{done}");
@@ -1562,6 +1636,7 @@ mod tests {
             std::slice::from_ref(&copy),
             &text,
             "제목",
+            &crate::reportdesign::Design::plain(),
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), text);

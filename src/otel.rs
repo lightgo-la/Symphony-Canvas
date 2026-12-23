@@ -217,6 +217,12 @@ pub fn tool_body(call: &ToolSpan) -> serde_json::Value {
     if call.error.is_some() {
         attrs.push(attr_str("error.type", "tool_error"));
     }
+    // The error is the tool's answer, and can quote what it was given: with contents off it
+    // stays here as they do (12-22, N8).
+    let error = match (&call.error, &call.content) {
+        (Some(_), None) => Some("tool_error"),
+        (e, _) => e.as_deref(),
+    };
     body_of(span_json(
         &call.trace_id,
         &random_hex(8),
@@ -225,7 +231,7 @@ pub fn tool_body(call: &ToolSpan) -> serde_json::Value {
         KIND_INTERNAL,
         (call.start_ns, call.end_ns.max(call.start_ns)),
         attrs,
-        call.error.as_deref(),
+        error,
     ))
 }
 
@@ -672,5 +678,24 @@ pub(crate) mod tests {
             }
         });
         (url, rx)
+    }
+
+    /// 2026-12-22, N8: with contents off, a failed tool's words stay on this PC too.
+    #[test]
+    fn a_tools_error_goes_out_only_with_contents_on() {
+        let span = |content: Option<(String, String)>| ToolSpan {
+            trace_id: random_hex(16),
+            parent: random_hex(8),
+            server: "s".into(),
+            tool: "t".into(),
+            start_ns: 1,
+            end_ns: 2,
+            error: Some("고객 번호 7788이 없습니다".into()),
+            content,
+        };
+        let off = tool_body(&span(None)).to_string();
+        assert!(!off.contains("7788") && off.contains("tool_error"), "{off}");
+        let on = tool_body(&span(Some(("{}".into(), "x".into())))).to_string();
+        assert!(on.contains("7788"), "{on}");
     }
 }

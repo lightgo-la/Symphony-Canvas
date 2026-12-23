@@ -106,7 +106,7 @@ pub fn header_text(value: &str) -> Option<String> {
     String::from_utf8(decode_base64(inner)?).ok()
 }
 
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let mut acc = 0u32;
     let mut bits = 0;

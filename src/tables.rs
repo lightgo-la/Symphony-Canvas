@@ -95,7 +95,7 @@ impl App {
     }
 
     /// The same for `count` rows or columns from cell `at` (the rows or columns of the
-    /// cells picked).
+    /// cells picked). Rows are counted as shown: a filter's hidden ones are not taken out.
     pub(crate) fn table_op_n(&mut self, id: usize, at: [usize; 2], op: TableOp, count: usize) {
         let lang = self.config.lang;
         let Some(n) = self.table_note(id) else {
@@ -117,6 +117,11 @@ impl App {
         }
         let count = count.max(1);
         let (r, c) = (at[0].min(rows - 1), at[1].min(cols - 1));
+        // A row the filter hides is not the one meant, nor the shown one after it: nothing
+        // is taken out, and there is nothing to undo (12-23, u4).
+        if op == TableOp::DelRow && !tb.shown_rows().contains(&r) {
+            return;
+        }
         let data = data_h(n);
         let row_shares = tb.row_shares();
         let col_shares = tb.shares();
@@ -129,11 +134,18 @@ impl App {
         let width = n.size[0];
         let tb = n.table.as_mut().expect("a table note");
         let mut done = 0;
+        let mut taken: Vec<usize> = Vec::new();
         let mut new_data = data;
         match op {
             TableOp::RowAbove | TableOp::RowBelow => {
                 let to = if op == TableOp::RowAbove { r } else { r + 1 };
                 while done < count && tb.insert_row(to) {
+                    // Shown like the rows beside it: an empty one went out of sight at once.
+                    if let Some(f) = tb.filter.clone()
+                        && let Some(cell) = tb.rows[to].get_mut(f.col)
+                    {
+                        *cell = f.value;
+                    }
                     done += 1;
                 }
                 new_data += done as f32 * data / rows as f32;
@@ -147,11 +159,18 @@ impl App {
                 n.size[0] = inner_w(width) * (cols + done) as f32 / cols as f32 + 2.0 * TABLE_PAD;
             }
             TableOp::DelRow => {
-                done = count.min(rows - 1).min(rows - r);
-                new_data -= row_shares[r..r + done].iter().sum::<f32>() * data;
-                for _ in 0..done {
-                    tb.remove_row(r);
+                let gone: Vec<usize> = tb
+                    .shown_rows()
+                    .into_iter()
+                    .filter(|x| *x >= r)
+                    .take(count.min(rows - 1))
+                    .collect();
+                done = gone.len();
+                new_data -= gone.iter().map(|x| row_shares[*x]).sum::<f32>() * data;
+                for x in gone.iter().rev() {
+                    tb.remove_row(*x);
                 }
+                taken = gone;
             }
             TableOp::DelCol => {
                 done = count.min(cols - 1).min(cols - c);
@@ -179,8 +198,7 @@ impl App {
         {
             let cr = match op {
                 TableOp::RowAbove if cr >= r => cr + done,
-                TableOp::DelRow if cr >= r + done => cr - done,
-                TableOp::DelRow if cr >= r => r,
+                TableOp::DelRow => cr - taken.iter().filter(|x| **x < cr).count(),
                 _ => cr,
             };
             let cc = match op {
@@ -205,25 +223,40 @@ impl App {
         let Some(mut moved) = self.table_of(id) else {
             return;
         };
+        // Past the rows a filter hides, to the next one shown.
+        let mut steps = 1;
         let ok = if rows {
-            moved.move_row(at[0], forward)
+            let shown = moved.shown_rows();
+            let next = if forward {
+                shown.iter().copied().find(|x| *x > at[0])
+            } else {
+                shown.iter().copied().rev().find(|x| *x < at[0])
+            };
+            steps = next.map_or(0, |x| x.abs_diff(at[0]));
+            steps > 0
+                && (0..steps).all(|k| {
+                    let r = if forward { at[0] + k } else { at[0] - k };
+                    moved.move_row(r, forward)
+                })
         } else {
             moved.move_col(at[1], forward)
         };
         if !ok {
-            let (i, len) = if rows {
-                (at[0], moved.rows.len())
+            let (i, len) = (at[1], moved.cols());
+            let at_edge = if rows {
+                steps == 0
+            } else if forward {
+                i + 1 >= len
             } else {
-                (at[1], moved.cols())
+                i == 0
             };
-            let at_edge = if forward { i + 1 >= len } else { i == 0 };
             if !at_edge {
                 self.status = t(lang, "합친 칸이 걸쳐 있어 옮길 수 없습니다.").to_string();
             }
             return;
         }
         self.edit_table(id, |t| *t = moved);
-        let step = |x: usize| if forward { x + 1 } else { x - 1 };
+        let step = |x: usize| if forward { x + steps } else { x - steps };
         if let Some((cid, r, c)) = self.note_cell
             && cid == id
         {
@@ -266,11 +299,17 @@ impl App {
             let [r0, c0, r1, c1] = tb.span(s.a, s.b);
             if (r0, c0) == (r, c) && (r1 > r0 || c1 > c0) {
                 let one = cells[0][0].clone();
-                cells = vec![vec![one; c1 - c0 + 1]; r1 - r0 + 1];
+                let rows = tb.shown_in([r0, c0, r1, c1]).len().max(1);
+                cells = vec![vec![one; c1 - c0 + 1]; rows];
             }
         }
         let data = data_h(n);
         let rows_before = n.table.as_ref().map_or(1, |t| t.rows.len().max(1));
+        // The rows shown from there on, and those the table can still grow by.
+        let room = n.table.as_ref().map_or(0, |t| {
+            t.shown_rows().into_iter().filter(|x| *x >= r).count()
+                + TABLE_MAX_ROWS.saturating_sub(t.rows.len())
+        });
         self.push_undo();
         let n = self
             .notes
@@ -290,7 +329,7 @@ impl App {
             data + (new_rows - rows_before) as f32 * data / rows_before as f32,
         );
         let (h, w) = (cells.len(), cells.iter().map(Vec::len).max().unwrap_or(0));
-        let past_edges = r + h > TABLE_MAX_ROWS || c + w > TABLE_MAX_COLS;
+        let past_edges = h > room || c + w > TABLE_MAX_COLS;
         self.status = if cut && past_edges {
             t_max(lang)
         } else if cut {
@@ -317,11 +356,9 @@ impl App {
             return;
         };
         let filled = tb
-            .rows
-            .iter()
-            .take(range[2] + 1)
-            .skip(range[0])
-            .flat_map(|r| r.iter().take(range[3] + 1).skip(range[1]))
+            .shown_in(range)
+            .into_iter()
+            .flat_map(|r| tb.rows[r].iter().take(range[3] + 1).skip(range[1]))
             .filter(|c| !c.is_empty())
             .count();
         if filled == 0 {
@@ -646,10 +683,12 @@ impl App {
         };
         let bytes = match kind {
             TableFile::Csv => Ok(table.to_csv().into_bytes()),
-            TableFile::Xlsx => crate::filegen::xlsx_of_table(lang, &table),
+            TableFile::Xlsx => crate::filegen::xlsx_of_table(lang, &table, &self.file_design()),
         };
         let name = crate::attach::file_name(&path.to_string_lossy());
-        self.status = match bytes.and_then(|b| std::fs::write(path, b).map_err(|e| e.to_string())) {
+        let saved =
+            bytes.and_then(|b| crate::store::replace_file(path, &b).map_err(|e| e.to_string()));
+        self.status = match saved {
             Ok(()) => t(lang, "표를 파일로 저장했습니다: {name}").replace("{name}", &name),
             Err(e) => t(lang, "표를 저장하지 못했습니다: {e}").replace("{e}", &e),
         };
@@ -673,8 +712,6 @@ impl App {
         }
     }
 
-    /// Pans so cell (`r`, `c`) of table `id` is on screen, a filter that hides it taken off,
-    /// and types in it.
     /// Keys on the cells picked in a table (no cell typed in): Ctrl+C copies them as a
     /// spreadsheet range, Ctrl+X too and empties them, Ctrl+V pastes from their top left
     /// (one cell copied fills them all), Delete empties them, the arrows move the pick
@@ -705,6 +742,12 @@ impl App {
         }
         let range = tb.span(sel.a, sel.b);
         let shown = tb.shown_rows();
+        let picked = tb.shown_in(range);
+        // A filter can hide every row picked, and every row there is.
+        let Some(&first) = picked.first() else {
+            self.table_sel = None;
+            return;
+        };
         let take = |want: &dyn Fn(&egui::Event) -> bool| {
             ctx.input_mut(|i| {
                 let at = i.events.iter().position(want);
@@ -720,9 +763,13 @@ impl App {
                         && !modifiers.alt)
             }
         };
+        // Alt with a letter or digit is one of the app's shortcuts, which some keyboards
+        // also send as a letter: it replaced the first cell's words (12-22, L7). AltGr
+        // (Ctrl+Alt) types signs such as `@` and `€`.
+        let shortcut = ctx.input(|i| i.modifiers.alt && !i.modifiers.ctrl);
         if take(&|e| matches!(e, egui::Event::Copy)).is_some() {
             ctx.copy_text(tb.range_tsv(range));
-            let n = (range[2] - range[0] + 1) * (range[3] - range[1] + 1);
+            let n = picked.len() * (range[3] - range[1] + 1);
             self.status = t(
                 lang,
                 "칸 {n}개를 복사했습니다. 엑셀에 붙여 넣을 수 있습니다.",
@@ -733,7 +780,7 @@ impl App {
             self.table_clear(id, range);
         } else if let Some(egui::Event::Paste(text)) = take(&|e| matches!(e, egui::Event::Paste(_)))
         {
-            self.paste_into_table(id, range[0], range[1], &text);
+            self.paste_into_table(id, first, range[1], &text);
         } else if take(&key(egui::Key::Delete, None, false)).is_some()
             || take(&key(egui::Key::Backspace, None, false)).is_some()
         {
@@ -750,13 +797,16 @@ impl App {
             || take(&key(egui::Key::F2, None, false)).is_some()
         {
             self.table_sel = None;
-            let at = tb.anchor(range[0], range[1]);
+            let at = tb.anchor(first, range[1]);
             self.pick_cell(ctx, id, at);
-        } else if let Some(egui::Event::Text(typed)) =
-            take(&|e| matches!(e, egui::Event::Text(s) if !s.chars().any(char::is_control)))
+        } else if let Some(egui::Event::Text(typed)) = (!shortcut)
+            .then(|| {
+                take(&|e| matches!(e, egui::Event::Text(s) if !s.chars().any(char::is_control)))
+            })
+            .flatten()
         {
             // As in a spreadsheet: the first cell's words become what is typed.
-            let [r, c] = tb.anchor(range[0], range[1]);
+            let [r, c] = tb.anchor(first, range[1]);
             self.push_undo();
             if let Some(cell) = self
                 .notes
@@ -784,6 +834,7 @@ impl App {
                     continue;
                 };
                 let from = sel.b;
+                // `shown` is not empty: it holds the rows picked.
                 let row_at = shown.iter().position(|&x| x == from[0]).unwrap_or(0);
                 let row = shown[(row_at as isize + dr).clamp(0, shown.len() as isize - 1) as usize];
                 let col = (from[1] as isize + dc).clamp(0, cols as isize - 1) as usize;
@@ -798,6 +849,8 @@ impl App {
         }
     }
 
+    /// Pans so cell (`r`, `c`) of table `id` is on screen, a filter that hides it taken off,
+    /// and types in it.
     pub(crate) fn reveal_cell(&mut self, id: usize, r: usize, c: usize) {
         let Some(n) = self.table_note(id) else {
             return;

@@ -206,10 +206,24 @@ pub struct PromptNode {
     #[serde(default)]
     pub audio_path: Option<String>,
     /// Audio nodes: who reads the text out (a Windows voice unless set).
-    #[serde(default, skip_serializing_if = "crate::speech::TtsEngine::is_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::store::lenient",
+        skip_serializing_if = "crate::speech::TtsEngine::is_default"
+    )]
     pub tts_engine: crate::speech::TtsEngine,
+    /// Audio nodes read by Gemini: voice, style and second speaker.
+    #[serde(default, skip_serializing_if = "crate::voice::VoiceOpts::is_default")]
+    pub voice: crate::voice::VoiceOpts,
+    /// Image nodes: who makes the picture, and how.
+    #[serde(default, skip_serializing_if = "crate::picture::ImageOpts::is_default")]
+    pub image: crate::picture::ImageOpts,
     /// Speech-to-text nodes: their engine; None follows the settings.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::store::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub stt_engine: Option<crate::speech::SttEngine>,
     /// Last run duration in seconds. None before the first run.
     #[serde(default)]
@@ -223,6 +237,18 @@ pub struct PromptNode {
     /// Keeps one generation of pre-overwrite output.
     #[serde(default)]
     pub prev_output: Option<String>,
+    /// The output was corrected by hand (the AI's answer is the previous output) until the
+    /// node runs again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_edited: bool,
+    /// The output last corrected by hand, once a run took its place: the next run pushes it
+    /// out of `prev_output` too, and hours of corrections were gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_edit: Option<String>,
+    /// A save node's company form (Word or Excel, `formfill`): the file it saves is the
+    /// form filled in. A path on this PC: never shared, nor taken from a file from elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_file: Option<String>,
     /// Last completion time (unix seconds).
     #[serde(default)]
     pub last_done: Option<u64>,
@@ -331,11 +357,16 @@ impl PromptNode {
             image_path: None,
             audio_path: None,
             tts_engine: Default::default(),
+            voice: Default::default(),
+            image: Default::default(),
             stt_engine: None,
             last_secs: None,
             last_usage: None,
             last_cost: None,
             prev_output: None,
+            output_edited: false,
+            kept_edit: None,
+            form_file: None,
             last_done: None,
             width_scale: default_width_scale(),
             height_scale: default_height_scale(),
@@ -413,11 +444,17 @@ impl PromptNode {
             image_path: self.image_path.clone(),
             audio_path: self.audio_path.clone(),
             tts_engine: self.tts_engine,
+            voice: self.voice.clone(),
+            image: self.image,
             stt_engine: self.stt_engine,
             last_secs: None,
             last_usage: None,
             last_cost: None,
             prev_output: None,
+            output_edited: false,
+            kept_edit: None,
+            // A copy on this canvas saves into the same form; pasted text drops it.
+            form_file: self.form_file.clone(),
             last_done: None,
             width_scale: self.width_scale.max(MIN_SCALE),
             height_scale: self.height_scale.max(MIN_SCALE),
@@ -620,6 +657,20 @@ impl PromptNode {
         true
     }
 
+    /// Whether the node's prompt takes its inputs by name (`{{1}}`, `{{제목}}`). Its run
+    /// variables go in with them, in one pass: filled before, a value was read again for
+    /// inputs.
+    pub fn fills_places(&self) -> bool {
+        matches!(
+            self.mode,
+            NodeMode::Http
+                | NodeMode::Template
+                | NodeMode::Notify
+                | NodeMode::Knowledge
+                | NodeMode::KnowledgeAnswer
+        )
+    }
+
     /// Unlinks an input source. Returns true if it existed.
     pub fn remove_input(&mut self, src: usize) -> bool {
         let before = self.inputs.len();
@@ -652,6 +703,26 @@ impl PromptNode {
     pub fn delivers(&self, src: &PromptNode) -> bool {
         self.edge_active(src)
             && !(self.drops_failed() && !self.error_link(src.id) && is_failed_output(&src.output))
+    }
+
+    /// An answer put back from a record: the picture or sound it names is the card's now,
+    /// not the one of the last run (12-23, r6).
+    pub fn take_made_file(&mut self) {
+        let made = || {
+            let (note, path) = self.output.split_once("] ")?;
+            (note.starts_with('[') && !is_failed_output(&self.output))
+                .then(|| path.trim().to_string())
+        };
+        match self.mode {
+            NodeMode::Image => self.image_path = made(),
+            NodeMode::Audio => self.audio_path = made(),
+            _ => {}
+        }
+    }
+
+    /// Whether `src`, which is not part of this run, has an answer this node reads.
+    pub fn gets_answer(&self, src: &PromptNode) -> bool {
+        self.delivers(src) && !src.branch_skipped && !src.output.trim().is_empty()
     }
 
     /// Runs on the inputs that answered: failure notices are left out of what it reads.
@@ -809,6 +880,8 @@ pub struct NodeFields {
     mode: NodeMode,
     max_steps: u32,
     // Bits, so a NaN compares equal to itself (no undo step every frame).
+    temperature: Option<u32>,
+    max_tokens: Option<u32>,
     pass_score: u32,
     retries: u32,
     provider: Option<crate::store::Provider>,
@@ -847,10 +920,29 @@ pub struct NodeFields {
     fallbacks: Vec<Fallback>,
     fallback_cloud: bool,
     watch_files: bool,
-    /// Speech engines (audio and speech-to-text nodes).
-    engines: (crate::speech::TtsEngine, Option<crate::speech::SttEngine>),
+    /// Picture and speech engines (image, audio and speech-to-text nodes).
+    engines: Engines,
     /// Bits, as the pass score.
     scale: (u32, u32),
+}
+
+/// Who makes a node's sound, transcript or picture, and how.
+pub type Engines = (
+    crate::speech::TtsEngine,
+    Option<crate::speech::SttEngine>,
+    crate::voice::VoiceOpts,
+    crate::picture::ImageOpts,
+);
+
+impl PromptNode {
+    pub fn engines(&self) -> Engines {
+        (
+            self.tts_engine,
+            self.stt_engine,
+            self.voice.clone(),
+            self.image,
+        )
+    }
 }
 
 impl NodeFields {
@@ -858,6 +950,8 @@ impl NodeFields {
         Self {
             mode: n.mode,
             max_steps: n.max_steps,
+            temperature: n.temperature.map(f32::to_bits),
+            max_tokens: n.max_tokens,
             pass_score: n.pass_score.to_bits(),
             retries: n.retries,
             provider: n.provider,
@@ -897,7 +991,7 @@ impl NodeFields {
             fallbacks: n.fallbacks.clone(),
             fallback_cloud: n.fallback_cloud,
             watch_files: n.watch_files,
-            engines: (n.tts_engine, n.stt_engine),
+            engines: n.engines(),
             scale: (n.width_scale.to_bits(), n.height_scale.to_bits()),
         }
     }
@@ -905,6 +999,8 @@ impl NodeFields {
     pub fn apply(&self, n: &mut PromptNode) {
         n.mode = self.mode;
         n.max_steps = self.max_steps;
+        n.temperature = self.temperature.map(f32::from_bits);
+        n.max_tokens = self.max_tokens;
         n.pass_score = f32::from_bits(self.pass_score);
         n.retries = self.retries;
         n.provider = self.provider;
@@ -945,7 +1041,7 @@ impl NodeFields {
         n.fallbacks = self.fallbacks.clone();
         n.fallback_cloud = self.fallback_cloud;
         n.watch_files = self.watch_files;
-        (n.tts_engine, n.stt_engine) = self.engines;
+        (n.tts_engine, n.stt_engine, n.voice, n.image) = self.engines.clone();
         n.width_scale = f32::from_bits(self.scale.0);
         n.height_scale = f32::from_bits(self.scale.1);
     }
@@ -1567,12 +1663,15 @@ impl NodeMode {
             && !matches!(self, NodeMode::Approve | NodeMode::Unknown)
     }
 
-    /// Calls the node's AI provider, so it counts against that provider's slots.
+    /// Calls the node's AI provider, so it counts against that provider's slots. Images and
+    /// speech go to an engine of their own (`PromptNode::media_provider`).
     pub fn calls_provider(&self) -> bool {
         self.takes_slot()
             && !matches!(
                 self,
                 NodeMode::Python
+                    | NodeMode::Image
+                    | NodeMode::Audio
                     | NodeMode::Transcribe
                     | NodeMode::WebSearch
                     | NodeMode::WebCrawl
@@ -2290,6 +2389,16 @@ impl NoteTable {
         }
     }
 
+    /// The rows of `range` that are shown: what is done to the cells picked is done to
+    /// these, as in a spreadsheet. A filter's hidden rows lie between them, and Delete,
+    /// Cut and a colour reached those too (12-22, L5).
+    pub fn shown_in(&self, range: [usize; 4]) -> Vec<usize> {
+        self.shown_rows()
+            .into_iter()
+            .filter(|r| (range[0]..=range[2]).contains(r))
+            .collect()
+    }
+
     /// Whether joined cells reach over more than one row: rows can then not be sorted,
     /// filtered or moved one by one.
     pub fn joins_rows(&self) -> bool {
@@ -2343,6 +2452,9 @@ impl NoteTable {
         }
         shares.insert(at, new);
         self.widths = shares;
+        if let Some(f) = self.filter.as_mut().filter(|f| f.col >= at) {
+            f.col += 1;
+        }
         if at < self.aligns.len() {
             self.aligns.insert(at, CellAlign::Auto);
         }
@@ -2399,6 +2511,11 @@ impl NoteTable {
         }
         shares.remove(at);
         self.widths = shares;
+        // The filter goes with its column.
+        self.filter = self.filter.take().filter(|f| f.col != at).map(|mut f| {
+            f.col -= usize::from(f.col > at);
+            f
+        });
         if at < self.aligns.len() {
             self.aligns.remove(at);
         }
@@ -2493,6 +2610,9 @@ impl NoteTable {
         }
         for f in &mut self.fills {
             swap(&mut f.c);
+        }
+        if let Some(f) = &mut self.filter {
+            swap(&mut f.col);
         }
         true
     }
@@ -2590,10 +2710,11 @@ impl NoteTable {
 
     /// Gives the cells of `range` a colour of their own, or takes it away (`None`).
     pub fn set_fill(&mut self, range: [usize; 4], rgb: Option<[u8; 3]>) {
+        let shown = self.shown_in(range);
         self.fills
-            .retain(|f| !range_holds(range, [f.r, f.c, f.r, f.c]));
+            .retain(|f| !(range_holds(range, [f.r, f.c, f.r, f.c]) && shown.contains(&f.r)));
         if let Some(rgb) = rgb {
-            for r in range[0]..=range[2].min(self.rows.len().saturating_sub(1)) {
+            for r in shown {
                 for c in range[1]..=range[3].min(self.cols().saturating_sub(1)) {
                     if !self.covered(r, c) {
                         self.fills.push(CellFill { r, c, rgb });
@@ -2603,11 +2724,11 @@ impl NoteTable {
         }
     }
 
-    /// Empties the cells of `range`; how many had words.
+    /// Empties the cells of `range` that are shown; how many had words.
     pub fn clear(&mut self, range: [usize; 4]) -> usize {
         let mut n = 0;
-        for row in self.rows.iter_mut().take(range[2] + 1).skip(range[0]) {
-            for cell in row.iter_mut().take(range[3] + 1).skip(range[1]) {
+        for r in self.shown_in(range) {
+            for cell in self.rows[r].iter_mut().take(range[3] + 1).skip(range[1]) {
                 if !cell.is_empty() {
                     cell.clear();
                     n += 1;
@@ -2619,7 +2740,8 @@ impl NoteTable {
 
     /// Puts `cells` in from row `r`, column `c` (as a spreadsheet pastes a range), adding
     /// rows and columns as needed within the limits. Joined cells the paste reaches are
-    /// split, so no words go under them. True when some of it did not fit.
+    /// split, so no words go under them. With a filter on, the rows go in the rows shown,
+    /// then in new ones: they went over the hidden rows. True when some of it did not fit.
     pub fn paste(&mut self, r: usize, c: usize, cells: &[Vec<String>]) -> bool {
         let mut cut = false;
         let want_cols = c + cells.iter().map(Vec::len).max().unwrap_or(0);
@@ -2627,14 +2749,20 @@ impl NoteTable {
             self.insert_col(self.cols());
         }
         cut |= want_cols > TABLE_MAX_COLS;
-        let want_rows = r + cells.len();
-        while self.rows.len() < want_rows.min(TABLE_MAX_ROWS) {
-            self.insert_row(self.rows.len());
+        let mut into: Vec<usize> = self.shown_rows().into_iter().filter(|x| *x >= r).collect();
+        while into.len() < cells.len() && self.insert_row(self.rows.len()) {
+            into.push(self.rows.len() - 1);
+            // Shown by the filter like the rows it was pasted with.
+            if let Some(f) = &self.filter
+                && let Some(cell) = self.rows.last_mut().and_then(|row| row.get_mut(f.col))
+            {
+                *cell = f.value.clone();
+            }
         }
-        cut |= want_rows > TABLE_MAX_ROWS;
+        cut |= into.len() < cells.len();
         let cols = self.cols();
-        for (i, line) in cells.iter().enumerate() {
-            let Some(row) = self.rows.get_mut(r + i) else {
+        for (line, at) in cells.iter().zip(&into) {
+            let Some(row) = self.rows.get_mut(*at) else {
                 break;
             };
             for (j, cell) in line.iter().enumerate() {
@@ -2651,7 +2779,10 @@ impl NoteTable {
             let reach = [
                 r,
                 c,
-                (want_rows - 1).min(self.rows.len() - 1),
+                into.get(cells.len() - 1)
+                    .or(into.last())
+                    .copied()
+                    .unwrap_or(r),
                 (want_cols - 1).min(cols - 1),
             ];
             self.merges.retain(|m| !ranges_meet(m.range(), reach));
@@ -2698,25 +2829,21 @@ impl NoteTable {
     /// cells in one column was lost when pasted back: QC 12-20). A cell that starts like a
     /// formula is written as text, as every table the app writes.
     pub fn to_tsv(&self) -> String {
-        let last = [
-            0,
-            0,
-            self.rows.len().saturating_sub(1),
-            self.cols().saturating_sub(1),
-        ];
-        self.range_tsv(last)
+        self.tsv_of(0..self.rows.len(), [0, self.cols().saturating_sub(1)])
     }
 
-    /// The cells of `range` as `to_tsv` writes them.
+    /// The cells of `range` that are shown, as `to_tsv` writes them.
     pub fn range_tsv(&self, range: [usize; 4]) -> String {
-        self.rows
-            .iter()
-            .take(range[2] + 1)
-            .skip(range[0])
-            .map(|row| {
-                row.iter()
-                    .take(range[3] + 1)
-                    .skip(range[1])
+        self.tsv_of(self.shown_in(range), [range[1], range[3]])
+    }
+
+    fn tsv_of(&self, rows: impl IntoIterator<Item = usize>, range: [usize; 2]) -> String {
+        rows.into_iter()
+            .map(|r| {
+                self.rows[r]
+                    .iter()
+                    .take(range[1] + 1)
+                    .skip(range[0])
                     .map(|cell| quoted(&crate::filegen::safe_cell(cell), &['\t', '"', '\n']))
                     .collect::<Vec<_>>()
                     .join("\t")
@@ -3268,6 +3395,14 @@ pub fn magnetic_snap(
     [ox, oy]
 }
 
+impl PromptNode {
+    /// Whether the answer it holds stopped at the model's output limit: it looks finished
+    /// and is not. One corrected by hand since is the person's.
+    pub fn answer_cut(&self) -> bool {
+        !self.output_edited && !self.output.is_empty() && self.last_usage.is_some_and(|u| u.cut > 0)
+    }
+}
+
 /// Preserves run artifacts. Undo/redo restores structure only and
 /// matches by id so fresh output, counts, and timestamps survive.
 /// Only results from runs that finished after the snapshot are carried over: undoing
@@ -3279,6 +3414,8 @@ pub fn restore_results(current: &[PromptNode], restored: &mut [PromptNode]) {
             if ran_since {
                 node.output = live.output.clone();
                 node.prev_output = live.prev_output.clone();
+                node.output_edited = live.output_edited;
+                node.kept_edit = live.kept_edit.clone();
                 node.run_count = live.run_count;
                 node.last_secs = live.last_secs;
                 node.last_done = live.last_done;
@@ -3301,6 +3438,7 @@ pub fn restore_results(current: &[PromptNode], restored: &mut [PromptNode]) {
             // Schedule progress (next due time, run count) is an artifact too, so preserve it.
             node.sched.next_due = live.sched.next_due;
             node.sched.runs_done = live.sched.runs_done;
+            node.sched.answers = live.sched.answers;
         }
     }
 }
@@ -5983,5 +6121,31 @@ mod tests {
         let once = t.clone();
         t.clean();
         assert_eq!(t, once);
+    }
+
+    /// Picture and voice choices are saved, copied and undone with the card, left out of
+    /// the file while they are the defaults, and an engine of a newer build reads as the
+    /// free one.
+    #[test]
+    fn picture_and_voice_choices_travel_with_the_card() {
+        let mut n = PromptNode::new(1, "a".into(), "b".into(), true, [0.0; 2]);
+        let plain = serde_json::to_value(&n).unwrap();
+        assert!(plain.get("image").is_none() && plain.get("voice").is_none());
+        let before = NodeFields::of(&n);
+        n.image.engine = crate::picture::ImageEngine::OpenAi;
+        n.image.refine = true;
+        n.voice.second = "Puck".into();
+        n.tts_engine = crate::speech::TtsEngine::Gemini;
+        let mut saved = serde_json::to_value(&n).unwrap();
+        let back: PromptNode = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(back.engines(), n.engines());
+        assert_eq!(n.cloned_with_id(2, [0.0; 2]).engines(), n.engines());
+        assert!(NodeFields::of(&n) != before, "an undo step");
+        saved["image"]["engine"] = "future".into();
+        saved["tts_engine"] = "future".into();
+        let back: PromptNode = serde_json::from_value(saved).unwrap();
+        assert_eq!(back.image.engine, crate::picture::ImageEngine::Pollinations);
+        assert_eq!(back.tts_engine, crate::speech::TtsEngine::Windows);
+        assert_eq!(back.voice.second, "Puck");
     }
 }

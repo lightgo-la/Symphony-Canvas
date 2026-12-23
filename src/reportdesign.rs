@@ -441,6 +441,17 @@ impl Preset {
     }
 }
 
+#[cfg(test)]
+impl Design {
+    /// The design a new install has, for tests.
+    pub fn plain() -> Design {
+        current(
+            &None,
+            &crate::theme::palette(crate::theme::Theme::default()),
+        )
+    }
+}
+
 /// The design in use: the one kept in the settings, or the app theme's.
 pub fn current(kept: &Option<Design>, pal: &Palette) -> Design {
     kept.clone().unwrap_or_else(|| Design::auto(pal))

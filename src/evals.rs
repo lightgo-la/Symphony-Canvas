@@ -246,8 +246,12 @@ pub fn grade(output: &str, failed: bool, row: &Row, checks: &[Check]) -> Vec<Str
     for c in checks {
         let want = fill(&c.value, row);
         // An empty value (a blank cell, or nothing typed) checks nothing: "contains ''"
-        // passed every answer and "does not contain ''" failed every one.
-        if matches!(c.kind, CheckKind::Contains | CheckKind::NotContains) && want.trim().is_empty()
+        // passed every answer and "does not contain ''" failed every one. An empty pattern
+        // matches every answer too.
+        if matches!(
+            c.kind,
+            CheckKind::Contains | CheckKind::NotContains | CheckKind::Regex
+        ) && want.trim().is_empty()
         {
             fails.push(format!("{} {EMPTY_VALUE}", c.kind.label()));
             continue;

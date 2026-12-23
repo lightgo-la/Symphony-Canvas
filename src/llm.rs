@@ -37,7 +37,7 @@ pub struct LlmRequest {
     /// chat/completions providers get it as an instruction (plus JSON mode where offered).
     pub json_schema: Option<serde_json::Value>,
     /// Reasoning depth ("low" | "medium" | "high" | "max"): Claude `effort`, Gemini
-    /// `thinkingLevel` (max = high). Others ignore it.
+    /// `thinkingLevel` (max = the model's deepest). Others ignore it.
     pub effort: Option<String>,
     /// Images sent before the user text (vision models only).
     pub images: Vec<ImageInput>,
@@ -177,17 +177,23 @@ pub enum LlmError {
     /// The model reached the output limit with no answer text (a reasoning model can spend
     /// it all thinking). Carries the tokens it used: they are billed all the same.
     NoAnswer(String, Option<Usage>),
+    /// The model declined, or a filter stopped the answer: another provider may answer.
+    Refused(String),
+    /// Any other error of a call that was billed: the error, and the tokens it used.
+    Spent(Box<LlmError>, Usage),
     /// The caller stopped a streamed answer.
     Cancelled,
 }
 
 impl LlmError {
-    /// Puts `usage` on an answer lost to thinking that has none yet (a stream learns the
-    /// usage apart from the text).
+    /// Puts `usage` on an error of a call that was billed, unless it has its own (a stream
+    /// learns the usage apart from the text).
     pub fn with_usage(self, usage: Option<Usage>) -> Self {
-        match self {
-            Self::NoAnswer(msg, None) => Self::NoAnswer(msg, usage),
-            other => other,
+        match (self, usage) {
+            (Self::NoAnswer(msg, None), usage) => Self::NoAnswer(msg, usage),
+            (e @ (Self::NoAnswer(..) | Self::Spent(..) | Self::Cancelled), _) => e,
+            (e, Some(u)) => Self::Spent(Box::new(e), u),
+            (e, None) => e,
         }
     }
 
@@ -196,7 +202,17 @@ impl LlmError {
     fn replace_usage(self, usage: Option<Usage>) -> Self {
         match (self, usage) {
             (Self::NoAnswer(msg, _), Some(u)) => Self::NoAnswer(msg, Some(u)),
-            (other, _) => other,
+            (Self::Spent(e, _), Some(u)) => Self::Spent(e, u),
+            (e, usage) => e.with_usage(usage),
+        }
+    }
+
+    /// The tokens it was billed for all the same.
+    pub fn billed(&self) -> Option<Usage> {
+        match self {
+            Self::NoAnswer(_, usage) => *usage,
+            Self::Spent(_, usage) => Some(*usage),
+            _ => None,
         }
     }
 }
@@ -261,10 +277,9 @@ pub fn again_if_thought_out(
             out.usage = sum(out.usage);
             Ok(out)
         }
-        Err(LlmError::NoAnswer(_, more)) => Err(LlmError::NoAnswer(msg.clone(), sum(more))),
         // A cancel during the second call is a cancel, not "the answer was lost".
         Err(LlmError::Cancelled) => Err(LlmError::Cancelled),
-        Err(_) => first,
+        Err(e) => Err(LlmError::NoAnswer(msg.clone(), sum(e.billed()))),
     }
 }
 
@@ -281,7 +296,10 @@ impl fmt::Display for LlmError {
             Self::Api(status, msg) | Self::Throttled(status, msg, _) => {
                 write!(f, "API 오류({status}): {msg}")
             }
-            Self::BadResponse(msg) | Self::NoAnswer(msg, _) => write!(f, "응답 해석 실패: {msg}"),
+            Self::BadResponse(msg) | Self::NoAnswer(msg, _) | Self::Refused(msg) => {
+                write!(f, "응답 해석 실패: {msg}")
+            }
+            Self::Spent(e, _) => e.fmt(f),
             Self::Cancelled => write!(f, "취소됨"),
         }
     }
@@ -345,7 +363,14 @@ pub struct ToolTurn {
 impl ToolTurn {
     /// The turn hit the output limit (a tool call in it may be cut off).
     pub fn truncated(&self) -> bool {
-        matches!(self.stop.as_str(), "max_tokens" | "length" | "MAX_TOKENS")
+        matches!(
+            self.stop.as_str(),
+            "max_tokens"
+                | "length"
+                | "MAX_TOKENS"
+                | "model_context_window_exceeded"
+                | "CONTINUATION"
+        )
     }
 }
 
@@ -395,6 +420,15 @@ pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 impl ImageInput {
     /// Reads an image file (png, jpeg, gif, webp up to 5 MB).
     pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
+        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.len() > MAX_IMAGE_BYTES {
+            return Err(format!("{}: 이미지가 5MB보다 큽니다", path.display()));
+        }
+        Self::from_any_file(path)
+    }
+
+    /// `from_file` for a caller that has its own limit on the size.
+    pub fn from_any_file(path: &std::path::Path) -> Result<Self, String> {
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -411,10 +445,6 @@ impl ImageInput {
                 ));
             }
         };
-        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if meta.len() > MAX_IMAGE_BYTES {
-            return Err(format!("{}: 이미지가 5MB보다 큽니다", path.display()));
-        }
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Self {
             media_type: media_type.to_string(),
@@ -537,6 +567,11 @@ pub trait LlmClient: Send + Sync {
 /// Reads a server-sent-events body and hands each event's `data` to `on_data` until it
 /// returns false, the stream sends `[DONE]`, or the body ends. True when it ended with
 /// `[DONE]` (an OpenAI-style stream's own end).
+/// A stream that ended before its last event.
+fn stream_broke() -> LlmError {
+    LlmError::Transport("응답 스트림이 끝나기 전에 끊겼습니다".to_string())
+}
+
 pub(crate) fn read_sse(
     resp: reqwest::blocking::Response,
     mut on_data: impl FnMut(&str) -> Result<bool, LlmError>,
@@ -751,6 +786,10 @@ pub struct Usage {
     /// putting it into the transcript (the next node would read it as part of the speech).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub audio_ms: u64,
+    /// Answers in prose the model stopped writing at its output limit. The text is kept
+    /// (half an answer is worth having), but it looked finished: the node says so.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cut: u64,
 }
 
 /// Prompt sizes (tokens) past which some model's price changes, smallest first: Haiku 5.5
@@ -826,6 +865,7 @@ impl Usage {
         self.calls += theirs.calls.max(1);
         self.searches += theirs.searches;
         self.audio_ms += theirs.audio_ms;
+        self.cut += theirs.cut;
         for (part, more) in self.long.iter_mut().zip(theirs.long.iter()) {
             part.add(more);
         }
@@ -878,6 +918,25 @@ impl LlmOutput {
     pub fn text_only(text: String) -> Self {
         Self { text, usage: None }
     }
+
+    /// Notes that the model stopped at its output limit part way through the answer (an
+    /// API that reports no usage still says that much).
+    pub(crate) fn cut_if(mut self, cut: bool) -> Self {
+        if cut {
+            mark_cut(&mut self.usage);
+        }
+        self
+    }
+}
+
+/// Marks an answer's usage as one cut off at the output limit.
+pub(crate) fn mark_cut(usage: &mut Option<Usage>) {
+    usage
+        .get_or_insert_with(|| Usage {
+            calls: 1,
+            ..Usage::default()
+        })
+        .cut = 1;
 }
 
 /// Local demo client. Uses no network.
@@ -1099,6 +1158,7 @@ impl ChatUsage {
             searches: 0,
             long: Default::default(),
             audio_ms: 0,
+            cut: 0,
         }
     }
 }
@@ -1307,17 +1367,19 @@ impl LlmClient for MetaClient {
         }
         let mut raw = msg.clone();
         raw["role"] = "assistant".into();
+        let usage = serde_json::from_value::<ChatUsage>(v["usage"].clone())
+            .ok()
+            .map(|u| u.to_usage());
+        let stop = v["choices"][0]["finish_reason"].as_str();
+        if let Some(e) = chat_stopped(stop, false) {
+            return Err(e.with_usage(usage));
+        }
         Ok(ToolTurn {
             text: msg["content"].as_str().unwrap_or("").trim().to_string(),
             calls,
             raw,
-            stop: v["choices"][0]["finish_reason"]
-                .as_str()
-                .unwrap_or("")
-                .to_string(),
-            usage: serde_json::from_value::<ChatUsage>(v["usage"].clone())
-                .ok()
-                .map(|u| u.to_usage()),
+            stop: stop.unwrap_or("").to_string(),
+            usage,
         })
     }
 
@@ -1328,9 +1390,11 @@ impl LlmClient for MetaClient {
             .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
         let usage = parsed.usage.as_ref().map(ChatUsage::to_usage);
         Ok(LlmOutput {
-            text: parse_chat_content(&parsed).map_err(|e| self.spent(e, usage))?,
+            text: parse_chat_content(&parsed, req.json_schema.is_some())
+                .map_err(|e| self.spent(e, usage))?,
             usage,
-        })
+        }
+        .cut_if(chat_cut(&parsed)))
     }
 
     fn generate_stream(
@@ -1344,11 +1408,12 @@ impl LlmClient for MetaClient {
                 .json()
                 .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
             let usage = parsed.usage.as_ref().map(ChatUsage::to_usage);
-            let text = parse_chat_content(&parsed).map_err(|e| self.spent(e, usage))?;
+            let text = parse_chat_content(&parsed, req.json_schema.is_some())
+                .map_err(|e| self.spent(e, usage))?;
             if !on_delta(&text) {
                 return Err(LlmError::Cancelled);
             }
-            return Ok(LlmOutput { text, usage });
+            return Ok(LlmOutput { text, usage }.cut_if(chat_cut(&parsed)));
         }
         let mut text = String::new();
         let mut usage = None;
@@ -1387,17 +1452,23 @@ impl LlmClient for MetaClient {
                 }
             }
             Ok(true)
-        })?;
+        })
+        // What it said it used before it broke is billed (12-23, n5).
+        .map_err(|e| e.with_usage(usage))?;
         // Neither `[DONE]` nor a finish reason: a connection closed part way (a proxy, a
         // dropped server), a cut answer to try again rather than one to keep.
         if !said_done && finish.is_none() {
-            return Err(LlmError::Transport(
-                "응답 스트림이 끝나기 전에 끊겼습니다".to_string(),
-            ));
+            return Err(stream_broke().with_usage(usage));
         }
         let text = text.trim().to_string();
+        if let Some(e) = chat_stopped(
+            finish.as_deref(),
+            req.json_schema.is_some() && !text.is_empty(),
+        ) {
+            return Err(self.spent(e, usage));
+        }
         if !text.is_empty() {
-            return Ok(LlmOutput { text, usage });
+            return Ok(LlmOutput { text, usage }.cut_if(finish.as_deref() == Some("length")));
         }
         if finish.as_deref() == Some("length") {
             let lost = LlmError::NoAnswer(
@@ -1406,9 +1477,7 @@ impl LlmClient for MetaClient {
             );
             return Err(self.spent(lost, usage));
         }
-        Err(LlmError::BadResponse(
-            "응답에 텍스트가 없습니다".to_string(),
-        ))
+        Err(LlmError::BadResponse("응답에 텍스트가 없습니다".to_string()).with_usage(usage))
     }
 }
 
@@ -1419,8 +1488,9 @@ impl MetaClient {
     fn spent(&self, e: LlmError, usage: Option<Usage>) -> LlmError {
         match e {
             LlmError::NoAnswer(msg, _) if self.thinking.is_none() => LlmError::BadResponse(msg),
-            other => other.with_usage(usage),
+            other => other,
         }
+        .with_usage(usage)
     }
 }
 
@@ -1573,10 +1643,14 @@ impl LlmClient for OllamaClient {
         if text.is_empty() {
             return Err(ollama_empty(v["done_reason"].as_str()));
         }
+        if req.json_schema.is_some() && v["done_reason"] == "length" {
+            return Err(LlmError::BadResponse(JSON_CUT.to_string()));
+        }
         Ok(LlmOutput {
             text,
             usage: ollama_usage(&v),
-        })
+        }
+        .cut_if(v["done_reason"] == "length"))
     }
 
     /// The answer as newline-delimited JSON objects, the last one with `done` and the counts.
@@ -1617,15 +1691,16 @@ impl LlmClient for OllamaClient {
         }
         // Its last line says `done`; without it the stream was cut part way.
         if !ended {
-            return Err(LlmError::Transport(
-                "응답 스트림이 끝나기 전에 끊겼습니다".to_string(),
-            ));
+            return Err(stream_broke());
         }
         let text = text.trim().to_string();
         if text.is_empty() {
             return Err(ollama_empty(reason.as_deref()));
         }
-        Ok(LlmOutput { text, usage })
+        if req.json_schema.is_some() && reason.as_deref() == Some("length") {
+            return Err(LlmError::BadResponse(JSON_CUT.to_string()));
+        }
+        Ok(LlmOutput { text, usage }.cut_if(reason.as_deref() == Some("length")))
     }
 }
 
@@ -1761,6 +1836,7 @@ fn openai_usage(u: &serde_json::Value) -> Option<Usage> {
         searches: 0,
         long: Default::default(),
         audio_ms: 0,
+        cut: 0,
     })
 }
 
@@ -1772,16 +1848,19 @@ fn openai_cut(v: &serde_json::Value, structured: bool) -> Option<LlmError> {
         return None;
     }
     match v["incomplete_details"]["reason"].as_str() {
-        Some("content_filter") => Some(LlmError::BadResponse(
+        Some("content_filter") => Some(LlmError::Refused(
             "내용 필터가 답을 중간에 멈췄습니다".to_string(),
         )),
-        Some("max_output_tokens") if structured => Some(LlmError::NoAnswer(
-            "출력 한도에 닿아 JSON이 완성되지 않았습니다. 최대 토큰을 늘리거나 추론 강도를 낮추세요"
-                .to_string(),
-            None,
-        )),
+        Some("max_output_tokens") if structured => {
+            Some(LlmError::NoAnswer(JSON_CUT.to_string(), None))
+        }
         _ => None,
     }
+}
+
+/// Whether a Responses API answer stopped at the output limit.
+fn openai_length(v: &serde_json::Value) -> bool {
+    v["status"] == "incomplete" && v["incomplete_details"]["reason"] == "max_output_tokens"
 }
 
 /// The answer text of a whole response: the `output_text` parts of its messages. A refusal,
@@ -1799,10 +1878,11 @@ fn openai_text(v: &serde_json::Value, structured: bool) -> Result<String, LlmErr
             match part["type"].as_str() {
                 Some("output_text") => text.push_str(part["text"].as_str().unwrap_or("")),
                 Some("refusal") => {
-                    return Err(LlmError::BadResponse(format!(
+                    return Err(LlmError::Refused(format!(
                         "모델이 요청을 거절했습니다: {}",
                         trim_error(part["refusal"].as_str().unwrap_or(""))
-                    )));
+                    ))
+                    .with_usage(openai_usage(&v["usage"])));
                 }
                 _ => {}
             }
@@ -1812,16 +1892,17 @@ fn openai_text(v: &serde_json::Value, structured: bool) -> Result<String, LlmErr
     if !text.is_empty() {
         return Ok(text);
     }
-    if v["status"] == "incomplete" && v["incomplete_details"]["reason"] == "max_output_tokens" {
+    if openai_length(v) {
         return Err(LlmError::NoAnswer(
             "출력 한도에 닿아 답이 비었습니다. 추론도 한도를 씁니다 — 최대 토큰을 늘리거나 추론 강도를 낮추세요"
                 .to_string(),
             openai_usage(&v["usage"]),
         ));
     }
-    Err(LlmError::BadResponse(
-        "응답에 텍스트가 없습니다".to_string(),
-    ))
+    Err(
+        LlmError::BadResponse("응답에 텍스트가 없습니다".to_string())
+            .with_usage(openai_usage(&v["usage"])),
+    )
 }
 
 impl LlmClient for OpenAiClient {
@@ -1840,7 +1921,8 @@ impl LlmClient for OpenAiClient {
         Ok(LlmOutput {
             text: openai_text(&v, req.json_schema.is_some())?,
             usage: openai_usage(&v["usage"]),
-        })
+        }
+        .cut_if(openai_length(&v)))
     }
 
     /// Events: `response.output_text.delta` (the answer), `response.completed` (the whole
@@ -1865,7 +1947,8 @@ impl LlmClient for OpenAiClient {
             return Ok(LlmOutput {
                 text,
                 usage: openai_usage(&v["usage"]),
-            });
+            }
+            .cut_if(openai_length(&v)));
         }
         let mut text = String::new();
         let mut done: Option<serde_json::Value> = None;
@@ -1895,7 +1978,8 @@ impl LlmClient for OpenAiClient {
                         .find(|e| e.is_object())
                         .cloned()
                         .unwrap_or_default();
-                    return Err(mid_stream_error(&err, msg));
+                    let used = openai_usage(&v["response"]["usage"]);
+                    return Err(mid_stream_error(&err, msg).with_usage(used));
                 }
                 // Reasoning and other events carry no answer text: still a chance to stop.
                 _ => {
@@ -1909,22 +1993,23 @@ impl LlmClient for OpenAiClient {
         // Every stream ends with `response.completed` (or `incomplete`); without it the
         // answer was cut part way.
         if done.is_none() {
-            return Err(LlmError::Transport(
-                "응답 스트림이 끝나기 전에 끊겼습니다".to_string(),
-            ));
+            return Err(stream_broke());
         }
         let usage = done.as_ref().and_then(|r| openai_usage(&r["usage"]));
         let structured = req.json_schema.is_some();
         if let Some(e) = done.as_ref().and_then(|r| openai_cut(r, structured)) {
             return Err(e.with_usage(usage));
         }
+        let cut = done.as_ref().is_some_and(openai_length);
         let text = text.trim().to_string();
         if !text.is_empty() {
-            return Ok(LlmOutput { text, usage });
+            return Ok(LlmOutput { text, usage }.cut_if(cut));
         }
         // Nothing streamed: the final response says why (refusal, output limit).
         match done {
-            Some(r) => openai_text(&r, structured).map(|text| LlmOutput { text, usage }),
+            Some(r) => {
+                openai_text(&r, structured).map(|text| LlmOutput { text, usage }.cut_if(cut))
+            }
             None => Err(LlmError::BadResponse(
                 "응답에 텍스트가 없습니다".to_string(),
             )),
@@ -1939,9 +2024,46 @@ pub(crate) fn schema_instruction(schema: &serde_json::Value) -> String {
     )
 }
 
+/// Whether a chat/completions answer stopped at the output limit.
+fn chat_cut(resp: &ChatResponse) -> bool {
+    resp.choices
+        .first()
+        .and_then(|c| c.finish_reason.as_deref())
+        == Some("length")
+}
+
+/// JSON cut at the output limit: half an object, no answer.
+pub(crate) const JSON_CUT: &str =
+    "출력 한도에 닿아 JSON이 완성되지 않았습니다. 최대 토큰을 늘리거나 추론 강도를 낮추세요";
+
+/// Why a chat/completions answer that ended with `finish` is none, whatever text came
+/// first: a filter stopped it, the server ran out of room part way, or (`structured`) its
+/// JSON was cut. Taken as whole, half an answer went on to the nodes after it.
+fn chat_stopped(finish: Option<&str>, structured: bool) -> Option<LlmError> {
+    match finish? {
+        "content_filter" => Some(LlmError::Refused(
+            "내용 필터가 답을 중간에 멈췄습니다".to_string(),
+        )),
+        // DeepSeek's: as passing as a dropped connection, so it is tried again.
+        "insufficient_system_resource" => Some(LlmError::Transport(
+            "응답 스트림이 끝나기 전에 끊겼습니다".to_string(),
+        )),
+        "length" if structured => Some(LlmError::NoAnswer(JSON_CUT.to_string(), None)),
+        _ => None,
+    }
+}
+
 /// Extracts the first text from a chat/completions response.
-fn parse_chat_content(resp: &ChatResponse) -> Result<String, LlmError> {
+fn parse_chat_content(resp: &ChatResponse, structured: bool) -> Result<String, LlmError> {
     let first = resp.choices.first();
+    let wrote = first
+        .and_then(|c| c.message.as_ref())
+        .and_then(|m| m.content.as_ref())
+        .is_some_and(|s| !s.trim().is_empty());
+    let finish = first.and_then(|c| c.finish_reason.as_deref());
+    if let Some(e) = chat_stopped(finish, structured && wrote) {
+        return Err(e);
+    }
     if let Some(text) = first
         .and_then(|c| c.message.as_ref())
         .and_then(|m| m.content.as_ref())
@@ -2044,8 +2166,11 @@ impl ClaudeClient {
 fn claude_has_fallbacks(model: &str) -> bool {
     matches!(
         model,
-        "claude-opus-5-5"
+        "claude-opus-5-6"
+            | "claude-sonnet-5-6"
+            | "claude-opus-5-5"
             | "claude-sonnet-5-5"
+            | "claude-fable-5-2"
             | "claude-fable-5-1"
             | "claude-fable-5"
             | "claude-opus-5"
@@ -2110,7 +2235,24 @@ struct ClaudeResponse {
     #[serde(default)]
     stop_reason: Option<String>,
     #[serde(default)]
+    stop_details: serde_json::Value,
+    #[serde(default)]
     usage: Option<ClaudeUsage>,
+}
+
+/// A refused answer. Its `usage` says what was read and written whether or not it is
+/// billed: one declined before any output costs nothing in these categories.
+/// (platform.claude.com, "Refusals and fallback pricing", 2026-12)
+fn claude_refused(details: &serde_json::Value, wrote: bool, usage: Option<Usage>) -> LlmError {
+    let free = !wrote
+        && matches!(
+            details["category"].as_str(),
+            None | Some("cyber" | "cryptanalysis" | "general_harms")
+        );
+    LlmError::Refused(
+        "모델이 요청을 거절했습니다(refusal). 프롬프트를 바꿔 다시 시도하세요".to_string(),
+    )
+    .with_usage(usage.filter(|_| !free))
 }
 
 /// `input_tokens` excludes the cache reads and writes, which are reported apart.
@@ -2144,6 +2286,7 @@ impl ClaudeUsage {
                 .map_or(0, |s| s.web_search_requests),
             long: Default::default(),
             audio_ms: 0,
+            cut: 0,
         }
     }
 }
@@ -2274,6 +2417,26 @@ pub(crate) fn suggestions_in(output: &str) -> Vec<(&str, &str)> {
     found
 }
 
+/// `stop_reason` of an answer that never matched its schema (models after Claude 5.5). It is
+/// billed, whatever is in it is to be thrown away, and asking again can succeed.
+const SCHEMA_STOP: &str = "schema_enforcement_failed";
+/// What the person reads then.
+pub(crate) const SCHEMA_MISSED: &str = "모델이 정해진 JSON 형식에 맞는 답을 만들지 못했습니다. 다시 실행하거나, 프롬프트와 형식이 같은 항목을 요구하는지 확인하세요";
+
+/// The answer in a response's text blocks: all of them, but for a JSON answer in several
+/// blocks that are not one JSON together, the last. After a server tool (search, code)
+/// models after Claude 5.5 may leave text or a first try in the blocks before it.
+fn claude_text(blocks: &[&str], structured: bool) -> String {
+    let all = blocks.concat().trim().to_string();
+    if structured && serde_json::from_str::<serde_json::Value>(&all).is_err() {
+        let last = blocks.iter().rev().map(|b| b.trim());
+        if let Some(last) = last.into_iter().find(|b| !b.is_empty()) {
+            return last.to_string();
+        }
+    }
+    all
+}
+
 /// Joins the text blocks (thinking and fallback marker blocks are skipped). A refusal is
 /// an HTTP 200 with `stop_reason: "refusal"`, so it is checked before reading content.
 /// `structured`: the request asked for JSON by a schema; cut at `max_tokens` its text is
@@ -2285,27 +2448,24 @@ fn parse_claude(
     lang: crate::i18n::Lang,
 ) -> Result<String, LlmError> {
     let stop = resp.stop_reason.as_deref();
+    let usage = resp.usage.as_ref().map(ClaudeUsage::to_usage);
     if stop == Some("refusal") {
-        return Err(LlmError::BadResponse(
-            "모델이 요청을 거절했습니다(refusal). 프롬프트를 바꿔 다시 시도하세요".to_string(),
-        ));
+        let wrote = !resp.content.is_empty();
+        return Err(claude_refused(&resp.stop_details, wrote, usage));
+    }
+    if stop == Some(SCHEMA_STOP) {
+        return Err(LlmError::NoAnswer(SCHEMA_MISSED.to_string(), usage));
     }
     if structured && stop == Some("max_tokens") {
-        return Err(LlmError::NoAnswer(
-            "출력 한도에 닿아 JSON이 완성되지 않았습니다. 최대 토큰을 늘리거나 추론 강도를 낮추세요"
-                .to_string(),
-            resp.usage.as_ref().map(ClaudeUsage::to_usage),
-        ));
+        return Err(LlmError::NoAnswer(JSON_CUT.to_string(), usage));
     }
-    let text = resp
+    let blocks: Vec<&str> = resp
         .content
         .iter()
         .filter(|b| b.kind == "text")
         .filter_map(|b| b.text.as_deref())
-        .collect::<Vec<_>>()
-        .join("")
-        .trim()
-        .to_string();
+        .collect();
+    let text = claude_text(&blocks, structured);
     if !text.is_empty() {
         let sources = resp
             .content
@@ -2323,12 +2483,15 @@ fn parse_claude(
     if stop == Some("max_tokens") {
         return Err(LlmError::NoAnswer(
             "출력 한도(max_tokens)에 닿아 답이 비었습니다. 최대 토큰을 늘리세요".to_string(),
-            resp.usage.as_ref().map(ClaudeUsage::to_usage),
+            usage,
         ));
     }
-    Err(LlmError::BadResponse(
-        "응답에 텍스트가 없습니다".to_string(),
-    ))
+    Err(LlmError::BadResponse("응답에 텍스트가 없습니다".to_string()).with_usage(usage))
+}
+
+/// Whether a Claude answer stopped at the output limit (or filled the context window).
+fn claude_cut(stop: Option<&str>) -> bool {
+    matches!(stop, Some("max_tokens" | "model_context_window_exceeded"))
 }
 
 impl ClaudeClient {
@@ -2379,22 +2542,35 @@ impl ClaudeClient {
         // The paused turns' blocks, read with the last turn's as one answer (citations too).
         let mut before = Vec::new();
         for _ in 0..=MAX_CONTINUES {
+            // A failure here comes after turns that were billed (12-22, R17).
             let v: serde_json::Value = self
-                .send_body(&key, &client, &body, fallbacks)?
-                .json()
-                .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+                .send_body(&key, &client, &body, fallbacks)
+                .and_then(|r| {
+                    r.json()
+                        .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))
+                })
+                .map_err(|e| e.with_usage(usage))?;
+            let before_this = usage;
             if let Ok(u) = serde_json::from_value::<ClaudeUsage>(v["usage"].clone()) {
                 usage.get_or_insert_with(Usage::default).add(&u.to_usage());
             }
             let mut parsed: ClaudeResponse = serde_json::from_value(v.clone())
-                .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+                .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())).with_usage(usage))?;
             if v["stop_reason"] != "pause_turn" {
                 before.append(&mut parsed.content);
                 parsed.content = before;
                 // The sum of every turn's tokens, not the last turn's alone.
-                let text = parse_claude(&parsed, req.json_schema.is_some(), req.lang)
-                    .map_err(|e| e.replace_usage(usage))?;
-                return Ok(LlmOutput { text, usage });
+                let text =
+                    parse_claude(&parsed, req.json_schema.is_some(), req.lang).map_err(|e| {
+                        // A refusal that is not billed: only the turns before it are.
+                        match e.billed() {
+                            Some(_) => e.replace_usage(usage),
+                            None => e.with_usage(before_this),
+                        }
+                    })?;
+                return Ok(
+                    LlmOutput { text, usage }.cut_if(claude_cut(parsed.stop_reason.as_deref()))
+                );
             }
             before.append(&mut parsed.content);
             if let Some(messages) = body["messages"].as_array_mut() {
@@ -2403,7 +2579,8 @@ impl ClaudeClient {
         }
         Err(LlmError::BadResponse(format!(
             "검색이 {MAX_CONTINUES}번 이어 보낸 뒤에도 끝나지 않았습니다"
-        )))
+        ))
+        .with_usage(usage))
     }
 
     /// One agent turn in a message thread. The first turn (or one after the thread was
@@ -2548,24 +2725,23 @@ impl ClaudeClient {
         // would make the retry hand them in (and pay for them) twice.
         let wait = self.timeout.max(Duration::from_secs(300));
         let client = crate::http::api_client(wait).map_err(LlmError::Transport)?;
-        let mut fallbacks = false;
         let requests: Vec<serde_json::Value> = items
             .iter()
             .map(|(id, req)| {
-                let (mut params, fb) = claude_body(req);
-                fallbacks |= fb;
+                let (mut params, _) = claude_body(req);
+                // A batch takes no fallbacks: with one, the API refuses all of it (400).
+                if let Some(params) = params.as_object_mut() {
+                    params.remove("fallbacks");
+                }
                 if self.cache {
                     params["cache_control"] = serde_json::json!({"type": "ephemeral"});
                 }
                 serde_json::json!({"custom_id": id, "params": params})
             })
             .collect();
-        let mut request = self
+        let request = self
             .batch_request(&client, reqwest::Method::POST, &self.batches_url())?
             .json(&serde_json::json!({"requests": requests}));
-        if fallbacks {
-            request = request.header("anthropic-beta", FALLBACK_BETA);
-        }
         // Not reaching the API is safe to try again; losing the line after the requests went
         // out is not: the batch may exist and be paid for, so it is not handed in again.
         let sent = request.send().map_err(|e| {
@@ -2575,9 +2751,17 @@ impl ClaudeClient {
                 LlmError::BadResponse(BATCH_UNKNOWN.to_string())
             }
         })?;
-        let v: serde_json::Value = check_status(sent)?
+        // The same for a server error, which can come after it was taken (a gateway's time
+        // out); 503 and 529 say it was turned away.
+        let v: serde_json::Value = check_status(sent)
+            .map_err(|e| match e {
+                LlmError::Api(500..=502 | 504..=528 | 530..=599, _) => {
+                    LlmError::BadResponse(BATCH_UNKNOWN.to_string())
+                }
+                e => e,
+            })?
             .json()
-            .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+            .map_err(|_| LlmError::BadResponse(BATCH_UNKNOWN.to_string()))?;
         v["id"]
             .as_str()
             .map(str::to_string)
@@ -2644,9 +2828,17 @@ impl ClaudeClient {
             ));
         }
         let mut out = Vec::new();
+        let mut broken = None;
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let v: serde_json::Value = serde_json::from_str(line)
-                .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+            // One line that does not read is that node's loss alone: the others' answers
+            // are paid for (12-22, R22).
+            let v: serde_json::Value = match serde_json::from_str(line) {
+                Ok(v) => v,
+                Err(e) => {
+                    broken = Some(LlmError::BadResponse(trim_error(&e.to_string())));
+                    continue;
+                }
+            };
             let id = v["custom_id"].as_str().unwrap_or_default().to_string();
             let result = &v["result"];
             let answer = match result["type"].as_str() {
@@ -2659,7 +2851,8 @@ impl ClaudeClient {
                             Ok(LlmOutput {
                                 text: parse_claude(&m, false, crate::i18n::Lang::Ko)?,
                                 usage: m.usage.as_ref().map(ClaudeUsage::to_usage),
-                            })
+                            }
+                            .cut_if(claude_cut(m.stop_reason.as_deref())))
                         })
                 }
                 Some("errored") => {
@@ -2686,7 +2879,10 @@ impl ClaudeClient {
             };
             out.push((id, answer));
         }
-        Ok(out)
+        match broken {
+            Some(e) if out.is_empty() => Err(e),
+            _ => Ok(out),
+        }
     }
 
     /// Asks the batch to stop (requests already done keep their answers).
@@ -2744,8 +2940,8 @@ impl LlmClient for ClaudeClient {
         true
     }
 
-    /// `tool_choice` stays at its default (`auto`): forcing a tool is a 400 on Opus 5.5,
-    /// Sonnet 5.5 and Fable 5.1. The assistant `content` goes back verbatim, thinking
+    /// `tool_choice` stays at its default (`auto`): forcing a tool is a 400 on Opus and
+    /// Sonnet 5.5 and later and on Fable 5.1 and later. The assistant `content` goes back verbatim, thinking
     /// blocks included.
     fn chat_tools(
         &self,
@@ -2792,13 +2988,18 @@ impl LlmClient for ClaudeClient {
                 .json()
                 .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?
         };
-        if v["stop_reason"] == "refusal" {
-            return Err(LlmError::BadResponse(
-                "모델이 요청을 거절했습니다(refusal). 프롬프트를 바꿔 다시 시도하세요".to_string(),
-            ));
-        }
+        let usage = serde_json::from_value::<ClaudeUsage>(v["usage"].clone())
+            .ok()
+            .map(|u| u.to_usage());
         let content = v["content"].clone();
         let blocks = content.as_array().cloned().unwrap_or_default();
+        if v["stop_reason"] == "refusal" {
+            return Err(claude_refused(
+                &v["stop_details"],
+                !blocks.is_empty(),
+                usage,
+            ));
+        }
         let text = blocks
             .iter()
             .filter(|b| b["type"] == "text")
@@ -2821,9 +3022,7 @@ impl LlmClient for ClaudeClient {
             calls,
             raw: content,
             stop: v["stop_reason"].as_str().unwrap_or("").to_string(),
-            usage: serde_json::from_value::<ClaudeUsage>(v["usage"].clone())
-                .ok()
-                .map(|u| u.to_usage()),
+            usage,
         })
     }
 
@@ -2838,7 +3037,8 @@ impl LlmClient for ClaudeClient {
         Ok(LlmOutput {
             text: parse_claude(&parsed, req.json_schema.is_some(), req.lang)?,
             usage: parsed.usage.as_ref().map(ClaudeUsage::to_usage),
-        })
+        }
+        .cut_if(claude_cut(parsed.stop_reason.as_deref())))
     }
 
     /// Events: `message_start` (input usage), `content_block_delta` (`text_delta` is the
@@ -2861,18 +3061,24 @@ impl LlmClient for ClaudeClient {
             let parsed: ClaudeResponse = resp
                 .json()
                 .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
-            let text = parse_claude(&parsed, req.json_schema.is_some(), req.lang)?;
+            let used = parsed.usage.as_ref().map(ClaudeUsage::to_usage);
+            let text = parse_claude(&parsed, req.json_schema.is_some(), req.lang)
+                .map_err(|e| e.with_usage(used))?;
             if !on_delta(&text) {
                 return Err(LlmError::Cancelled);
             }
             return Ok(LlmOutput {
                 text,
                 usage: parsed.usage.as_ref().map(ClaudeUsage::to_usage),
-            });
+            }
+            .cut_if(claude_cut(parsed.stop_reason.as_deref())));
         }
         let mut text = String::new();
         let mut usage: Option<ClaudeUsage> = None;
         let mut stop: Option<String> = None;
+        let mut details = serde_json::Value::Null;
+        // Anything it wrote, thinking too: a refusal after output is billed.
+        let mut wrote = false;
         let mut ended = false;
         read_sse(resp, |data| {
             let v: serde_json::Value = serde_json::from_str(data)
@@ -2880,6 +3086,7 @@ impl LlmClient for ClaudeClient {
             if let Some(e) = stream_error(&v) {
                 return Err(e);
             }
+            wrote |= v["type"] == "content_block_start";
             if v["delta"]["type"] != "text_delta" && !on_delta("") {
                 return Err(LlmError::Cancelled);
             }
@@ -2898,6 +3105,7 @@ impl LlmClient for ClaudeClient {
                 Some("message_delta") => {
                     if let Some(s) = v["delta"]["stop_reason"].as_str() {
                         stop = Some(s.to_string());
+                        details = v["delta"]["stop_details"].clone();
                     }
                     if let Some(out) = v["usage"]["output_tokens"].as_u64() {
                         usage.get_or_insert_with(Default::default).output_tokens = out;
@@ -2910,15 +3118,19 @@ impl LlmClient for ClaudeClient {
                 _ => {}
             }
             Ok(true)
-        })?;
+        })
+        .map_err(|e| e.with_usage(usage.as_ref().map(ClaudeUsage::to_usage)))?;
         // A connection a proxy closed cleanly part way: a cut answer, not an answer. As
         // passing as a dropped connection, so it is tried again.
         if !ended && stop.is_none() {
-            return Err(LlmError::Transport(
-                "응답 스트림이 끝나기 전에 끊겼습니다".to_string(),
-            ));
+            return Err(stream_broke().with_usage(usage.as_ref().map(ClaudeUsage::to_usage)));
         }
         // A refusal can arrive after some text: what was written is not an answer.
+        if stop.as_deref() == Some("refusal") {
+            let usage = usage.as_ref().map(ClaudeUsage::to_usage);
+            let wrote = wrote || !text.is_empty();
+            return Err(claude_refused(&details, wrote, usage));
+        }
         let parsed = ClaudeResponse {
             content: vec![ClaudeBlock {
                 kind: "text".to_string(),
@@ -2926,6 +3138,7 @@ impl LlmClient for ClaudeClient {
                 citations: Vec::new(),
             }],
             stop_reason: stop,
+            stop_details: details,
             usage: None,
         };
         let usage = usage.as_ref().map(ClaudeUsage::to_usage);
@@ -2933,7 +3146,8 @@ impl LlmClient for ClaudeClient {
             text: parse_claude(&parsed, req.json_schema.is_some(), req.lang)
                 .map_err(|e| e.with_usage(usage))?,
             usage,
-        })
+        }
+        .cut_if(claude_cut(parsed.stop_reason.as_deref())))
     }
 }
 
@@ -3010,7 +3224,7 @@ impl ClaudeClient {
         if self.cache {
             body["cache_control"] = serde_json::json!({"type": "ephemeral"});
         }
-        let mut text = String::new();
+        let mut blocks: Vec<String> = Vec::new();
         let mut files = Vec::new();
         let mut usage: Option<Usage> = None;
         for _ in 0..=MAX_CONTINUES {
@@ -3021,32 +3235,45 @@ impl ClaudeClient {
                     &body,
                     fallbacks,
                     &[CODE_EXECUTION_BETA, SKILLS_BETA],
-                )?
-                .json()
-                .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+                )
+                .and_then(|r| {
+                    r.json()
+                        .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))
+                })
+                // The turns before it were billed (12-22, R17).
+                .map_err(|e| e.with_usage(usage))?;
             if v["stop_reason"] == "refusal" {
-                return Err(LlmError::BadResponse(
-                    "모델이 요청을 거절했습니다(refusal). 프롬프트를 바꿔 다시 시도하세요"
-                        .to_string(),
-                ));
+                let turn = serde_json::from_value::<ClaudeUsage>(v["usage"].clone())
+                    .ok()
+                    .map(|u| u.to_usage());
+                let wrote = v["content"].as_array().is_some_and(|c| !c.is_empty());
+                let e = claude_refused(&v["stop_details"], wrote, turn);
+                if let Some(turn) = e.billed() {
+                    usage.get_or_insert_with(Usage::default).add(&turn);
+                }
+                return Err(e.replace_usage(usage));
             }
             for b in v["content"].as_array().into_iter().flatten() {
                 if b["type"] == "text" {
-                    text.push_str(b["text"].as_str().unwrap_or(""));
+                    blocks.push(b["text"].as_str().unwrap_or("").to_string());
                 }
             }
             file_ids(&v["content"], &mut files);
             if let Ok(u) = serde_json::from_value::<ClaudeUsage>(v["usage"].clone()) {
                 usage.get_or_insert_with(Usage::default).add(&u.to_usage());
             }
+            if v["stop_reason"] == SCHEMA_STOP {
+                return Err(LlmError::NoAnswer(SCHEMA_MISSED.to_string(), usage));
+            }
             if v["stop_reason"] != "pause_turn" {
-                let text = text.trim().to_string();
+                let blocks: Vec<&str> = blocks.iter().map(String::as_str).collect();
+                let text = claude_text(&blocks, req.json_schema.is_some());
                 if text.is_empty() && files.is_empty() {
-                    return Err(LlmError::BadResponse(
-                        "응답에 텍스트가 없습니다".to_string(),
-                    ));
+                    let e = LlmError::BadResponse("응답에 텍스트가 없습니다".to_string());
+                    return Err(e.with_usage(usage));
                 }
-                return Ok((LlmOutput { text, usage }, files));
+                let cut = claude_cut(v["stop_reason"].as_str());
+                return Ok((LlmOutput { text, usage }.cut_if(cut), files));
             }
             // Long work paused: send the turn back and keep the same container.
             if let Some(messages) = body["messages"].as_array_mut() {
@@ -3058,7 +3285,8 @@ impl ClaudeClient {
         }
         Err(LlmError::BadResponse(format!(
             "작업이 {MAX_CONTINUES}번 이어 보낸 뒤에도 끝나지 않았습니다"
-        )))
+        ))
+        .with_usage(usage))
     }
 
     fn files_get(&self, path: &str) -> Result<reqwest::blocking::Response, LlmError> {
@@ -3204,13 +3432,23 @@ fn gemini_url(endpoint: &str, model: &str) -> Result<String, LlmError> {
 }
 
 /// `thinkingLevel` value for the API, or None for the model's default. `minimal` is left out:
-/// Gemini 3.8 Flash and Gemini 4 Argon reject it.
+/// Gemini 3.8 Flash, 4 Carbon and 4 Neon reject it.
 fn gemini_level(level: &str) -> Option<&'static str> {
     match level.trim().to_ascii_lowercase().as_str() {
         "low" => Some("LOW"),
         "medium" => Some("MEDIUM"),
         "high" => Some("HIGH"),
+        "xhigh" => Some("XHIGH"),
         _ => None,
+    }
+}
+
+/// The deepest level `model` takes: Neon, Helium and Hydrogen have one above high.
+fn gemini_deepest(model: &str) -> &'static str {
+    let model = model.trim();
+    match model.strip_prefix("models/").unwrap_or(model) {
+        "gemini-helium" | "gemini-4-neon" | "gemini-4-hydrogen" => "xhigh",
+        _ => "high",
     }
 }
 
@@ -3242,11 +3480,14 @@ fn gemini_body(req: &LlmRequest, level: &str) -> serde_json::Value {
     if let Some(max) = req.max_tokens {
         config.insert("maxOutputTokens".to_string(), max.into());
     }
-    // A node's effort wins over the settings level; Gemini has no level above high.
-    let node_level = req
-        .effort
-        .as_deref()
-        .map(|e| if e == "max" { "high" } else { e });
+    // A node's effort wins over the settings level; its max is the model's deepest.
+    let node_level = req.effort.as_deref().map(|e| {
+        if e == "max" {
+            gemini_deepest(&req.model)
+        } else {
+            e
+        }
+    });
     if let Some(level) = gemini_level(node_level.unwrap_or(level)) {
         config.insert(
             "thinkingConfig".to_string(),
@@ -3305,6 +3546,7 @@ impl GeminiUsage {
             searches: 0,
             long: Default::default(),
             audio_ms: 0,
+            cut: 0,
         }
     }
 }
@@ -3345,7 +3587,7 @@ struct GeminiPart {
 }
 
 /// Added under an answer Gemini cut to continue later (`finishReason: CONTINUATION`).
-pub const GEMINI_CUT: &str = "[잘림] Gemini가 여기서 답을 끊고 이어받기(CONTINUATION)를 요청했습니다. 이 앱은 아직 이어받지 않으니 나누어 요청하세요.";
+pub const GEMINI_CUT: &str = "[잘림] Gemini가 여기서 답을 끊고 이어받기(CONTINUATION)를 요청했습니다. 카드의 '이어서 받기'를 누르거나 나누어 요청하세요.";
 
 /// Joins the answer text of the first candidate. A blocked prompt comes back as HTTP 200
 /// with `promptFeedback.blockReason` and no candidates.
@@ -3360,42 +3602,62 @@ fn whole_json(req: &LlmRequest, text: String) -> Result<String, LlmError> {
     Ok(text)
 }
 
+/// Whether a Gemini answer stopped before it was done: at the output limit, or offering to
+/// go on (`CONTINUATION`).
+fn gemini_cut(resp: &GeminiResponse) -> bool {
+    matches!(
+        resp.candidates
+            .first()
+            .and_then(|c| c.finish_reason.as_deref()),
+        Some("MAX_TOKENS" | "CONTINUATION")
+    )
+}
+
+/// Why a Gemini answer that ended with `reason` is none, whatever text came first: it
+/// stopped for something other than being done or reaching a limit (a filter, `LANGUAGE`,
+/// `OTHER`, a malformed call).
+fn gemini_stopped(reason: Option<&str>) -> Option<LlmError> {
+    let reason = reason?;
+    let whole = [
+        "",
+        "STOP",
+        "MAX_TOKENS",
+        "CONTINUATION",
+        "FINISH_REASON_UNSPECIFIED",
+    ];
+    (!whole.contains(&reason)).then(|| {
+        LlmError::Refused(format!(
+            "Gemini가 답을 중단했습니다({reason}). 프롬프트를 바꿔 다시 시도하세요"
+        ))
+    })
+}
+
 /// `structured`: as in `parse_claude`, a JSON answer cut at `MAX_TOKENS` is no answer.
 fn parse_gemini(
     resp: &GeminiResponse,
     structured: bool,
     lang: crate::i18n::Lang,
 ) -> Result<String, LlmError> {
-    // A stop by a content filter: whatever text came first is not an answer.
-    if let Some(reason) = resp
+    let finish = resp
         .candidates
         .first()
-        .and_then(|c| c.finish_reason.as_deref())
-        .filter(|r| {
-            matches!(
-                *r,
-                "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII"
-            )
-        })
-    {
-        return Err(LlmError::BadResponse(format!(
-            "Gemini가 답을 중단했습니다({reason}). 프롬프트를 바꿔 다시 시도하세요"
-        )));
+        .and_then(|c| c.finish_reason.as_deref());
+    if let Some(e) = gemini_stopped(finish) {
+        return Err(e);
     }
     if let Some(reason) = resp
         .prompt_feedback
         .as_ref()
         .and_then(|f| f.block_reason.as_deref())
     {
-        return Err(LlmError::BadResponse(format!(
+        return Err(LlmError::Refused(format!(
             "Gemini가 요청을 차단했습니다({reason}). 프롬프트를 바꿔 다시 시도하세요"
         )));
     }
     let first = resp.candidates.first();
     if structured && first.and_then(|c| c.finish_reason.as_deref()) == Some("MAX_TOKENS") {
         return Err(LlmError::NoAnswer(
-            "출력 한도에 닿아 JSON이 완성되지 않았습니다. 최대 토큰을 늘리거나 추론 강도를 낮추세요"
-                .to_string(),
+            JSON_CUT.to_string(),
             resp.usage_metadata.as_ref().map(GeminiUsage::to_usage),
         ));
     }
@@ -3561,16 +3823,28 @@ impl LlmClient for GeminiClient {
             .send_body(req, &url, &body)?
             .json()
             .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+        let usage = serde_json::from_value::<GeminiUsage>(v["usageMetadata"].clone())
+            .ok()
+            .map(|u| u.to_usage());
         if let Some(reason) = v["promptFeedback"]["blockReason"].as_str() {
-            return Err(LlmError::BadResponse(format!(
+            return Err(LlmError::Refused(format!(
                 "Gemini가 요청을 차단했습니다({reason}). 프롬프트를 바꿔 다시 시도하세요"
-            )));
+            ))
+            .with_usage(usage));
+        }
+        let stop = v["candidates"][0]["finishReason"].as_str();
+        if let Some(e) = gemini_stopped(stop) {
+            return Err(e.with_usage(usage));
         }
         let mut raw = v["candidates"][0]["content"].clone();
         if !raw.is_object() {
-            return Err(LlmError::BadResponse(
-                "candidates가 비어 있습니다".to_string(),
-            ));
+            // Thinking used the limit up: billed all the same (12-23, n3).
+            let lost = if stop == Some("MAX_TOKENS") {
+                "출력 한도에 닿아 답이 비었습니다. 추론도 한도를 씁니다 — 최대 토큰을 늘리거나 추론 강도를 낮추세요"
+            } else {
+                "candidates가 비어 있습니다"
+            };
+            return Err(LlmError::BadResponse(lost.to_string()).with_usage(usage));
         }
         raw["role"] = "model".into();
         let parts = raw["parts"].as_array().cloned().unwrap_or_default();
@@ -3601,13 +3875,8 @@ impl LlmClient for GeminiClient {
             text,
             calls,
             raw,
-            stop: v["candidates"][0]["finishReason"]
-                .as_str()
-                .unwrap_or("")
-                .to_string(),
-            usage: serde_json::from_value::<GeminiUsage>(v["usageMetadata"].clone())
-                .ok()
-                .map(|u| u.to_usage()),
+            stop: stop.unwrap_or("").to_string(),
+            usage,
         })
     }
 
@@ -3640,13 +3909,13 @@ impl LlmClient for GeminiClient {
         };
         let text = match parse_gemini(&parsed, req.json_schema.is_some(), req.lang) {
             Ok(text) => text,
-            Err(LlmError::NoAnswer(msg, _)) => return Err(LlmError::NoAnswer(msg, usage)),
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.replace_usage(usage)),
         };
         Ok(LlmOutput {
-            text: whole_json(req, text)?,
+            text: whole_json(req, text).map_err(|e| e.with_usage(usage))?,
             usage,
-        })
+        }
+        .cut_if(gemini_cut(&parsed)))
     }
 
     /// Each event is a partial `GenerateContentResponse`; the last one carries the usage.
@@ -3707,13 +3976,12 @@ impl LlmClient for GeminiClient {
                 }
             }
             Ok(true)
-        })?;
+        })
+        .map_err(|e| e.with_usage(usage))?;
         // The last chunk carries the finish reason; without one (and no block) the stream
         // was cut part way.
         if finish.is_none() && blocked.is_none() {
-            return Err(LlmError::Transport(
-                "응답 스트림이 끝나기 전에 끊겼습니다".to_string(),
-            ));
+            return Err(stream_broke().with_usage(usage));
         }
         // Same checks as a whole answer, on what the stream delivered.
         let whole = GeminiResponse {
@@ -3733,13 +4001,12 @@ impl LlmClient for GeminiClient {
             usage_metadata: None,
         };
         Ok(LlmOutput {
-            text: whole_json(
-                req,
-                parse_gemini(&whole, req.json_schema.is_some(), req.lang)
-                    .map_err(|e| e.with_usage(usage))?,
-            )?,
+            text: parse_gemini(&whole, req.json_schema.is_some(), req.lang)
+                .and_then(|text| whole_json(req, text))
+                .map_err(|e| e.with_usage(usage))?,
             usage,
-        })
+        }
+        .cut_if(gemini_cut(&whole)))
     }
 }
 
@@ -3870,14 +4137,14 @@ mod tests {
             r#"{"choices":[{"message":{"role":"assistant","content":"  OK  "}}]}"#,
         )
         .unwrap();
-        assert_eq!(parse_chat_content(&resp).unwrap(), "OK");
+        assert_eq!(parse_chat_content(&resp, false).unwrap(), "OK");
     }
 
     #[test]
     fn chat_content_rejects_empty_choices() {
         let resp: ChatResponse = serde_json::from_str(r#"{"choices":[]}"#).unwrap();
         assert!(matches!(
-            parse_chat_content(&resp),
+            parse_chat_content(&resp, false),
             Err(LlmError::BadResponse(_))
         ));
     }
@@ -4377,7 +4644,7 @@ mod tests {
     }
 
     /// Effort reaches Claude as `output_config.effort` next to a schema, Gemini as its
-    /// thinking level (max = high, the node wins over the setting); caching adds the
+    /// thinking level (max = the model's deepest, the node wins over the setting); caching adds the
     /// top-level `cache_control` only when switched on.
     #[test]
     fn effort_and_cache_reach_the_wire() {
@@ -4394,6 +4661,18 @@ mod tests {
             g["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "HIGH"
         );
+        for (model, want) in [
+            ("gemini-helium", "XHIGH"),
+            ("models/gemini-4-neon", "XHIGH"),
+            ("gemini-4-carbon", "HIGH"),
+            ("gemini-3.8-flash", "HIGH"),
+        ] {
+            let mut deep = plain.clone().with_effort(Some("max"));
+            deep.model = model.to_string();
+            let g = gemini_body(&deep, "low");
+            let got = &g["generationConfig"]["thinkingConfig"]["thinkingLevel"];
+            assert_eq!(got, want, "{model}");
+        }
         let g = gemini_body(&plain, "medium");
         assert_eq!(
             g["generationConfig"]["thinkingConfig"]["thinkingLevel"],
@@ -4694,7 +4973,13 @@ mod tests {
             Duration::from_secs(10),
         );
         let (out, _) = collect(&client, &req);
-        assert!(matches!(out, Err(LlmError::Transport(_))), "{out:?}");
+        // With what it was billed for before it broke.
+        let broke = out.unwrap_err();
+        assert_eq!(broke.billed().map(|u| u.input), Some(3));
+        assert!(
+            matches!(&broke, LlmError::Spent(e, _) if matches!(**e, LlmError::Transport(_))),
+            "{broke:?}"
+        );
         let (base, _rx) = local_sse(vec![start, piece.clone(), piece], Duration::from_secs(4));
         let client = ClaudeClient::new(
             format!("{base}/v1/messages"),
@@ -5220,7 +5505,7 @@ mod tests {
         };
         assert!(matches!(
             parse(r#"{"content":[],"stop_reason":"refusal"}"#),
-            Err(LlmError::BadResponse(m)) if m.contains("refusal")
+            Err(LlmError::Refused(m)) if m.contains("refusal")
         ));
         assert!(matches!(
             parse(r#"{"content":[{"type":"thinking","thinking":""}],"stop_reason":"max_tokens"}"#),
@@ -5271,7 +5556,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            parse_chat_content(&resp),
+            parse_chat_content(&resp, false),
             Err(LlmError::NoAnswer(m, None)) if m.contains("한도")
         ));
     }
@@ -5380,10 +5665,10 @@ mod tests {
         assert_eq!(body["thinking"]["type"], "disabled", "{body}");
         let (url, _rx) = local_server("200 OK", lost);
         let meta = MetaClient::new(url, Some("k".into()), Duration::from_secs(10));
-        assert!(matches!(
-            meta.generate_full(&req),
-            Err(LlmError::BadResponse(_))
-        ));
+        // The tokens it took are billed all the same (12-22, R17).
+        let lost = meta.generate_full(&req).unwrap_err();
+        assert!(matches!(&lost, LlmError::Spent(e, _) if matches!(**e, LlmError::BadResponse(_))));
+        assert_eq!(lost.billed().map(|u| u.output), Some(4000));
     }
 
     /// The request Gemini gets: the key in `x-goog-api-key` (never a Bearer header or the
@@ -5446,6 +5731,74 @@ mod tests {
         assert!(gemini_body(&req, "").get("systemInstruction").is_none());
     }
 
+    /// Models after Claude 5.5: an answer that never matched its schema is billed and no
+    /// answer (asked once more, never read), and after a server tool the JSON is the last
+    /// text block. The fallback goes with every model that has one.
+    #[test]
+    fn claude_56_schema_answers_and_fallbacks() {
+        let missed = r#"{"content":[{"type":"text","text":"{\"a\": 1"}],"stop_reason":"schema_enforcement_failed","usage":{"input_tokens":5,"output_tokens":9}}"#;
+        let fine = r#"{"content":[{"type":"text","text":"{\"a\": 1}"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}"#;
+        let parse = |body: &str, structured| {
+            parse_claude(
+                &serde_json::from_str(body).unwrap(),
+                structured,
+                crate::i18n::Lang::Ko,
+            )
+        };
+        match parse(missed, true) {
+            Err(LlmError::NoAnswer(msg, Some(u))) => {
+                assert_eq!((msg.as_str(), u.output), (SCHEMA_MISSED, 9));
+            }
+            other => panic!("{other:?}"),
+        }
+        let several = r#"{"content":[{"type":"text","text":"찾아볼게요. "},{"type":"server_tool_use"},{"type":"text","text":"{\"a\": 2}"}],"stop_reason":"end_turn"}"#;
+        assert_eq!(parse(several, true).unwrap(), r#"{"a": 2}"#);
+        assert_eq!(parse(several, false).unwrap(), r#"찾아볼게요. {"a": 2}"#);
+        // One JSON told in pieces stays whole.
+        let split = r#"{"content":[{"type":"text","text":"{\"a\":"},{"type":"text","text":" 3}"}],"stop_reason":"end_turn"}"#;
+        assert_eq!(parse(split, true).unwrap(), r#"{"a": 3}"#);
+        // On the wire, streamed too: asked again with low effort, both calls counted.
+        let events = vec![
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n".to_string(),
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n\n".to_string(),
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"schema_enforcement_failed\"},\"usage\":{\"output_tokens\":9}}\n\n".to_string(),
+            "data: {\"type\":\"message_stop\"}\n\n".to_string(),
+        ];
+        let req = LlmRequest::new("q".into(), vec![], "claude-opus-5-6".into())
+            .with_schema(serde_json::json!({"type": "object"}));
+        let (base, _rx) = local_sse(events, Duration::from_millis(1));
+        let url = format!("{base}/v1/messages");
+        let client = ClaudeClient::new(url, Some("k".into()), Duration::from_secs(10));
+        let (out, _) = collect(&client, &req);
+        assert!(
+            matches!(&out, Err(LlmError::NoAnswer(m, Some(u))) if m == SCHEMA_MISSED && u.output == 9),
+            "{out:?}"
+        );
+        let first = parse(missed, true).map(LlmOutput::text_only);
+        let out = again_if_thought_out(&req, first, |r| {
+            assert_eq!(r.effort.as_deref(), Some("low"));
+            let resp: ClaudeResponse = serde_json::from_str(fine).unwrap();
+            Ok(LlmOutput {
+                text: parse(fine, true)?,
+                usage: resp.usage.as_ref().map(ClaudeUsage::to_usage),
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            (out.text.as_str(), out.usage.unwrap().output),
+            (r#"{"a": 1}"#, 11)
+        );
+        for (model, want) in [
+            ("claude-opus-5-6", true),
+            ("claude-sonnet-5-6", true),
+            ("claude-fable-5-2", true),
+            ("claude-haiku-5-5", false),
+        ] {
+            let body = claude_body(&LlmRequest::new("q".into(), vec![], model.into())).0;
+            assert_eq!(body.get("fallbacks").is_some(), want, "{model}");
+        }
+    }
+
     /// The model name is a URL path segment: nothing that could leave it is accepted.
     #[test]
     fn gemini_model_name_cannot_steer_the_url() {
@@ -5472,7 +5825,7 @@ mod tests {
         };
         assert!(matches!(
             parse(r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#),
-            Err(LlmError::BadResponse(m)) if m.contains("SAFETY")
+            Err(LlmError::Refused(m)) if m.contains("SAFETY")
         ));
         assert!(matches!(
             parse(r#"{"candidates":[{"content":{"parts":[{"text":"…","thought":true}]},"finishReason":"MAX_TOKENS"}]}"#),
@@ -5484,7 +5837,7 @@ mod tests {
         ));
         assert!(matches!(
             parse(r#"{"candidates":[{"finishReason":"RECITATION"}]}"#),
-            Err(LlmError::BadResponse(m)) if m.contains("RECITATION")
+            Err(LlmError::Refused(m)) if m.contains("RECITATION")
         ));
         assert_eq!(
             parse(r#"{"candidates":[{"content":{"parts":[{"text":"a"},{"text":"b"}]}}]}"#),
@@ -5512,6 +5865,7 @@ mod tests {
                 searches: 0,
                 long: Default::default(),
                 audio_ms: 0,
+                cut: 0,
             }
         );
         let openai: ChatResponse = serde_json::from_str(
@@ -5544,6 +5898,7 @@ mod tests {
                 searches: 0,
                 long: Default::default(),
                 audio_ms: 0,
+                cut: 0,
             }
         );
     }
@@ -6054,6 +6409,107 @@ mod tests {
         );
     }
 
+    /// Prose stopped at the output limit is kept, and says so in its usage, whichever API
+    /// wrote it and whether it streamed; a whole answer does not. Added up, the count stays.
+    #[test]
+    fn prose_cut_at_the_output_limit_says_so() {
+        let req = LlmRequest::new("hi".to_string(), vec![], "m".to_string());
+        let key = || Some("k".to_string());
+        let limit = Duration::from_secs(10);
+        let half = "계약서 1조. 2조의 앞부";
+        let cut = |out: Result<LlmOutput, LlmError>| {
+            let out = out.unwrap();
+            assert_eq!(out.text, half);
+            out.usage.map_or(0, |u| u.cut)
+        };
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        for (finish, want) in [("stop", 0), ("length", 1)] {
+            let ev = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{half}\"}},\"finish_reason\":\"{finish}\"}}]}}\n\n"
+            );
+            let (base, _rx) = local_sse(vec![ev], Duration::from_millis(1));
+            let c = MetaClient::new(base, key(), limit);
+            assert_eq!(cut(collect(&c, &req).0), want, "stream {finish}");
+            let body = leak(format!(
+                r#"{{"choices":[{{"message":{{"content":"{half}"}},"finish_reason":"{finish}"}}]}}"#
+            ));
+            let (url, _rx) = local_server("200 OK", body);
+            let c = MetaClient::new(url, key(), limit);
+            assert_eq!(cut(c.generate_full(&req)), want, "whole {finish}");
+            let body = leak(format!(
+                "{{\"message\":{{\"content\":\"{half}\"}},\"done\":true,\"done_reason\":\"{finish}\"}}\n"
+            ));
+            let (url, _rx) = local_server("200 OK", body);
+            assert_eq!(cut(collect(&OllamaClient::new(url, limit), &req).0), want);
+            let (url, _rx) = local_server("200 OK", body);
+            assert_eq!(cut(OllamaClient::new(url, limit).generate_full(&req)), want);
+        }
+        for (status, want) in [("completed", 0), ("incomplete", 1)] {
+            let body = format!(
+                r#"{{"status":"{status}","incomplete_details":{{"reason":"max_output_tokens"}},"output":[{{"type":"message","content":[{{"type":"output_text","text":"{half}"}}]}}],"usage":{{"input_tokens":3,"output_tokens":9}}}}"#
+            );
+            let events = vec![
+                format!(
+                    "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{half}\"}}\n\n"
+                ),
+                format!("data: {{\"type\":\"response.{status}\",\"response\":{body}}}\n\n"),
+            ];
+            let (url, _rx) = local_server("200 OK", leak(body));
+            let c = OpenAiClient::new(url, key(), limit);
+            assert_eq!(cut(c.generate_full(&req)), want, "openai {status}");
+            let (base, _rx) = local_sse(events, Duration::from_millis(1));
+            let c = OpenAiClient::new(base, key(), limit);
+            assert_eq!(cut(collect(&c, &req).0), want, "openai stream {status}");
+        }
+        for (stop, want) in [("end_turn", 0), ("max_tokens", 1)] {
+            let body = leak(format!(
+                r#"{{"content":[{{"type":"text","text":"{half}"}}],"stop_reason":"{stop}","usage":{{"input_tokens":3,"output_tokens":9}}}}"#
+            ));
+            let (url, _rx) = local_server("200 OK", body);
+            let c = ClaudeClient::new(url, key(), limit);
+            assert_eq!(cut(c.generate_full(&req)), want, "claude {stop}");
+            let events = vec![
+                format!(
+                    "data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"{half}\"}}}}\n\n"
+                ),
+                format!(
+                    "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop}\"}},\"usage\":{{\"output_tokens\":9}}}}\n\n"
+                ),
+                "data: {\"type\":\"message_stop\"}\n\n".to_string(),
+            ];
+            let (base, _rx) = local_sse(events, Duration::from_millis(1));
+            let c = ClaudeClient::new(base, key(), limit);
+            assert_eq!(cut(collect(&c, &req).0), want, "claude stream {stop}");
+        }
+        for (stop, want) in [("STOP", 0), ("MAX_TOKENS", 1)] {
+            let part = format!(
+                r#"{{"candidates":[{{"content":{{"parts":[{{"text":"{half}"}}]}},"finishReason":"{stop}"}}]}}"#
+            );
+            let (base, _rx) =
+                local_sse(vec![format!("data: {part}\n\n")], Duration::from_millis(1));
+            let path = "/v1beta/models/{model}:generateContent";
+            let c = GeminiClient::new(format!("{base}{path}"), key(), limit, "");
+            assert_eq!(cut(collect(&c, &req).0), want, "gemini stream {stop}");
+            let (url, _rx) = local_server("200 OK", leak(part));
+            let base = url.trim_end_matches("/v1/messages").to_string();
+            let c = GeminiClient::new(format!("{base}{path}"), key(), limit, "");
+            assert_eq!(cut(c.generate_full(&req)), want, "gemini {stop}");
+        }
+        let mut sum = Usage::default();
+        for cut in [1, 0, 1] {
+            sum.add(&Usage {
+                cut,
+                ..Usage::default()
+            });
+        }
+        assert_eq!(sum.cut, 2);
+        assert!(
+            !serde_json::to_string(&Usage::default())
+                .unwrap()
+                .contains("cut")
+        );
+    }
+
     /// R9: added call by call, usage keeps each call's prompt-size tier: a 180K and a 10K
     /// Haiku 5.5 call cost what they cost apart (averaged, both were the cheap tier).
     #[test]
@@ -6096,5 +6552,197 @@ mod tests {
             + crate::pricing::cost("claude-haiku-5-5", &call(10_000), at).unwrap();
         let summed = crate::pricing::cost("claude-haiku-5-5", &a, at).unwrap();
         assert!((summed - apart).abs() < 1e-9, "{summed} vs {apart}");
+    }
+
+    #[test]
+    fn r23_n2_cut_turns() {
+        for s in ["model_context_window_exceeded", "CONTINUATION"] {
+            let t = ToolTurn {
+                text: "앞".into(),
+                calls: vec![],
+                raw: serde_json::Value::Null,
+                usage: None,
+                stop: s.into(),
+            };
+            assert!(t.truncated(), "{s}");
+        }
+    }
+    #[test]
+    fn r23_n3_gemini_agent_unbilled() {
+        let req = LlmRequest::new("hi".to_string(), vec![], "m".to_string());
+        let fake = crate::speech::fake::Fake::start(|_| {
+            crate::speech::fake::Reply::json(
+                200,
+                serde_json::json!({"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":1000,"thoughtsTokenCount":4000}}),
+            )
+        });
+        let c = GeminiClient::new(
+            format!("{}/v1beta/models/{{model}}:generateContent", fake.base),
+            Some("k".into()),
+            Duration::from_secs(10),
+            "",
+        );
+        let e = c.chat_tools(&req, &[], &[]).unwrap_err();
+        assert!(e.billed().is_some(), "{e:?}");
+    }
+    #[test]
+    fn r23_n5_broken_stream_unbilled() {
+        let req = LlmRequest::new("hi".to_string(), vec![], "claude-opus-5-6".to_string());
+        let ev = |k: &str, d: &str| format!("event: {k}\ndata: {d}\n\n");
+        let (base, _rx) = local_sse(
+            vec![
+                ev(
+                    "message_start",
+                    r#"{"type":"message_start","message":{"usage":{"input_tokens":50000,"output_tokens":1}}}"#,
+                ),
+                ev(
+                    "content_block_delta",
+                    r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"앞"}}"#,
+                ),
+            ],
+            Duration::from_millis(1),
+        );
+        let e = collect(
+            &ClaudeClient::new(base, Some("k".into()), Duration::from_secs(10)),
+            &req,
+        )
+        .0
+        .unwrap_err();
+        assert!(e.billed().is_some(), "{e:?}");
+    }
+
+    /// 2026-12-22, L1 and R20: half an answer a filter or the server stopped, and JSON cut
+    /// at the limit, are errors: they went to the next node as whole answers.
+    #[test]
+    fn a_filtered_answer_is_no_answer() {
+        let req = LlmRequest::new("hi".to_string(), vec![], "m".to_string());
+        let limit = Duration::from_secs(10);
+        let chat = |finish: &str, req: &LlmRequest| {
+            let ev = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"앞 절반만\"}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":7}}}}\n\n"
+            );
+            let (base, _rx) = local_sse(vec![ev], Duration::from_millis(1));
+            collect(&MetaClient::new(base, Some("k".into()), limit), req).0
+        };
+        let filtered = chat("content_filter", &req).unwrap_err();
+        assert_eq!(filtered.billed().map(|u| u.output), Some(7), "{filtered:?}");
+        assert!(matches!(&filtered, LlmError::Spent(e, _) if matches!(**e, LlmError::Refused(_))));
+        let busy =
+            crate::run::JobError::from(chat("insufficient_system_resource", &req).unwrap_err());
+        assert!(busy.is_retryable(), "{busy:?}");
+        assert!(
+            chat("length", &req).is_ok(),
+            "prose cut at the limit stands"
+        );
+        let json = req
+            .clone()
+            .with_schema(serde_json::json!({"type": "object"}));
+        let cut = chat("length", &json).unwrap_err();
+        assert!(cut.to_string().contains(JSON_CUT), "{cut:?}");
+        assert_eq!(cut.billed().map(|u| u.output), Some(7));
+        for reason in ["OTHER", "LANGUAGE"] {
+            let part = format!(
+                r#"{{"candidates":[{{"content":{{"parts":[{{"text":"앞 절반만"}}]}},"finishReason":"{reason}"}}]}}"#
+            );
+            let (base, _rx) =
+                local_sse(vec![format!("data: {part}\n\n")], Duration::from_millis(1));
+            let endpoint = format!("{base}/v1beta/models/{{model}}:generateContent");
+            let client = GeminiClient::new(endpoint, Some("k".into()), limit, "");
+            let out = collect(&client, &req).0;
+            assert!(
+                matches!(&out, Err(e) if e.to_string().contains(reason)),
+                "{out:?}"
+            );
+        }
+    }
+
+    /// R17: a call that fails after a turn that was billed keeps that turn's tokens.
+    #[test]
+    fn a_failure_after_a_billed_turn_keeps_its_tokens() {
+        let paused = serde_json::json!({"content": [{"type": "text", "text": "찾는 중"}],
+            "stop_reason": "pause_turn", "usage": {"input_tokens": 50, "output_tokens": 5}});
+        let broken = serde_json::json!({"type": "error",
+            "error": {"type": "api_error", "message": "boom"}});
+        let (url, _got) = claude_script(vec![(200, paused), (500, broken)]);
+        let client = ClaudeClient::new(url, Some("k".into()), Duration::from_secs(10));
+        let mut req = LlmRequest::new("q".into(), vec![], "claude-sonnet-5-5".into());
+        req.web_search = true;
+        let err = client.generate_full(&req).unwrap_err();
+        assert_eq!(
+            err.billed().map(|u| (u.input, u.output)),
+            Some((50, 5)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("boom"), "{err}");
+    }
+
+    /// R21 and what a refusal costs: one declined before any output is free in the
+    /// categories the price page names, and billed after output.
+    #[test]
+    fn a_refusal_is_billed_only_when_it_wrote() {
+        let refused = |content: serde_json::Value, category: Option<&str>| {
+            let answer = serde_json::json!({"content": content, "stop_reason": "refusal",
+                "stop_details": {"category": category},
+                "usage": {"input_tokens": 40, "output_tokens": 3}});
+            let (url, _got) = claude_script(vec![(200, answer)]);
+            let client = ClaudeClient::new(url, Some("k".into()), Duration::from_secs(10));
+            let req = LlmRequest::new("q".into(), vec![], "claude-sonnet-5-5".into());
+            let err = client.generate_full(&req).unwrap_err();
+            assert!(err.to_string().contains("refusal"), "{err}");
+            err.billed().map(|u| u.input)
+        };
+        let wrote = serde_json::json!([{"type": "text", "text": "앞"}]);
+        assert_eq!(refused(serde_json::json!([]), Some("cyber")), None);
+        assert_eq!(refused(serde_json::json!([]), None), None);
+        assert_eq!(refused(serde_json::json!([]), Some("another")), Some(40));
+        assert_eq!(refused(wrote, Some("cyber")), Some(40));
+    }
+
+    /// R22, R23: a batch handed in takes no `fallbacks` (the API refuses the whole of it),
+    /// one that may have been taken is not handed in again, and a line of its results that
+    /// does not read costs that node alone.
+    #[test]
+    fn a_batch_is_sent_whole_and_its_good_lines_are_kept() {
+        let ok = serde_json::json!({"id": "msgbatch_1"});
+        let (url, got) = claude_script(vec![(200, ok)]);
+        let client = ClaudeClient::new(url, Some("k".into()), Duration::from_secs(10));
+        let req = LlmRequest::new("q".into(), vec![], "claude-sonnet-5-5".into());
+        assert!(claude_body(&req).0.get("fallbacks").is_some(), "setup");
+        client
+            .batch_create(&[("node-1".into(), req.clone())])
+            .unwrap();
+        let (head, body) = got.recv().unwrap();
+        assert!(
+            body["requests"][0]["params"].get("fallbacks").is_none(),
+            "{body}"
+        );
+        assert!(!head.to_ascii_lowercase().contains("fallback"), "{head}");
+        let failed = |status: u16| {
+            let e = serde_json::json!({"type": "error", "error": {"message": "x"}});
+            let (url, _got) = claude_script(vec![(status, e)]);
+            let client = ClaudeClient::new(url, Some("k".into()), Duration::from_secs(10));
+            let err = client
+                .batch_create(&[("node-1".into(), req.clone())])
+                .unwrap_err();
+            crate::run::JobError::from(err).is_retryable()
+        };
+        assert_eq!(
+            [500, 502, 504, 503, 529].map(failed),
+            [false, false, false, true, true]
+        );
+        let line = |id: &str| {
+            format!(
+                r#"{{"custom_id":"{id}","result":{{"type":"succeeded","message":{{"content":[{{"type":"text","text":"답 {id}"}}],"stop_reason":"end_turn"}}}}}}"#
+            )
+        };
+        let lines = format!(
+            "{}\n{{\"custom_id\": bro\n{}\n",
+            line("node-1"),
+            line("node-3")
+        );
+        let (url, _rx) = local_server("200 OK", &lines);
+        let results = url.replace("/v1/messages", "/v1/messages/batches/msgbatch_1/results");
+        let client = ClaudeClient::new(url, Some("k".into()), Duration::from_secs(10));
+        assert_eq!(client.batch_results(&results).unwrap().len(), 2);
     }
 }

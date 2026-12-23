@@ -17,7 +17,7 @@ use crate::state::App;
 
 /// What a background knowledge job reports.
 pub(crate) enum KbMsg {
-    Planned(Plan),
+    Planned(Result<Plan, String>),
     Progress(usize, usize),
     Built(Result<(usize, usize, usize), String>),
 }
@@ -163,7 +163,8 @@ impl App {
         let _ = std::thread::Builder::new()
             .name("kb-plan".to_string())
             .spawn(move || {
-                let old = knowledge::load(&cfg.name).ok();
+                // Its own index, or (made another way) that one for telling "no files left".
+                let old = knowledge::known(&cfg).or_else(|| knowledge::load(&cfg.name).ok());
                 let _ = tx.send(KbMsg::Planned(knowledge::plan(&cfg, old.as_ref())));
             });
         self.kb_job = Some(KbJob {
@@ -223,7 +224,7 @@ impl App {
             match job.rx.try_recv() {
                 Ok(KbMsg::Progress(d, n)) => job.progress = (d, n),
                 Ok(KbMsg::Planned(plan)) => {
-                    finished = Some(Ok(Some(plan)));
+                    finished = Some(plan.map(Some));
                     break;
                 }
                 Ok(KbMsg::Built(out)) => {
@@ -294,7 +295,7 @@ impl App {
         let query = if spec.is_empty() {
             crate::exec::joined(&inputs)
         } else if spec.contains("{{") {
-            match crate::exec::render_template(spec, &inputs) {
+            match crate::exec::render_template_vars(spec, &inputs, &self.active_vars()) {
                 Ok(q) => q,
                 Err(e) => {
                     self.status = format!("{}: {}", node.title, crate::i18n::translated(lang, &e));
