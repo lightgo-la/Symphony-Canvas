@@ -2068,8 +2068,28 @@ pub(crate) fn without_paths(text: &str) -> String {
         regex::Regex::new(r"(?m)^(\s*- )(?:[A-Za-z]:[\\/]|\\\\)(?:[^\n]*[\\/])?([^\\/\n]+)$")
             .unwrap()
     });
+    // Off Windows a path begins as `- /clear` does: only one in the person's folder is listed.
+    static LISTED_HOME: std::sync::LazyLock<Option<regex::Regex>> =
+        std::sync::LazyLock::new(|| {
+            let dirs = directories::UserDirs::new()?;
+            listed_in(&dirs.home_dir().display().to_string())
+        });
     let text = SAVED.replace_all(text, "$1$2");
-    without_home(&LISTED.replace_all(&text, "$1$2"))
+    let text = LISTED.replace_all(&text, "$1$2");
+    match &*LISTED_HOME {
+        Some(listed) => without_home(&listed.replace_all(&text, "$1$2")),
+        None => without_home(&text),
+    }
+}
+
+/// Finds a line that lists a file in folder `home` (`- /home/kim/a/b.png`).
+fn listed_in(home: &str) -> Option<regex::Regex> {
+    let home = home.trim_end_matches('/');
+    if !home.starts_with('/') {
+        return None;
+    }
+    let home = regex::escape(home);
+    regex::Regex::new(&format!(r"(?m)^(\s*- ){home}/(?:[^\n]*/)?([^/\n]+)$")).ok()
 }
 
 /// `text` with the person's own folder, whose name is theirs, as `~`.
@@ -4064,6 +4084,15 @@ mod repro1223 {
             without_paths("[저장됨] C:\\a b\\보고.docx\n[Saved] /home/kim/x.pdf\n[1] 가/나"),
             "[저장됨] 보고.docx\n[Saved] x.pdf\n[1] 가/나"
         );
+        let listed = listed_in("/home/kim").unwrap();
+        assert_eq!(
+            listed.replace_all(
+                "- /home/kim/일/a.png\n- /home/kim/b.png\n- /clear\n- /home/kimchi/c.png",
+                "$1$2"
+            ),
+            "- a.png\n- b.png\n- /clear\n- /home/kimchi/c.png"
+        );
+        assert!(listed_in("/").is_none() && listed_in(r"C:\Users\kim").is_none());
         let home = home_pattern(r"C:\Users\Kim Lee").unwrap();
         let hid = |t: &str| home.replace_all(t, "~$1").into_owned();
         assert_eq!(hid(r"c:\users\kim lee\a.txt"), r"~\a.txt");

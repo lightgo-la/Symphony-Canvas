@@ -121,7 +121,9 @@ fn the_first_run_answers_with_the_demo() {
     assert!(a.batch.is_active(), "refused: {}", a.status);
     drain(&mut a);
     for n in a.nodes.iter().filter(|n| n.enabled) {
-        assert!(n.output.contains("데모 출력"), "{:?}", n.output);
+        // The samples are in the PC's language, and the demo answers in its prompt's.
+        let demo = ["데모 출력", "Demo output"];
+        assert!(demo.iter().any(|d| n.output.contains(d)), "{:?}", n.output);
     }
     let row = "AI 연결";
     a.menu_page = None;

@@ -1485,7 +1485,7 @@ fn latin(text: &str) -> Option<bool> {
 }
 
 fn latin_letter(c: char) -> bool {
-    c.is_ascii_alphabetic() || matches!(c, 'À'..='ɏ' | 'Ḁ'..='ỿ')
+    c.is_ascii_alphabetic() || matches!(c, 'À'..='ɏ' | '\u{1E00}'..='\u{1EFF}')
 }
 
 /// The language of `text`, where its letters or two common words tell it.
@@ -1501,7 +1501,7 @@ fn language_of(text: &str) -> Option<Lang> {
         Some(Lang::Ko)
     } else if has('ぁ', 'ヺ') {
         Some(Lang::Ja)
-    } else if has('一', '鿿') {
+    } else if has('\u{4E00}', '\u{9FFF}') {
         Some(Lang::ZhCn)
     } else {
         (words.filter(|w| common.contains(w)).count() > 1).then_some(Lang::En)

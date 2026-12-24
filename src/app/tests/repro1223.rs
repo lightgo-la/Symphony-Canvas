@@ -258,8 +258,12 @@ fn r23_m2_cancelled_paid_picture_cost_lost() {
     a.spawn_generate(1);
     std::thread::sleep(Duration::from_millis(300));
     a.cancel_node(1);
-    std::thread::sleep(Duration::from_millis(900));
-    a.poll_jobs();
+    // The bill comes when the server has answered: later on a busy PC.
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while a.nodes[0].last_cost.is_none() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+        a.poll_jobs();
+    }
     assert_eq!(fake.requests().len(), 1, "setup");
     assert!(a.nodes[0].last_cost.is_some(), "{}", a.nodes[0].output);
 }
