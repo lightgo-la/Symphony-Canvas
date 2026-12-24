@@ -620,8 +620,28 @@ pub fn palette(theme: Theme) -> Palette {
             faint: rgb(54, 54, 60),
             brand: rgb(255, 180, 60),
         },
-        // The gradients, answered above.
-        _ => palette(Theme::Dark),
+        // The gradients, answered above. Each by its name: a theme added without its colors
+        // was the Dark one, and nothing said so.
+        Theme::Aurora
+        | Theme::Nebula
+        | Theme::RoyalPurple
+        | Theme::Sapphire
+        | Theme::Ruby
+        | Theme::Amethyst
+        | Theme::Jade
+        | Theme::Champagne
+        | Theme::RoseGold
+        | Theme::Opal
+        | Theme::Topaz
+        | Theme::Galaxy
+        | Theme::Hologram
+        | Theme::Flamingo
+        | Theme::Lava
+        | Theme::DeepSea
+        | Theme::Velvet
+        | Theme::Titanium
+        | Theme::Tropical
+        | Theme::BlackPearl => palette(Theme::Dark),
     }
 }
 
@@ -638,6 +658,21 @@ pub const STOP_RED: Color32 = rgb(200, 30, 30);
 
 /// Called at app startup and on theme change.
 pub fn apply_meta_theme(ctx: &egui::Context, theme: Theme) {
+    dress(ctx, theme);
+    let pal = palette(theme);
+    let sub = subtle_color(&pal);
+    SUBTLE.store(
+        u32::from_le_bytes([sub.r(), sub.g(), sub.b(), 0]),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    if let Ok(mut fills) = FILLS.write() {
+        *fills = (pal.dark, panel_fills(&pal));
+    }
+}
+
+/// `theme` in this context alone. What `subtle_ink` and `legible` answer from is one for
+/// the whole process: a test that wears a theme would dress those beside it.
+pub(crate) fn dress(ctx: &egui::Context, theme: Theme) {
     let pal = palette(theme);
     crate::gradient::set(ctx, theme);
     let mut v = if pal.dark {
@@ -720,14 +755,6 @@ pub fn apply_meta_theme(ctx: &egui::Context, theme: Theme) {
         v.widgets.open.weak_bg_fill = glass(0.20);
     }
     ctx.set_visuals(v);
-    let sub = subtle_color(&pal);
-    SUBTLE.store(
-        u32::from_le_bytes([sub.r(), sub.g(), sub.b(), 0]),
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    if let Ok(mut fills) = FILLS.write() {
-        *fills = (pal.dark, panels);
-    }
 }
 
 /// The active theme's panel fills (and whether it is dark), set by `apply_meta_theme`:
@@ -843,11 +870,14 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
 /// Warning text: a dark amber on light themes, where the usual one read about 3:1.
 pub fn warn_ink(ui: &egui::Ui) -> Color32 {
     legible(if ui.visuals().dark_mode {
-        rgb(251, 191, 36)
+        WARN_ON_DARK
     } else {
         rgb(180, 83, 9)
     })
 }
+
+/// The warning color on something dark, whatever the design: a card's gradient bar is.
+pub const WARN_ON_DARK: Color32 = rgb(251, 191, 36);
 
 /// Text color for a filled button: white, unless the fill is light enough that near-black reads better
 /// (light accents such as Arctic or Gold made white labels about 2:1).

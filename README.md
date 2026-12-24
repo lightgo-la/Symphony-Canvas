@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-dca282.svg?logo=rust)](https://www.rust-lang.org/)
 [![GUI](https://img.shields.io/badge/GUI-egui_%2F_eframe_0.37-007ec6.svg)](https://github.com/emilk/egui)
 [![MCP](https://img.shields.io/badge/MCP-2026--07--28_Client_%26_Server-6e56cf.svg)](https://modelcontextprotocol.io/)
-[![Tests](https://img.shields.io/badge/Tests-1%2C774_Passing_%2B_60k_QC-2ea043.svg)](#-8-development--quality-assurance)
+[![Tests](https://img.shields.io/badge/Tests-2%2C049_Passing_%2B_60k_QC-2ea043.svg)](#-8-development--quality-assurance)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 > **A zero-lag, local-first Rust desktop canvas for orchestrating multi-provider LLM pipelines, bidirectional MCP agents, local RAG knowledge bases, dataset evaluation suites, and native Office/HWPX/PDF report generation — engineered to scale smoothly to 5,000+ nodes.**
@@ -18,7 +18,8 @@
 **Symphony Canvas**는 Electron이나 웹 래퍼 없이 순수 **Rust (`egui` / `eframe 0.37`)**로 구현된 로컬 우선(Local-First) 노드형 AI 오케스트레이션 데스크톱 앱입니다.
 
 - **다중 AI 공급자 동시 라우팅:** 노드별로 **Claude, OpenAI, Gemini, DeepSeek, Meta Muse, Gnani.ai, 로컬 Ollama, 오프라인 Mock**을 혼합 배치하고 실행 전 토큰 비용 예측, 예산 상한 차단, 할인 배치(Batch API), 실패/점수 미달 시 상위 모델 계단식 재시도를 지원합니다.
-- **녹음 → 문서 자동화:** 녹음 파일을 올리면 받아쓰기 엔진(리턴제로·네이버 CLOVA Speech·OpenAI·Gemini·Gnani)이 녹취록으로 바꾸고, 이어지는 노드가 회의록을 쓰고 Word 문서로 저장합니다("녹음으로 문서 만들기" 템플릿).
+- **녹음 → 문서 자동화:** 녹음 파일을 창에 놓으면 받아쓰기 엔진(리턴제로·네이버 CLOVA Speech·OpenAI·Gemini·ElevenLabs·Gnani)이 녹취록으로 바꾸고, 이어지는 노드가 회의록을 쓰고 Word 문서로 저장합니다("녹음으로 문서 만들기" 템플릿).
+- **말로 만드는 AI 어시스트:** 캔버스 위의 둥근 단추(`Ctrl+J`)를 눌러 AI와 대화하면 노드·프롬프트·연결·변수·설정을 만들고 고칩니다. "이 노드를 표로 답하게 해 줘", "실패한 까닭을 찾아 고쳐 줘"처럼 말하면 되고, 바뀐 것은 답 아래에 한 줄씩 보이며 한 번에 되돌릴 수 있습니다. 삭제와 실행은 사람이 눌러야 하고, 별도 창으로 떼어 다른 프로그램 위에 둘 수 있습니다.
 - **49가지 노드 실행 모드 & 블루프린트:** 자연어 한 문단으로 대규모 파이프라인을 자동 설계·배치하며, 조건 분기(`Branch`), 반복(`Map`), 심사(`Judge`), 사람 승인(`Approve`), 하위 캔버스(`SubCanvas`), 파이썬 실행, 데이터 통계 프로파일링을 제공합니다.
 - **양방향 MCP & 에이전트 스킬 (`SKILL.md`):** 로컬(`stdio`) 및 원격(`Streamable HTTP`) MCP 서버 호출뿐 아니라 **캔버스 자체를 로컬 MCP 서버 및 웹훅(`/hook`)으로 노출**해 Claude Code 등 외부 에이전트에서 캔버스를 제어할 수 있습니다. SHA-256 매니페스트 승인 기반 `SKILL.md`, 스킬 A/B 벤치마크, 초안 자동 생성을 지원합니다.
 - **로컬 하이브리드 RAG·기억·실시간 팩트체크:** 내 문서 폴더(`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, 코드/텍스트)를 로컬 색인해 의미+키워드 결합 검색으로 답변하고, 결과물에 대해 웹 근거 기반 주장별 팩트체크·교차 검증·오류 진단을 수행합니다.
@@ -38,8 +39,9 @@
 ## ✨ 1. Core Highlights
 
 - **🦀 Pure Rust Native Performance (5,000-Node Scale):** Multi-threaded OS workers communicate with an immediate-mode `egui` canvas over non-blocking channels. Viewport culling, asynchronous font/image decoding, off-thread autosaves, and O(1) lookup tables keep the UI responsive even on 5,000-node graphs.
+- **💬 An AI Assistant That Builds the Canvas With You:** Press the round button on the canvas (`Ctrl+J`) and say what you want: it adds nodes with their prompts, links them, rewrites a prompt, sets variables and settings, finds out why a node failed and offers a run with its expected cost. Every change is listed under the answer and one press undoes them all; deleting and running wait for you. It works over the canvas or in a window of its own above other programs ([how to use it](#building-with-the-ai-assistant)).
 - **🔀 Multi-Provider Per-Node Routing:** Mix **Anthropic Claude**, **OpenAI (Responses API)**, **Google Gemini**, **DeepSeek**, **Meta Muse API**, **Gnani.ai (Evon)**, **Local Ollama** (zero key, zero cost), and **Offline Mock** within the same canvas. Provider credentials are strictly isolated per endpoint so keys never cross-leak across hosts.
-- **🎙️ Recording → Transcript → Document:** Drop a recording on a `Transcribe` node and pick a speech-to-text engine (**RTZR**, **NAVER CLOVA Speech**, **OpenAI**, **Gemini**, or **Gnani**); the nodes after it turn the transcript into minutes and save a Word file. The **"Document from a recording"** template builds that chain in one click.
+- **🎙️ Recording → Transcript → Document:** Drop a recording on the window (it goes to the `Transcribe` node that waits for one, or to a new one) and pick a speech-to-text engine (**RTZR**, **NAVER CLOVA Speech**, **OpenAI**, **Gemini**, **ElevenLabs**, or **Gnani**); the nodes after it turn the transcript into minutes and save a Word file. The **"Document from a recording"** template builds that chain in one click.
 - **🧩 49 Selectable Node Modes + 3 Batch Engines:** Run graphs in `Parallel`, `Sequential`, or topological `Chain` order across 49 specialized node types — including control flow (`Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`), local data science (`DataProfile`, `DataAnswer`), and deterministic transforms (`Template`, `Merge`, `Regex`, `Extract`).
 - **🔌 Bidirectional MCP (2026-07-28 Stateless & Legacy):**
   - **MCP Client:** Connects to local `stdio` subprocesses and remote `Streamable HTTP` servers with support for stateless `_meta` requests, `initialize` fallback, server-initiated user elicitation (`askui`), and long-running MCP Tasks.
@@ -73,7 +75,7 @@ flowchart LR
     UI --> SCHED --> TAINT --> WORKERS
 
     WORKERS -->|HTTPS / Streaming / Batch API| LLM["Claude · OpenAI · Gemini<br/>DeepSeek · Meta · Gnani · Local Ollama"]
-    WORKERS -->|Recordings| STT["Speech to Text<br/>(RTZR · CLOVA Speech · OpenAI · Gemini · Gnani)"]
+    WORKERS -->|Recordings| STT["Speech to Text<br/>(RTZR · CLOVA Speech · OpenAI<br/>Gemini · ElevenLabs · Gnani)"]
     WORKERS <-->|stdio & Streamable HTTP| MCP_OUT["External MCP Servers & Agent Skills"]
     WORKERS -->|SSRF-Guarded + robots.txt| WEB["Web Search & Crawler<br/>(Brave · Tavily · Serper · DeepSeek · DDG)"]
     WORKERS -->|Hybrid Semantic + Lexical| RAG["Local Knowledge Bases & Memory"]
@@ -90,6 +92,7 @@ flowchart LR
 |---|---|
 | **Credential Storage (`secret.rs`, `store.rs`)** | Session API keys stay in volatile RAM by default. Optional on-disk persistence encrypts keys and tokens for the signed-in user: with **DPAPI** on Windows, and on macOS and Linux with AES-256-GCM under a random key held in the login **Keychain** or the desktop's **keyring** (GNOME Keyring, KWallet). Canvas exports (`for_sharing`) strip all credentials and tokens automatically. |
 | **Taint Tracking & Side-Effect Gates (`run.rs`, `sysout.rs`)** | Imported canvases start untrusted, and data fetched from web pages, webhooks, or external files is marked tainted. Tainted data cannot trigger `Http`, `Notify`, `FileWrite`, `SystemWrite`, or `Python` side effects without explicit human approval showing the exact destination/payload. |
+| **AI Assistant (`assist.rs`)** | The assistant can only fill in a fixed set of fields, and each change is checked against the canvas as it is when the answer comes. It never deletes or runs by itself. An answer that read outside text (web pages, tool output, a canvas from somebody else) changes nothing until you have seen the list, and values that look like keys are masked before anything is sent. |
 | **Skill Integrity (`skills.rs`)** | `SKILL.md` approvals are cryptographically bound to the SHA-256 digest and byte size of every file in the skill folder. Bundled scripts never execute silently on the host PC. |
 | **Network & SSRF Hardening (`web.rs`, `http.rs`, `mcpserve.rs`)** | Custom DNS resolution blocks loopback, private, link-local, and reserved IPs across redirects (preventing DNS rebinding). Keyed search requests only preserve headers on same-origin redirects. The crawler obeys `robots.txt`. |
 | **Fault & Process Isolation (`pdftext.rs`, `proctree.rs`, `instance.rs`)** | One copy of the app runs per save file, so two windows never autosave over each other or resume the same paid run twice. Damaged PDFs are parsed in a sandboxed `--pdf-text` child process with memory/time limits so parser panics never crash the GUI. Every spawned MCP server or Python process tree is attached to a Windows **Job Object** (on macOS and Linux, a process group of its own) and terminated as a whole on cancel or disconnect. |
@@ -100,7 +103,7 @@ flowchart LR
 
 | Category | Node Modes | Description |
 |---|---|---|
-| **Core & Multimodal (6)** | `Normal`, `Agent`, `Image`, `Audio`, `Transcribe`, `Python` | Direct LLM generation (with multimodal image/document attachments), multi-step MCP/Skill tool-calling agents, image generation (free through [Pollinations.ai](https://pollinations.ai), or Gemini and OpenAI models with your key: see *Pictures and voices* below), offline speech audio (`.wav`) through the voices installed in Windows or macOS, or eSpeak NG on Linux (or Gemini's and Gnani's voices), speech to text for attached recordings and audio nodes (RTZR, CLOVA Speech, OpenAI, Gemini, Gnani), and environment-sanitized Python execution (`INPUT` / `INPUTS`). |
+| **Core & Multimodal (6)** | `Normal`, `Agent`, `Image`, `Audio`, `Transcribe`, `Python` | Direct LLM generation (with multimodal image/document attachments), multi-step MCP/Skill tool-calling agents, image generation (free through [Pollinations.ai](https://pollinations.ai), or Gemini and OpenAI models with your key: see *Pictures and voices* below), offline speech audio (`.wav`) through the voices installed in Windows or macOS, or eSpeak NG on Linux (or the voices of Gemini, ElevenLabs and Gnani), speech to text for attached recordings and audio nodes (RTZR, CLOVA Speech, OpenAI, Gemini, ElevenLabs, Gnani), and environment-sanitized Python execution (`INPUT` / `INPUTS`). |
 | **Flow Control & Composition (7)** | `Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`, `Extract` | Rule/regex/JSON-threshold conditional routing, list/JSON-array fan-out (`{{item}}`), criteria scoring with automatic feedback retries & model escalation, human-in-the-loop edit/approval checkpoints, timed delays, nested saved-canvas execution, and schema-enforced JSON extraction. |
 | **Deterministic & Local Data (5)** | `DataProfile`, `DataAnswer`, `Template`, `Merge`, `Regex` | Zero-hallucination local statistical profiling of CSV/TSV/XLSX/JSON tables (distributions, outliers, correlations, group totals) with optional LLM interpretation, `{{placeholder}}` templating, titled section merging, and regex match/replace. |
 | **Files, System & Integrations (5)** | `FileRead`, `FileWrite`, `SystemWrite`, `Http`, `Notify` | Scoped workspace file I/O (never silently overwrites), user-approved native shell folder export (`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, `.html`, `.rtf`, `.csv`, `.json`, etc.), templated HTTP requests (`{{env:VAR}}` secrets), and Telegram/Discord/WhatsApp dispatches. |
@@ -122,9 +125,9 @@ flowchart LR
 | **Local (Ollama)** | `http://127.0.0.1:11434/api/chat` & `/api/embed` | **100% offline, free, keyless** local inference and local RAG embeddings. |
 | **Mock** | Built-in deterministic offline engine | Test graph topology, branching, blueprints, and evaluation suites instantly with zero network calls. |
 
-**Speech to text** (`Transcribe` node, **Settings → Speech**): **RTZR** (Return Zero, the default; Korean), **NAVER CLOVA Speech** (Korean), **OpenAI** (`gpt-transcribe`), **Gemini** (`gemini-transcribe-1`; recordings over 15 minutes with speakers told apart go to the language model) and **Gnani** (Indian languages and English). OpenAI and Gemini use the key already set for that provider; RTZR takes a client ID and secret, CLOVA Speech its invoke URL and secret key. Upload recordings of other people only with their consent: recording or uploading a conversation without it is against the law in many countries.
+**Speech to text** (`Transcribe` node, **Settings → Model and key**): **RTZR** (Return Zero, the default; Korean), **NAVER CLOVA Speech** (Korean), **OpenAI** (`gpt-transcribe`), **Gemini** (`gemini-transcribe-1`; recordings over 15 minutes with speakers told apart go to the language model), **ElevenLabs** (`scribe_v3`) and **Gnani** (Indian languages and English). OpenAI and Gemini use the key already set for that provider; RTZR takes a client ID and secret, CLOVA Speech its invoke URL and secret key, ElevenLabs its API key. Upload recordings of other people only with their consent: recording or uploading a conversation without it is against the law in many countries.
 
-**Pictures and voices** (`Image` and `Audio` nodes; models in **Settings → Speech**): the defaults cost nothing and need no key. Pick an engine on the node to use a paid one, with the key already set for that provider. Its price is shown on the node and counts toward the run's estimate and budget limit.
+**Pictures and voices** (`Image` and `Audio` nodes; models in **Settings → Model and key**): the defaults cost nothing and need no key. Pick an engine on the node to use a paid one, with the key already set for that provider. Its price is shown on the node and counts toward the run's estimate and budget limit.
 
 | Node | Engine | What it does |
 | :--- | :--- | :--- |
@@ -132,6 +135,7 @@ flowchart LR
 | `Image` | **Gemini** (`gemini-nano-banana-3`) or **OpenAI** (`gpt-image-2.6-flare`) | Shape, size up to 4K, transparent background, linked nodes' pictures as references, and changing the card's own picture. |
 | `Audio` | **Windows / macOS / eSpeak NG** (default) | Offline voices of the PC. |
 | `Audio` | **Gemini** (`gemini-3.8-flash-lite-tts`) | 30 voices with a tone in your words, or a talk of two people from `name: words` lines. Tell listeners that the voice is AI. |
+| `Audio` | **ElevenLabs** (`eleven_v4`) | The voices of your ElevenLabs account, one for each node if you like, or a talk of two people from `name: words` lines. Its key and voices are in **Settings → Model and key → ElevenLabs**. Tell listeners that the voice is AI. |
 | `Audio` | **Gnani** | Indian languages and English. |
 
 A paid request whose answer was lost is not sent again by itself, since it may have been billed.
@@ -140,6 +144,8 @@ A paid request whose answer was lost is not sent again by itself, since it may h
 - **AI providers, speech engines and search APIs** get the prompts, attachments, recordings or searches you run with them, under your own key and their terms.
 - **Pollinations.ai** makes the pictures of `Image` nodes that use the free engine: the first 500 characters of the prompt and its inputs go to it, with a request to keep them out of its public feed. Leave personal or secret information out, and check the service's terms and its models' licenses before using a picture commercially.
 - **DuckDuckGo** gets the searches when no search API is chosen.
+- **The AI assistant** sends your message to the AI picked in its window, with the list of nodes, the texts of the nodes it is about and, unless you switch that off, their latest results. Results made by Ollama on your PC are not sent to another company's AI. The line under the input says what goes where.
+- **GitHub** is asked for the newest version number only when you press **Check for a new version** in **Settings → About**, or once a day if you switch that on there. Nothing about your PC goes with it.
 - Answers grounded with **Google Search** (Gemini) carry Google's Search suggestions, which must stay with the answer where you show it. Results from the **Brave Search API** are not cached.
 
 ---
@@ -158,6 +164,8 @@ cargo run --release
 
 ### Option B — Prebuilt Release for Windows
 Download `SymphonyCanvas-v0.3.0-windows-x64.zip` (Intel/AMD) or `SymphonyCanvas-v0.3.0-windows-arm64.zip` (Arm, such as Snapdragon) from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), unzip it and run `SymphonyCanvas.exe` (Windows 10/11, 64-bit; nothing to install). The exe is not code-signed, so Windows SmartScreen may warn about an unknown publisher on first start; compare the zip's SHA-256 with the one in the release notes before running it.
+
+Releases after v0.3.0 also have a setup program (`SymphonyCanvas-v<version>-windows-x64-setup.exe` or `-arm64-setup.exe`). It installs for your account only (no administrator rights), adds a Start menu entry and can be removed from **Settings → Apps**. Your canvases, settings and saved keys in `%APPDATA%\PromptCanvas` stay where they are when you install, update or remove it. It is not code-signed either.
 
 ### Option C — Prebuilt Release for macOS
 Download `SymphonyCanvas-v0.3.0-macos-universal.dmg` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), open it and drag **Symphony Canvas** to **Applications** (macOS 11 or later, Apple silicon and Intel).
@@ -193,11 +201,34 @@ When passing the package on, keep `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.
 > **Note on cloud-synced folders:** if you clone into OneDrive or a similar synced folder, set `CARGO_TARGET_DIR` to a local path outside it to avoid file locking and slow builds.
 
 ### First-Run Provider Setup
-1. Open **Settings (`Ctrl+,`) → AI** and pick your preferred provider:
+Without a key the app starts in the demo: the sample plans run at once on the built-in **Mock** provider, which shows how a flow works but does not answer for real. **Connect an AI** on the run page leads to the settings.
+
+1. Open **Settings (`Ctrl+,`) → Model and key** and pick your preferred provider:
    - **Zero-Key Offline Exploration:** Choose **Mock** (instant simulation) or **Local (Ollama)** if Ollama is running locally.
    - **Cloud Providers:** Select **Claude**, **OpenAI**, **Gemini**, **DeepSeek**, **Meta**, or **Gnani**, then enter a **Session Key** (kept in RAM only) or toggle **Remember key on this PC** (encrypted for your OS user), or set the standard environment variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `MODEL_API_KEY`, `GNANI_API_KEY`).
+   - **ElevenLabs** (voices and speech to text) has its own box lower on the same page; its environment variable is `ELEVENLABS_API_KEY`. A run that needs a key you have not set does not start and opens the box for it.
 2. Click **Test connection** to verify your model and endpoint.
 3. *(Optional)* Assign different providers/models to individual nodes from the node card or the right-side **Inspector** panel.
+
+### Building with the AI Assistant
+Press the round button at the bottom right of the canvas or `Ctrl+J`, and write what you want in your own words, in any language.
+
+| You say | What happens |
+|---|---|
+| "Build a flow that researches a topic and writes it up as a report" | It adds the nodes with complete prompts and links them (up to 12 in one answer; ask it to go on for more). |
+| "Have this node answer as a table" (with a node selected) | It changes that node's prompt and shows the lines that changed. |
+| "Find out why nodes failed and fix them" | It reads the errors and results and fixes what the canvas can fix. |
+| "Set `client` to ACME and run it" | It sets the run variable and offers a run button with the number of nodes and the expected cost. |
+| "Switch to a dark theme" / "Where do I add an MCP server?" | It changes the setting or opens the page. |
+
+- **Every answer lists what it changed.** **Undo** under the answer takes all of it back in one step, and `Ctrl+Z` works as always.
+- **Changes are made right away.** Switch **Apply changes right away** off (gear in the window) to see the list first. An answer that read text from the web or a tool, and any answer about a canvas that came from somebody else, always shows the list first.
+- **Deleting always asks.** So does a run; **Start runs without asking** skips the question for runs that do not save files, send anything or run code.
+- **A text only you have** (a mail, a report) gets a box under the answer. Paste it there and it goes into every prompt that waits for it. Two texts to compare, such as a job post and a résumé, get a box each. A run started while a text is still missing waits and brings you to its box; press **Run** once more to go on without it.
+- **The run button** runs what the answer added or changed, with the nodes that read it. **Run and check the results** also sends the results back to the assistant when the run ends, so that it can fix what went wrong.
+- **A window of its own:** the button at the top moves the conversation out of the canvas into a window that stays above other programs, so you can talk while you read a document or a web page.
+- **Which AI answers** is picked at the top and does not change the AI your nodes use. With **Ollama** the canvas never leaves your PC. The amount this conversation has cost is shown under the input.
+- The conversation belongs to the document and is kept on your PC only, never in the canvas file you share. Models make mistakes: read the prompts it writes before a costly run.
 
 ---
 
@@ -208,6 +239,7 @@ Press **`F1`** anytime in the app to open the complete shortcut reference, where
 | Shortcut | Action |
 |---|---|
 | `Ctrl+Enter` / `Shift+Enter` | Run all enabled (`ON`) nodes / Run selected nodes |
+| `Ctrl+J` | Open or close the AI assistant |
 | `Ctrl+K` / `Space` / `G` | Command palette / Leader-key panel / Letters on the cards to jump to one |
 | `S` / `I` / `O` | Show the selection as prompt only / picture card / bare image (press again for the whole card) |
 | `Esc ×2` or `Shift+Esc` | Cancel all active worker runs |
@@ -221,17 +253,25 @@ Press **`F1`** anytime in the app to open the complete shortcut reference, where
 
 ---
 
-## 📁 7. Project Structure (87 Modules)
+## 📁 7. Project Structure (99 Modules)
 
 ```text
 src/
 ├── main.rs          App entry point, window icon, child-process `--pdf-text` dispatch, crash log
 ├── instance.rs      One running copy per save file (named mutex on Windows, file lock elsewhere)
+├── newer.rs         Whether a newer version was released (asked only when you want it)
 ├── app.rs           Frame update loop (background logic + UI pass), shortcuts, save hooks
+├── frame.rs         One frame's UI pass: the panels, the canvas and the windows over it
 ├── state.rs         Application state, undo/redo stack, modal/overlay management
 ├── node.rs          Pure graph model, 49 NodeModes, cycle detection, topological sort
+├── modes.rs         What running each node mode does: one table that every rule reads
 ├── cards.rs         Immediate-mode canvas, node cards, ports, links, groups, minimap
+├── cardparts.rs     The parts of a card's body
+├── nodeopts.rs      A node's options, drawn the same on the card and in the inspector
+├── assist.rs        AI assistant: what the model is told, and its changes checked & applied
+├── assistui.rs      The assistant's button, conversation widget and window
 ├── tables.rs        Table notes: rows & columns, picked cells, joins, sort & filter, totals, files
+├── tableview.rs     A table note on the canvas: its cells drawn, picked & typed in, edges, menu
 ├── canvasimage.rs   Pictures on the canvas, kept as the app's own copies named by content
 ├── canvasshot.rs    The canvas saved as one picture, drawn without its overlays
 ├── menupage.rs      Left icon rail & feature pages (run, file, node, view, settings)
@@ -246,12 +286,15 @@ src/
 ├── runctl.rs        Retries, fingerprint reuse cache, run history/resume, file watcher
 ├── runui.rs         Run variables, run history, budget/policy & interrupted-run dialogs
 ├── sched.rs         Pure concurrency-bounded DAG execution state machine
+├── flow.rs          Calls & spending counted for a canvas and its sub-canvases together
+├── ahead.rs         Before a run: missing keys and what its paid calls will take
 ├── schedule.rs      One-time, daily, and interval batch/per-node schedulers
 ├── llm.rs           Unified client for Mock, Claude, OpenAI, Gemini, DeepSeek, Meta, Gnani, Ollama
 ├── gnani.rs         Gnani.ai: Evon chat, text to speech, and speech to text (REST & batch)
+├── eleven.rs        ElevenLabs: the account's voices, reading aloud & speech to text
 ├── speech.rs        Shared speech settings, request pacing, multipart uploads & WAV handling
-├── transcribe.rs    Speech-to-text node over RTZR, CLOVA Speech, OpenAI, Gemini & Gnani
-├── voice.rs         Audio nodes read by Gemini, in one voice or as a talk of two
+├── transcribe.rs    Speech-to-text node over RTZR, CLOVA Speech, OpenAI, Gemini, ElevenLabs & Gnani
+├── voice.rs         Audio nodes read by Gemini or ElevenLabs, in one voice or as a talk of two
 ├── speech_ui.rs     Speech and picture settings and node controls
 ├── pricing.rs       Dated token pricing table (USD / 1M tokens) for transparent estimates
 ├── estimate.rs      Pre-run token & cost estimator across linked chains and maps
@@ -291,6 +334,7 @@ src/
 ├── media.rs         Offline speech synthesis (Windows, macOS, Linux) & saved media files
 ├── picture.rs       Image nodes: Pollinations.ai, Gemini and OpenAI
 ├── nodeimage.rs     Off-thread image decoding & GPU texture upload cache
+├── tidy.rs          Finds made pictures & sounds nothing uses, for the recycle bin
 ├── alarm.rs         Non-blocking Telegram, Discord & WhatsApp completion notifications
 ├── share.rs         Email, social & clipboard sharing helpers
 ├── commands.rs      Every keyboard command: keys, leader sequences, search & user key map
@@ -318,11 +362,11 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **1,774 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **2,049 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (1,774 unit + usability + QC tests)
+cargo t                                  # Full test suite (2,049 unit + usability + QC tests)
 cargo t -- qc_                           # Run 40k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
@@ -330,6 +374,8 @@ cargo run --profile fast                 # Release-optimized build without LTO f
 ```
 
 On a Windows PC with Microsoft Office, `powershell -File packaging/windows/check_office.ps1` fills forms made by Excel and Word, opens the results in the real programs and compares every kept total with Excel's own.
+
+`packaging/windows/setup.iss` builds the Windows setup program with [Inno Setup 6](https://jrsoftware.org/isinfo.php), and `packaging/windows/check_setup.ps1` installs it into a temporary folder, checks the files, the Start menu entry and the version, and removes it again. The release workflow runs both.
 
 ---
 
@@ -343,4 +389,4 @@ Third-party open-source Rust crate notices, dual-license elections, `MPL-2.0` so
 
 The app icon (the letter S with a treble clef) was generated with AI.
 
-*Trademark Notice: All third-party product names, logos, and brands (including Claude, Anthropic, OpenAI, Gemini, Google, DeepSeek, Meta, Llama, Ollama, Gnani.ai, Vachana, Evon, NAVER, CLOVA, RTZR, Return Zero, Pollinations.ai, Brave, Tavily, Serper, DuckDuckGo, Microsoft, Windows, Word, Excel, PowerPoint, Apple, macOS, Linux, Ubuntu, Python, GitHub, Hancom, Hanword, Telegram, Discord, WhatsApp, X, LinkedIn, Facebook, Instagram, and Threads) are property of their respective owners and are used solely to indicate interoperability. Symphony Canvas is an independent project and is not affiliated with, endorsed by, or sponsored by any of these organizations.*
+*Trademark Notice: All third-party product names, logos, and brands (including Claude, Anthropic, OpenAI, Gemini, Google, DeepSeek, Meta, Llama, Ollama, Gnani.ai, Vachana, Evon, ElevenLabs, NAVER, CLOVA, RTZR, Return Zero, Pollinations.ai, Brave, Tavily, Serper, DuckDuckGo, Microsoft, Windows, Word, Excel, PowerPoint, Apple, macOS, Linux, Ubuntu, Python, GitHub, Hancom, Hanword, Telegram, Discord, WhatsApp, X, LinkedIn, Facebook, Instagram, and Threads) are property of their respective owners and are used solely to indicate interoperability. Symphony Canvas is an independent project and is not affiliated with, endorsed by, or sponsored by any of these organizations.*

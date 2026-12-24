@@ -1204,6 +1204,7 @@ impl crate::agent::ToolBackend for KnowledgeTools<'_> {
     fn catalog(&self) -> Vec<crate::agent::AgentTool> {
         let mut tools = self.inner.catalog();
         tools.push(crate::agent::AgentTool {
+            changes: false,
             server: KNOWLEDGE_SERVER.to_string(),
             name: "search_knowledge".to_string(),
             description: format!(
@@ -1223,15 +1224,16 @@ impl crate::agent::ToolBackend for KnowledgeTools<'_> {
         tools
     }
 
-    fn call(
+    fn call_while(
         &self,
         server: &str,
         tool: &str,
         args: serde_json::Value,
         timeout: Duration,
+        going: &dyn Fn() -> bool,
     ) -> Result<String, String> {
         if tool != "search_knowledge" || !(server.is_empty() || server == KNOWLEDGE_SERVER) {
-            return self.inner.call(server, tool, args, timeout);
+            return self.inner.call_while(server, tool, args, timeout, going);
         }
         let q = args["query"].as_str().unwrap_or("");
         let k = args["k"].as_u64().unwrap_or(5).clamp(1, 10) as usize;

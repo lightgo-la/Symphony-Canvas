@@ -1,6 +1,6 @@
 //! "음성 → 텍스트" (Transcribe) nodes: a node's recordings, and the audio of the audio nodes
 //! linked into it, become a transcript through the engine the node (or the settings) names:
-//! RTZR, Naver CLOVA Speech, OpenAI, Google Gemini or Gnani.ai.
+//! RTZR, Naver CLOVA Speech, OpenAI, Google Gemini, ElevenLabs or Gnani.ai.
 //!
 //! The recordings are the person's own, so the transcript is treated like a file the
 //! person read in (not outside text). Sending them out is an upload, so a canvas nobody on
@@ -1171,6 +1171,7 @@ impl SttJob {
             SttEngine::Gnani if none(&self.gnani_key) => Some(JobError::MissingKey),
             SttEngine::OpenAi if none(&self.openai_key) => Some(JobError::MissingKey),
             SttEngine::Gemini if none(&self.gemini_key) => Some(JobError::MissingKey),
+            SttEngine::ElevenLabs if none(&self.speech.eleven.key()) => Some(JobError::MissingKey),
             _ => None,
         }
     }
@@ -1225,6 +1226,10 @@ impl SttJob {
                     }
                     e => e,
                 })
+            }
+            SttEngine::ElevenLabs => {
+                let cfg = &self.speech.eleven;
+                crate::eleven::transcribe(ctx, cfg, &key(&cfg.key()), path)
             }
             SttEngine::Gnani => crate::gnani::transcribe(
                 ctx,
@@ -1313,6 +1318,7 @@ impl SttJob {
                 })
                 .to_string(),
             SttEngine::OpenAi => self.speech.openai_model.clone(),
+            SttEngine::ElevenLabs => self.speech.eleven.stt_model.trim().to_string(),
             engine => engine.label().to_string(),
         };
         JobResult::Priced {
@@ -1329,7 +1335,7 @@ impl SttJob {
         match self.engine {
             // Tokens, priced recording by recording (audio at its own price).
             SttEngine::Gemini => (bill.usage, cost),
-            SttEngine::OpenAi => (
+            SttEngine::OpenAi | SttEngine::ElevenLabs => (
                 bill.usage.or(Some(Usage {
                     calls: 1,
                     ..Usage::default()
@@ -1413,15 +1419,17 @@ impl Bill {
 /// queue first).
 pub const TRANSCRIBE_LIMIT: Duration = Duration::from_secs(6 * 3600);
 
-/// The minutes prompt of the "녹음으로 문서 만들기" template.
-pub const MINUTES_PROMPT: &str = "앞 노드의 녹취록으로 회의록을 작성하세요. 녹취록에 없는 내용은 지어내지 말고, 알 수 없으면 '확인 필요'라고 쓰세요.\n\n# 제목\n# 참석자 (녹취록에서 알 수 있는 경우만)\n# 요약 (3~5줄)\n# 결정 사항\n# 할 일 (담당자 · 기한)\n# 남은 질문\n\n'화자 N'이 누구인지 녹취록에서 드러나면 이름으로 바꾸고, 아니면 '화자 N'으로 두세요.";
+/// The minutes prompt of the "녹음으로 문서 만들기" template. What a part is to hold is said
+/// below the headings: said in them, it stood in the document ("참석자 (녹취록에서 알 수 있는
+/// 경우만)", in 33 of 36 answers of a small model, 12-24).
+pub const MINUTES_PROMPT: &str = "앞 노드의 녹취록으로 회의록을 작성하세요. 녹취록에 없는 내용은 지어내지 말고, 알 수 없으면 '확인 필요'라고 쓰세요.\n\n# (회의에 맞는 제목)\n## 참석자\n## 요약\n## 결정 사항\n## 할 일\n## 다음 회의\n## 남은 질문\n\n- 참석자는 녹취록에서 알 수 있는 사람만 쓰세요.\n- 요약은 3~5줄로 쓰세요.\n- 할 일마다 담당자와 기한을 함께 쓰세요.\n- '화자 N'이 누구인지 녹취록에서 드러나면 이름으로 바꾸고, 아니면 '화자 N'으로 두세요.";
 /// The minutes prompt the template writes into its node, for the screen's language
 /// (`Lang::instruction`): the Korean above on a Korean screen. The transcript labels its
 /// speakers '화자 N' in every language.
 pub(crate) fn minutes_prompt(lang: crate::i18n::Lang) -> String {
     lang.instruction(
         MINUTES_PROMPT,
-        "Write meeting minutes from the previous node's transcript. Do not make up anything the transcript does not hold; where it cannot tell, write 'to be confirmed'.\n\n# Title\n# Attendees (only those the transcript shows)\n# Summary (3-5 lines)\n# Decisions\n# Action items (owner · due date)\n# Open questions\n\nWhere the transcript shows who '화자 N' (speaker N) is, use the name; otherwise keep '화자 N'.",
+        "Write meeting minutes from the previous node's transcript. Do not make up anything the transcript does not hold; where it cannot tell, write 'to be confirmed'.\n\n# (a title that fits the meeting)\n## Attendees\n## Summary\n## Decisions\n## Action items\n## Next meeting\n## Open questions\n\n- List only the attendees the transcript shows.\n- Keep the summary to 3-5 lines.\n- Give each action item its owner and due date.\n- Where the transcript shows who '화자 N' (speaker N) is, use the name; otherwise keep '화자 N'.",
         true,
     )
 }
@@ -1491,7 +1499,11 @@ impl crate::state::App {
             speech,
             pace: Pace::for_app(),
             gate: speech::gnani_gate(),
-            limit: TRANSCRIBE_LIMIT,
+            // The card's own limit; the settings' is for one model call, not for a recording.
+            limit: match node.timeout_secs {
+                Some(_) => self.node_timeout(node),
+                None => TRANSCRIBE_LIMIT,
+            },
             lang: self.config.lang,
         }
     }
@@ -1515,9 +1527,10 @@ impl crate::state::App {
     }
 
     /// A speech node's share of a batch's estimate (`estimate_run`), from its engine and
-    /// the lengths its WAV headers give: OpenAI priced by the minute, Gemini by the token
-    /// (32 a second of audio); RTZR, CLOVA and Gnani bill in KRW or INR and stay unpriced,
-    /// as a model without a known price does. `past`: output per call in earlier runs.
+    /// the lengths its WAV headers give: OpenAI and ElevenLabs priced by the time, Gemini by
+    /// the token (32 a second of audio); RTZR, CLOVA and Gnani bill in KRW or INR and stay
+    /// unpriced, as a model without a known price does. `past`: output per call in earlier
+    /// runs.
     pub(crate) fn speech_guess(
         &self,
         node: &crate::node::PromptNode,
@@ -1527,23 +1540,23 @@ impl crate::state::App {
             id: node.id,
             model: SttEngine::Gnani.label().to_string(),
             calls: 1,
-            input: 0,
-            output: 0,
-            counted: false,
             // No output tokens are guessed for a service that bills by length.
             from_records: true,
-            usd: None,
+            ..Default::default()
         };
         if node.mode != crate::node::NodeMode::Transcribe {
             return guess;
         }
         let job = self.stt_job(node);
         let files = self.transcribe_sources(node);
-        let total: Option<f64> = files.iter().try_fold(0.0, |sum, f| {
-            speech::wav_info_file(Path::new(f))
-                .ok()
-                .map(|i| sum + i.seconds())
-        });
+        // A recording that is still to be made was counted as none at all: $0.
+        let total: Option<f64> = match self.transcribe_missing(node) {
+            Some(_) => None,
+            None => files.iter().try_fold(0.0, |sum, f| {
+                let made = speech::wav_info_file(Path::new(f)).ok()?;
+                Some(sum + made.seconds())
+            }),
+        };
         guess.calls = files.len().max(1) as u64;
         match job.engine {
             SttEngine::OpenAi => {
@@ -1588,26 +1601,30 @@ impl crate::state::App {
                     );
                 }
             }
+            SttEngine::ElevenLabs => {
+                guess.model = job.speech.eleven.stt_model.trim().to_string();
+                let terms = crate::eleven::has_terms(&job.keywords);
+                guess.usd = total.map(|s| crate::eleven::hearing_usd(s, terms));
+            }
             engine => guess.model = engine.label().to_string(),
         }
         guess
     }
 
-    /// The share of a paid image or audio node, whose text is `text_tokens` long.
+    /// The share of a paid image or audio node, whose text is `text_tokens` long, each of
+    /// `letters` characters.
     pub(crate) fn media_guess(
         &self,
         node: &crate::node::PromptNode,
         text_tokens: u64,
+        letters: f64,
     ) -> crate::estimate::NodeGuess {
         let mut guess = crate::estimate::NodeGuess {
             id: node.id,
-            model: String::new(),
             calls: 1,
             input: text_tokens,
-            output: 0,
-            counted: false,
             from_records: true,
-            usd: None,
+            ..Default::default()
         };
         if node.mode == crate::node::NodeMode::Image {
             guess.model = self
@@ -1617,6 +1634,15 @@ impl crate::state::App {
                 .to_string();
             (guess.output, guess.usd) =
                 crate::picture::expected(&node.image, &guess.model, text_tokens);
+            return guess;
+        }
+        if node.tts_engine == speech::TtsEngine::ElevenLabs {
+            // Billed by the character.
+            let chars = (text_tokens as f64 * letters).round() as u64;
+            guess.model = self.config.speech.eleven.model.trim().to_string();
+            guess.input = 0;
+            guess.calls = chars.div_ceil(crate::eleven::PIECE_CHARS as u64).max(1);
+            guess.usd = crate::eleven::reading_usd(&guess.model, chars);
             return guess;
         }
         if node.tts_engine != speech::TtsEngine::Gemini {
@@ -1700,10 +1726,13 @@ impl crate::state::App {
         let Some(node) = self.nodes.iter().find(|n| n.id == node_id).cloned() else {
             return;
         };
-        let text = crate::run::media_text(
-            &node.prompt,
-            &crate::node::ancestor_context(&node, &self.nodes),
-        );
+        let kind = crate::run::JobKind::Media {
+            media: crate::media::MediaKind::Audio,
+        };
+        let text = match self.media_text_of(&node) {
+            Ok(text) => text,
+            Err(e) => return self.fail_at_once(node_id, kind, e),
+        };
         let key = self.speech_key(crate::store::Provider::Gnani);
         let cfg = self.gnani_tts_config();
         let stem = format!(
@@ -1761,9 +1790,7 @@ impl crate::state::App {
                 progress: None,
                 started: Instant::now(),
                 timeout: timeout + Duration::from_secs(30),
-                kind: crate::run::JobKind::Media {
-                    media: crate::media::MediaKind::Audio,
-                },
+                kind,
                 cancel: Some(cancel),
             },
         );
@@ -2535,6 +2562,16 @@ mod tests {
                     "text":"화자 1: 예산은 천만 원으로 정했습니다\n화자 2: 다음 회의는 금요일입니다",
                     "usage":{"type":"duration","seconds":2.0}}),
                 ),
+                (SttEngine::ElevenLabs, "POST", "/v1/speech-to-text") => {
+                    let word =
+                        |who: &str, text: &str| json!({"type":"word","speaker_id":who,"text":text});
+                    Reply::json(
+                        200,
+                        json!({"text":"…","words":[
+                        word("speaker_0", "예산은 천만 원으로 정했습니다"),
+                        word("speaker_1", "다음 회의는 금요일입니다")]}),
+                    )
+                }
                 (SttEngine::Clova, "POST", "/recognizer/upload") => {
                     Reply::json(200, json!({"token":"e2e","result":"SUCCEEDED"}))
                 }
@@ -2558,6 +2595,8 @@ mod tests {
         s.rtzr.client_secret = "E2E-SECRET".into();
         s.clova.invoke_url = base.to_string();
         s.clova.secret_key = "E2E-CLOVA".into();
+        s.eleven.base_url = base.to_string();
+        s.eleven.api_key = "E2E-ELEVEN".into();
         for (p, endpoint) in [
             (Provider::OpenAi, format!("{base}/v1/responses")),
             (Provider::Gnani, format!("{base}/v1/chat/completions")),
@@ -2583,7 +2622,7 @@ mod tests {
 
     /// The whole template: a WAV becomes a transcript, the minutes node answers from it,
     /// and the system output node (after its folder is approved) writes a real .docx whose
-    /// text holds what was heard. Run with RTZR, OpenAI and CLOVA fakes.
+    /// text holds what was heard. Run with RTZR, OpenAI, CLOVA and ElevenLabs fakes.
     #[test]
     fn recording_to_document_end_to_end() {
         // The template's own target is the Documents folder (a stand-in in tests).
@@ -2615,7 +2654,12 @@ mod tests {
             "{}",
             docs[0].display()
         );
-        for engine in [SttEngine::Rtzr, SttEngine::OpenAi, SttEngine::Clova] {
+        for engine in [
+            SttEngine::Rtzr,
+            SttEngine::OpenAi,
+            SttEngine::Clova,
+            SttEngine::ElevenLabs,
+        ] {
             let fake = services(engine);
             let dir = TempDir::new(&format!("e2e_{engine:?}"));
             let wav_path = dir.file("회의.wav", &wav(8_000, 2.0));
@@ -2770,6 +2814,12 @@ mod tests {
         let ja = minutes_prompt(crate::i18n::Lang::Ja);
         assert!(ja.starts_with("Write meeting minutes") && ja.ends_with("Answer in Japanese."));
         assert!(!ja.contains("작성하세요"), "{ja}");
+        // A heading is copied into the document as it is: it holds no word on how to fill it.
+        for prompt in [MINUTES_PROMPT, &ja] {
+            let heads: Vec<&str> = prompt.lines().filter(|l| l.starts_with("## ")).collect();
+            assert_eq!(heads.len(), 6, "{prompt}");
+            assert!(heads.iter().all(|l| !l.contains('(')), "{prompt}");
+        }
     }
 
     /// A canvas from a file is held before it uploads anything, and the file's paths and

@@ -25,6 +25,7 @@ pub(crate) enum Win {
     Memory,
     McpAsk,
     Resume,
+    Assist,
 }
 
 /// A dialog keeps the canvas from taking input; a side window floats beside it.
@@ -35,7 +36,7 @@ pub(crate) enum Kind {
 }
 
 impl Win {
-    pub(crate) const ALL: [Win; 18] = [
+    pub(crate) const ALL: [Win; 19] = [
         Win::Settings,
         Win::About,
         Win::NewConfirm,
@@ -54,6 +55,7 @@ impl Win {
         Win::Memory,
         Win::McpAsk,
         Win::Resume,
+        Win::Assist,
     ];
 
     pub(crate) fn id(self) -> &'static str {
@@ -76,6 +78,7 @@ impl Win {
             Win::Memory => "memory-window",
             Win::McpAsk => "mcp-ask",
             Win::Resume => "modal-resume",
+            Win::Assist => "assist-window",
         }
     }
 
@@ -95,9 +98,11 @@ impl Win {
     }
 
     /// A question from an MCP server and the offer to resume a run are answered with their
-    /// own buttons: Esc passes them by (and can still cancel the run they hold up).
+    /// own buttons: Esc passes them by (and can still cancel the run they hold up). The
+    /// assistant stays open beside the work: Esc is the canvas's, and closes it only with
+    /// the pointer on it (`App::assist_takes_esc`).
     pub(crate) fn esc_closes(self) -> bool {
-        !matches!(self, Win::McpAsk | Win::Resume)
+        !matches!(self, Win::McpAsk | Win::Resume | Win::Assist)
     }
 
     pub(crate) fn is_open(self, app: &App) -> bool {
@@ -120,6 +125,7 @@ impl Win {
             Win::Memory => app.memory_open,
             Win::McpAsk => !app.asks.queue.is_empty(),
             Win::Resume => app.runctl.resume.is_some(),
+            Win::Assist => app.assist.open && !app.assist.window,
         }
     }
 
@@ -147,6 +153,7 @@ impl Win {
             Win::Suites => app.suites_open = false,
             Win::Versions => app.versions_open = false,
             Win::Memory => app.memory_open = false,
+            Win::Assist => app.assist.open = false,
             Win::McpAsk | Win::Resume => {}
         }
     }
@@ -218,6 +225,7 @@ impl Win {
             Win::Suites => app.suites_open = true,
             Win::Versions => app.versions_open = true,
             Win::Memory => app.memory_open = true,
+            Win::Assist => app.open_assist(),
             Win::McpAsk | Win::Resume => return false,
         }
         true

@@ -1,14 +1,18 @@
 //! Settings and node controls for speech: the speech-to-text engines (RTZR, CLOVA Speech,
-//! OpenAI, Gemini, Gnani), Gemini's and Gnani's voices, and the picture engines.
+//! OpenAI, Gemini, ElevenLabs, Gnani), the voices of Gemini, ElevenLabs and Gnani, and the
+//! picture engines.
 
+use crate::eleven::{self, ElevenConfig, Voice};
 use crate::i18n::t;
 use crate::node::{NodeMode, PromptNode};
 use crate::picture::{self, Aspect, ImageEngine, ImageQuality, ImageSize};
+use crate::run::JobError;
 use crate::speech::{self, SttEngine, TtsEngine};
-use crate::state::App;
+use crate::state::{App, SettingsTab};
 use crate::store::{Provider, ProviderProfile};
 use crate::theme::{section_title, subtle};
 use eframe::egui;
+use std::sync::mpsc;
 
 /// Said wherever a recording is picked to be sent: whose voices are in it.
 pub(crate) const CONSENT: &str = "다른 사람의 목소리가 담긴 녹음은 동의를 받은 것만 올리세요. 동의 없는 녹음은 여러 나라에서 불법입니다.";
@@ -26,6 +30,56 @@ pub(crate) const PICTURE_PAID: &str =
 /// Said on an audio node read by Gemini.
 pub(crate) const VOICE_PAID: &str = "글이 Google Gemini로 나갑니다. 소리 10분에 약 {usd}입니다. 듣는 사람에게 AI 목소리라고 알려 주세요.";
 
+/// What a second voice does.
+const TALK: &str = "둘째 목소리를 고르면 두 사람의 대화로 읽습니다. 글을 '이름: 말' 줄로 쓰세요.";
+
+/// Said on an audio node read by ElevenLabs.
+pub(crate) const ELEVEN_PAID: &str = "글이 ElevenLabs로 나갑니다. 1,000자에 약 {usd}입니다. 듣는 사람에게 AI 목소리라고 알려 주세요.";
+
+/// The ElevenLabs account's voices, as the settings ask for them.
+#[derive(Default)]
+pub(crate) struct VoiceList {
+    asked: Option<mpsc::Receiver<Result<Vec<Voice>, JobError>>>,
+    /// What the last look came to: how many there are, or why none came.
+    came: Option<Result<usize, JobError>>,
+    /// The key of the last look. Another one is looked up by itself.
+    with: String,
+    /// "No key" leads here: the part opens, with the cursor in its key box.
+    pub(crate) wanted: bool,
+}
+
+/// A price as a service's own list has it.
+fn dollars(usd: Option<f64>) -> String {
+    usd.map_or_else(|| "—".to_string(), |usd| format!("${usd:.2}"))
+}
+
+/// A box to pick one of the account's voices. `none`: what no choice reads as.
+fn voice_box(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut String,
+    voices: &[Voice],
+    none: &str,
+) {
+    let shown = match value.trim() {
+        "" => none,
+        id => eleven::name_of(voices, id),
+    };
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(shown)
+        .truncate()
+        .show_ui(ui, |ui| {
+            ui.selectable_value(value, String::new(), none);
+            for v in voices {
+                let mut text = v.name.clone();
+                if !v.about.is_empty() {
+                    text = format!("{text} · {}", v.about);
+                }
+                ui.selectable_value(value, v.id.clone(), text);
+            }
+        });
+}
+
 fn combo(ui: &mut egui::Ui, salt: &str, value: &mut String, options: &[&str]) -> bool {
     let mut changed = false;
     egui::ComboBox::from_id_salt(salt)
@@ -41,13 +95,13 @@ fn combo(ui: &mut egui::Ui, salt: &str, value: &mut String, options: &[&str]) ->
     changed
 }
 
-fn secret_field(ui: &mut egui::Ui, value: &mut String, hint: &str) {
+fn secret_field(ui: &mut egui::Ui, value: &mut String, hint: &str) -> egui::Response {
     ui.add(
         egui::TextEdit::singleline(value)
             .password(true)
             .desired_width(320.0)
             .hint_text(hint),
-    );
+    )
 }
 
 impl App {
@@ -63,7 +117,180 @@ impl App {
             }
             SttEngine::OpenAi => self.provider_ready(Provider::OpenAi),
             SttEngine::Gemini => self.provider_ready(Provider::Gemini),
+            SttEngine::ElevenLabs => s.eleven.key().is_some(),
             SttEngine::Gnani => self.provider_ready(Provider::Gnani),
+        }
+    }
+
+    /// Asks ElevenLabs, on a thread, which voices the account has.
+    pub(crate) fn look_for_voices(&mut self) {
+        let cfg = self.config.speech.eleven.clone();
+        let Some(key) = cfg.key().filter(|_| self.voice_list.asked.is_none()) else {
+            return;
+        };
+        self.voice_list.with.clone_from(&key);
+        let lang = crate::transcribe::iso639(self.config.lang.code()).unwrap_or_default();
+        let (tx, rx) = mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("elevenlabs-voices".into())
+            .spawn(move || {
+                let _ = tx.send(eleven::voices(&cfg, &key, &lang, &|| false));
+            });
+        self.voice_list.came = started.err().map(|e| Err(JobError::Other(e.to_string())));
+        self.voice_list.asked = self.voice_list.came.is_none().then_some(rx);
+    }
+
+    /// Takes in the voices once they came.
+    pub(crate) fn poll_voices(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.voice_list.asked else {
+            return;
+        };
+        let answer = match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err(JobError::Cancelled),
+            Ok(answer) => answer,
+        };
+        self.voice_list.asked = None;
+        let cfg = &mut self.config.speech.eleven;
+        // The key was changed meanwhile: they are another account's.
+        if cfg.key().as_ref() != Some(&self.voice_list.with) {
+            return self.look_for_voices();
+        }
+        self.voice_list.came = Some(answer.map(|voices| {
+            let has = |all: &[Voice]| all.iter().any(|v| v.id == cfg.voice);
+            // One picked from the list that is not on the new one: another account's, or
+            // one the service took away. A typed ID was on neither.
+            if cfg.voice.trim().is_empty() || (has(&cfg.voices) && !has(&voices)) {
+                cfg.voice = voices.first().map(|v| v.id.clone()).unwrap_or_default();
+            }
+            cfg.voices = voices;
+            cfg.voices.len()
+        }));
+        self.mark_dirty();
+    }
+
+    /// Settings › Model › ElevenLabs: one key for its voices and its transcripts.
+    fn settings_eleven(&mut self, ui: &mut egui::Ui) {
+        let lang = self.config.lang;
+        let state = if self.stt_ready(SttEngine::ElevenLabs) {
+            t(lang, "준비됨")
+        } else {
+            t(lang, "키 없음")
+        };
+        egui::CollapsingHeader::new(format!("ElevenLabs · {state}"))
+            .id_salt("eleven")
+            .open(self.voice_list.wanted.then_some(true))
+            .show(ui, |ui| self.eleven_fields(ui));
+    }
+
+    fn eleven_fields(&mut self, ui: &mut egui::Ui) {
+        let lang = self.config.lang;
+        let asking = self.voice_list.asked.is_some();
+        let ready = self.stt_ready(SttEngine::ElevenLabs);
+        let cfg = &mut self.config.speech.eleven;
+        let hour = eleven::hearing_usd(3600.0, false);
+        ui.label(subtle(
+            t(
+                lang,
+                "글과 녹음이 ElevenLabs로 나갑니다 · 읽기 1,000자에 약 {read}, 받아 적기 1시간에 약 {hear} · 키는 이 PC에 암호화해 보관하고 내보내기·공유에서 뺍니다.",
+            )
+            .replace("{read}", &dollars(eleven::usd_per_1000(&cfg.model)))
+            .replace("{hear}", &dollars(Some(hour))),
+        ));
+        let mut look = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{}:", t(lang, "API 키")));
+            if ui.link("elevenlabs.io").clicked() {
+                crate::gui::open_external(eleven::KEY_PAGE);
+            }
+        });
+        let hint = t(lang, "API 키 (비우면 {env} 환경 변수)").replace("{env}", eleven::KEY_ENV);
+        let field = secret_field(ui, &mut cfg.api_key, &hint);
+        // Asked for by a run without a key. Kept until the box is there: the part opens in
+        // the frame after.
+        if std::mem::take(&mut self.voice_list.wanted) {
+            field.request_focus();
+            field.scroll_to_me(Some(egui::Align::Center));
+        }
+        // A key just typed or pasted: its voices without another press.
+        if field.lost_focus() {
+            look = cfg.key().is_some_and(|key| key != self.voice_list.with);
+        }
+        let ElevenConfig { voice, voices, .. } = cfg;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(lang, "목소리:"));
+            voice_box(ui, "eleven-voice", voice, voices, t(lang, "자동"));
+            let sample = voices.iter().find(|v| v.id == *voice);
+            if let Some(sample) = sample.filter(|v| !v.sample.is_empty())
+                && ui.small_button(t(lang, "미리 듣기")).clicked()
+            {
+                crate::gui::open_external(&sample.sample);
+            }
+            let button = egui::Button::new(t(lang, "목소리 불러오기")).small();
+            look |= ui.add_enabled(ready && !asking, button).clicked();
+        });
+        let said = match (asking, &self.voice_list.came) {
+            (true, _) => t(lang, "확인하는 중…").to_string(),
+            (false, Some(Ok(0))) => t(lang, eleven::NO_VOICES).to_string(),
+            (false, Some(Ok(n))) => {
+                t(lang, "목소리 {n}개를 불러왔습니다.").replace("{n}", &n.to_string())
+            }
+            (false, Some(Err(e))) => e.display(lang),
+            (false, None) => String::new(),
+        };
+        if !said.is_empty() {
+            ui.label(subtle(said));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(lang, "목소리 ID:"));
+            ui.add(egui::TextEdit::singleline(voice).desired_width(220.0));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(lang, "읽기 모델:"));
+            combo(ui, "eleven-model", &mut cfg.model, &eleven::MODELS);
+        });
+        let acts = eleven::acts(&cfg.model);
+        let mut own = cfg.stability.is_some();
+        let text = t(lang, "목소리 설정 직접 조절 (끄면 ElevenLabs에 저장된 값)");
+        if ui.checkbox(&mut own, text).changed() {
+            cfg.stability = own.then_some(0.5);
+            cfg.speed = own.then_some(1.0);
+        }
+        if let Some(steady) = &mut cfg.stability {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t(lang, "안정감:"));
+                let step = if acts { 0.5 } else { 0.05 };
+                ui.add(egui::Slider::new(steady, 0.0..=1.0).step_by(step));
+            });
+        }
+        if let Some(speed) = cfg.speed.as_mut().filter(|_| !acts) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t(lang, "속도:"));
+                ui.add(egui::Slider::new(speed, 0.7..=1.2).step_by(0.05));
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(lang, "받아 적기 모델:"));
+            combo(
+                ui,
+                "eleven-stt-model",
+                &mut cfg.stt_model,
+                &eleven::HEARING_MODELS,
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(lang, "주소:"));
+            ui.add(
+                egui::TextEdit::singleline(&mut cfg.base_url)
+                    .desired_width(260.0)
+                    .hint_text(eleven::BASE),
+            );
+        });
+        if look {
+            self.look_for_voices();
         }
     }
 
@@ -154,7 +381,7 @@ impl App {
             )
             .on_hover_text(t(
                 lang,
-                "ISO 639-1 (ko·en·ja…). OpenAI·Gemini·RTZR whisper에 보냅니다. CLOVA와 Gnani는 아래 각자의 언어를 씁니다",
+                "ISO 639-1 (ko·en·ja…). OpenAI·Gemini·ElevenLabs·RTZR whisper에 보냅니다. CLOVA와 Gnani는 아래 각자의 언어를 씁니다",
             ));
             ui.checkbox(&mut self.config.speech.stt_diarize, t(lang, "화자 구분"))
                 .on_hover_text(t(
@@ -165,6 +392,7 @@ impl App {
         egui::CollapsingHeader::new(t(lang, "엔진별 설정·키 (Gnani.ai 음성 포함)"))
             .id_salt("stt-engines")
             .show(ui, |ui| self.speech_engines(ui));
+        self.settings_eleven(ui);
         ui.separator();
         ui.label(section_title(t(
             lang,
@@ -520,10 +748,7 @@ fn voice_fields(
         voices(ui, "second", &mut v.second, t(lang, "없음"));
     })
     .response
-    .on_hover_text(t(
-        lang,
-        "둘째 목소리를 고르면 두 사람의 대화로 읽습니다. 글을 '이름: 말' 줄로 쓰세요.",
-    ));
+    .on_hover_text(t(lang, TALK));
     ui.horizontal_wrapped(|ui| {
         ui.label(t(lang, "말투 (예: 차분하게):"));
         ui.add(
@@ -544,6 +769,58 @@ fn voice_fields(
     ));
 }
 
+/// The voices of an audio node read by ElevenLabs.
+fn eleven_voice_fields(
+    ui: &mut egui::Ui,
+    cfg: &crate::store::AppConfig,
+    node: &mut PromptNode,
+    salt: (&str, usize),
+) {
+    let lang = cfg.lang;
+    let ElevenConfig { voices, model, .. } = &cfg.speech.eleven;
+    let v = &mut node.eleven;
+    if voices.is_empty() {
+        let place = format!("{} → {}", t(lang, "설정"), SettingsTab::Model.label(lang));
+        ui.label(subtle(
+            t(
+                lang,
+                "{where}의 ElevenLabs에 API 키를 넣으면 계정의 목소리를 고를 수 있습니다.",
+            )
+            .replace("{where}", &place),
+        ));
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(t(lang, "목소리:"));
+        voice_box(
+            ui,
+            (salt, "eleven-voice"),
+            &mut v.voice,
+            voices,
+            t(lang, "설정 따름"),
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(t(lang, "둘째 목소리:"));
+        voice_box(
+            ui,
+            (salt, "eleven-second"),
+            &mut v.second,
+            voices,
+            t(lang, "없음"),
+        );
+    })
+    .response
+    .on_hover_text(t(lang, TALK));
+    if eleven::acts(model) {
+        ui.label(subtle(t(
+            lang,
+            "글에 [whispers], [laughs] 같은 태그를 넣으면 그대로 연기합니다.",
+        )));
+    }
+    let usd = dollars(eleven::usd_per_1000(model));
+    ui.label(subtle(t(lang, ELEVEN_PAID).replace("{usd}", &usd)));
+}
+
 /// The engine rows of an image, audio or speech-to-text node. True when they changed.
 pub(crate) fn engine_fields(
     ui: &mut egui::Ui,
@@ -559,31 +836,22 @@ pub(crate) fn engine_fields(
             // Wrapped: in some languages the two were wider than the side page.
             ui.horizontal_wrapped(|ui| {
                 ui.label(t(lang, "음성 엔진:"));
-                egui::ComboBox::from_id_salt((salt, "tts-engine"))
-                    .selected_text(match node.tts_engine {
-                        TtsEngine::Windows => t(lang, "Windows 음성"),
-                        TtsEngine::Gnani => "Gnani.ai",
-                        TtsEngine::Gemini => "Google Gemini",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut node.tts_engine,
-                            TtsEngine::Windows,
-                            t(lang, "Windows 음성"),
-                        );
-                        ui.selectable_value(
-                            &mut node.tts_engine,
-                            TtsEngine::Gemini,
-                            "Google Gemini",
-                        );
-                        ui.selectable_value(&mut node.tts_engine, TtsEngine::Gnani, "Gnani.ai");
-                    });
+                pick(
+                    ui,
+                    (salt, "tts-engine"),
+                    &mut node.tts_engine,
+                    &TtsEngine::ALL,
+                    |e| e.label(lang).to_string(),
+                );
             });
             if node.tts_engine == TtsEngine::Gnani {
                 ui.label(subtle(t(lang, NO_KOREAN)));
             }
             if node.tts_engine == TtsEngine::Gemini {
                 voice_fields(ui, cfg, node, salt);
+            }
+            if node.tts_engine == TtsEngine::ElevenLabs {
+                eleven_voice_fields(ui, cfg, node, salt);
             }
         }
         NodeMode::Transcribe => {

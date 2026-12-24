@@ -59,11 +59,15 @@ fn cap_chars(text: &mut String, max: usize) {
     }
 }
 
-/// What the AI is asked for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+/// What the AI is asked for. The default is what a kind a newer build saved is shown as:
+/// its words are kept.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) enum Kind {
     Summary,
     Insight,
+    #[default]
     Remark,
     /// A report to share: summary, findings, figures, risks, recommendations.
     Report,
@@ -276,8 +280,9 @@ impl Kind {
 }
 
 /// Where a source comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Origin {
+    #[default]
     Web,
     /// The canvas memory.
     Memory,
@@ -293,6 +298,7 @@ pub(crate) struct Source {
     pub(crate) url: String,
     /// The text the model got: the search snippet and the best passages of the page.
     pub(crate) excerpt: String,
+    #[serde(default, deserialize_with = "crate::store::lenient")]
     pub(crate) origin: Origin,
     /// The publication day the page states (`YYYY-MM-DD`).
     pub(crate) date: Option<String>,
@@ -301,9 +307,10 @@ pub(crate) struct Source {
 }
 
 /// How the web took part.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum WebUse {
     /// Turned off in the menu.
+    #[default]
     Off,
     /// Sources found (their count).
     Used(usize),
@@ -387,12 +394,14 @@ pub(crate) fn check_cites(text: &str, count: usize) -> Cites {
 pub(crate) struct Answer {
     /// Stays the same while newer answers push it down (a save dialog names it by this).
     pub(crate) id: u64,
+    #[serde(default, deserialize_with = "crate::store::lenient")]
     pub(crate) kind: Kind,
     /// Node title, or "all results".
     pub(crate) subject: String,
     pub(crate) text: String,
     pub(crate) error: Option<String>,
     pub(crate) sources: Vec<Source>,
+    #[serde(default, deserialize_with = "crate::store::lenient")]
     pub(crate) web: WebUse,
     pub(crate) model: String,
     pub(crate) usage: Option<Usage>,
@@ -415,9 +424,29 @@ pub(crate) struct Answer {
     /// How it cites its sources (set when it arrives).
     #[serde(default)]
     pub(crate) cites: Cites,
+    /// This PC's own AI wrote it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) here: bool,
 }
 
 impl Answer {
+    /// `change` on every text it keeps: the answer, what it was asked about and with, and
+    /// its sources.
+    pub(crate) fn each_text(&mut self, change: &dyn Fn(&mut String)) {
+        change(&mut self.text);
+        change(&mut self.asked);
+        self.error.iter_mut().for_each(change);
+        self.before.iter_mut().for_each(change);
+        if let Some(follow) = &mut self.follow {
+            change(&mut follow.earlier);
+            change(&mut follow.question);
+        }
+        for s in &mut self.sources {
+            change(&mut s.title);
+            change(&mut s.excerpt);
+        }
+    }
+
     /// What "copy" puts on the clipboard: the answer and its sources.
     pub(crate) fn copy_text(&self, lang: Lang) -> String {
         let mut out = format!(
@@ -1897,6 +1926,22 @@ fn stream(
     usage: &mut Option<Usage>,
     estimated: &mut bool,
 ) -> Result<crate::llm::LlmOutput, String> {
+    match stream_or_why(client, req, partial, cancel, usage, estimated) {
+        Ok(out) => Ok(out),
+        Err(LlmError::Cancelled) => Err("취소됨".to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// `stream` with the error as it came: its kind says whether another try can help.
+pub(crate) fn stream_or_why(
+    client: &dyn LlmClient,
+    req: &LlmRequest,
+    partial: Option<&Mutex<String>>,
+    cancel: &AtomicBool,
+    usage: &mut Option<Usage>,
+    estimated: &mut bool,
+) -> Result<crate::llm::LlmOutput, LlmError> {
     let mut streamed = String::new();
     let out = {
         let mut on_delta = |piece: &str| {
@@ -1918,11 +1963,7 @@ fn stream(
         })
     };
     note_call(&out, req, &streamed, usage, estimated);
-    match out {
-        Ok(out) => Ok(out),
-        Err(crate::llm::LlmError::Cancelled) => Err("취소됨".to_string()),
-        Err(e) => Err(e.to_string()),
-    }
+    out
 }
 
 /// Web search as the web nodes do it, with the settings' search API (kept a while).
@@ -2491,6 +2532,7 @@ pub(crate) fn rule_answer(subject: String, findings: String, asked: String, lang
         follow: None,
         before: None,
         cites: Cites::default(),
+        here: false,
     }
 }
 
@@ -3033,6 +3075,7 @@ impl App {
             follow: job.follow.clone(),
             before: job.before.clone(),
             cites: Cites::default(),
+            here: job.provider == Provider::Local,
         });
     }
 
@@ -3166,6 +3209,7 @@ impl App {
             node.mode = crate::node::NodeMode::Template;
             node.output = text;
             node.outside_output = a.outside();
+            node.made_by = a.here.then_some(Provider::Local);
         }
         self.mark_dirty();
         self.status = t(lang, "AI 결과를 노드로 추가했습니다.").to_string();
@@ -5035,6 +5079,7 @@ pub(crate) mod tests {
             follow: None,
             before: None,
             cites: Cites::default(),
+            here: false,
         }
     }
 

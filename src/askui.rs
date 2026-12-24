@@ -14,9 +14,6 @@ use crate::node::NodeMode;
 use crate::state::App;
 use crate::theme::subtle;
 
-/// How long after a run's last job a question still counts as that run's.
-const RUN_OVER: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// The questions waiting and the form being filled.
 pub(crate) struct Asks {
     pub tx: mpsc::Sender<InputAsk>,
@@ -25,8 +22,6 @@ pub(crate) struct Asks {
     /// When a waiting question was last seen: until it is answered the clock of the runs
     /// that may have asked stands still.
     seen: Option<std::time::Instant>,
-    /// When a job that may ask last ran.
-    ran: Option<std::time::Instant>,
     /// Values typed into the current form, by property.
     pub form: serde_json::Map<String, serde_json::Value>,
 }
@@ -39,7 +34,6 @@ impl Default for Asks {
             rx,
             queue: VecDeque::new(),
             seen: None,
-            ran: None,
             form: serde_json::Map::new(),
         }
     }
@@ -183,12 +177,14 @@ impl App {
             .map(|(id, _)| *id)
             .collect();
         let now = std::time::Instant::now();
-        if !asking.is_empty() {
-            self.asks.ran = Some(now);
-        } else if self.asks.ran.is_some_and(|at| now - at < RUN_OVER) {
-            // The run was stopped: the server is told so. A server that asks while it
-            // connects has no job here: its question was answered "no" before anyone saw it,
-            // and it could not be connected at all (12-23, n7).
+        // No job here can have asked: the run was stopped, and the server is told so, however
+        // late the question comes (let through after two seconds, it stood there for up to
+        // 15 minutes, and an answer set a stopped run's tool going; 12-24, C10). A server
+        // that asks while it connects, lists its tools or hands over a skill has no job
+        // here either: its question was answered "no" before anyone saw it, and it could
+        // not be connected at all (12-23, n7).
+        let other_work = self.tools_job.is_some() || !self.mcp_skill_fetch.is_empty();
+        if asking.is_empty() && !other_work {
             let connecting = &self.mcp_connecting;
             self.asks.queue.retain(|ask| {
                 let keep = connecting.contains_key(&ask.server);

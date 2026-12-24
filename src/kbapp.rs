@@ -290,8 +290,21 @@ impl App {
             .replace("{title}", &node.title);
             return;
         };
+        let answer = node.mode == NodeMode::KnowledgeAnswer;
+        let prep = if answer {
+            match self.prepare_skills(&node) {
+                Ok(prep) => prep,
+                Err(e) => {
+                    self.status = format!("{}: {e}", node.title);
+                    return;
+                }
+            }
+        } else {
+            Default::default()
+        };
         let inputs = crate::node::direct_inputs(&node, &self.nodes);
-        let spec = node.prompt.trim();
+        // A `/skill` before the question is not looked for in the documents.
+        let spec = prep.prompt.as_deref().unwrap_or(&node.prompt).trim();
         let query = if spec.is_empty() {
             crate::exec::joined(&inputs)
         } else if spec.contains("{{") {
@@ -308,7 +321,6 @@ impl App {
         let embedder = self.embedder_for(&kb);
         let k = node.knowledge_k.clamp(1, 20) as usize;
         let timeout = self.node_timeout(&node);
-        let answer = node.mode == NodeMode::KnowledgeAnswer;
         let job: Box<dyn FnOnce() -> JobResult + Send> = if answer {
             let client = self.node_client(&node);
             let mut context = crate::node::ancestor_context(&node, &self.nodes);
@@ -319,9 +331,13 @@ impl App {
             } else {
                 node.system.clone()
             };
+            let system = prep.system(system);
+            self.record_skill_uses(node_id, prep.uses);
+            let prompt = crate::run::feedback_prompt_on(&node, &query);
             let model_name = self.node_model(&node);
             self.note_model(model_name.clone());
             let (temperature, max_tokens) = (node.temperature, node.max_tokens);
+            let effort = node.effort.map(|e| e.key());
             let base = kb.name.clone();
             Box::new(move || {
                 let found = match knowledge::query(&base, &embedder, &query, k) {
@@ -329,11 +345,9 @@ impl App {
                     Err(e) => return JobResult::Error(JobError::Other(e)),
                 };
                 context.push(ContextBlock::new(format!("knowledge:{base}"), found));
-                let req = LlmRequest::new(query, context, model_name).with_options(
-                    temperature,
-                    max_tokens,
-                    system,
-                );
+                let req = LlmRequest::new(prompt, context, model_name)
+                    .with_options(temperature, max_tokens, system)
+                    .with_effort(effort);
                 JobResult::from_llm(crate::llm::full_retrying(&*client, &req), &req.model)
             })
         } else {

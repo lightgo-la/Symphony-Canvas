@@ -1,7 +1,7 @@
 //! The right side of the window, built like the left: an icon rail at the edge and the page
 //! picked on it beside the canvas: results, the selected node, AI analysis, sharing.
 //! Pressing the open page's icon again folds the page away (as Ctrl+R).
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, pos2, vec2};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, vec2};
 
 use crate::cards::{
     Outcome, RESULTS_PANEL_ID, RESULTS_START_WIDTH, RESULTS_WIDTH, ResultsFilter, WAIT_AMBER,
@@ -435,62 +435,15 @@ impl App {
         dim: bool,
     ) -> egui::Response {
         let lang = self.config.lang;
-        let label = page.label(lang);
-        let w = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, 50.0), Sense::click());
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, open, label));
-        if ui.is_rect_visible(rect) {
-            let fill = if open {
-                pal.accent
-            } else if resp.is_pointer_button_down_on() {
-                mix(rail, pal.accent, 0.35)
-            } else if resp.hovered() {
-                mix(rail, pal.accent, 0.18)
-            } else {
-                rail
-            };
-            let ink = if open {
-                on_fill(pal.accent)
-            } else {
-                let ink = legible_on(ui.visuals().text_color(), fill);
-                if dim { ink.gamma_multiply(0.5) } else { ink }
-            };
-            let painter = ui.painter();
-            let on_gradient = crate::gradient::here(ui.ctx()).is_some();
-            let (ink, badge) = if on_gradient {
-                crate::gradient::rail_plate(painter, rect, open, &resp);
-                (
-                    Color32::WHITE.gamma_multiply(if dim && !open { 0.6 } else { 1.0 }),
-                    badge.map(|c| if c == pal.accent { Color32::WHITE } else { c }),
-                )
-            } else {
-                painter.rect_filled(rect, CornerRadius::same(10), fill);
-                (ink, badge)
-            };
-            let icon = egui::Rect::from_center_size(
-                pos2(rect.center().x, rect.top() + 17.0),
-                vec2(20.0, 20.0),
-            );
-            paint_icon(painter, icon, page.icon(), ink);
-            let (text, size) = fit_text(
-                painter,
-                page.rail_text(lang),
-                rect.width() - 4.0,
-                TEXT_SMALL - 1.0,
-            );
-            painter.text(
-                pos2(rect.center().x, rect.bottom() - 9.0),
-                egui::Align2::CENTER_CENTER,
-                text,
-                egui::FontId::proportional(size),
-                ink,
-            );
-            if let Some(dot) = badge {
-                let at = pos2(icon.right() + 3.0, icon.top() + 1.0);
-                painter.circle_filled(at, 5.0, if open { on_fill(pal.accent) } else { dot });
-            }
-            focus_ring(ui, &resp, rect, 10);
-        }
+        let button = RailButton {
+            icon: page.icon(),
+            label: page.label(lang),
+            text: page.rail_text(lang),
+            open,
+            dim,
+            badge,
+        };
+        let resp = button.show(ui, pal, rail);
         let mut tip = page.hint(lang).to_string();
         let keys = self.keys.map.keys_of(crate::commands::Cmd::Right(page));
         if let Some(key) = keys.first() {
@@ -621,6 +574,9 @@ impl App {
                     self.live_ai.open_window();
                 }
             });
+        }
+        if self.has_demo_answer() {
+            self.demo_row(ui, pal);
         }
         ui.add_space(6.0);
         let filter = self.results_filter;

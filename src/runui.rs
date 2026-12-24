@@ -93,39 +93,42 @@ pub(crate) fn run_policy_fields(
         }
         hit
     });
-    changed |= row(ui, t(lang, "제한 시간"), |ui| {
-        let mut secs = node.timeout_secs.unwrap_or(0);
-        let follow = crate::gui::field_words(ui, t(lang, "설정 따름"));
-        let drag = ui.add(
-            egui::DragValue::new(&mut secs)
-                .range(0.0..=crate::run::NODE_TIMEOUT_MAX as f64)
-                .speed(5.0)
-                .custom_formatter(move |v, _| {
-                    if v == 0.0 {
-                        follow.clone()
-                    } else {
-                        format!("{v:.0}s")
-                    }
-                }),
-        );
-        let hit = drag.changed();
-        if hit {
-            node.timeout_secs = (secs > 0).then_some(secs);
-        }
-        // The least is put in when the typing ends: put in at each key, "300" became 10
-        // at its "3" and stayed there (12-22, N1).
-        if !drag.has_focus()
-            && let Some(short @ 1..=9) = &mut node.timeout_secs
-        {
-            *short = 10;
-        }
-        drag.on_hover_text(t(
-            lang,
-            "이 노드만의 제한 시간(초). 0이면 설정의 값을 씁니다",
-        ));
-        hit
-    });
-    if node.is_taint_sink() || node.mode == NodeMode::SubCanvas {
+    let timed = node.mode.takes_time_limit();
+    changed |= timed
+        && row(ui, t(lang, "제한 시간"), |ui| {
+            let mut secs = node.timeout_secs.unwrap_or(0);
+            let follow = crate::gui::field_words(ui, t(lang, "설정 따름"));
+            let drag = ui.add(
+                egui::DragValue::new(&mut secs)
+                    .range(0.0..=crate::run::NODE_TIMEOUT_MAX as f64)
+                    .speed(5.0)
+                    .custom_formatter(move |v, _| {
+                        if v == 0.0 {
+                            follow.clone()
+                        } else {
+                            format!("{v:.0}s")
+                        }
+                    }),
+            );
+            let hit = drag.changed();
+            if hit {
+                node.timeout_secs = (secs > 0).then_some(secs);
+            }
+            // The least is put in when the typing ends: put in at each key, "300" became 10
+            // at its "3" and stayed there (12-22, N1).
+            if !drag.has_focus()
+                && let Some(short @ 1..=9) = &mut node.timeout_secs
+            {
+                *short = 10;
+            }
+            drag.on_hover_text(t(
+                lang,
+                "이 노드만의 제한 시간(초). 0이면 설정의 값을 씁니다",
+            ));
+            hit
+        });
+    // A web node is held too, for the values another program put in its prompt.
+    if node.is_taint_sink() || node.mode == NodeMode::SubCanvas || node.sends_own_prompt_out() {
         changed |= ui
             .checkbox(&mut node.trust_inputs, t(lang, "외부 글이 와도 실행"))
             .on_hover_text(t(
@@ -348,10 +351,15 @@ impl App {
         if self.runctl.blocked.is_some() {
             alerts.push(t(lang, "예상 비용이 상한을 넘어 멈춘 실행이 있습니다"));
         }
-        if self.untrusted {
+        if self.asks_trust() {
             alerts.push(t(lang, "다른 곳에서 온 캔버스"));
         }
         alerts
+    }
+
+    /// The canvas came from elsewhere and has cards that act: a run of them would ask.
+    fn asks_trust(&self) -> bool {
+        self.untrusted && self.nodes.iter().any(|n| n.needs_trust())
     }
 
     /// The questions of `run_alerts`, with their buttons, at the top of the run page: at its
@@ -379,7 +387,7 @@ impl App {
                 }
             });
         }
-        if self.untrusted {
+        if self.asks_trust() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(t(lang, "다른 곳에서 온 캔버스"))
@@ -646,10 +654,11 @@ impl App {
                                 .hint_text(t(lang, "이름"))
                                 .text_color_opt((!ok).then_some(crate::theme::err_ink())),
                         );
+                        let secret = var.is_secret();
                         let value = ui.add_sized(
                             [value_w, height],
                             egui::TextEdit::singleline(&mut var.value)
-                                .password(crate::store::looks_secret(&var.name))
+                                .password(secret)
                                 .hint_text(t(lang, "값")),
                         );
                         changed |= name.changed() || value.changed();
@@ -750,7 +759,7 @@ impl App {
                         .id_salt("history-list")
                         .show(&mut cols[0], |ui| {
                             for rec in &records {
-                                let failed = rec.nodes.iter().filter(|n| !n.ok).count();
+                                let failed = rec.nodes.iter().filter(|n| n.failed()).count();
                                 let title = format!(
                                     "{} · {}",
                                     when(rec.started),
@@ -839,6 +848,8 @@ impl App {
                                     t(lang, "재사용")
                                 } else if n.ok {
                                     t(lang, "완료")
+                                } else if n.skipped {
+                                    t(lang, "건너뜀")
                                 } else {
                                     t(lang, "실패")
                                 };
@@ -891,10 +902,7 @@ impl App {
         let lang = self.config.lang;
         self.push_undo();
         let (mut n, mut left) = (0, 0);
-        let kept: Vec<crate::store::RunVar> = rec
-            .vars
-            .iter()
-            .filter(|v| !crate::store::looks_secret(&v.name))
+        let kept: Vec<crate::store::RunVar> = crate::runctl::recorded_vars(&rec.vars, &self.vars)
             .cloned()
             .collect();
         let vars = crate::runctl::merged_vars(&self.vars, &kept);

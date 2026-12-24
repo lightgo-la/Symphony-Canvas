@@ -111,6 +111,9 @@ pub struct PromptNode {
     /// Which upstream outputs this node receives.
     #[serde(default, deserialize_with = "crate::store::lenient")]
     pub input_scope: InputScope,
+    /// The scope it had when it became an audio node (`set_mode`).
+    #[serde(skip)]
+    pub scope_before: Option<InputScope>,
     /// What it does when one of its inputs failed.
     #[serde(
         default,
@@ -175,6 +178,13 @@ pub struct PromptNode {
     /// "DeepSeek · deepseek-flash".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
+    /// The AI that wrote the output there is now: the card may be on another one since.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::store::lenient"
+    )]
+    pub made_by: Option<crate::store::Provider>,
     /// Original name of a mode this version does not know (`mode` is then `Unknown`).
     /// Filled and written back by `StoredDoc::from_json` / `to_json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -215,6 +225,9 @@ pub struct PromptNode {
     /// Audio nodes read by Gemini: voice, style and second speaker.
     #[serde(default, skip_serializing_if = "crate::voice::VoiceOpts::is_default")]
     pub voice: crate::voice::VoiceOpts,
+    /// Audio nodes read by ElevenLabs: the voices.
+    #[serde(default, skip_serializing_if = "crate::eleven::ElevenOpts::is_default")]
+    pub eleven: crate::eleven::ElevenOpts,
     /// Image nodes: who makes the picture, and how.
     #[serde(default, skip_serializing_if = "crate::picture::ImageOpts::is_default")]
     pub image: crate::picture::ImageOpts,
@@ -332,6 +345,7 @@ impl PromptNode {
             branch_skipped: false,
             mode_name: None,
             input_scope: InputScope::default(),
+            scope_before: None,
             on_input_failed: FailPolicy::default(),
             error_inputs: Vec::new(),
             auto_retries: None,
@@ -348,6 +362,7 @@ impl PromptNode {
             knowledge: String::new(),
             knowledge_k: default_knowledge_k(),
             answered_by: None,
+            made_by: None,
             title_only: false,
             prompt_only: false,
             picture_only: false,
@@ -358,6 +373,7 @@ impl PromptNode {
             audio_path: None,
             tts_engine: Default::default(),
             voice: Default::default(),
+            eleven: Default::default(),
             image: Default::default(),
             stt_engine: None,
             last_secs: None,
@@ -418,6 +434,7 @@ impl PromptNode {
             branch_skipped: false,
             mode_name: self.mode_name.clone(),
             input_scope: self.input_scope,
+            scope_before: self.scope_before,
             on_input_failed: self.on_input_failed,
             error_inputs: self.error_inputs.clone(),
             auto_retries: self.auto_retries,
@@ -435,6 +452,7 @@ impl PromptNode {
             knowledge: self.knowledge.clone(),
             knowledge_k: self.knowledge_k,
             answered_by: None,
+            made_by: None,
             title_only: self.title_only,
             prompt_only: self.prompt_only,
             picture_only: self.picture_only,
@@ -445,6 +463,7 @@ impl PromptNode {
             audio_path: self.audio_path.clone(),
             tts_engine: self.tts_engine,
             voice: self.voice.clone(),
+            eleven: self.eleven.clone(),
             image: self.image,
             stt_engine: self.stt_engine,
             last_secs: None,
@@ -657,20 +676,6 @@ impl PromptNode {
         true
     }
 
-    /// Whether the node's prompt takes its inputs by name (`{{1}}`, `{{제목}}`). Its run
-    /// variables go in with them, in one pass: filled before, a value was read again for
-    /// inputs.
-    pub fn fills_places(&self) -> bool {
-        matches!(
-            self.mode,
-            NodeMode::Http
-                | NodeMode::Template
-                | NodeMode::Notify
-                | NodeMode::Knowledge
-                | NodeMode::KnowledgeAnswer
-        )
-    }
-
     /// Unlinks an input source. Returns true if it existed.
     pub fn remove_input(&mut self, src: usize) -> bool {
         let before = self.inputs.len();
@@ -757,9 +762,16 @@ impl PromptNode {
     /// Automatic retries after a passing failure: the node's own number, else 2 for work
     /// that can safely run twice and 0 for anything that writes, sends or acts.
     pub fn retry_limit(&self) -> u32 {
-        self.auto_retries
-            .unwrap_or(if self.has_side_effects() { 0 } else { 2 })
-            .min(MAX_AUTO_RETRIES)
+        if self.auto_retries.is_none() && self.has_side_effects() {
+            0
+        } else {
+            self.retry_limit_unbegun()
+        }
+    }
+
+    /// The same after a failure that came before the node did anything.
+    pub fn retry_limit_unbegun(&self) -> u32 {
+        self.auto_retries.unwrap_or(2).min(MAX_AUTO_RETRIES)
     }
 
     /// Must see what came before it in every run mode: a flow gate (its decision steers what
@@ -767,66 +779,6 @@ impl PromptNode {
     /// the last run's output cannot tell).
     pub fn waits_for_inputs(&self) -> bool {
         self.mode.is_gate() || !self.error_inputs.is_empty()
-    }
-
-    /// Acts on this PC or the outside when it runs (writes, sends, runs code or tools), so a
-    /// canvas from elsewhere asks once before it does. An approval node only waits; a
-    /// sub-canvas runs the acting nodes of whatever file it names; an HTTP GET is in too,
-    /// since its address can carry what the canvas read from this PC out.
-    pub fn needs_trust(&self) -> bool {
-        (self.has_side_effects() && self.mode != NodeMode::Approve)
-            || matches!(
-                self.mode,
-                NodeMode::SubCanvas | NodeMode::Http | NodeMode::Image
-            )
-    }
-
-    /// Where text from outside, steered by whoever wrote it, can do harm: send it out
-    /// (HTTP of any method, a GET's address carries data too; a notification; an image
-    /// request, which puts the prompt and the inputs in a third-party service's address)
-    /// or drive code, tools or a system file.
-    pub fn is_taint_sink(&self) -> bool {
-        matches!(
-            self.mode,
-            NodeMode::Http
-                | NodeMode::Notify
-                | NodeMode::Python
-                | NodeMode::Agent
-                | NodeMode::SystemWrite
-                | NodeMode::Image
-        )
-    }
-
-    /// Sends its own prompt (run variables filled in) to a third-party service other than
-    /// the chosen AI provider: a search API, or the pages it fetches. Its inputs do not go
-    /// along, so only a caller's values hold it.
-    pub fn sends_own_prompt_out(&self) -> bool {
-        matches!(
-            self.mode,
-            NodeMode::WebSearch | NodeMode::WebAnswer | NodeMode::WebCrawl
-        )
-    }
-
-    /// Running it twice could do a thing twice: write a file, send a message, call a
-    /// changing HTTP method, run code, or let an agent use its tools.
-    pub fn has_side_effects(&self) -> bool {
-        match self.mode {
-            NodeMode::FileWrite
-            | NodeMode::SystemWrite
-            | NodeMode::Notify
-            | NodeMode::Python
-            | NodeMode::Agent
-            | NodeMode::Approve => true,
-            // Uploads the person's recordings to an outside service that bills by the hour:
-            // a canvas from elsewhere asks first, and a time-out does not upload them again.
-            NodeMode::Transcribe => true,
-            // It runs whatever its file holds, notifications and POSTs included: a timeout
-            // that ran it again sent them twice, and a resume after a crash ran it blind.
-            NodeMode::SubCanvas => true,
-            NodeMode::Http => !crate::exec::parse_http(&self.prompt)
-                .is_ok_and(|spec| matches!(spec.method.as_str(), "GET" | "HEAD")),
-            _ => false,
-        }
     }
 
     /// Whether the link from `src` delivers: an error path only when `src` failed; otherwise
@@ -845,9 +797,30 @@ impl PromptNode {
         }
     }
 
+    /// Gives the card another mode. An audio node says what it reads, so it begins with what
+    /// is linked to it: after a search and a script, the pages found were said before the
+    /// script, and a paid voice is paid by the letter (12-24). Another mode gets back the
+    /// scope it had.
+    pub fn set_mode(&mut self, mode: NodeMode) {
+        if std::mem::replace(&mut self.mode, mode) == mode {
+            return;
+        }
+        if mode == NodeMode::Audio {
+            let before = std::mem::replace(&mut self.input_scope, InputScope::Direct);
+            self.scope_before = Some(before);
+        } else if let Some(before) = self.scope_before.take() {
+            self.input_scope = before;
+        }
+    }
+
     /// Has nothing to run: its mode needs a prompt and it is empty.
     pub fn lacks_prompt(&self) -> bool {
-        self.mode.needs_prompt() && self.prompt.trim().is_empty()
+        self.needs_prompt() && self.prompt.trim().is_empty()
+    }
+
+    /// Whether it cannot do without a prompt. An audio node reads its inputs.
+    pub fn needs_prompt(&self) -> bool {
+        self.mode.needs_prompt() && !(self.mode == NodeMode::Audio && !self.inputs.is_empty())
     }
 
     /// Model name for the actual call. Falls back to global when the node override is empty.
@@ -931,6 +904,7 @@ pub type Engines = (
     crate::speech::TtsEngine,
     Option<crate::speech::SttEngine>,
     crate::voice::VoiceOpts,
+    crate::eleven::ElevenOpts,
     crate::picture::ImageOpts,
 );
 
@@ -940,6 +914,7 @@ impl PromptNode {
             self.tts_engine,
             self.stt_engine,
             self.voice.clone(),
+            self.eleven.clone(),
             self.image,
         )
     }
@@ -1041,7 +1016,7 @@ impl NodeFields {
         n.fallbacks = self.fallbacks.clone();
         n.fallback_cloud = self.fallback_cloud;
         n.watch_files = self.watch_files;
-        (n.tts_engine, n.stt_engine, n.voice, n.image) = self.engines.clone();
+        (n.tts_engine, n.stt_engine, n.voice, n.eleven, n.image) = self.engines.clone();
         n.width_scale = f32::from_bits(self.scale.0);
         n.height_scale = f32::from_bits(self.scale.1);
     }
@@ -1459,6 +1434,7 @@ impl NodeMode {
     pub fn prompt_label_key(&self) -> &'static str {
         match self {
             NodeMode::Python => "파이썬 코드:",
+            NodeMode::Audio => "소리로 읽을 글 (쓴 그대로 읽음 · 입력이 있으면 선택):",
             NodeMode::Transcribe => "인식을 도울 낱말 (선택, 한 줄에 하나):",
             NodeMode::Extract => "추출할 필드 (한 줄에 하나 — 이름: 설명):",
             NodeMode::DataProfile => "분석 옵션 (선택 — 묶기: 열 · 열: 열1, 열2):",
@@ -1493,6 +1469,7 @@ impl NodeMode {
     pub fn prompt_hint_key(&self) -> &'static str {
         match self {
             NodeMode::Python => "파이썬 코드… 앞 노드 출력은 INPUT(합친 글)·INPUTS(목록)",
+            NodeMode::Audio => "예: 안녕하세요, 오늘의 소식입니다. {{input}}",
             NodeMode::Transcribe => "예: 회의록\n분기 실적",
             NodeMode::Extract => "예: 회사명: 계약 상대 회사\n금액 (number): 계약 총액",
             NodeMode::DataProfile => "예: 묶기: 지역\n열: 매출, 수량",
@@ -1522,43 +1499,6 @@ impl NodeMode {
             NodeMode::MemoryWrite => "예: +보낸 소식",
             _ => "여기에 프롬프트를 입력하세요…",
         }
-    }
-
-    /// Whether the node needs a prompt to run (a merge node works on its inputs alone).
-    pub fn needs_prompt(&self) -> bool {
-        !matches!(
-            self,
-            NodeMode::Merge
-                | NodeMode::Transcribe
-                | NodeMode::Judge
-                | NodeMode::Approve
-                | NodeMode::Notify
-                | NodeMode::Knowledge
-                | NodeMode::KnowledgeAnswer
-                | NodeMode::DataProfile
-                | NodeMode::DataAnswer
-        )
-    }
-
-    /// Modes whose answer comes from a model reading the prompt, so a judge's feedback
-    /// can improve a second try.
-    pub fn takes_feedback(&self) -> bool {
-        !self.is_local()
-            && !matches!(
-                self,
-                NodeMode::Image
-                    | NodeMode::Audio
-                    | NodeMode::Transcribe
-                    | NodeMode::Python
-                    | NodeMode::Judge
-                    | NodeMode::Approve
-                    | NodeMode::Map
-                    | NodeMode::SubCanvas
-                    | NodeMode::WebSearch
-                    | NodeMode::WebCrawl
-                    | NodeMode::Knowledge
-                    | NodeMode::Unknown
-            )
     }
 
     /// Menu group: the mode picker separates the groups.
@@ -1596,129 +1536,25 @@ impl NodeMode {
             | NodeMode::AiSearch
             | NodeMode::Knowledge
             | NodeMode::KnowledgeAnswer => ModeGroup::Web,
-            _ => ModeGroup::Preset,
+            NodeMode::Summarize
+            | NodeMode::TranslateEn
+            | NodeMode::TranslateKo
+            | NodeMode::Polish
+            | NodeMode::Bullets
+            | NodeMode::Table
+            | NodeMode::Expand
+            | NodeMode::Critique
+            | NodeMode::Questions
+            | NodeMode::ExplainCode
+            | NodeMode::WriteCode
+            | NodeMode::Email
+            | NodeMode::Sns
+            | NodeMode::Title
+            | NodeMode::Keywords
+            | NodeMode::Plan
+            | NodeMode::ProsCons
+            | NodeMode::Eli5 => ModeGroup::Preset,
         }
-    }
-
-    /// Modes whose model call carries the node's attached files.
-    pub fn reads_attachments(&self) -> bool {
-        !self.is_local()
-            && !matches!(
-                self,
-                NodeMode::Agent
-                    | NodeMode::Image
-                    | NodeMode::Audio
-                    | NodeMode::Transcribe
-                    | NodeMode::Python
-                    | NodeMode::WebSearch
-                    | NodeMode::WebAnswer
-                    | NodeMode::WebCrawl
-                    | NodeMode::Knowledge
-                    | NodeMode::KnowledgeAnswer
-                    | NodeMode::Judge
-                    | NodeMode::Approve
-                    | NodeMode::Map
-                    | NodeMode::SubCanvas
-                    | NodeMode::Unknown
-            )
-    }
-
-    /// Modes that take files from the card: the ones whose model reads them, and the data
-    /// analysis that computes on them.
-    pub fn takes_files(&self) -> bool {
-        self.reads_attachments() || matches!(self, NodeMode::DataProfile | NodeMode::Transcribe)
-    }
-
-    /// Flow gates: the nodes after one must see what it decided (a person's answer, the
-    /// branch taken, the end of the wait, the verdict), so they wait for it in every run mode.
-    pub fn is_gate(&self) -> bool {
-        matches!(
-            self,
-            NodeMode::Approve | NodeMode::Branch | NodeMode::Wait | NodeMode::Judge
-        )
-    }
-
-    /// Brings in text someone else wrote (a web page, a search result, an HTTP answer, what
-    /// an agent's tools returned, another canvas). Files from the file folder are the
-    /// person's own and do not count.
-    pub fn brings_outside_text(&self) -> bool {
-        matches!(
-            self,
-            NodeMode::WebSearch
-                | NodeMode::WebAnswer
-                | NodeMode::WebCrawl
-                | NodeMode::AiSearch
-                | NodeMode::Http
-                | NodeMode::Agent
-                | NodeMode::SubCanvas
-        )
-    }
-
-    /// Takes a run slot: work that goes out (a model, the web, a process), not a local step
-    /// or a person.
-    pub fn takes_slot(&self) -> bool {
-        // HTTP and notify go out too: 500 of them in parallel were 500 requests (or
-        // messages) at once.
-        (!self.is_local() || matches!(self, NodeMode::Http | NodeMode::Notify))
-            && !matches!(self, NodeMode::Approve | NodeMode::Unknown)
-    }
-
-    /// Calls the node's AI provider, so it counts against that provider's slots. Images and
-    /// speech go to an engine of their own (`PromptNode::media_provider`).
-    pub fn calls_provider(&self) -> bool {
-        self.takes_slot()
-            && !matches!(
-                self,
-                NodeMode::Python
-                    | NodeMode::Image
-                    | NodeMode::Audio
-                    | NodeMode::Transcribe
-                    | NodeMode::WebSearch
-                    | NodeMode::WebCrawl
-                    | NodeMode::Knowledge
-                    | NodeMode::Http
-                    | NodeMode::Notify
-            )
-    }
-
-    /// Output that depends only on what the node is given, so an unchanged run may reuse
-    /// the last answer. Leaves out the web (changes by the hour), files, processes, agents,
-    /// people, clocks, anything that writes or sends, and the judge (its verdict drives
-    /// retries).
-    pub fn reusable(&self) -> bool {
-        // The data modes read their files again each run: a file changes under its name.
-        if matches!(self, NodeMode::DataProfile | NodeMode::DataAnswer) {
-            return false;
-        }
-        matches!(
-            self,
-            NodeMode::Normal
-                | NodeMode::Extract
-                | NodeMode::Template
-                | NodeMode::Merge
-                | NodeMode::Regex
-                | NodeMode::Map
-        ) || self.system_preset().is_some()
-    }
-
-    /// Modes that work on the inputs without calling a model.
-    pub fn is_local(&self) -> bool {
-        matches!(
-            self,
-            NodeMode::MemoryRead
-                | NodeMode::MemoryWrite
-                | NodeMode::DataProfile
-                | NodeMode::Template
-                | NodeMode::Merge
-                | NodeMode::Regex
-                | NodeMode::Wait
-                | NodeMode::Branch
-                | NodeMode::FileRead
-                | NodeMode::FileWrite
-                | NodeMode::SystemWrite
-                | NodeMode::Http
-                | NodeMode::Notify
-        )
     }
 
     /// Instruction prepended to the prompt. A handwritten system message wins over it.
@@ -2051,7 +1887,11 @@ pub struct NoteTable {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub heights: Vec<f32>,
     /// Each column's alignment; the columns past its end are `Auto`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::store::lenient_each"
+    )]
     pub aligns: Vec<CellAlign>,
     /// The first row is the header: shaded, bold, and kept on top in a sort.
     #[serde(default = "table_header_default", skip_serializing_if = "Clone::clone")]
@@ -2061,7 +1901,11 @@ pub struct NoteTable {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wrap: bool,
     /// A row under the cells, worked out and never typed: each column's sum or average.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::store::lenient"
+    )]
     pub total: Option<TableTotal>,
     /// Cells joined into one; its words are the top-left cell's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2634,12 +2478,8 @@ impl NoteTable {
                 (false, true) => return std::cmp::Ordering::Less,
                 _ => {}
             }
-            let by = match (crate::dataprof::number(x), crate::dataprof::number(y)) {
-                (Some(p), Some(q)) => p.total_cmp(&q),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => x.to_lowercase().cmp(&y.to_lowercase()).then(x.cmp(y)),
-            };
+            let by = crate::dataprof::by_value(x, y)
+                .unwrap_or_else(|| x.to_lowercase().cmp(&y.to_lowercase()).then(x.cmp(y)));
             if desc { by.reverse() } else { by }
         });
         let mut new_at = vec![0; self.rows.len()];
@@ -3034,14 +2874,25 @@ pub fn parse_tsv(text: &str) -> Vec<Vec<String>> {
 /// Cells from rows split by `delim` (RFC 4180 quotes: a quoted cell may hold `delim`, line
 /// breaks and doubled quotes). A last empty line is not a row.
 pub fn parse_delimited(text: &str, delim: char) -> Vec<Vec<String>> {
-    let mut rows: Vec<Vec<String>> = Vec::new();
+    parse_delimited_at(text, delim)
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect()
+}
+
+/// `parse_delimited`, each row with the lines of the text it stands on.
+pub fn parse_delimited_at(text: &str, delim: char) -> Vec<(std::ops::Range<usize>, Vec<String>)> {
+    let mut rows: Vec<(std::ops::Range<usize>, Vec<String>)> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut cell = String::new();
     let mut chars = text.chars().peekable();
     let mut quoted = false;
     let mut at_start = true;
+    // The line the reading is on, and the one the row began on.
+    let (mut line, mut first) = (0, 0);
     while let Some(ch) = chars.next() {
         if quoted {
+            line += usize::from(ch == '\n');
             if ch == '"' {
                 if chars.peek() == Some(&'"') {
                     chars.next();
@@ -3066,7 +2917,9 @@ pub fn parse_delimited(text: &str, delim: char) -> Vec<Vec<String>> {
             '\r' if chars.peek() == Some(&'\n') => {}
             '\n' | '\r' => {
                 row.push(std::mem::take(&mut cell));
-                rows.push(std::mem::take(&mut row));
+                rows.push((first..line + 1, std::mem::take(&mut row)));
+                line += usize::from(ch == '\n');
+                first = line;
                 at_start = true;
             }
             _ => {
@@ -3077,7 +2930,10 @@ pub fn parse_delimited(text: &str, delim: char) -> Vec<Vec<String>> {
     }
     if !cell.is_empty() || !row.is_empty() {
         row.push(cell);
-        rows.push(row);
+        rows.push((first..line + 1, row));
+    }
+    for (_, row) in &mut rows {
+        row.iter_mut().for_each(crate::dataprof::unmark);
     }
     rows
 }
@@ -3433,6 +3289,7 @@ pub fn restore_results(current: &[PromptNode], restored: &mut [PromptNode]) {
                 node.branch_skipped = live.branch_skipped;
                 node.outside_output = live.outside_output;
                 node.answered_by = live.answered_by.clone();
+                node.made_by = live.made_by;
                 node.reused = live.reused;
             }
             // Schedule progress (next due time, run count) is an artifact too, so preserve it.
@@ -6039,11 +5896,12 @@ mod tests {
             body,
             "이름,메모\r\n\"김, 철수\",'=1+1\r\n\"따옴\"\"표\",\"두\n줄\"\r\n"
         );
+        // The mark it writes is not read back as a word of the cell (12-24, B2).
         assert_eq!(
             parse_delimited(body, ','),
             vec![
                 vec!["이름".to_string(), "메모".into()],
-                vec!["김, 철수".into(), "'=1+1".into()],
+                vec!["김, 철수".into(), "=1+1".into()],
                 vec!["따옴\"표".into(), "두\n줄".into()],
             ]
         );
@@ -6131,10 +5989,13 @@ mod tests {
         let mut n = PromptNode::new(1, "a".into(), "b".into(), true, [0.0; 2]);
         let plain = serde_json::to_value(&n).unwrap();
         assert!(plain.get("image").is_none() && plain.get("voice").is_none());
+        assert!(plain.get("eleven").is_none());
         let before = NodeFields::of(&n);
         n.image.engine = crate::picture::ImageEngine::OpenAi;
         n.image.refine = true;
         n.voice.second = "Puck".into();
+        n.eleven.voice = "AnnaID".into();
+        n.eleven.second = "BobID".into();
         n.tts_engine = crate::speech::TtsEngine::Gemini;
         let mut saved = serde_json::to_value(&n).unwrap();
         let back: PromptNode = serde_json::from_value(saved.clone()).unwrap();
@@ -6147,5 +6008,6 @@ mod tests {
         assert_eq!(back.image.engine, crate::picture::ImageEngine::Pollinations);
         assert_eq!(back.tts_engine, crate::speech::TtsEngine::Windows);
         assert_eq!(back.voice.second, "Puck");
+        assert_eq!(back.eleven, n.eleven);
     }
 }

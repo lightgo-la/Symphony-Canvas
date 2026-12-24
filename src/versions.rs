@@ -27,6 +27,7 @@ const RUNTIME: &[&str] = &[
     "last_fingerprint",
     "reused",
     "answered_by",
+    "made_by",
     "outside_output",
     "image_path",
     "audio_path",
@@ -76,7 +77,11 @@ pub struct DocExtras {
     /// The AI answers on the results, kept with the document: paid for, they were gone
     /// with the next start or the next document. Only in the saved file: the app keeps
     /// them in the AI window's list.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::store::lenient_vec"
+    )]
     pub(crate) ai_answers: Vec<crate::liveai::Answer>,
     /// Selections kept under a number (Ctrl+1 to 9): the number and its node ids.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -183,7 +188,7 @@ pub fn of(nodes: &[PromptNode], vars: &[RunVar]) -> Version {
             .iter()
             .map(|v| RunVar {
                 name: v.name.clone(),
-                value: if crate::store::looks_secret(&v.name) {
+                value: if v.is_secret() {
                     String::new()
                 } else {
                     v.value.clone()
@@ -241,9 +246,29 @@ pub fn note_file_at(folder: &std::path::Path, file: &std::path::Path) {
         );
     }
     lines.truncate(FILES_KEPT);
+    // Whole or not at all: emptied by a full disk, the document read as gone, and its
+    // history was the first to be cleared (12-24, B6).
     if std::fs::create_dir_all(folder).is_ok() {
-        let _ = std::fs::write(marker, lines.join("\n"));
+        let _ = crate::store::replace_file(&marker, lines.join("\n").as_bytes());
     }
+}
+
+/// Every document file noted in any history folder.
+pub(crate) fn known_files() -> Vec<PathBuf> {
+    let Some(root) = history_roots().into_iter().next() else {
+        return Vec::new();
+    };
+    let folders = std::fs::read_dir(root).into_iter().flatten().flatten();
+    folders
+        .filter_map(|e| std::fs::read_to_string(e.path().join(FILES)).ok())
+        .flat_map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(PathBuf::from)
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// Whether a document whose history folder is `name` is still somewhere.
@@ -260,7 +285,7 @@ enum Life {
 /// The drive, server share or mount `file` is on cannot be reached: nothing is known of the
 /// file. A document on a USB stick that was out counted as gone, and its history could be
 /// cleared (12-23, s7).
-fn out_of_reach(file: &std::path::Path) -> bool {
+pub(crate) fn out_of_reach(file: &std::path::Path) -> bool {
     use std::path::Component;
     let mut root = PathBuf::new();
     let mut parts = file.components();
@@ -470,6 +495,7 @@ pub fn fork_history(from: &str, to: &str) {
     if from == to {
         return;
     }
+    crate::assist::fork_talk(&from, &to);
     for root in history_roots() {
         let (src, dst) = (root.join(&from), root.join(&to));
         if !src.is_dir() || dst.exists() {

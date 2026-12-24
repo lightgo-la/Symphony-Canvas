@@ -81,3 +81,6 @@ zbus = "5"
 
 [build-dependencies]
 winresource = "0.1.34"
+# build.rs packs the locale files with what the app unpacks them with.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde_json = "1.0"

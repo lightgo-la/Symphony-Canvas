@@ -1,11 +1,18 @@
 //! The 20 gradient designs: three rich colors that run over the two rails, the canvas, the
 //! cards' title bars, the main buttons and the plates under pictures. What is drawn on a
 //! gradient (pictures, titles) is white, so every color is deep enough for white to read.
+//!
+//! Most stand on a night-dark ground. The three named after light things stand on a light
+//! one: they were as dark as the rest, and who wants a light screen had none to pick
+//! (12-24, D2).
 use std::sync::OnceLock;
 
-use eframe::egui::{self, Color32, CornerRadius, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2,
+};
 
-use crate::theme::{Palette, Theme, contrast, mix};
+use crate::store::CanvasBg;
+use crate::theme::{Palette, Theme, contrast, mix, on_fill, readable_over};
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
@@ -95,6 +102,9 @@ const DESIGNS: [(Theme, [Color32; 3]); 20] = [
     ),
 ];
 
+/// The designs whose panels, cards and canvas are light.
+const LIGHT: [Theme; 3] = [Theme::Champagne, Theme::RoseGold, Theme::Opal];
+
 /// How well white reads on every color of a gradient.
 const WHITE_ON: f32 = 5.0;
 
@@ -102,6 +112,65 @@ const WHITE_ON: f32 = 5.0;
 pub(crate) struct Gradient {
     pub(crate) palette: Palette,
     stops: [Color32; 3],
+    lines: Lines,
+}
+
+/// The colors of what is drawn on the canvas as a line: rings, links, the minimap's frame.
+/// A gradient's accent is as deep as the white on it needs, and as a line it was hardly
+/// seen: 2.8 to 3.3:1, 1.5:1 where the canvas glows (12-24, D3).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Lines {
+    /// What is selected, its links, where a link may end.
+    pub(crate) accent: Color32,
+    /// What runs.
+    pub(crate) run: Color32,
+}
+
+impl Lines {
+    /// `accent` as lines on `under`.
+    pub(crate) fn on(accent: Color32, under: &[Color32]) -> Self {
+        // Running is violet. Where the accent is too, the ring of a selected card and the
+        // edge of a running one were one color (12-24, D4).
+        let violet = crate::cards::RUN_BLUE;
+        let same = match (hue(accent), hue(violet)) {
+            (Some(a), Some(v)) => (a - v).abs().min(360.0 - (a - v).abs()) < 30.0,
+            _ => false,
+        };
+        let run = if same { rgb(14, 165, 233) } else { violet };
+        Self {
+            accent: readable_over(accent, under, 3.0),
+            run: readable_over(run, under, 3.0),
+        }
+    }
+}
+
+/// The lines' colors on the canvas as it is.
+pub(crate) fn lines(theme: Theme, bg: CanvasBg) -> Lines {
+    match of(theme) {
+        Some(g) if bg == CanvasBg::Theme => g.lines,
+        _ => {
+            let under = crate::theme::canvas_color(theme, bg);
+            Lines::on(crate::theme::palette(theme).accent, &[under])
+        }
+    }
+}
+
+/// A color's hue in degrees; None for one near grey.
+fn hue(c: Color32) -> Option<f32> {
+    let [r, g, b] = [c.r(), c.g(), c.b()].map(f32::from);
+    let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
+    let d = hi - lo;
+    if d < 0.35 * hi || hi == 0.0 {
+        return None;
+    }
+    let sixth = if hi == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if hi == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    Some(sixth * 60.0)
 }
 
 /// The gradient themes, in the order of the picker.
@@ -113,7 +182,8 @@ pub(crate) fn themes() -> impl Iterator<Item = Theme> {
 pub(crate) fn of(theme: Theme) -> Option<&'static Gradient> {
     static MADE: OnceLock<[Gradient; 20]> = OnceLock::new();
     let at = DESIGNS.iter().position(|(t, _)| *t == theme)?;
-    Some(&MADE.get_or_init(|| DESIGNS.map(|(_, stops)| Gradient::new(stops)))[at])
+    let made = |(t, stops)| Gradient::new(stops, LIGHT.contains(&t));
+    Some(&MADE.get_or_init(|| DESIGNS.map(made))[at])
 }
 
 fn slot() -> egui::Id {
@@ -142,31 +212,78 @@ fn deep(c: Color32) -> Color32 {
     }
 }
 
+/// The darkest of a dark design.
+const NIGHT: Color32 = rgb(8, 9, 18);
+
+/// The panels of a dark design: night, in a tint of its colors.
+fn on_night([a, b, _]: [Color32; 3]) -> Palette {
+    // A dark middle color (black pearl) is lifted to be seen on the panels.
+    let mut accent = b;
+    while contrast(accent, NIGHT) < 3.2 && contrast(Color32::WHITE, accent) > 4.6 {
+        accent = mix(accent, Color32::WHITE, 0.04);
+    }
+    let light = mix(b, Color32::WHITE, 0.5);
+    Palette {
+        dark: true,
+        accent,
+        accent_dark: light,
+        soft: mix(NIGHT, b, 0.30),
+        canvas: mix(NIGHT, b, 0.16),
+        menu: mix(NIGHT, a, 0.34),
+        result: mix(NIGHT, a, 0.20),
+        window: mix(rgb(19, 21, 33), b, 0.12),
+        faint: mix(rgb(25, 28, 41), b, 0.18),
+        brand: light,
+    }
+}
+
+/// The panels of a light design: white paper, in a tint of its colors.
+fn on_paper([a, b, _]: [Color32; 3]) -> Palette {
+    let paper = Color32::WHITE;
+    Palette {
+        dark: false,
+        accent: b,
+        accent_dark: mix(b, Color32::BLACK, 0.25),
+        soft: mix(paper, b, 0.13),
+        canvas: mix(paper, b, 0.07),
+        menu: mix(paper, a, 0.16),
+        result: mix(paper, a, 0.08),
+        window: paper,
+        faint: mix(paper, b, 0.10),
+        brand: b,
+    }
+}
+
 impl Gradient {
-    fn new(stops: [Color32; 3]) -> Self {
+    fn new(stops: [Color32; 3], light: bool) -> Self {
         let stops = stops.map(deep);
-        let [a, b, _] = stops;
-        let night = rgb(8, 9, 18);
-        // A dark middle color (black pearl) is lifted to be seen on the panels.
-        let mut accent = b;
-        while contrast(accent, night) < 3.2 && contrast(Color32::WHITE, accent) > 4.6 {
-            accent = mix(accent, Color32::WHITE, 0.04);
-        }
-        let light = mix(b, Color32::WHITE, 0.5);
-        Self {
+        let palette = if light {
+            on_paper(stops)
+        } else {
+            on_night(stops)
+        };
+        let accent = palette.accent;
+        let mut made = Self {
             stops,
-            palette: Palette {
-                dark: true,
+            palette,
+            lines: Lines {
                 accent,
-                accent_dark: light,
-                soft: mix(night, b, 0.30),
-                canvas: mix(night, b, 0.16),
-                menu: mix(night, a, 0.34),
-                result: mix(night, a, 0.20),
-                window: mix(rgb(19, 21, 33), b, 0.12),
-                faint: mix(rgb(25, 28, 41), b, 0.18),
-                brand: light,
+                run: accent,
             },
+        };
+        made.lines = Lines::on(accent, &[palette.canvas, made.hardest()]);
+        made
+    }
+
+    /// The canvas where what is written or drawn on it reads worst: it is furthest from its
+    /// ground where it glows, in two corners.
+    fn hardest(&self) -> Color32 {
+        let ink = on_fill(self.palette.canvas);
+        let (a, b) = (self.canvas_at(0.05, 0.0), self.canvas_at(1.0, 1.0));
+        if contrast(ink, a) < contrast(ink, b) {
+            a
+        } else {
+            b
         }
     }
 
@@ -181,10 +298,16 @@ impl Gradient {
         }
     }
 
-    /// Of a node that is off: sunk most of the way into the card.
+    /// Of a node that is off: sunk most of the way into the card. Into grey on a light one,
+    /// where the white title would sink with it.
     pub(crate) fn faded(&self) -> Self {
+        let into = if self.palette.dark {
+            self.palette.window
+        } else {
+            rgb(112, 113, 120)
+        };
         Self {
-            stops: self.stops.map(|c| mix(c, self.palette.window, 0.65)),
+            stops: self.stops.map(|c| mix(c, into, 0.65)),
             ..*self
         }
     }
@@ -200,17 +323,19 @@ impl Gradient {
         }
         let most = (w / 2.0).min(h / 2.0).max(0.0);
         let (top, bottom) = (top.min(most), bottom.min(most));
-        // Columns close together over the corners, a few between them.
+        // Columns close together over the corners, a few between them. Square corners need
+        // none: 192 of the 320 triangles had no width (12-24, D10).
         let round = top.max(bottom);
+        let arc = if round > 0.0 { ARC } else { 0 };
         let mut xs = vec![0.0];
-        for i in 1..=ARC {
+        for i in 1..=arc {
             let a = i as f32 / ARC as f32 * std::f32::consts::FRAC_PI_2;
             xs.push(round * (1.0 - a.cos()));
         }
         for i in 1..ROWS {
             xs.push(round + (w - 2.0 * round) * i as f32 / ROWS as f32);
         }
-        for i in (0..=ARC).rev() {
+        for i in (0..=arc).rev() {
             let a = i as f32 / ARC as f32 * std::f32::consts::FRAC_PI_2;
             xs.push(w - round * (1.0 - a.cos()));
         }
@@ -232,18 +357,31 @@ impl Gradient {
         Shape::mesh(mesh)
     }
 
-    /// The canvas's color at a place (0 to 1 each way): night, with the gradient glowing
-    /// through it from two corners.
+    /// The canvas's color at a place (0 to 1 each way): night or paper, with the gradient
+    /// glowing through it from two corners.
     fn canvas_at(&self, u: f32, v: f32) -> Color32 {
-        let night = rgb(8, 9, 18);
-        let base = mix(night, self.at((u + v) / 2.0), 0.26);
+        let (ground, tint, shine) = if self.palette.dark {
+            (NIGHT, 0.26, 0.45)
+        } else {
+            (Color32::WHITE, 0.10, 0.26)
+        };
+        let base = mix(ground, self.at((u + v) / 2.0), tint);
         let glow = |x: f32, y: f32| {
             let d = ((u - x).powi(2) + (v - y).powi(2)).sqrt() / 0.75;
             let k = (1.0 - d).clamp(0.0, 1.0);
-            k * k * (3.0 - 2.0 * k) * 0.45
+            k * k * (3.0 - 2.0 * k) * shine
         };
         let lit = mix(base, self.stops[0], glow(0.05, 0.0));
         mix(lit, self.stops[2], glow(1.0, 1.0))
+    }
+
+    /// The dots of the grid: quiet, as grey ones stood out over the darker parts.
+    pub(crate) fn dots(&self) -> Color32 {
+        if self.palette.dark {
+            Color32::from_white_alpha(44)
+        } else {
+            Color32::from_black_alpha(40)
+        }
     }
 
     /// The background of the canvas.
@@ -318,11 +456,18 @@ pub(crate) fn button(
     let dim = if resp.enabled() { 1.0 } else { 0.4 };
     let round = f32::from(ui.visuals().widgets.inactive.corner_radius.nw);
     let mut shapes = vec![g.shape(resp.rect, round, round, dim)];
-    if resp.enabled() && (resp.hovered() || resp.has_focus()) {
+    let shade = if resp.is_pointer_button_down_on() {
+        96
+    } else if resp.hovered() || resp.has_focus() {
+        44
+    } else {
+        0
+    };
+    if resp.enabled() && shade > 0 {
         shapes.push(Shape::Rect(egui::epaint::RectShape::filled(
             resp.rect,
             CornerRadius::same(round as u8),
-            Color32::from_black_alpha(44),
+            Color32::from_black_alpha(shade),
         )));
     }
     ui.painter().set(under, Shape::Vec(shapes));
@@ -335,7 +480,12 @@ pub(crate) fn button(
 /// A node's color. Blue is what every node starts with, so it is no pick: the gradient's
 /// own color then.
 pub(crate) fn node_accent(ctx: &egui::Context, accent: crate::node::NodeAccent) -> Color32 {
-    match here(ctx) {
+    accent_in(here(ctx), accent)
+}
+
+/// `node_accent` with the gradient already looked up: for every card of a canvas.
+pub(crate) fn accent_in(g: Option<&Gradient>, accent: crate::node::NodeAccent) -> Color32 {
+    match g {
         Some(g) if accent == crate::node::NodeAccent::Blue => g.palette.accent,
         _ => {
             let (r, g, b) = accent.rgb();
@@ -344,18 +494,43 @@ pub(crate) fn node_accent(ctx: &egui::Context, accent: crate::node::NodeAccent) 
     }
 }
 
-/// The canvas where white reads worst: what words written on the bare canvas are judged
-/// against. A gradient is lightest where it glows, in two corners.
-pub(crate) fn under_words(theme: Theme, bg: crate::store::CanvasBg) -> Color32 {
-    let flat = crate::theme::canvas_color(theme, bg);
-    let Some(g) = of(theme).filter(|_| bg == crate::store::CanvasBg::Theme) else {
-        return flat;
-    };
-    let (a, b) = (g.canvas_at(0.05, 0.0), g.canvas_at(1.0, 1.0));
-    if contrast(Color32::WHITE, a) < contrast(Color32::WHITE, b) {
-        a
-    } else {
-        b
+/// The canvas where words on it read worst: what words written on the bare canvas are
+/// judged against.
+pub(crate) fn under_words(theme: Theme, bg: CanvasBg) -> Color32 {
+    match of(theme) {
+        Some(g) if bg == CanvasBg::Theme => g.hardest(),
+        _ => crate::theme::canvas_color(theme, bg),
+    }
+}
+
+/// The canvas behind what stands on it.
+#[derive(Clone, Copy)]
+pub(crate) struct Behind {
+    gradient: Option<(&'static Gradient, Rect)>,
+    flat: Color32,
+}
+
+impl Behind {
+    /// `canvas`: where it is on the screen.
+    pub(crate) fn new(theme: Theme, bg: CanvasBg, canvas: Option<[f32; 4]>) -> Self {
+        let rect = canvas.map(|c| Rect::from_min_max(pos2(c[0], c[1]), pos2(c[2], c[3])));
+        Self {
+            gradient: of(theme).filter(|_| bg == CanvasBg::Theme).zip(rect),
+            flat: under_words(theme, bg),
+        }
+    }
+
+    /// Its color at `p`. A patch under words was in the color of the brightest corner, a
+    /// light patch in the middle of a dark canvas (12-24, D10).
+    pub(crate) fn at(&self, p: Pos2) -> Color32 {
+        match self.gradient {
+            Some((g, r)) if r.width() > 0.0 && r.height() > 0.0 => {
+                let u = ((p.x - r.left()) / r.width()).clamp(0.0, 1.0);
+                let v = ((p.y - r.top()) / r.height()).clamp(0.0, 1.0);
+                g.canvas_at(u, v)
+            }
+            _ => self.flat,
+        }
     }
 }
 
@@ -397,6 +572,34 @@ pub(crate) fn rail_plate(painter: &egui::Painter, rect: Rect, open: bool, resp: 
     if open {
         glass_edge(painter, rect, 10, 150);
     }
+}
+
+/// A theme in a small picture: its menu, its canvas and a card with the accent on it; a
+/// gradient as it runs.
+pub(crate) fn thumb(painter: &egui::Painter, rect: Rect, theme: Theme) {
+    if let Some(g) = of(theme) {
+        painter.add(g.shape(rect, 4.0, 4.0, 1.0));
+    } else {
+        let p = crate::theme::palette(theme);
+        painter.rect_filled(rect, 4.0, p.canvas);
+        let menu = rect.with_max_x(rect.left() + rect.width() * 0.28);
+        let left = CornerRadius {
+            nw: 4,
+            sw: 4,
+            ne: 0,
+            se: 0,
+        };
+        painter.rect_filled(menu, left, p.menu);
+        let card = rect.with_min_x(menu.right()).shrink(3.0);
+        painter.rect_filled(card, 2.0, p.window);
+        painter.rect_filled(card.with_max_y(card.top() + 4.0), 2.0, p.accent);
+    }
+    painter.rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0, Color32::from_gray(128)),
+        StrokeKind::Inside,
+    );
 }
 
 /// The 20 designs as pictures to pick from. True when another was picked.
@@ -464,18 +667,21 @@ pub(crate) fn swatches(ui: &mut egui::Ui, lang: crate::i18n::Lang, theme: &mut T
 mod tests {
     use super::*;
 
-    /// White pictures and small white words read on every part of every gradient, and what
-    /// is written on the canvas reads on every part of it.
+    /// White pictures and small white words read on every part of every gradient, on the
+    /// title bar of a card that is off too, and what is written on the canvas reads on every
+    /// part of it.
     #[test]
     fn white_reads_on_every_gradient() {
         let ctx = egui::Context::default();
         assert_eq!(themes().count(), 20);
         for theme in themes() {
             let g = of(theme).unwrap();
-            for i in 0..=100 {
-                let c = g.at(i as f32 / 100.0);
-                let r = contrast(Color32::WHITE, c);
-                assert!(r >= 4.5, "{theme:?} at {i}: {r:.2}");
+            for (what, g) in [("on", *g), ("off", g.faded())] {
+                for i in 0..=100 {
+                    let c = g.at(i as f32 / 100.0);
+                    let r = contrast(Color32::WHITE, c);
+                    assert!(r >= 4.5, "{theme:?} {what} at {i}: {r:.2}");
+                }
             }
             let accent = contrast(Color32::WHITE, g.palette.accent);
             assert!(accent >= 4.5, "{theme:?} accent: {accent:.2}");
@@ -495,6 +701,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 12-24, D3 and D4: the ring of a selected card, its links and the edge of a running
+    /// card are seen on every part of the canvas, and are not taken for each other.
+    #[test]
+    fn lines_are_seen_on_every_part_of_the_canvas() {
+        for theme in Theme::ALL {
+            let l = lines(theme, CanvasBg::Theme);
+            let flat = crate::theme::canvas_color(theme, CanvasBg::Theme);
+            let places: Vec<Color32> = match of(theme) {
+                Some(g) => (0..=20)
+                    .flat_map(|i| (0..=20).map(move |j| (i as f32 / 20.0, j as f32 / 20.0)))
+                    .map(|(u, v)| g.canvas_at(u, v))
+                    .collect(),
+                None => vec![flat],
+            };
+            for (what, line) in [("accent", l.accent), ("run", l.run)] {
+                let worst = places
+                    .iter()
+                    .map(|c| contrast(line, *c))
+                    .fold(f32::MAX, f32::min);
+                assert!(worst >= 2.95, "{theme:?} {what}: {worst:.2}");
+            }
+            // Greys are told from violet by themselves.
+            if let (Some(a), Some(r)) = (hue(l.accent), hue(l.run)) {
+                let d = (a - r).abs().min(360.0 - (a - r).abs());
+                assert!(d >= 25.0, "{theme:?}: {a:.0} and {r:.0} degrees");
+            }
+        }
+        // On a canvas of the person's own color too.
+        for bg in [
+            [255, 255, 255],
+            [20, 20, 20],
+            [128, 128, 128],
+            [90, 40, 160],
+        ] {
+            let under = Color32::from_rgb(bg[0], bg[1], bg[2]);
+            for theme in Theme::ALL {
+                let l = lines(theme, CanvasBg::Custom(bg));
+                for line in [l.accent, l.run] {
+                    let r = contrast(line, under);
+                    assert!(r >= 2.95, "{theme:?} on {bg:?}: {r:.2}");
+                }
+            }
+        }
+    }
+
+    /// 12-24, D2: the designs named after light things are light, and only they.
+    #[test]
+    fn light_names_have_a_light_ground() {
+        for theme in themes() {
+            let light = matches!(theme, Theme::Champagne | Theme::RoseGold | Theme::Opal);
+            let g = of(theme).unwrap();
+            assert_eq!(g.palette.dark, !light, "{theme:?}");
+            assert_eq!(
+                on_fill(g.palette.canvas) == Color32::WHITE,
+                !light,
+                "{theme:?}"
+            );
+        }
+    }
+
+    /// The patch under words on the canvas has the canvas's color where it lies.
+    #[test]
+    fn a_patch_has_the_color_behind_it() {
+        let canvas = Some([100.0, 50.0, 1100.0, 750.0]);
+        let g = of(Theme::Aurora).unwrap();
+        let behind = Behind::new(Theme::Aurora, CanvasBg::Theme, canvas);
+        assert_eq!(behind.at(pos2(600.0, 400.0)), g.canvas_at(0.5, 0.5));
+        assert_eq!(behind.at(pos2(-900.0, 9000.0)), g.canvas_at(0.0, 1.0));
+        let own = Behind::new(Theme::Aurora, CanvasBg::Custom([1, 2, 3]), canvas);
+        assert_eq!(own.at(pos2(600.0, 400.0)), Color32::from_rgb(1, 2, 3));
+        let flat = Behind::new(Theme::Light, CanvasBg::Theme, canvas);
+        assert_eq!(flat.at(pos2(0.0, 0.0)), Color32::WHITE);
     }
 
     /// The 20 look different from each other, and each runs through different colors.

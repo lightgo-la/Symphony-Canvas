@@ -992,6 +992,7 @@ fn paid_engine_rows_fit_and_show_a_price() {
             (NodeMode::Image, "Google Gemini"),
             (NodeMode::Image, "OpenAI"),
             (NodeMode::Audio, "Google Gemini"),
+            (NodeMode::Audio, "ElevenLabs"),
         ] {
             app.nodes[0].mode = mode;
             app.nodes[0].image.engine = if engine == "OpenAI" {
@@ -999,16 +1000,21 @@ fn paid_engine_rows_fit_and_show_a_price() {
             } else {
                 crate::picture::ImageEngine::Gemini
             };
-            app.nodes[0].tts_engine = crate::speech::TtsEngine::Gemini;
-            settle(&mut app, &mut frame, &ctx);
-            let key = if mode == NodeMode::Image {
-                crate::speech_ui::PICTURE_PAID
+            app.nodes[0].tts_engine = if engine == "ElevenLabs" {
+                crate::speech::TtsEngine::ElevenLabs
             } else {
-                crate::speech_ui::VOICE_PAID
+                crate::speech::TtsEngine::Gemini
+            };
+            settle(&mut app, &mut frame, &ctx);
+            let key = match (mode, engine) {
+                (NodeMode::Image, _) => crate::speech_ui::PICTURE_PAID,
+                (_, "ElevenLabs") => crate::speech_ui::ELEVEN_PAID,
+                _ => crate::speech_ui::VOICE_PAID,
             };
             let usd = match (mode, engine) {
                 (NodeMode::Image, "OpenAI") => "$0.0435",
                 (NodeMode::Image, _) => "$0.0336",
+                (_, "ElevenLabs") => "$0.08",
                 _ => "$",
             };
             let text = t(lang, key).replace("{engine}", engine);

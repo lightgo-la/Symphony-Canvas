@@ -12,10 +12,11 @@ use crate::state::App;
 use crate::store::Provider;
 
 /// How a skill came to be on a run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SkillHow {
     /// Set on the node.
+    #[default]
     Assigned,
     /// `/name` at the start of the prompt.
     Slash,
@@ -31,6 +32,7 @@ pub struct SkillUse {
     pub name: String,
     /// First 12 hex digits of the manifest digest (which version ran).
     pub hash: String,
+    #[serde(default, deserialize_with = "crate::store::lenient")]
     pub how: SkillHow,
     #[serde(default)]
     pub truncated: bool,
@@ -255,9 +257,16 @@ pub(crate) fn prepare_skills_from<'a>(
 impl App {
     /// Skills an agent node may switch on itself: approved, meant for models, not already on it.
     pub(crate) fn offered_skills(&self, node: &PromptNode) -> Vec<Skill> {
+        self.skills_for_agents()
+            .into_iter()
+            .filter(|s| !node.skills.contains(&s.name))
+            .collect()
+    }
+
+    /// The approved skills any agent may turn on.
+    pub(crate) fn skills_for_agents(&self) -> Vec<Skill> {
         self.all_skills()
             .filter(|s| s.offered_to_models() && self.skill_approved(s))
-            .filter(|s| !node.skills.contains(&s.name))
             .cloned()
             .collect()
     }
@@ -483,6 +492,9 @@ impl App {
         };
         if let Err(e) = self.prepare_skills(&src) {
             self.status = e;
+            return;
+        }
+        if self.held_for_blanks(&[id]) {
             return;
         }
         let criteria = self

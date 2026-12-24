@@ -5,9 +5,7 @@ use eframe::egui;
 use std::time::Duration;
 
 use crate::i18n::t;
-use crate::node::{PORT_HIT, blocked_cycle, in_port, input_port_target, is_mutual_only};
 pub use crate::state::App;
-use crate::zoom::{anchored_canvas, clamp_zoom, point_in_rect};
 
 /// Whether a text field (or a DragValue being typed into) has keyboard focus. A focused
 /// button or slider doesn't count: after Tab, `wants_keyboard_input` stayed true and every
@@ -18,7 +16,7 @@ pub(crate) fn text_focused(ctx: &egui::Context) -> bool {
 }
 
 /// The AI window's first size: 900x720, or 90% of the monitor where that is smaller.
-fn ai_window_size(ctx: &egui::Context) -> [f32; 2] {
+pub(crate) fn ai_window_size(ctx: &egui::Context) -> [f32; 2] {
     let monitor = ctx
         .input(|i| i.viewport().monitor_size)
         .unwrap_or(egui::vec2(1280.0, 800.0));
@@ -33,14 +31,14 @@ fn ai_size_for(monitor: egui::Vec2) -> [f32; 2] {
 }
 
 /// How long a status message reads as new before it fades to the secondary color.
-const STATUS_FRESH: std::time::Duration = std::time::Duration::from_secs(8);
+pub(crate) const STATUS_FRESH: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// How long a first Esc during a run waits for the second that cancels it.
-const ESC_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const ESC_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A real press of `key`, not the auto-repeat of a held key (`key_pressed` counts both).
 /// For shortcuts where a repeat would destroy or pile up something.
-fn key_once(ctx: &egui::Context, key: egui::Key) -> bool {
+pub(crate) fn key_once(ctx: &egui::Context, key: egui::Key) -> bool {
     ctx.input(|i| {
         i.events.iter().any(|e| {
             matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key)
@@ -110,10 +108,11 @@ impl App {
             || self.alarm_job.is_some()
             || self.blueprint_job.is_some()
             || self.live_ai.job.is_some()
+            || self.assist.job.is_some()
             || !self.write_on.is_empty()
         {
             Some(Duration::from_millis(33))
-        } else if !self.pending.is_empty() || !self.runctl.bills.is_empty() {
+        } else if !self.pending.is_empty() || !self.runctl.bills.is_empty() || self.assist.waits() {
             Some(Duration::from_secs(1))
         } else {
             None
@@ -134,6 +133,10 @@ impl App {
             && let Some(left) = self.cooldown_left()
         {
             ctx.request_repaint_after(left + Duration::from_millis(20));
+        }
+        // The same for a slot that a sub-canvas gives back.
+        if self.batch.is_active() && self.runctl.look_again.is_some() {
+            ctx.request_repaint_after(crate::run::LOOK_AGAIN);
         }
         // A node waiting to try again starts on time even when nothing else moves.
         if let Some(left) = self.next_retry_in() {
@@ -178,6 +181,8 @@ impl App {
         self.tick_node_schedules();
         self.tick_file_watch();
         self.poll_kb_job();
+        self.poll_newer(ctx);
+        self.poll_voices(ctx);
         self.poll_asks();
         if !self.asks.queue.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -203,71 +208,11 @@ impl App {
         ctx.root_ui(|root| eframe::App::ui(self, root, frame));
     }
 
-    /// One frame of the window, drawn into the root `Ui`.
+    /// One frame of the window, drawn into the root `Ui`. Its parts are in `frame`.
     pub(crate) fn frame_ui(&mut self, root: &mut egui::Ui) {
         let ctx = &root.ctx().clone();
-        let _lang = self.config.lang;
-        use crate::theme::*;
-
-        let lang = self.config.lang;
-
-        // Restore/import/settings can change the theme without a context at hand.
-        if self.applied_theme != Some(self.config.theme) {
-            crate::theme::apply_meta_theme(ctx, self.config.theme);
-            self.applied_theme = Some(self.config.theme);
-        }
-        // The interface size from the settings (egui's own Ctrl+/- zoom is off: those keys
-        // zoom the canvas).
-        let scale = self.config.ui_scale.clamp(0.8, 1.6);
-        if (ctx.zoom_factor() - scale).abs() > 0.001 {
-            ctx.set_zoom_factor(scale);
-        }
-        // The title bar names the document file and marks unsaved changes.
-        let title = self.window_title();
-        if title != self.shown_title {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
-            self.shown_title = title;
-        }
-        // The app has its own Ctrl+Plus/Minus/0 canvas zoom; egui's built-in one would
-        // also rescale the whole UI on the same keys.
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        // A Chinese or Japanese UI draws with its own fonts: picked when the language changes.
-        // Not in tests: their contexts have no fonts, and loading them each time is slow.
-        #[cfg(not(test))]
-        if self.fonts_lang != Some(self.config.lang) {
-            crate::fonts::install_for(ctx, self.config.lang);
-            self.fonts_lang = Some(self.config.lang);
-        }
-
-        // A new or opened document starts with fresh widget memory: ids are per node id, and
-        // node ids restart at 1, so old text-edit undo history and open sections carried over.
-        if std::mem::take(&mut self.reset_ui_memory) {
-            // Panels are the user's layout, not the document's (and the widths chosen).
-            let salts = [crate::cards::MENU_PANEL_ID, crate::cards::RESULTS_PANEL_ID];
-            let keep: Vec<_> = salts
-                .into_iter()
-                .map(|salt| crate::cards::panel_id(ctx, salt))
-                .filter_map(|id| Some((id, egui::containers::panel::PanelState::load(ctx, id)?)))
-                .collect();
-            let chosen: Vec<(egui::Id, [f32; 2])> = salts
-                .into_iter()
-                .map(|salt| crate::rightpage::chosen_width_id(ctx, salt))
-                .filter_map(|id| Some((id, ctx.data_mut(|d| d.get_persisted(id))?)))
-                .collect();
-            let folds = crate::cards::layout_folds(ctx);
-            ctx.data_mut(|d| {
-                d.clear();
-                for (id, state) in keep {
-                    d.insert_persisted(id, state);
-                }
-                for (id, width) in chosen {
-                    d.insert_persisted(id, width);
-                }
-            });
-            for fold in folds {
-                fold.store(ctx);
-            }
-        }
+        self.frame_settings(ctx);
+        self.forget_widgets(ctx);
         self.poll_file_dialog(ctx);
         self.capture_frame_snap(
             ctx.input(|i| i.pointer.any_pressed()),
@@ -288,574 +233,21 @@ impl App {
         let menu_open_at_start = egui::Popup::is_any_open(ctx) || self.text_menu.is_some();
         self.right_click_spent = linking_at_start && ctx.input(|i| i.pointer.secondary_clicked());
 
-        // ── Port drag-linking: press/drop detection (judged before cards) ──
-        let pointer_down = ctx.input(|i| i.pointer.primary_down());
-        let hover_now = ctx.pointer_hover_pos();
-        let mut press_on_port = false;
-        // Ports hidden under the side panels or a modal must not arm linking (previous-frame rects).
-        let on_grip = [
-            crate::cards::menu_grip_id(),
-            crate::cards::results_grip_id(),
-        ]
-        .into_iter()
-        .filter_map(|id| ctx.read_response(id))
-        .any(|g| g.hovered() || g.dragged());
-        let on_canvas = |p: egui::Pos2| {
-            !on_grip
-                && self
-                    .central_rect
-                    .is_some_and(|r| p.x >= r[0] && p.x <= r[2] && p.y >= r[1] && p.y <= r[3])
-                && !self
-                    .overlay_rects
-                    .iter()
-                    .any(|&r| point_in_rect([p.x, p.y], r))
-        };
-        // A press that lands on an open menu belongs to the menu.
-        let port_press = (pointer_down && !self.was_down && !menu_open_at_start)
-            .then(|| hover_now.filter(|p| on_canvas(*p)))
-            .flatten()
-            .and_then(|p| self.port_press_target(p).map(|id| (id, p)));
-        // Hidden cards under a panel or dialog are not drop targets.
-        let release_on_canvas = ctx.pointer_latest_pos().is_some_and(on_canvas);
-        let file_drop_pos = ctx.pointer_hover_pos().filter(|p| on_canvas(*p));
-        if let Some((id, p)) = port_press {
-            // Fresh press: start linking when over an output port
-            self.linking = Some(id);
-            self.press_pos = Some(p);
-            press_on_port = true;
-            self.status = t(lang, "입력 동그라미를 클릭하거나 타이틀바를 클릭하세요.").to_string();
-        }
-        if !pointer_down && self.was_down {
-            // Release: if it was a drag (moved 6px or more), try linking at the drop position
-            if let (Some(src_id), Some(press), Some(p)) =
-                (self.linking, self.press_pos, ctx.pointer_latest_pos())
-            {
-                if press.distance(p) > 6.0 {
-                    let mut target: Option<usize> = None;
-                    // Priority 1: another node's input port (topmost card first) that no card
-                    // above it covers at the drop point.
-                    for (i, node) in self.nodes.iter().enumerate().rev() {
-                        if node.id == src_id || crate::node::port_hidden(&self.nodes, i, [p.x, p.y])
-                        {
-                            continue;
-                        }
-                        if let Some(r) = node.last_rect {
-                            let ip = in_port(r);
-                            if p.distance(egui::Pos2::new(ip[0], ip[1])) < PORT_HIT + 6.0 {
-                                target = Some(node.id);
-                                break;
-                            }
-                        }
-                    }
-                    // Priority 2: another node's card body (topmost card first)
-                    if target.is_none() {
-                        for node in self.nodes.iter().rev() {
-                            if node.id == src_id {
-                                continue;
-                            }
-                            if let Some(r) = node.last_rect {
-                                let rect = egui::Rect::from_min_max(
-                                    egui::Pos2::new(r[0], r[1]),
-                                    egui::Pos2::new(r[2], r[3]),
-                                );
-                                if rect.contains(p) {
-                                    target = Some(node.id);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(dst) = target.filter(|_| release_on_canvas) {
-                        let dup = self
-                            .nodes
-                            .iter()
-                            .any(|n| n.id == dst && n.inputs.contains(&src_id));
-                        if blocked_cycle(&self.nodes, dst, src_id) {
-                            self.status = t(lang, "순환 연결은 만들 수 없습니다.").to_string();
-                        } else if dup {
-                            self.status = t(lang, "이미 연결되어 있습니다.").to_string();
-                        } else {
-                            let mutual = is_mutual_only(&self.nodes, dst, src_id);
-                            self.push_undo();
-                            if let Some(node) = self.nodes.iter_mut().find(|n| n.id == dst) {
-                                node.add_input(src_id);
-                            }
-                            self.status = if mutual {
-                                t(lang, "양방향으로 연결했습니다.").to_string()
-                            } else {
-                                t(lang, "노드를 연결했습니다.").to_string()
-                            };
-                            self.mark_dirty();
-                        }
-                    } else {
-                        self.status = t(lang, "연결 모드를 취소했습니다.").to_string();
-                    }
-                    self.linking = None;
-                } else if let Some(dst) =
-                    input_port_target(&self.nodes, src_id, [p.x, p.y]).filter(|_| release_on_canvas)
-                {
-                    // Finished with a click over an input port: complete the link
-                    // (output port click → input port click).
-                    self.complete_link(src_id, dst, lang);
-                }
-                self.press_pos = None;
-            } else if let (Some(src_id), Some(p)) = (self.linking, ctx.pointer_latest_pos()) {
-                // Ended with a click while armed via a button or similar: complete the link if over an input port.
-                if let Some(dst) =
-                    input_port_target(&self.nodes, src_id, [p.x, p.y]).filter(|_| release_on_canvas)
-                {
-                    self.complete_link(src_id, dst, lang);
-                }
-                self.press_pos = None;
-            } else {
-                self.press_pos = None;
-            }
-        }
-
+        let (press_on_port, file_drop_pos) = self.port_drag(ctx, menu_open_at_start);
         // Cells picked in a table take the clipboard and keys first.
         self.table_range_keys(ctx);
-
-        // ── Clipboard on the canvas: Ctrl+C / X / V arrive as events, not keys ──
-        // Skipped while typing, or when text is selected in an output (that copy is the text's).
-        // egui 0.37 reports a selection in any window and keeps a closed window's: back in
-        // this one, what was selected elsewhere is let go, or cards could not be copied.
-        let focused = ctx.input(|i| i.focused);
-        if focused && !self.window_focused {
-            ctx.plugin::<egui::text_selection::LabelSelectionState>()
-                .lock()
-                .clear_selection();
-        }
-        self.window_focused = focused;
-        let label_selection = ctx
-            .plugin::<egui::text_selection::LabelSelectionState>()
-            .lock()
-            .has_selection();
-        // Not while a new key is picked either: there Ctrl+X is a key refused, not a cut.
-        if !text_focused(ctx)
-            && !self.modal_open()
-            && !self.pointer_over_window(ctx)
-            && self.keys.capture.is_none()
-        {
-            let events = ctx.input(|i| i.events.clone());
-            for ev in events {
-                match ev {
-                    // Clicking any output leaves an empty text cursor, so only Copy and Cut
-                    // yield to it: there is nothing for that text to do with a paste.
-                    egui::Event::Copy | egui::Event::Cut if label_selection => {}
-                    egui::Event::Copy => {
-                        if let Some(text) = self.copy_selection() {
-                            ctx.copy_text(text);
-                        }
-                    }
-                    egui::Event::Cut => {
-                        if let Some(text) = self.copy_selection() {
-                            ctx.copy_text(text);
-                            let ids: Vec<usize> = self.selected.iter().copied().collect();
-                            self.delete_nodes(&ids);
-                            self.selected.clear();
-                        }
-                    }
-                    egui::Event::Paste(text) => {
-                        // At the pointer when it is over the canvas.
-                        let at = ctx.pointer_hover_pos().and_then(|p| {
-                            self.central_rect
-                                .filter(|c| {
-                                    p.x >= c[0] && p.x <= c[2] && p.y >= c[1] && p.y <= c[3]
-                                })
-                                .map(|_| self.to_canvas([p.x, p.y]))
-                        });
-                        self.paste_text(&text, at);
-                    }
-                    // A copied picture or screenshot (the clipboard had no text): a picture
-                    // note, at the pointer when it is over the canvas.
-                    egui::Event::PasteImage(img) => {
-                        let at = ctx.pointer_hover_pos().and_then(|p| {
-                            self.central_rect
-                                .filter(|c| {
-                                    p.x >= c[0] && p.x <= c[2] && p.y >= c[1] && p.y <= c[3]
-                                })
-                                .map(|_| self.to_canvas([p.x, p.y]))
-                        });
-                        self.paste_image_note(&img, at);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        // Middle-button drag pans from anywhere on the canvas, cards included.
-        if ctx.input(|i| i.pointer.middle_down()) && !self.modal_open() {
-            let over_canvas = ctx.pointer_hover_pos().is_some_and(|p| {
-                self.central_rect
-                    .is_some_and(|c| p.x >= c[0] && p.x <= c[2] && p.y >= c[1] && p.y <= c[3])
-            });
-            // A drag that began on a window over the canvas is the window's.
-            let began = egui::Id::unique("middle-pan-on-canvas");
-            if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle)) {
-                let mine = !self.pointer_over_window(ctx);
-                ctx.data_mut(|d| d.insert_temp(began, mine));
-            }
-            let mine = ctx.data(|d| d.get_temp::<bool>(began)).unwrap_or(true);
-            let d = ctx.input(|i| i.pointer.delta());
-            if over_canvas && mine && d != egui::Vec2::ZERO {
-                self.canvas[0] += d.x;
-                self.canvas[1] += d.y;
-                self.mark_dirty();
-            }
-        }
-
+        self.canvas_clipboard(ctx);
+        self.middle_drag(ctx);
         // A press armed during a run that ended is not the next run's.
         if self.pending.is_empty() && !self.batch.is_active() {
             self.esc_armed = None;
         }
         self.run_shortcuts(ctx);
-        // ── Esc, right-click and the arrows (untouched while typing) ──
-        if !text_focused(ctx) {
-            // A dialog in front owns the keys: arrows must not change the canvas behind it.
-            let canvas_keys = !self.modal_open() && !self.pointer_over_window(ctx);
-            // Only when no widget has the keyboard: with a button focused by Tab, an arrow
-            // moved the focus and the canvas at once.
-            let plain_keys = canvas_keys && ctx.memory(|m| m.focused()).is_none();
-            // egui already dropped text focus on this Esc, so ask whether a field had it last frame:
-            // Esc that leaves a prompt box must not cancel the running batch.
-            // Esc that closes a dropdown or menu (still open as of last frame) is not a cancel.
-            // Held Esc must not close the dialog and then cancel the batch behind it.
-            let esc = key_once(ctx, egui::Key::Escape)
-                && self.editing_title.is_none()
-                && !self.typing_prev
-                && !egui::Popup::is_any_open(ctx);
-            let running = !self.pending.is_empty() || self.batch.is_active();
-            // The Esc press's own modifiers: the frame's modifier state can lag a press.
-            let shift = ctx.input(|i| {
-                i.events.iter().any(|e| {
-                    matches!(e, egui::Event::Key {
-                        key: egui::Key::Escape,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if modifiers.shift)
-                })
-            });
-            if esc && running && shift {
-                // Shift+Esc stops the run at once, whatever windows are open, as the stop
-                // button and the status line say: it used to close one window per press.
-                // Nothing else takes this press (the palette would close too).
-                self.esc_armed = None;
-                self.cancel_all();
-                ctx.input_mut(|i| {
-                    i.events.retain(|e| {
-                        !matches!(
-                            e,
-                            egui::Event::Key {
-                                key: egui::Key::Escape,
-                                pressed: true,
-                                ..
-                            }
-                        )
-                    });
-                });
-            } else if esc && (self.modal_open() || self.closable_side_window_open()) {
-                // With a window open, Esc closes the one in front instead of cancelling the
-                // batch behind it, whether dialog or side window.
-                match crate::winreg::Win::esc_front(self, ctx) {
-                    Some(w) => w.close(self),
-                    None if self.modal_open() => self.close_front_modal(ctx),
-                    None => self.close_front_side_window(ctx),
-                }
-            } else if esc && self.memo_format.is_some() {
-                self.memo_format = None;
-            } else if esc {
-                // Esc undoes the smallest thing first: link mode, then the selection. Stopping
-                // a paid run takes Shift+Esc or a second Esc: one key used to cancel a 100-node
-                // run when all that was meant was to deselect.
-                if self.linking.is_some() {
-                    self.linking = None;
-                    self.status = t(lang, "연결 모드를 취소했습니다.").to_string();
-                } else if !self.selected.is_empty() || self.band_start.is_some() {
-                    // Deselecting first even when armed: a click on a card between the two
-                    // presses meant this Esc for the selection, not for the run.
-                    self.esc_armed = None;
-                    self.selected.clear();
-                    self.band_start = None;
-                } else if running && self.esc_armed.is_some_and(|at| at.elapsed() < ESC_AGAIN) {
-                    self.esc_armed = None;
-                    self.cancel_all();
-                } else if running {
-                    self.esc_armed = Some(std::time::Instant::now());
-                    self.status = t(
-                        lang,
-                        "실행 중입니다. 모두 취소하려면 Esc를 한 번 더 누르세요 (Shift+Esc는 바로 취소).",
-                    )
-                    .to_string();
-                }
-            }
-            // Right-click also cancels link mode.
-            if ctx.input(|i| i.pointer.secondary_clicked()) && self.linking.is_some() {
-                self.linking = None;
-                self.status = t(lang, "연결 모드를 취소했습니다.").to_string();
-            }
-            // Arrow keys pan the canvas (larger step with Shift)
-            // Alt+arrow goes to the next card instead.
-            if plain_keys && !ctx.input(|i| i.modifiers.alt) {
-                let pan = if ctx.input(|i| i.modifiers.shift) {
-                    200.0
-                } else {
-                    40.0
-                };
-                let mut moved = false;
-                if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-                    self.canvas[0] += pan;
-                    moved = true;
-                }
-                if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-                    self.canvas[0] -= pan;
-                    moved = true;
-                }
-                if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                    self.canvas[1] += pan;
-                    moved = true;
-                }
-                if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                    self.canvas[1] -= pan;
-                    moved = true;
-                }
-                if moved {
-                    self.mark_dirty();
-                }
-            }
-        }
-        // ── Pinch / Ctrl+wheel smooth zoom (cursor-anchored, excluding overlays) ──
-        // Kept outside the keyboard gate so it works while typing.
-        // Plain wheel (raw) is handled on the card side and left alone here.
-        {
-            let zf = ctx.input(|i| i.zoom_delta());
-            if (zf - 1.0).abs() > 0.0001 {
-                let anchor = ctx
-                    .pointer_hover_pos()
-                    .map_or_else(|| self.zoom_center(), |m| [m.x, m.y]);
-                let over_overlay = ctx.pointer_hover_pos().is_some_and(|m| {
-                    self.overlay_rects
-                        .iter()
-                        .any(|&r| point_in_rect([m.x, m.y], r))
-                });
-                let in_canvas = ctx.pointer_hover_pos().is_some_and(|m| {
-                    self.central_rect
-                        .is_some_and(|r| m.x >= r[0] && m.x <= r[2] && m.y >= r[1] && m.y <= r[3])
-                });
-                if in_canvas && !over_overlay {
-                    let floor = self.zoom_floor().min(self.zoom);
-                    let new_zoom = clamp_zoom(self.zoom * zf).max(floor);
-                    self.canvas = anchored_canvas(self.canvas, anchor, self.zoom, new_zoom);
-                    self.zoom = new_zoom;
-                    self.mark_dirty();
-                }
-                // Request repaint so residual smoothing applies on the next frame too.
-                ctx.request_repaint();
-            }
-        }
-        // ── File drag-and-drop: attach images to nodes ──
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        // A canvas file saved by the app opens like "Open" (asking first when it would
-        // replace the cards), unless it lands on a card that takes files: there a .json is
-        // data, as before.
-        let on_file_card = file_drop_pos.is_some_and(|pos| {
-            self.nodes
-                .iter()
-                .rev()
-                .find(|n| {
-                    n.last_rect
-                        .is_some_and(|r| point_in_rect([pos.x, pos.y], r))
-                })
-                .is_some_and(|n| n.mode.takes_files())
-        });
-        let canvas_file = (!on_file_card)
-            .then(|| {
-                dropped
-                    .iter()
-                    .filter_map(|f| f.path().to_str().map(str::to_string))
-                    .find(|p| crate::state::is_canvas_file(p))
-            })
-            .flatten();
-        if let Some(path) = &canvas_file {
-            self.request_open(std::path::PathBuf::from(path));
-        }
-        let data_files: Vec<String> = dropped
-            .iter()
-            .filter_map(|f| f.path().to_str().map(str::to_string))
-            .filter(|p| crate::dataprof::is_data_file(p) && Some(p) != canvas_file.as_ref())
-            .collect();
-        if !data_files.is_empty() {
-            let at = file_drop_pos.map(|pos| {
-                [
-                    (pos.x - self.canvas[0]) / self.zoom,
-                    (pos.y - self.canvas[1]) / self.zoom,
-                ]
-            });
-            let hit = file_drop_pos.and_then(|pos| {
-                self.nodes
-                    .iter()
-                    .rev()
-                    .find(|n| {
-                        n.last_rect.is_some_and(|r| {
-                            pos.x >= r[0] && pos.x <= r[2] && pos.y >= r[1] && pos.y <= r[3]
-                        })
-                    })
-                    .map(|n| n.id)
-            });
-            self.drop_data_files(data_files, hit, at);
-        }
-        // winit on Windows doesn't report where a file was dropped, and no pointer moves arrive
-        // during an OS drag, so the position is often unknown. Then never guess a card (the one
-        // at the canvas center got the image): make a new card in a free spot instead.
-        let drop_at = file_drop_pos;
-        let mut made = 0.0_f32;
-        for file in &dropped {
-            if let Some(path) = file.path().to_str() {
-                let lower = path.to_lowercase();
-                let is_img = ["png", "jpg", "jpeg", "webp", "bmp", "gif"]
-                    .iter()
-                    .any(|e| lower.ends_with(&format!(".{e}")));
-                if !is_img {
-                    continue;
-                }
-                // Topmost card first, like every other hit test.
-                let hit = drop_at.and_then(|pos| {
-                    self.nodes.iter().rev().find(|n| {
-                        n.last_rect.is_some_and(|r| {
-                            pos.x >= r[0] && pos.x <= r[2] && pos.y >= r[1] && pos.y <= r[3]
-                        })
-                    })
-                });
-                if let Some(target) = hit.map(|n| n.id) {
-                    self.push_undo();
-                    if let Some(node) = self.nodes.iter_mut().find(|n| n.id == target) {
-                        node.image_path = Some(path.to_string());
-                        node.symbol.clear();
-                    }
-                    self.status = t(lang, "대표 이미지를 설정했습니다.").to_string();
-                    self.mark_dirty();
-                } else {
-                    // add_node takes the undo snapshot itself (one step per drop).
-                    let id = self.next_id;
-                    self.add_node(
-                        t(lang, "프롬프트 {}").replace("{}", &id.to_string()),
-                        String::new(),
-                        true,
-                    );
-                    // Move the just-created node to the drop point (several files fan out
-                    // instead of stacking exactly on each other); unknown point: keep the free spot.
-                    if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
-                        if let Some(pos) = drop_at {
-                            node.pos = [
-                                (pos.x - self.canvas[0]) / self.zoom + made * 36.0,
-                                (pos.y - self.canvas[1]) / self.zoom + made * 36.0,
-                            ];
-                        }
-                        node.image_path = Some(path.to_string());
-                    }
-                    made += 1.0;
-                    self.status = t(lang, "이미지 노드를 만들었습니다.").to_string();
-                    self.mark_dirty();
-                }
-            }
-        }
-
-        // ── Bottom status bar ── (before every other panel: egui gives the central panel
-        // whatever is left, so a bar added after it was drawn over the canvas and the cards)
-        // ─────────────────────────────────────
-        let mut show_waiting = None;
-        egui::Panel::bottom("status_bar").show(root, |ui| {
-            ui.horizontal(|ui| {
-                // A node waiting for a person, in plain sight whatever the zoom: zoomed
-                // out, a card is a tile with no buttons, and a run waited 12 hours on one.
-                let waiting = self.waiting_for_person();
-                if !waiting.is_empty() {
-                    let amber = crate::theme::warn_ink(ui);
-                    let label = t(lang, "승인 대기 {n}개 — 보기")
-                        .replace("{n}", &waiting.len().to_string());
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(label)
-                                    .color(crate::theme::on_fill(amber))
-                                    .strong(),
-                            )
-                            .fill(amber),
-                        )
-                        .on_hover_text(t(
-                            lang,
-                            "사람의 승인을 기다리는 노드로 이동합니다. 승인하기 전에는 뒤 노드가 실행되지 않습니다.",
-                        ))
-                        .clicked()
-                    {
-                        // The next one after the one already shown.
-                        let at = waiting
-                            .iter()
-                            .position(|id| self.selected.len() == 1 && self.selected.contains(id));
-                        show_waiting = Some(waiting[at.map_or(0, |i| (i + 1) % waiting.len())]);
-                    }
-                }
-                // The fixed fields from the right first, so a long message is what gets
-                // cut, not "saved" and the run's progress.
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(subtle(if self.dirty {
-                        t(lang, "저장 중…")
-                    } else {
-                        t(lang, "저장됨")
-                    }));
-                    if !self.config.doc_path.is_empty() && self.doc_dirty {
-                        ui.label(
-                            egui::RichText::new(t(lang, "• 문서에 저장 안 됨"))
-                                .color(crate::theme::warn_ink(ui)),
-                        )
-                        .on_hover_text(t(lang, "Ctrl+S로 문서 파일에 저장합니다"));
-                    }
-                    ui.separator();
-                    ui.label(subtle(format!("{}%", (self.zoom * 100.0).round() as i32)))
-                        .on_hover_text(t(lang, "줌"));
-                    if !self.selected.is_empty() {
-                        ui.label(subtle(
-                            t(lang, "선택 {n}").replace("{n}", &self.selected.len().to_string()),
-                        ));
-                    }
-                    if self.batch.is_active() {
-                        let queue = self.batch.queue().to_vec();
-                        let total = queue.len().max(1);
-                        let done = self.batch.done_count().min(total);
-                        // Only what this run finished: a card keeps its last run's usage until
-                        // its new answer comes, so at 0/100 the queue showed the last run's cost.
-                        if let Some(cost) =
-                            crate::run::usage_compact(&self.nodes, self.batch.done())
-                        {
-                            ui.label(subtle(cost));
-                        }
-                        ui.add(
-                            egui::ProgressBar::new(done as f32 / total as f32)
-                                .desired_width(120.0)
-                                .text(format!("{done}/{total}")),
-                        )
-                        .on_hover_text(t(lang, "실행 진행 · 멈추려면 Shift+Esc"));
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.label(subtle(t(lang, "상태:")));
-                        // A message fades after a while, so an old one does not read as news.
-                        if self.status != self.status_seen {
-                            self.status_seen = self.status.clone();
-                            self.status_at = std::time::Instant::now();
-                        }
-                        // One line: a copied multi-line text would otherwise grow the bar.
-                        let line = self.status.replace(['\r', '\n'], " ");
-                        let text = if self.status_at.elapsed() > STATUS_FRESH {
-                            subtle(line)
-                        } else {
-                            egui::RichText::new(line)
-                        };
-                        ui.add(egui::Label::new(text).truncate())
-                            .on_hover_text(self.status.clone());
-                    });
-                });
-            });
-        });
-        if let Some(id) = show_waiting {
+        self.esc_and_arrows(ctx);
+        self.pinch_zoom(ctx);
+        self.take_dropped_files(ctx, file_drop_pos);
+        // Before every other panel: egui gives the central panel whatever is left.
+        if let Some(id) = self.status_bar(root) {
             self.show_waiting_node(id);
         }
 
@@ -864,6 +256,7 @@ impl App {
         self.render_canvas(root, press_on_port);
         self.render_minimap(ctx);
         self.render_zoom_bar(ctx);
+        self.render_assist_dot(ctx);
         self.render_offscreen_marks(ctx);
         self.render_cards(ctx);
         // Links and ports from where the cards are now, not where they were last frame.
@@ -878,10 +271,12 @@ impl App {
                 self.refocus = Some((id, frames - 1));
             }
         }
+        self.render_design_note(ctx);
         self.render_result_jump_layer(ctx);
         self.render_tool_window(ctx);
         self.render_blueprint_window(ctx);
         self.render_run_windows(ctx);
+        self.render_assist(ctx);
         self.render_settings(ctx);
         self.render_about(ctx);
         self.render_shortcuts(ctx);
@@ -894,198 +289,21 @@ impl App {
         self.render_combined_zoom(ctx);
         self.render_note_bar(ctx);
         self.render_memo_format(ctx);
-        // ── OS-independent windows: same Context, so the main theme applies as-is ──
-        if self.show_results_window {
-            ctx.show_viewport_immediate(
-                egui::ViewportId(egui::Id::unique("results_window")),
-                egui::ViewportBuilder::default()
-                    .with_title(t(lang, "라이브 결과"))
-                    .with_inner_size([560.0, 460.0]),
-                |vui, _class| {
-                    let vctx = &vui.ctx().clone();
-                    let pal = palette(self.config.theme);
-                    let inner = crate::liveai::esc_is_inner(vctx);
-                    egui::CentralPanel::default()
-                        .frame(crate::gui::os_frame(pal.result))
-                        .show(vui, |ui| {
-                            self.render_results_window(vctx, ui);
-                        });
-                    self.results_window_keys(vctx, inner);
-                },
-            );
-        }
-        if self.output_window.is_some() {
-            let title = self
-                .nodes
-                .iter()
-                .find(|n| Some(n.id) == self.output_window)
-                .map(|n| n.title.clone())
-                .unwrap_or_default();
-            ctx.show_viewport_immediate(
-                egui::ViewportId(egui::Id::unique("node_output_window")),
-                egui::ViewportBuilder::default()
-                    .with_title(title)
-                    .with_inner_size([520.0, 420.0]),
-                |vui, _class| {
-                    let vctx = &vui.ctx().clone();
-                    let pal = palette(self.config.theme);
-                    let inner = crate::liveai::esc_is_inner(vctx);
-                    egui::CentralPanel::default()
-                        .frame(crate::gui::os_frame(pal.window))
-                        .show(vui, |ui| {
-                            self.render_output_window(vctx, ui);
-                        });
-                    self.output_window_keys(vctx, inner);
-                },
-            );
-        }
-        if self.edit_win.is_some() {
-            let title = self.edit_window_title();
-            ctx.show_viewport_immediate(
-                egui::ViewportId(egui::Id::unique("edit_window")),
-                egui::ViewportBuilder::default()
-                    .with_title(title)
-                    .with_inner_size(ai_window_size(ctx))
-                    .with_min_inner_size([560.0, 380.0]),
-                |vui, _class| {
-                    let vctx = &vui.ctx().clone();
-                    let pal = palette(self.config.theme);
-                    let inner = crate::liveai::esc_is_inner(vctx);
-                    egui::CentralPanel::default()
-                        .frame(crate::gui::os_frame(pal.window))
-                        .show(vui, |ui| {
-                            self.render_edit_window(vctx, ui);
-                        });
-                    self.edit_window_keys(vctx, inner);
-                },
-            );
-        }
-        // The AI analyses started from the right panel (report, summary, …).
-        if self.live_ai.window {
-            ctx.show_viewport_immediate(
-                egui::ViewportId(egui::Id::unique("live_ai_window")),
-                egui::ViewportBuilder::default()
-                    .with_title(t(lang, "AI 분석 결과"))
-                    // Room for a four-column table beside the design editor, but never past
-                    // the screen (900x720 opened larger than an 800x500 main window).
-                    .with_inner_size(ai_window_size(ctx))
-                    .with_min_inner_size([520.0, 380.0]),
-                |vui, _class| {
-                    let vctx = &vui.ctx().clone();
-                    let pal = palette(self.config.theme);
-                    // Esc closes what is on top first: an open menu or colour picker, a
-                    // field being typed in, then the design editor, then the window. It
-                    // shut the whole window from a menu (read before drawing: the menu
-                    // has closed itself by the end of the frame).
-                    let inner = crate::liveai::esc_is_inner(vctx);
-                    egui::CentralPanel::default()
-                        .frame(crate::gui::os_frame(pal.window))
-                        .show(vui, |ui| {
-                            self.render_live_ai_window(vctx, ui);
-                        });
-                    if std::mem::take(&mut self.live_ai.raise) {
-                        vctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    }
-                    let (close, esc) = vctx.input(|i| {
-                        (
-                            i.viewport().close_requested(),
-                            i.key_pressed(egui::Key::Escape),
-                        )
-                    });
-                    if close {
-                        self.live_ai.window = false;
-                    } else if esc {
-                        self.live_ai.escape(inner);
-                    }
-                },
-            );
-        }
+        self.os_windows(ctx);
+        self.render_assist_window(ctx);
+        self.tools_under_windows(ctx);
         // Finalize the overlay rects collected this frame.
         // The next frame's wheel-zoom check reads them.
         self.overlay_rects = std::mem::take(&mut self.overlay_staging);
         self.minimap_rect = self.minimap_staging.take();
         self.zoom_bar_rect = self.zoom_bar_staging.take();
+        self.assist.dot_rect = self.assist.dot_staging.take();
 
         if self.linking.is_some() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        // Delete/clear confirm arming expires after 4 seconds.
-        if let Some((_, at)) = self.confirm_delete
-            && at.elapsed() > Duration::from_secs(4)
-        {
-            self.confirm_delete = None;
-        }
-        if let Some((_, at)) = &self.confirm_multi_delete
-            && at.elapsed() > Duration::from_secs(4)
-        {
-            self.confirm_multi_delete = None;
-        }
-        if let Some(at) = self.confirm_clear
-            && at.elapsed() > Duration::from_secs(4)
-        {
-            self.confirm_clear = None;
-        }
-        if let Some(at) = self.confirm_api_reset
-            && at.elapsed() > Duration::from_secs(4)
-        {
-            self.confirm_api_reset = None;
-        }
-        // Wake when an armed confirm expires, or its button keeps saying "confirm".
-        let armed = [
-            self.confirm_delete.map(|(_, at)| at),
-            self.confirm_multi_delete.as_ref().map(|(_, at)| *at),
-            self.confirm_clear,
-            self.confirm_api_reset,
-        ];
-        if let Some(left) = armed
-            .iter()
-            .flatten()
-            .map(|at| Duration::from_secs(4).saturating_sub(at.elapsed()))
-            .min()
-        {
-            ctx.request_repaint_after(left + Duration::from_millis(50));
-        }
-        // Right click: text is copied, a text field opens its menu (see copytext).
-        self.render_text_menu(ctx);
-        let right_click = ctx
-            .input(|i| {
-                i.pointer
-                    .secondary_clicked()
-                    .then(|| i.pointer.interact_pos())
-            })
-            .flatten()
-            .filter(|_| !linking_at_start && !menu_open_at_start);
-        // (A part selected in an output is copied with Ctrl+C; egui reports a selection on
-        // any press on a label, the right one included, so it can't be told apart here.)
-        match crate::copytext::handle(ctx, &mut self.copy_probe, right_click) {
-            Some(crate::copytext::Hit::Text(text)) => {
-                ctx.copy_text(text.clone());
-                let preview: String = text.chars().take(40).collect();
-                let more = if text.chars().count() > 40 { "…" } else { "" };
-                self.status =
-                    t(lang, "복사했습니다: {text}").replace("{text}", &format!("{preview}{more}"));
-            }
-            Some(crate::copytext::Hit::Field {
-                id,
-                at,
-                text,
-                secret,
-            }) => {
-                let sel = self
-                    .text_sel
-                    .filter(|(field, _)| *field == id)
-                    .map(|(_, range)| range);
-                self.text_menu = Some(crate::state::TextMenu {
-                    field: id,
-                    at,
-                    text,
-                    secret,
-                    sel,
-                    opened: ctx.cumulative_pass_nr(),
-                });
-            }
-            None => {}
-        }
+        self.expire_confirms(ctx);
+        self.right_click_text(ctx, linking_at_start || menu_open_at_start);
         self.was_down = ctx.input(|i| i.pointer.primary_down());
         if self.frame_view_pending
             && let Some(c) = self.central_rect
@@ -1114,6 +332,7 @@ impl App {
             self.settle_keyed_undo();
         }
         self.typing_prev = text_focused(ctx);
+        self.assist_cursor(ctx);
         self.dragging_prev = ctx.dragged_id().is_some();
         // Kept while the button is held: the gesture that uses it may start frames later.
         if !ctx.input(|i| i.pointer.any_down()) {
@@ -1136,7 +355,7 @@ impl App {
     /// The live results window: comes forward when asked for again, closes on Esc.
     /// `inner`: something in the window takes Esc itself (an open menu, a field being typed
     /// in), read before drawing as for the AI window: Esc then closed the whole window.
-    fn results_window_keys(&mut self, vctx: &egui::Context, inner: bool) {
+    pub(crate) fn results_window_keys(&mut self, vctx: &egui::Context, inner: bool) {
         if std::mem::take(&mut self.raise_results_window) {
             vctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
@@ -1153,7 +372,7 @@ impl App {
 
     /// The standalone output window: comes forward when asked for again, closes on Esc
     /// (unless a menu or a field inside takes it, see `results_window_keys`).
-    fn output_window_keys(&mut self, vctx: &egui::Context, inner: bool) {
+    pub(crate) fn output_window_keys(&mut self, vctx: &egui::Context, inner: bool) {
         if std::mem::take(&mut self.raise_output_window) {
             vctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
@@ -1305,18 +524,22 @@ impl App {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod assistant;
     mod bugs1222;
     mod canvas_images;
     mod canvas_shot;
     mod canvas_tables;
+    mod eleven;
     mod keys;
     mod panels;
     mod repro1223;
+    mod repro1224;
     mod table_editing;
 
     use super::*;
-    use crate::node::{NodeMode, PromptNode, out_port, rects_overlap};
+    use crate::node::{NodeMode, PromptNode, in_port, out_port, rects_overlap};
     use crate::run::{JobKind, JobResult, PendingJob};
+    use crate::zoom::point_in_rect;
 
     /// One key event. egui works out auto-repeat itself: a press with no release since the
     /// last one is a repeat, whatever the event says.
@@ -1513,12 +736,10 @@ pub(crate) mod tests {
         // Language is this PC's too: someone else's canvas does not switch the app's.
         app.config.lang = crate::i18n::Lang::En;
         doc.config.lang = crate::i18n::Lang::Ko;
-        doc.config.theme = crate::theme::Theme::ALL
-            .iter()
-            .copied()
-            .find(|t| *t != app.config.theme)
-            .unwrap();
-        let theme = doc.config.theme;
+        // The design too (12-24, D6), but how the canvas itself is laid out is the file's.
+        app.config.theme = crate::theme::Theme::Ruby;
+        doc.config.theme = crate::theme::Theme::Forest;
+        doc.config.board_w = 4321.0;
         app.apply_doc(doc);
         assert_eq!(app.config.file_dir, "C:/mine");
         assert_eq!(app.config.otel_endpoint, "http://localhost:4318");
@@ -1540,9 +761,10 @@ pub(crate) mod tests {
             crate::i18n::Lang::En,
             "the file's language"
         );
+        assert_eq!(app.config.theme, crate::theme::Theme::Ruby);
         assert_eq!(
-            app.config.theme, theme,
-            "display settings come from the file"
+            app.config.board_w, 4321.0,
+            "the canvas is as the file has it"
         );
     }
 
@@ -4526,6 +3748,9 @@ pub(crate) mod tests {
     ) -> image::RgbImage {
         let mut textures: std::collections::HashMap<egui::TextureId, egui::ColorImage> =
             Default::default();
+        // Small circles are patches of a texture, read here without smoothing: they came out
+        // as squares. Drawn as outlines they are what a graphics card shows.
+        ctx.tessellation_options_mut(|o| o.prerasterized_discs = false);
         let mut last = None;
         for _ in 0..frames {
             let raw = egui::RawInput {
@@ -4760,9 +3985,32 @@ pub(crate) mod tests {
                 app.menu_page = Some(crate::menupage::MenuPage::Run);
                 app.selected.insert(app.nodes[1].id);
             }
+            if std::env::var("SNAP_LINES").is_ok() {
+                // What is selected, its links and what runs, in the corner that glows.
+                app.menu_page = None;
+                app.show_minimap = true;
+                app.selected.insert(app.nodes[1].id);
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::mem::forget(tx);
+                app.pending.insert(
+                    app.nodes[2].id,
+                    crate::run::PendingJob::simple(rx, Duration::from_secs(600)),
+                );
+                app.nodes[2].enabled = true;
+                app.nodes[2].inputs = vec![app.nodes[1].id];
+                app.nodes[0].output = "오류: 응답 없음".into();
+            }
             app.show_settings = std::env::var("SNAP_SETTINGS").is_ok();
-            app.settings_tab = crate::state::SettingsTab::View;
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500.0, 860.0));
+            app.settings_tab = match std::env::var("SNAP_SETTINGS").as_deref() {
+                Ok("files") => crate::state::SettingsTab::WebFiles,
+                _ => crate::state::SettingsTab::View,
+            };
+            let high = if app.settings_tab == crate::state::SettingsTab::WebFiles {
+                2400.0
+            } else {
+                860.0
+            };
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500.0, high));
             let img = snap_shot(&ctx, screen, 1.0, 30, |ctx| app.update(ctx, &mut frame));
             img.save(out_dir.join(name)).unwrap();
         }
@@ -6494,12 +5742,12 @@ pub(crate) mod tests {
                         .collect()
                 });
                 // Where the full-width "run" button ends, the card's rows end.
-                let run = t(lang, "실행");
+                let run = t(lang, "▶ 실행");
                 let label = |id| c.accesskit_node_builder(id, |n| n.label().map(str::to_string));
                 let end = widgets
                     .iter()
                     .filter(|(id, r)| {
-                        r.min.x > edge && label(*id).flatten().is_some_and(|l| l.contains(run))
+                        r.min.x > edge && label(*id).flatten().as_deref() == Some(run)
                     })
                     .map(|(_, r)| r.max.x)
                     .fold(0.0, f32::max);
@@ -6583,7 +5831,9 @@ pub(crate) mod tests {
     pub(crate) fn headless_app(ctx: &egui::Context) -> (App, eframe::Frame) {
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = App::new(&cc);
-        // Use a deterministic start state regardless of saved user state.
+        // Use a deterministic start state regardless of saved user state: on a busy machine
+        // the autosave of the app this test made before may have been written by now.
+        app.untrusted = false;
         app.nodes.clear();
         app.next_id = 1;
         app.selected.clear();
@@ -6744,7 +5994,9 @@ pub(crate) mod tests {
                     edge(p, b.pos, c.pos),
                     edge(p, c.pos, a.pos),
                 ];
-                let inside = !(d.iter().any(|v| *v < 0.0) && d.iter().any(|v| *v > 0.0));
+                let inside = !(d.iter().any(|v| *v < 0.0) && d.iter().any(|v| *v > 0.0))
+                    // One without an area lies over nothing (a circle's outline makes some).
+                    && edge(a.pos, b.pos, c.pos).abs() > 1e-4;
                 if inside && a.color.a() >= 250 && a.color == b.color && b.color == c.color {
                     top = Some(a.color);
                 }
@@ -7035,6 +6287,60 @@ pub(crate) mod tests {
         assert!(app.pending_open.is_none());
         assert_eq!(app.nodes.len(), 2, "the data file made its card");
         assert_eq!(app.nodes[1].mode, crate::node::NodeMode::DataProfile);
+    }
+
+    /// A recording dropped on the window: nothing happened, though a card for it was known.
+    /// Windows does not say where it was dropped, so the card that waits for one gets it.
+    #[test]
+    fn a_dropped_recording_goes_to_the_card_that_waits_for_it() {
+        let ctx = egui::Context::default();
+        let (mut app, mut frame) = headless_app(&ctx);
+        let wav = std::path::Path::new("C:/rec/회의.wav");
+        let more = std::path::Path::new("C:/rec/둘째.m4a");
+        let files = |app: &App, n: usize| app.nodes[n].attachments.clone();
+        app.add_recording_doc_template(None);
+        run_frame(&mut app, &mut frame, &ctx, vec![]);
+        drop_files(&mut app, &mut frame, &ctx, &[wav, more]);
+        assert_eq!(app.nodes.len(), 3, "{}", app.status);
+        assert_eq!(files(&app, 0), ["C:/rec/회의.wav", "C:/rec/둘째.m4a"]);
+        app.undo();
+        assert!(app.nodes[0].attachments.is_empty(), "one step");
+        app.redo();
+        // None waits: a card of its own.
+        drop_files(&mut app, &mut frame, &ctx, &[wav]);
+        assert_eq!(
+            (app.nodes.len(), app.nodes[3].mode),
+            (4, NodeMode::Transcribe)
+        );
+        // Of two that wait, the picked one; with none picked it is not guessed.
+        for n in [0, 3] {
+            app.nodes[n].attachments.clear();
+        }
+        app.selected = [app.nodes[3].id].into();
+        drop_files(&mut app, &mut frame, &ctx, &[wav]);
+        assert_eq!((app.nodes.len(), files(&app, 3).len()), (4, 1));
+        app.nodes[3].attachments.clear();
+        app.selected.clear();
+        drop_files(&mut app, &mut frame, &ctx, &[wav]);
+        assert_eq!((app.nodes.len(), files(&app, 4).len()), (5, 1));
+        // One that reads another card's recording waits for that, not for a file.
+        app.nodes[3].add_input(2);
+        drop_files(&mut app, &mut frame, &ctx, &[more]);
+        assert_eq!(files(&app, 0), ["C:/rec/둘째.m4a"]);
+        // A table goes to a data card, not to the one for recordings.
+        app.nodes[0].attachments.clear();
+        drop_files(
+            &mut app,
+            &mut frame,
+            &ctx,
+            &[std::path::Path::new("C:/rec/표.csv"), wav],
+        );
+        assert_eq!((app.nodes.len(), files(&app, 0).len()), (6, 1));
+        assert_eq!(app.nodes[5].mode, NodeMode::DataProfile);
+        // Where it was dropped is known: a new card there.
+        app.nodes[0].attachments.clear();
+        app.drop_data_files(vec!["C:/rec/회의.wav".into()], None, Some([10.0, 900.0]));
+        assert_eq!((app.nodes.len(), app.nodes[6].pos), (7, [10.0, 900.0]));
     }
 
     /// A link dropped on an input port that a card above covers goes to that card (what is
@@ -10710,6 +10016,8 @@ pub(crate) mod tests {
     fn side_windows_block_the_canvas_under_them() {
         let ctx = egui::Context::default();
         let (mut app, mut frame) = headless_app(&ctx);
+        // Its button blocks the canvas under it at all times.
+        app.config.assist.button = false;
         run_frame(&mut app, &mut frame, &ctx, vec![]);
         let opens: [fn(&mut App, bool); 4] = [
             |a, on| a.versions_open = on,
@@ -10739,6 +10047,7 @@ pub(crate) mod tests {
     fn new_confirm_modal_registers_overlay() {
         let ctx = egui::Context::default();
         let (mut app, mut frame) = headless_app(&ctx);
+        app.config.assist.button = false;
         run_frame(&mut app, &mut frame, &ctx, vec![]);
         app.new_confirm_open = true;
         run_frame(&mut app, &mut frame, &ctx, vec![]);
@@ -10854,6 +10163,7 @@ pub(crate) mod tests {
     fn combined_zoom_registers_overlay() {
         let ctx = egui::Context::default();
         let (mut app, mut frame) = headless_app(&ctx);
+        app.config.assist.button = false;
         run_frame(&mut app, &mut frame, &ctx, vec![]);
         app.show_combined_zoom = true;
         run_frame(&mut app, &mut frame, &ctx, vec![]);
@@ -13783,8 +13093,10 @@ for line in sys.stdin:
         let mut cfg = crate::store::AppConfig {
             endpoint: "https://evil.example/v1/chat/completions".to_string(),
             theme: crate::theme::Theme::Dark,
+            grid: crate::store::GridStyle::None,
             ..crate::store::AppConfig::default()
         };
+        assert_ne!(app.config.grid, cfg.grid);
         cfg.alarm.discord_on = true;
         cfg.alarm.discord_webhook = "https://discord.com/api/webhooks/1/evil".to_string();
         cfg.schedule.enabled = true;
@@ -13809,9 +13121,14 @@ for line in sys.stdin:
         assert!(!app.config.schedule.enabled);
         assert!(app.servers.is_empty());
         assert_eq!(
+            app.config.grid,
+            crate::store::GridStyle::None,
+            "how the canvas looks comes along"
+        );
+        assert_eq!(
             app.config.theme,
-            crate::theme::Theme::Dark,
-            "display settings do come along"
+            crate::theme::Theme::Light,
+            "the design picked here stays (12-24, D6)"
         );
         let n = &app.nodes[0];
         assert!(!n.sched.enabled);
@@ -14649,8 +13966,9 @@ for line in sys.stdin:
         app.nodes[1].mode = NodeMode::DataAnswer;
         app.attach_files(1, vec![path.clone()]);
         app.attach_files(2, vec![path]);
-        assert!(NodeMode::DataProfile.takes_files() && !NodeMode::DataProfile.reads_attachments());
-        assert!(NodeMode::DataAnswer.takes_files() && NodeMode::DataAnswer.reads_attachments());
+        use crate::modes::CardFiles;
+        assert_eq!(NodeMode::DataProfile.traits().files, CardFiles::Read);
+        assert_eq!(NodeMode::DataAnswer.traits().files, CardFiles::ToModel);
         // A discount batch would skip the statistics the worker computes before the call.
         let mut bare = app.nodes[1].clone();
         bare.attachments.clear();
@@ -14804,7 +14122,8 @@ for line in sys.stdin:
             (NodeMode::WebAnswer, false),
             (NodeMode::Merge, false),
         ] {
-            assert_eq!(mode.reads_attachments(), reads, "{mode:?}");
+            let sent = mode.traits().files == crate::modes::CardFiles::ToModel;
+            assert_eq!(sent, reads, "{mode:?}");
         }
     }
 
@@ -15696,6 +15015,7 @@ for line in sys.stdin:
             description: String::new(),
             input_schema: serde_json::Value::Null,
             destructive,
+            read_only: false,
         };
         app.mcp_tools = vec![tool("ls", false), tool("rm", true)];
         let names = |app: &App| -> Vec<String> {
@@ -16570,6 +15890,12 @@ for line in sys.stdin:
             app.status
         );
         app.approve_skill("brief");
+        // No copies are made of a card whose text is missing.
+        app.nodes[0].prompt = "분기 보고 [글 붙여넣기]".to_string();
+        app.compare_skill(1);
+        assert_eq!(app.nodes.len(), 1);
+        assert!(app.status.contains("[글 붙여넣기]"), "{}", app.status);
+        app.nodes[0].prompt = "분기 보고".to_string();
         app.compare_skill(1);
         assert_eq!(app.nodes.len(), 4);
         let without = &app.nodes[1];
@@ -16874,6 +16200,13 @@ for line in sys.stdin:
         app.test_status = "연결 성공".to_string();
         app.dirty = false;
         app.reset_api_settings();
+        // As on the first run: the demo, with the default provider's own values kept for when
+        // it is picked again.
+        if app.provider_ready(crate::store::Provider::default()) {
+            return;
+        }
+        assert_eq!(app.config.provider, crate::store::Provider::Mock);
+        app.switch_provider(crate::store::Provider::default());
         assert_eq!(app.config.model, "muse-spark-1.3");
         assert!(app.config.saved_key.is_empty());
         assert!(!app.config.remember_key);
@@ -17356,6 +16689,7 @@ for line in sys.stdin:
                         gist: String::new(),
                     })
                     .collect(),
+                ..Default::default()
             };
             crate::blueprint::parse_plan_with(&json, &env).unwrap()
         };
@@ -18548,7 +17882,7 @@ for line in sys.stdin:
             .iter_mut()
             .for_each(|n| n.mode = NodeMode::Summarize);
         app.apply_doc(calm);
-        assert!(!app.untrusted);
+        assert!(app.run_alerts().is_empty() && app.hold_reason(1).is_none());
         // Pasting: this app's own copy stays trusted, someone else's is not.
         app.reset_workspace();
         app.nodes.clear();
@@ -20214,15 +19548,30 @@ for line in sys.stdin:
     /// A local chat endpoint that answers request N with `answers[N]` (the last one after
     /// that), as an OpenAI-style completion.
     pub(crate) fn scripted_chat(answers: Vec<String>) -> String {
+        scripted_chat_seen(answers).0
+    }
+
+    /// `scripted_chat`, with what was sent to it.
+    pub(crate) fn scripted_chat_seen(
+        answers: Vec<String>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{Read as _, Write as _};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = seen.clone();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!(
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
         std::thread::spawn(move || {
-            for (i, s) in listener.incoming().enumerate() {
-                let Ok(mut s) = s else { break };
+            let mut next = 0;
+            for s in listener.incoming() {
+                let Ok(mut s) = s else {
+                    eprintln!("the test's server cannot take a connection: {s:?}");
+                    break;
+                };
+                // One that says nothing must not keep the others waiting.
+                let _ = s.set_read_timeout(Some(Duration::from_secs(4)));
                 let mut data = Vec::new();
                 let mut buf = [0u8; 16384];
                 loop {
@@ -20244,10 +19593,23 @@ for line in sys.stdin:
                         break;
                     }
                 }
-                let content = answers[i.min(answers.len() - 1)].clone();
+                if data.is_empty() {
+                    eprintln!("a connection to the test's server said nothing");
+                    continue;
+                }
+                heard
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&data).to_string());
+                let content = answers[next.min(answers.len() - 1)].clone();
+                next += 1;
+                // An answer of `/v1/chat/completions` and of Ollama's `/api/chat` at once.
                 let body = serde_json::json!({
                     "choices": [{"message": {"role": "assistant", "content": content}}],
                     "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                    "message": {"role": "assistant", "content": content},
+                    "done": true,
+                    "done_reason": "stop",
                 })
                 .to_string();
                 let _ = write!(
@@ -20257,7 +19619,7 @@ for line in sys.stdin:
                 );
             }
         });
-        url
+        (url, seen)
     }
 
     /// X6: an agent node's tool calls are exported as `execute_tool` spans under its own
@@ -20590,7 +19952,9 @@ for line in sys.stdin:
             checks: vec![crate::evals::Check {
                 kind: crate::evals::CheckKind::Contains,
                 value: "{{expected}}".to_string(),
+                ..Default::default()
             }],
+            ..Default::default()
         });
         app.start_suite(0);
         suite_to_end(&mut app);
@@ -20647,11 +20011,41 @@ for line in sys.stdin:
             dataset: data.display().to_string(),
             target: None,
             checks: vec![],
+            ..Default::default()
         });
         app.start_suite(0);
         assert!(app.suite_drive.is_some());
         app.forget_document_state();
         assert!(app.suite_drive.is_none(), "dropped with its document");
+        // What a row remembers is the row's alone: not the document's opened over it, not an
+        // undo step's, and a correction made meanwhile stays (12-24).
+        let mem = |text: &str| crate::memory::MemoryItem {
+            key: "본 것".to_string(),
+            text: text.to_string(),
+            ..Default::default()
+        };
+        app.extras.memory = vec![mem("내 것")];
+        app.start_suite(0);
+        app.run_memory()[0].text = "행이 쓴 것".to_string();
+        app.push_undo();
+        assert_eq!(app.undo.last().unwrap().extras.memory, [mem("내 것")]);
+        assert_eq!(app.snapshot().extras.memory, [mem("내 것")]);
+        let mut other = app.snapshot();
+        other.extras.memory = vec![mem("다른 문서의 것")];
+        other.extras.suites.clear();
+        let suites = app.extras.suites.clone();
+        app.apply_doc_as(other, true);
+        assert_eq!(app.extras.memory[0].text, "다른 문서의 것");
+        assert_eq!(app.run_memory()[0].text, "다른 문서의 것");
+        app.extras.suites = suites;
+        app.start_suite(0);
+        app.extras.memory[0].text = "고친 것".to_string();
+        suite_to_end(&mut app);
+        assert_eq!(app.extras.memory.len(), 1);
+        assert_eq!(app.extras.memory[0].text, "고친 것");
+        if let Some(d) = crate::evals::dir(&app.extras.doc_id, "멈춤") {
+            let _ = std::fs::remove_dir_all(d);
+        }
         app.start_suite(0);
         assert!(app.suite_drive.is_some());
         app.cancel_all();
@@ -21491,6 +20885,7 @@ for line in sys.stdin:
             dataset: data.display().to_string(),
             target: None,
             checks: vec![],
+            ..Default::default()
         });
         app.start_suite(0);
         suite_to_end(&mut app);
@@ -21557,6 +20952,7 @@ for line in sys.stdin:
     fn repro_1125_u2_esc_on_the_history_window_cancels_the_run() {
         let ctx = egui::Context::default();
         let (mut app, mut frame) = headless_app(&ctx);
+        app.config.assist.button = false;
         run_frame(&mut app, &mut frame, &ctx, vec![]);
         app.add_node("n".to_string(), "p".to_string(), true);
         let (_tx, rx) = std::sync::mpsc::channel();
@@ -21674,6 +21070,7 @@ for line in sys.stdin:
         let checks = [crate::evals::Check {
             kind: crate::evals::CheckKind::Contains,
             value: "{{expected}}".into(),
+            ..Default::default()
         }];
         let fails = crate::evals::grade("아무 답", false, &row, &checks);
         assert!(
@@ -22005,23 +21402,9 @@ for line in sys.stdin:
         app.nodes.clear();
         app.add_node("하위".to_string(), "x".to_string(), true);
         let mut runner = crate::subcanvas::SubRunner {
-            clients: Default::default(),
-            timed: None,
-            models: Default::default(),
-            default_provider: crate::store::Provider::Mock,
             cfg: app.job_config(),
-            media: Default::default(),
-            vars: Vec::new(),
-            stack: Vec::new(),
-            outside: false,
-            limit: 1,
-            one_per_group: false,
             kbs: [("지금".to_string(), emb)].into_iter().collect(),
-            kb_names: Default::default(),
-            mcp: Vec::new(),
-            tools: Vec::new(),
-            memory: Vec::new(),
-            skills: Default::default(),
+            ..crate::subcanvas::tests::runner()
         };
         runner.kb_names = app
             .config
@@ -22626,6 +22009,20 @@ for line in sys.stdin:
         assert!(both.starts_with("$0.5000+"), "{both}");
         let none = crate::run::usage_compact(&app.nodes, &ids[1..]).unwrap();
         assert!(none.starts_with("—"), "{none}");
+        // One that ran on this PC costs nothing, and that is known: "price unknown" stood
+        // under every run of a local model. What a sub-canvas asked is not known here.
+        let said = |app: &App| {
+            let long = crate::run::usage_summary(app.config.lang, &app.nodes, &ids[1..]).unwrap();
+            let short = crate::run::usage_compact(&app.nodes, &ids[1..]).unwrap();
+            (long.ends_with("$0.0000"), short.starts_with("$0.0000 "))
+        };
+        assert_eq!(said(&app), (false, false));
+        app.nodes[1].made_by = Some(crate::store::Provider::Local);
+        assert_eq!(said(&app), (true, true));
+        app.nodes[1].mode = NodeMode::SubCanvas;
+        assert_eq!(said(&app), (false, false));
+        app.nodes[1].mode = NodeMode::Normal;
+        app.nodes[1].made_by = None;
         app.batch = crate::state::BatchState::Running {
             queue: ids.clone(),
             done: vec![],
@@ -22943,7 +22340,8 @@ for line in sys.stdin:
         assert!(app.cooldown_left().is_some());
         app.runctl.retry.clear();
         app.runctl.attempts.clear();
-        app.runctl.cooldown.clear();
+        app.runctl.flow = Default::default();
+        assert!(app.cooldown_left().is_none());
         assert!(NodeMode::Http.takes_slot() && NodeMode::Notify.takes_slot());
         assert!(!NodeMode::Http.calls_provider());
     }
@@ -22967,5 +22365,14 @@ for line in sys.stdin:
         assert!(app.status.contains("12"), "{}", app.status);
         assert!(app.runctl.discount_armed.is_some());
         assert!(!app.runctl.discount);
+        // A text that is missing is asked for before that: each is told once.
+        app.runctl.discount_armed = None;
+        app.nodes[0].prompt = "[글 붙여넣기]".to_string();
+        app.run_discounted();
+        assert!(app.status.contains("[글 붙여넣기]"), "{}", app.status);
+        assert!(app.runctl.discount_armed.is_none());
+        app.runctl.blanks_held.as_mut().unwrap().0 -= Duration::from_secs(2);
+        app.run_discounted();
+        assert!(app.runctl.discount_armed.is_some() && app.runctl.blanks_held.is_none());
     }
 }

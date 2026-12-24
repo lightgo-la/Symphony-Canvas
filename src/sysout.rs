@@ -429,9 +429,8 @@ fn spelled(raw: &str, folders: &KnownFolders) -> Result<PathBuf, String> {
     if drive || rooted {
         return Ok(real_path(&native(&text)));
     }
-    if !cfg!(windows)
-        && let Some(rest) = text.strip_prefix(r"~\")
-    {
+    // On Windows too: a copied card has the person's own folder that way (12-24).
+    if let Some(rest) = text.strip_prefix(r"~\") {
         return Ok(real_path(&home().join(native(rest))));
     }
     let (head, tail) = text.split_once('\\').unwrap_or((&text, ""));
@@ -780,10 +779,14 @@ fn clean_name(name: &str) -> String {
     kept.trim().trim_end_matches(['.', ' ']).to_string()
 }
 
-/// A drive or network path (on macOS one from the root or home folder). A network one must
-/// reach [`spelled`], which refuses it, rather than lose its slashes and become a file name.
+/// A drive or network path, one from the home folder, or (but on Windows) from the root. A
+/// network one must reach [`spelled`], which refuses it, rather than lose its slashes and
+/// become a file name.
 fn is_full_path(word: &str) -> bool {
-    if !cfg!(windows) && (word.starts_with("~/") || word.len() > 1 && word.starts_with('/')) {
+    if word.starts_with("~/")
+        || word.starts_with(r"~\")
+        || !cfg!(windows) && word.len() > 1 && word.starts_with('/')
+    {
         return true;
     }
     let bytes = word.as_bytes();
@@ -1197,6 +1200,25 @@ mod tests {
         assert!(
             target("바탕화면/data.ini").is_ok(),
             "other .ini files are data"
+        );
+    }
+
+    /// A copied card's place, with `~` for the person's own folder, is that folder: on
+    /// Windows it was a folder named `~` on the desktop (12-24).
+    #[test]
+    fn a_place_in_the_home_folder_is_there() {
+        let want = real_path(&home()).join("pc_never_made").join("a.txt");
+        for said in ["~/pc_never_made/a.txt", r"~\pc_never_made\a.txt"] {
+            assert_eq!(target(said).unwrap(), want);
+            assert_eq!(
+                targets(&format!("{said}로 저장해줘"), "t").unwrap(),
+                std::slice::from_ref(&want)
+            );
+        }
+        let out = target(r"~\..\pc_never_made\a.txt");
+        assert!(
+            out.is_err() || !out.unwrap().starts_with(home()),
+            "`..` is not hidden"
         );
     }
 

@@ -15,6 +15,16 @@ env:
   RUST_VERSION: 1.98.1
 
 jobs:
+  # The commit of a tag need not have been on a branch, whose pushes are tested (ci.yml).
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - run: cargo test --locked --no-fail-fast
+
   macos:
     runs-on: macos-15
     steps:
@@ -110,6 +120,23 @@ jobs:
           Copy-Item target/release/prompt_canvas_gui.exe dist/SymphonyCanvas.exe
           Copy-Item LICENSE, NOTICE, THIRD_PARTY_NOTICES.txt dist/
           Compress-Archive -Path dist/* -DestinationPath "SymphonyCanvas-v$version-windows-${{ matrix.arch }}.zip"
+      # The same files as a setup program. Inno Setup is taken at one version and checked: it
+      # writes what people install.
+      - name: Setup program
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
+          Invoke-WebRequest $url -OutFile inno.exe
+          if ((Get-FileHash inno.exe).Hash -ne 'A549929319F9120716677C685535CA4671E4B937B5FDC87E2585F32D8EB30E8C') {
+            throw 'not the Inno Setup expected'
+          }
+          Start-Process .\inno.exe -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=`"$PWD\inno`""
+          & .\inno\ISCC.exe /Qp "/DVersion=$version" "/DArch=${{ matrix.arch }}" "/DSource=$PWD\dist" "/O$PWD" packaging\windows\setup.iss
+          if ($LASTEXITCODE) { throw "ISCC ended with $LASTEXITCODE" }
+          & .\packaging\windows\check_setup.ps1 -Version $version -Exe dist\SymphonyCanvas.exe `
+            -Setup "$PWD\SymphonyCanvas-v$version-windows-${{ matrix.arch }}-setup.exe"
       # The exe is for this processor, needs no Visual C++ runtime, and its window stays open.
       - name: Start the app
         shell: powershell
@@ -184,7 +211,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows-${{ matrix.arch }}
-          path: SymphonyCanvas-*.zip
+          path: |
+            SymphonyCanvas-*.zip
+            SymphonyCanvas-*-setup.exe
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
@@ -487,7 +516,7 @@ jobs:
 
   draft:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos-start, windows, linux-start, rhel-start, fedora-start, alpine-start, arch]
+    needs: [test, macos-start, windows, linux-start, rhel-start, fedora-start, alpine-start, arch]
     runs-on: ubuntu-latest
     permissions:
       contents: write

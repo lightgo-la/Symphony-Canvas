@@ -23,16 +23,18 @@ pub enum SttEngine {
     #[serde(rename = "openai")]
     OpenAi,
     Gemini,
+    ElevenLabs,
     /// Gnani.ai (Indian languages and en-IN only; no Korean).
     Gnani,
 }
 
 impl SttEngine {
-    pub const ALL: [SttEngine; 5] = [
+    pub const ALL: [SttEngine; 6] = [
         SttEngine::Rtzr,
         SttEngine::Clova,
         SttEngine::OpenAi,
         SttEngine::Gemini,
+        SttEngine::ElevenLabs,
         SttEngine::Gnani,
     ];
 
@@ -43,6 +45,7 @@ impl SttEngine {
             Self::Clova => "Naver CLOVA Speech",
             Self::OpenAi => "OpenAI",
             Self::Gemini => "Google Gemini",
+            Self::ElevenLabs => "ElevenLabs",
             Self::Gnani => "Gnani.ai",
         }
     }
@@ -64,11 +67,29 @@ pub enum TtsEngine {
     Windows,
     Gnani,
     Gemini,
+    ElevenLabs,
 }
 
 impl TtsEngine {
+    pub const ALL: [TtsEngine; 4] = [
+        TtsEngine::Windows,
+        TtsEngine::Gemini,
+        TtsEngine::ElevenLabs,
+        TtsEngine::Gnani,
+    ];
+
     pub fn is_default(&self) -> bool {
         *self == TtsEngine::Windows
+    }
+
+    /// Product names stay as they are in either language.
+    pub fn label(&self, lang: crate::i18n::Lang) -> &'static str {
+        match self {
+            Self::Windows => crate::i18n::t(lang, "Windows 음성"),
+            Self::Gemini => "Google Gemini",
+            Self::ElevenLabs => "ElevenLabs",
+            Self::Gnani => "Gnani.ai",
+        }
     }
 }
 
@@ -194,6 +215,13 @@ pub struct SpeechConfig {
     pub rtzr: RtzrConfig,
     #[serde(default)]
     pub clova: ClovaConfig,
+    /// Left out of the file until it is used: what a run's record is compared by holds these
+    /// settings, and an older record knows nothing of it.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::eleven::ElevenConfig::is_default"
+    )]
+    pub eleven: crate::eleven::ElevenConfig,
 }
 
 impl Default for SpeechConfig {
@@ -208,6 +236,7 @@ impl Default for SpeechConfig {
             gnani: GnaniSpeech::default(),
             rtzr: RtzrConfig::default(),
             clova: ClovaConfig::default(),
+            eleven: Default::default(),
         }
     }
 }
@@ -219,6 +248,8 @@ impl SpeechConfig {
         self.rtzr.client_secret.clear();
         self.clova.invoke_url.clear();
         self.clova.secret_key.clear();
+        self.eleven.api_key.clear();
+        self.eleven.voices.clear();
     }
 
     /// Every secret value, for scrubbing error texts.
@@ -228,6 +259,7 @@ impl SpeechConfig {
             &self.rtzr.client_secret,
             &self.clova.invoke_url,
             &self.clova.secret_key,
+            &self.eleven.api_key,
         ]
         .into_iter()
         .filter(|s| !s.trim().is_empty())
@@ -642,8 +674,10 @@ pub fn pause(wait: Duration, deadline: Instant, stop: &dyn Fn() -> bool) -> Resu
 
 /// The readable part of an error body, in any of the shapes the speech services send:
 /// `{"error":{message,code,type}}`, `{"error":"…","code","message"}`,
-/// `{"detail":{error_code,message}}`, `{"detail":"…"}`, `{"success":false,"message"}`,
-/// `{"code","msg"}` (RTZR), `{"result":"ERROR_…","message"}` (CLOVA). Else the body, cut.
+/// `{"detail":{error_code|code|status,message}}`, `{"detail":"…"}`,
+/// `{"detail":[{"loc":[…,"field"],"msg"}]}` (a value it does not take),
+/// `{"success":false,"message"}`, `{"code","msg"}` (RTZR), `{"result":"ERROR_…","message"}`
+/// (CLOVA). Else the body, cut.
 pub fn error_text(body: &str) -> String {
     let s = |v: &serde_json::Value| -> Option<String> {
         match v {
@@ -674,9 +708,15 @@ pub fn error_text(body: &str) -> String {
             let detail = &v["detail"];
             if detail.is_object() {
                 return join(
-                    s(&detail["error_code"]).or_else(|| s(&detail["code"])),
+                    s(&detail["error_code"])
+                        .or_else(|| s(&detail["code"]))
+                        .or_else(|| s(&detail["status"])),
                     s(&detail["message"]),
                 );
+            }
+            if let Some(first) = detail.as_array().and_then(|all| all.first()) {
+                let field = first["loc"].as_array().and_then(|loc| loc.last());
+                return join(field.and_then(s), s(&first["msg"]));
             }
             if let Some(d) = s(detail) {
                 return Some(d);
@@ -1077,11 +1117,15 @@ pub fn base_or<'a>(url: &'a str, default: &'a str) -> &'a str {
 
 impl crate::node::PromptNode {
     /// Uses a picture or speech service that bills for it: a speech-to-text node (every
-    /// engine bills, by the minute, the hour or the token), an audio node read by Gnani or
-    /// Gemini, or an image node on Gemini or OpenAI.
+    /// engine bills, by the minute, the hour or the token), an audio node that is not read
+    /// by a voice of this PC, or an image node on Gemini or OpenAI.
     /// Such a node counts against the run's budget and in its estimate like a model call.
     pub fn bills_media(&self) -> bool {
-        self.mode == crate::node::NodeMode::Transcribe || self.media_provider().is_some()
+        match self.mode {
+            crate::node::NodeMode::Transcribe => true,
+            crate::node::NodeMode::Audio => !self.tts_engine.is_default(),
+            _ => self.media_provider().is_some(),
+        }
     }
 }
 

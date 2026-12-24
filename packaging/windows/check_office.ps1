@@ -104,6 +104,20 @@ function New-ExcelForms {
         $book.SaveAs((Join-Path $Dir 'form_table.xlsx'), 51)
         $book.Close($false)
 
+        # A unit joins a number format that has words of its own (12-24, B1), and a gain with
+        # its sign adds up with a loss (12-24, B2).
+        $book = $excel.Workbooks.Add()
+        $s = $book.Worksheets.Item(1)
+        $s.Range('A1').NumberFormat = '#,##0;"△"#,##0'
+        $s.Range('A1').Value2 = '₩{{손익}}'
+        $s.Range('A2').NumberFormat = '"약 "#,##0'
+        $s.Range('A2').Value2 = '{{어림}}'
+        $s.Range('A3').Value2 = '{{증가}}'; $s.Range('A4').Value2 = '{{감소}}'
+        $s.Range('A5').Formula = '=SUM(A3:A4)'; $s.Range('A6').Formula = '=COUNT(A3:A4)'
+        $s.Range('A:A').ColumnWidth = 20
+        $book.SaveAs((Join-Path $Dir 'form_units.xlsx'), 51)
+        $book.Close($false)
+
         # Days counted from 1904.
         $book = $excel.Workbooks.Add()
         $book.Date1904 = $true
@@ -253,7 +267,20 @@ function Test-ExcelFiles {
             $high = $book.Worksheets.Item(1).Range('A1').RowHeight
             Write-Check ($high -gt 40) "made_table.xlsx: the text's row is $high points high"
         }
-        if ($file.Name -eq 'made_1904.xlsx') {
+        if ($file.Name -eq 'made_units.xlsx') {
+                $s = $book.Worksheets.Item(1)
+                Write-Check ($s.Range('A1').Text -eq '△₩1,234') "made_units.xlsx: a loss reads $($s.Range('A1').Text)"
+                Write-Check ($s.Range('A2').Text -eq '약 $1,234') "made_units.xlsx: about, with its unit, reads $($s.Range('A2').Text)"
+                Write-Check ($s.Range('A5').Value2 -eq 0 -and $s.Range('A6').Value2 -eq 2) "made_units.xlsx: a gain and a loss make $($s.Range('A5').Value2), $($s.Range('A6').Value2) numbers"
+            }
+            if ($file.Name -eq 'app.xlsx') {
+                $found = 0
+                foreach ($sheet in $book.Worksheets) {
+                    foreach ($cell in $sheet.UsedRange.Cells) { if ($cell.Value2 -is [double] -and $cell.Value2 -eq 15000000) { $found++ } }
+                }
+                Write-Check ($found -eq 1) "app.xlsx: +15000000 is a number ($found)"
+            }
+            if ($file.Name -eq 'made_1904.xlsx') {
                 $day = $book.Worksheets.Item(1).Range('A1').Text
                 Write-Check ($day -eq '2026-12-22') "made_1904.xlsx: the day is $day"
             }

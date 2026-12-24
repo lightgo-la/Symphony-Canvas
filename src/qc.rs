@@ -113,6 +113,9 @@ fn random_env(rng: &mut Rng) -> PlanEnv {
             gist: "p".to_string(),
         });
     }
+    for k in 0..rng.below(3) {
+        env.bases.push(format!("묶음 {k}"));
+    }
     env
 }
 
@@ -178,6 +181,10 @@ fn random_plan_json(rng: &mut Rng, n: usize, env: &PlanEnv) -> String {
         if rng.coin() {
             node.insert("memo".into(), (*rng.pick(&TITLES)).into());
         }
+        if rng.coin() {
+            let base = *rng.pick(&["", "묶음 0", "묶음 1", "없는 묶음"]);
+            node.insert("knowledge".into(), base.into());
+        }
         for field in ["existing_inputs", "feeds"] {
             if rng.coin() {
                 let ids: Vec<usize> = (0..rng.below(3))
@@ -235,7 +242,7 @@ fn plan_fails(seed: u64, plan: &BlueprintPlan, env: &PlanEnv, what: &str) -> Vec
         if n.title.trim().is_empty() {
             out.push(format!("{tag}: empty title"));
         }
-        if n.mode.needs_prompt() && n.prompt.trim().is_empty() {
+        if n.needs_prompt() && n.prompt.trim().is_empty() {
             out.push(format!("{tag}: empty prompt for {:?}", n.mode));
         }
         if n.temperature.is_some_and(|t| !(0.0..=2.0).contains(&t)) {
@@ -246,6 +253,10 @@ fn plan_fails(seed: u64, plan: &BlueprintPlan, env: &PlanEnv, what: &str) -> Vec
         }
         if n.mode == NodeMode::Unknown {
             out.push(format!("{tag}: unknown mode kept"));
+        }
+        let searches = matches!(n.mode, NodeMode::Knowledge | NodeMode::KnowledgeAnswer);
+        if !n.knowledge.is_empty() && !(searches && env.bases.contains(&n.knowledge)) {
+            out.push(format!("{tag}: {:?} searches {:?}", n.mode, n.knowledge));
         }
     }
     out
@@ -623,6 +634,13 @@ fn ui_session(seed: u64, frames: usize) -> Vec<String> {
         crate::theme::test_pass(&ctx, input, |ctx| App::update(app, ctx, frame))
     };
     let _ = run(&mut app, &mut frame, vec![]);
+    // Every second session in a gradient design: nothing but the pictures drawn on demand
+    // went through its rails, title bars, buttons and canvas (12-24, D9).
+    if seed % 2 == 1 {
+        let design = crate::gradient::themes().nth(seed as usize % 20);
+        app.config.theme = design.unwrap();
+        crate::theme::dress(&ctx, app.config.theme);
+    }
     for i in 0..4 {
         app.add_node(format!("카드 {i}"), "프롬프트".to_string(), true);
     }
@@ -954,22 +972,41 @@ thread_local! {
 /// 10,000 frames of random input over 20 live sessions.
 #[test]
 fn qc_ui_ten_thousand_frames() {
-    let mut fails = Vec::new();
-    for seed in 0..20_u64 {
-        fails.extend(ui_session(seed, 500));
-        if fails.len() > 50 {
-            break;
+    const LANES: u64 = 5;
+    // Several at a time: one after another they took three minutes, longer than all the
+    // other tests of a shard. Each session has a context, an app and a seed of its own.
+    let lane = |lane: u64| {
+        let mut fails = Vec::new();
+        for seed in (lane..20).step_by(LANES as usize) {
+            fails.extend(ui_session(seed, 500));
+            if fails.len() > 20 {
+                break;
+            }
         }
-    }
+        (fails, STATS.with(|s| *s.borrow()))
+    };
+    let mut fails = Vec::new();
+    let mut s = [0usize; 14];
+    std::thread::scope(|scope| {
+        let lanes: Vec<_> = (0..LANES).map(|n| scope.spawn(move || lane(n))).collect();
+        for done in lanes {
+            let (broken, seen) = done.join().expect("a session panicked");
+            fails.extend(broken);
+            for (i, n) in seen.into_iter().enumerate() {
+                // The most cards, notes and tables at once; the rest are counts.
+                s[i] = if matches!(i, 2 | 3 | 11) {
+                    s[i].max(n)
+                } else {
+                    s[i] + n
+                };
+            }
+        }
+    });
     if std::env::var("QC_STATS").is_ok() {
-        STATS.with(|s| {
-            eprintln!(
-                "QC frames with: popup {} · text menu {} · max nodes {} · max notes {} · selection {} · preview {} · linking {} · title edit {} · groups {} · focus {} · cell typed in {} · max tables {} · pictures asked {} · pictures saved {}",
-                s.borrow()[0], s.borrow()[1], s.borrow()[2], s.borrow()[3], s.borrow()[4],
-                s.borrow()[5], s.borrow()[6], s.borrow()[7], s.borrow()[8], s.borrow()[9],
-                s.borrow()[10], s.borrow()[11], s.borrow()[12], s.borrow()[13]
-            )
-        });
+        eprintln!(
+            "QC frames with: popup {} · text menu {} · max nodes {} · max notes {} · selection {} · preview {} · linking {} · title edit {} · groups {} · focus {} · cell typed in {} · max tables {} · pictures asked {} · pictures saved {}",
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13]
+        );
     }
     report("ui", fails);
 }
@@ -1341,13 +1378,9 @@ fn qc_canvas_items_ten_thousand_ops() {
                     .find(|n| n.id == id)
                     .and_then(|n| n.table.clone())
                     .unwrap();
-                let want: Vec<Vec<String>> = t
-                    .rows
-                    .iter()
-                    .map(|r| r.iter().map(|c| crate::filegen::safe_cell(c)).collect())
-                    .collect();
+                // The mark a formula-like cell is written with comes off again (12-24, B2).
                 let back = crate::node::parse_tsv(&t.to_tsv());
-                if back != want {
+                if back != t.rows {
                     fails.push(format!(
                         "{tag}: table {}x{} copied and pasted back is {}x{}",
                         t.cols(),

@@ -1,8 +1,9 @@
 //! UI strings in 34 languages. Keys are the Korean source. English is the table below; the
-//! other languages are `src/locales/<code>.json` (Korean key → text), and fall back to
-//! English, then to the Korean source, for a key they do not have.
+//! other languages are `src/locales/<code>.json` (Korean key → text, packed into the
+//! program by build.rs), and fall back to English, then to the Korean source, for a key
+//! they do not have.
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
@@ -247,69 +248,67 @@ impl Lang {
             _ => en.to_string(),
         }
     }
+}
 
-    /// The text of a locale file, compiled in.
-    fn locale_file(self) -> Option<&'static str> {
-        Some(match self {
-            Self::Ko | Self::En => return None,
-            Self::ZhCn => include_str!("locales/zh-CN.json"),
-            Self::ZhTw => include_str!("locales/zh-TW.json"),
-            Self::Ja => include_str!("locales/ja.json"),
-            Self::Es => include_str!("locales/es.json"),
-            Self::Fr => include_str!("locales/fr.json"),
-            Self::De => include_str!("locales/de.json"),
-            Self::Pt => include_str!("locales/pt.json"),
-            Self::Ru => include_str!("locales/ru.json"),
-            Self::It => include_str!("locales/it.json"),
-            Self::Tr => include_str!("locales/tr.json"),
-            Self::Vi => include_str!("locales/vi.json"),
-            Self::Id => include_str!("locales/id.json"),
-            Self::Ms => include_str!("locales/ms.json"),
-            Self::Pl => include_str!("locales/pl.json"),
-            Self::Uk => include_str!("locales/uk.json"),
-            Self::Nl => include_str!("locales/nl.json"),
-            Self::Fil => include_str!("locales/fil.json"),
-            Self::Sw => include_str!("locales/sw.json"),
-            Self::Ro => include_str!("locales/ro.json"),
-            Self::Cs => include_str!("locales/cs.json"),
-            Self::El => include_str!("locales/el.json"),
-            Self::Hu => include_str!("locales/hu.json"),
-            Self::Sv => include_str!("locales/sv.json"),
-            Self::Uz => include_str!("locales/uz.json"),
-            Self::Az => include_str!("locales/az.json"),
-            Self::Da => include_str!("locales/da.json"),
-            Self::Fi => include_str!("locales/fi.json"),
-            Self::Nb => include_str!("locales/nb.json"),
-            Self::Sk => include_str!("locales/sk.json"),
-            Self::Bg => include_str!("locales/bg.json"),
-            Self::Hr => include_str!("locales/hr.json"),
-            Self::Sr => include_str!("locales/sr.json"),
-        })
+include!(concat!(env!("OUT_DIR"), "/locales.rs"));
+
+/// A packed list of texts (see build.rs), for the life of the program: `t` hands out
+/// `&'static str`.
+fn unpacked(bytes: &[u8]) -> Vec<&'static str> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    // Packed by this very build: it reads back, or a language shows English.
+    if flate2::read::DeflateDecoder::new(bytes)
+        .read_to_string(&mut text)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let text: &'static str = Box::leak(text.into_boxed_str());
+    text.split('\0').collect()
+}
+
+/// Where each Korean key is in every language's list.
+static KEY_AT: LazyLock<HashMap<&'static str, usize>> = LazyLock::new(|| {
+    unpacked(PACKED_KEYS)
+        .into_iter()
+        .enumerate()
+        .map(|(i, key)| (key, i))
+        .collect()
+});
+
+/// One language's texts, in the order of the keys.
+#[derive(Clone, Copy)]
+struct Table(&'static [&'static str]);
+
+impl Table {
+    /// The language's text for a Korean key, if it has one.
+    fn get(&self, ko: &str) -> Option<&'static str> {
+        let text = self.0.get(*KEY_AT.get(ko)?).copied()?;
+        (text != "\u{1}").then_some(text)
     }
 }
 
-/// A language's table (Korean key → text), read from its file once, when first asked for.
-/// Its strings live for the program (`t` hands out `&'static str`).
-fn locale(lang: Lang) -> Option<&'static HashMap<&'static str, &'static str>> {
-    static TABLES: LazyLock<
-        std::sync::Mutex<HashMap<Lang, &'static HashMap<&'static str, &'static str>>>,
-    > = LazyLock::new(Default::default);
-    let file = lang.locale_file()?;
-    let mut tables = TABLES.lock().unwrap_or_else(|e| e.into_inner());
-    let table = tables.entry(lang).or_insert_with(|| {
-        let parsed: HashMap<String, String> = serde_json::from_str(file).unwrap_or_default();
-        let leaked: HashMap<&'static str, &'static str> = parsed
-            .into_iter()
-            .map(|(k, v)| {
-                (
-                    &*Box::leak(k.into_boxed_str()),
-                    &*Box::leak(v.into_boxed_str()),
-                )
-            })
-            .collect();
-        Box::leak(Box::new(leaked))
-    });
+/// A language's table, unpacked once, when first asked for. None: Korean and English, which
+/// have no locale file.
+fn locale(lang: Lang) -> Option<Table> {
+    static TABLES: [OnceLock<Table>; Lang::ALL.len()] =
+        [const { OnceLock::new() }; Lang::ALL.len()];
+    let bytes = packed_texts(lang.code())?;
+    let table = TABLES[lang as usize].get_or_init(|| Table(Box::leak(unpacked(bytes).into())));
     Some(*table)
+}
+
+/// What `key` reads in every language, each text once: to know again a line the app wrote
+/// while the screen was in another language.
+pub fn in_every_language(key: &'static str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for text in Lang::ALL.map(|lang| t(lang, key)) {
+        if !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out
 }
 
 impl Lang {
@@ -465,7 +464,7 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
         Lang::Ko => key,
         Lang::En => en(key).unwrap_or(key),
         other => locale(other)
-            .and_then(|table| table.get(key).copied())
+            .and_then(|table| table.get(key))
             .or_else(|| en(key))
             .unwrap_or(key),
     })
@@ -509,7 +508,7 @@ fn by_parts(lang: Lang, text: &str) -> Option<String> {
 /// The exact entry for `text` in `lang`, English where that language has none.
 fn lookup(lang: Lang, text: &str) -> Option<&'static str> {
     if lang != Lang::En
-        && let Some(found) = locale(lang).and_then(|table| table.get(text).copied())
+        && let Some(found) = locale(lang).and_then(|table| table.get(text))
     {
         return Some(found);
     }
@@ -573,7 +572,7 @@ fn templates(lang: Lang) -> &'static [(Cut, Cut)] {
             .iter()
             .chain(EN_RUNTIME)
             .map(|&(ko, en)| {
-                let target = table.and_then(|t| t.get(ko).copied()).unwrap_or(en);
+                let target = table.and_then(|t| t.get(ko)).unwrap_or(en);
                 (cut_at_holes(ko), cut_at_holes(target))
             })
             .filter(|(ko, _)| {
@@ -822,22 +821,10 @@ const EN_RUNTIME: &[(&str, &str)] = &[
         "What was to be saved could not be read back, so the previous file was kept ({e})",
     ),
     (
-        "하위 캔버스의 '{}' 노드는 {} 모드라 여기서 실행할 수 없습니다 (승인·시스템 출력은 사람이 필요하고, 기억 쓰기는 저장되지 않습니다)",
-        "The sub-canvas node '{}' is in {} mode and cannot run here (approval and system output need a person, and memory writes are not saved)",
-    ),
-    (
         "하위 캔버스의 연결이 서로를 기다립니다 (순환)",
         "The sub-canvas's links wait for each other (a cycle)",
     ),
     ("노드 실행이 멈췄습니다", "The node's run stopped"),
-    (
-        "'{}': 음성 → 텍스트 노드는 하위 캔버스 안에서 실행할 수 없습니다",
-        "'{}': speech-to-text nodes cannot run inside a sub-canvas",
-    ),
-    (
-        "'{}': Gnani 음성은 하위 캔버스 안에서 쓸 수 없습니다 — Windows 음성으로 바꾸세요",
-        "'{}': Gnani speech cannot be used inside a sub-canvas — switch to Windows speech",
-    ),
     (
         "'{}': 지식 묶음을 고르세요",
         "'{}': choose a knowledge base",
@@ -893,6 +880,38 @@ const EN_RUNTIME: &[(&str, &str)] = &[
     (
         "Gemini가 올린 녹음을 처리하지 못했습니다 (FAILED)",
         "Gemini could not process the uploaded recording (FAILED)",
+    ),
+    (
+        "ElevenLabs가 API 키를 받아들이지 않았습니다 — 키를 확인하세요",
+        "ElevenLabs did not accept the API key — check the key",
+    ),
+    (
+        "ElevenLabs 크레딧이 모자랍니다",
+        "Not enough ElevenLabs credits",
+    ),
+    (
+        "ElevenLabs 키에 이 기능의 권한이 없습니다 — ElevenLabs의 API 키 화면에서 허용하세요",
+        "The ElevenLabs key has no permission for this — allow it on ElevenLabs' API key page",
+    ),
+    (
+        "목소리를 찾지 못했습니다 — 설정에서 목소리를 다시 불러와 고르세요",
+        "The voice was not found — load the voices again in the settings and pick one",
+    ),
+    (
+        "지금 ElevenLabs 요금제로는 쓸 수 없습니다 — 다른 목소리나 모델을 고르세요",
+        "Not available on the current ElevenLabs plan — pick another voice or model",
+    ),
+    (
+        "ElevenLabs 계정에 쓸 수 있는 목소리가 없습니다 — ElevenLabs에서 목소리를 추가하세요",
+        "The ElevenLabs account has no voice to use — add one at ElevenLabs",
+    ),
+    (
+        "목소리 ID가 올바르지 않습니다: {id}",
+        "Not a valid voice ID: {id}",
+    ),
+    (
+        "{name}: ElevenLabs는 5GB까지 받습니다",
+        "{name}: ElevenLabs takes up to 5 GB",
     ),
     (
         "RTZR 인증 실패 — 설정의 client_id·client_secret을 확인하세요 ({m})",
@@ -1733,10 +1752,6 @@ const EN_RUNTIME: &[(&str, &str)] = &[
         "Not a text document ({ctype})",
     ),
     (
-        "외부 글(웹·HTTP·에이전트)이 섞인 입력이라 하위 캔버스의 이 노드를 실행하지 않았습니다. 바깥 캔버스에서 승인 노드를 거치게 하거나 이 노드의 '외부 글이 와도 실행'을 켜세요",
-        "Outside text (web, HTTP, an agent) is in the input, so this sub-canvas node did not run. Route it through an approval node on the outer canvas, or turn on 'Run even with outside text' for this node",
-    ),
-    (
         "서버가 추가 입력을 요구합니다(input_required) — 이 앱은 아직 지원하지 않습니다",
         "The server asks for more input (input_required) — this app does not support that yet",
     ),
@@ -1847,6 +1862,556 @@ const EN_RUNTIME: &[(&str, &str)] = &[
 
 /// English translation table. Keys are Korean source, values are English translations.
 const EN_TABLE: &[(&str, &str)] = &[
+    ("[앞 노드의 결과]", "[what the nodes before it give]"),
+    ("['{title}'의 결과]", "[the result of '{title}']"),
+    ("[여기에 내용을 넣으세요]", "[put your text here]"),
+    (
+        "이미 있는 카드를 새로 만들지 않고 그대로 썼습니다: {titles}",
+        "Used the cards that are already there instead of making them again: {titles}",
+    ),
+    (
+        "실행하기 전에 {place} 자리를 채우세요: {titles}",
+        "Fill in {place} before you run it: {titles}",
+    ),
+    (
+        "그래도 실행하려면 한 번 더 누르세요.",
+        "Press again to run it anyway.",
+    ),
+    // 12-24: the assistant, unused files, a newer version, the demo's word, suites
+    ("메모", "Memo"),
+    ("켜짐", "On"),
+    ("꺼짐", "Off"),
+    ("자동 재시도", "Automatic retries"),
+    ("통과 점수", "Pass score"),
+    ("최대 단계", "Max steps"),
+    ("입력이 실패하면", "If an input fails"),
+    ("스킬", "Skills"),
+    ("강조색", "Accent color"),
+    (
+        "대화를 저장하지 못했습니다: {e}",
+        "The conversation could not be saved: {e}",
+    ),
+    (
+        "멈췄습니다. 바뀐 것은 없습니다.",
+        "Stopped. Nothing was changed.",
+    ),
+    (
+        "AI 어시스트가 답하는 중입니다.",
+        "The AI assistant is answering.",
+    ),
+    (
+        "AI를 연결해야 대화할 수 있습니다. 설정 > AI에서 키를 입력하세요.",
+        "Connect an AI to chat. Enter a key in Settings > AI.",
+    ),
+    (
+        "키로 보이는 글은 가리고 보냈습니다. 키는 설정이나 환경 변수에 넣으세요.",
+        "Text that looks like a key was hidden before sending. Put keys in the settings or in environment variables.",
+    ),
+    (
+        "AI 어시스트를 시작하지 못했습니다.",
+        "The AI assistant could not start.",
+    ),
+    (
+        "답이 중간에 끊겨 아무것도 바꾸지 않았습니다. 다시 시도하거나 나눠서 부탁하세요.",
+        "The answer was cut off, so nothing was changed. Try again, or ask for it in parts.",
+    ),
+    ("AI 어시스트가 답했습니다.", "The AI assistant answered."),
+    (
+        "답이 비어 있습니다. 다르게 물어 보세요.",
+        "The answer is empty. Try asking another way.",
+    ),
+    (
+        "제안한 변경을 버렸습니다.",
+        "The suggested changes were discarded.",
+    ),
+    (
+        "답에서 읽지 못한 변경 {n}개를 뺐습니다.",
+        "Left out {n} changes in the answer that could not be read.",
+    ),
+    (
+        "한 번에 {max}개까지만 만듭니다. 뒤의 {n}개를 뺐습니다. 이어서 만들어 달라고 하세요.",
+        "At most {max} nodes are made at a time. Left out the last {n}; ask to continue.",
+    ),
+    (
+        "쓸 수 없는 스킬을 뺐습니다: {names}",
+        "Left out skills that cannot be used: {names}",
+    ),
+    ("'{title}' 추가 ({mode})", "Added '{title}' ({mode})"),
+    ("변수 {name} = {value}", "Variable {name} = {value}"),
+    (
+        "AI 어시스트가 캔버스를 바꿨습니다 · Ctrl+Z로 되돌리기",
+        "The AI assistant changed the canvas · Ctrl+Z to undo",
+    ),
+    (
+        "캔버스에 없는 노드({id}번)를 바꾸려 해서 뺐습니다.",
+        "Left out a change to a node that is not on the canvas (no. {id}).",
+    ),
+    ("'{title}' {what} 고침", "'{title}': {what} changed"),
+    (
+        "{what}에 쓸 수 없는 값이라 뺐습니다: {value}",
+        "Left out a value that {what} cannot take: {value}",
+    ),
+    (
+        "바꿀 글을 {what}에서 찾지 못했습니다: {text}",
+        "The text to replace was not found in {what}: {text}",
+    ),
+    (
+        "{ai}의 키가 없어 공급자를 바꾸지 않았습니다.",
+        "There is no key for {ai}, so the provider was not changed.",
+    ),
+    (
+        "지식 묶음 '{name}'이 없습니다. 카드에서 고르세요.",
+        "There is no knowledge base '{name}'. Pick one on the card.",
+    ),
+    (
+        "변수 이름으로 쓸 수 없어 뺐습니다: {name}",
+        "Left out a name that a variable cannot have: {name}",
+    ),
+    (
+        "비밀로 보이는 변수는 바꾸지 않았습니다: {name}. 실행 변수 창에서 직접 넣으세요.",
+        "A variable that looks secret was not changed: {name}. Set it yourself in the run variables window.",
+    ),
+    (
+        "설정 {name}에 쓸 수 없는 값이라 뺐습니다: {value}",
+        "Left out a value that the setting {name} cannot take: {value}",
+    ),
+    (
+        "안 바뀐 노드의 답 다시 쓰기",
+        "Reuse answers of unchanged nodes",
+    ),
+    ("실행 예산", "Run budget"),
+    ("제한 없음", "No limit"),
+    ("기본 AI", "Default AI"),
+    (
+        "AI 어시스트가 바꾼 것을 되돌렸습니다.",
+        "The AI assistant's changes were undone.",
+    ),
+    ("노드 {n}개 삭제: {names}", "Deleted {n} nodes: {names}"),
+    ("삭제할지 묻기: {names}", "Ask whether to delete: {names}"),
+    ("실행할지 묻기", "Ask whether to run"),
+    (
+        "캔버스에 없는 노드의 연결을 뺐습니다.",
+        "Left out a link to a node that is not on the canvas.",
+    ),
+    ("'{from}' → '{to}' 연결 끊음", "Unlinked '{from}' → '{to}'"),
+    (
+        "순환이 생겨 연결하지 않았습니다: '{from}' → '{to}'",
+        "Not linked, as it would make a loop: '{from}' → '{to}'",
+    ),
+    (
+        "'{from}'에 '{branch}' 가지가 없어 가지 없이 연결했습니다.",
+        "'{from}' has no branch '{branch}', so it was linked without one.",
+    ),
+    ("'{from}' → '{to}' 연결", "Linked '{from}' → '{to}'"),
+    (
+        "답을 기다리는 동안 내용이 바뀌어 덮어쓰지 않았습니다: {what}. 다시 부탁하세요.",
+        "The text changed while waiting for the answer, so it was not overwritten: {what}. Please ask again.",
+    ),
+    (
+        "키로 보이는 글이 있어 통째로 바꾸지 않았습니다: {what}. 바꿀 부분을 말해 주세요.",
+        "It holds text that looks like a key, so it was not replaced as a whole: {what}. Say which part to change.",
+    ),
+    (
+        "너무 길어 일부만 읽었으므로 통째로 바꾸지 않았습니다: {what}. 바꿀 부분을 말해 주세요.",
+        "Only part of it was read because it is long, so it was not replaced as a whole: {what}. Say which part to change.",
+    ),
+    (
+        "바꿀 글이 {what}에 {n}곳 있어 어느 것인지 알 수 없습니다: {text}",
+        "The text to replace is in {what} {n} times, so it is unclear which one is meant: {text}",
+    ),
+    (
+        "방금 실행한 결과를 확인해 줘. 실패했거나 부족한 부분이 있으면 고쳐 줘.",
+        "Check the results of the last run. If anything failed or falls short, fix it.",
+    ),
+    (
+        "주제를 조사해서 보고서로 정리하는 흐름을 만들어 줘",
+        "Build a flow that researches a topic and writes it up as a report",
+    ),
+    (
+        "회의록을 요약하고 할 일을 표로 뽑는 흐름을 만들어 줘",
+        "Build a flow that summarizes meeting notes and puts the action items in a table",
+    ),
+    (
+        "글을 쓰고 평가해서 고쳐 쓰는 흐름을 만들어 줘",
+        "Build a flow that writes a text, grades it and rewrites it",
+    ),
+    (
+        "무엇을 할 수 있는지 예를 들어 알려 줘",
+        "Show me what you can do, with examples",
+    ),
+    (
+        "실패한 노드의 원인을 찾아 고쳐 줘",
+        "Find out why nodes failed and fix them",
+    ),
+    (
+        "실행 결과를 짧게 요약해 줘",
+        "Summarize the results in short",
+    ),
+    (
+        "이 캔버스가 하는 일을 설명해 줘",
+        "Explain what this canvas does",
+    ),
+    (
+        "고칠 점을 찾아 알려 줘",
+        "Find what could be better and tell me",
+    ),
+    (
+        "선택한 노드의 프롬프트를 더 구체적으로 다듬어 줘",
+        "Make the selected node's prompt more specific",
+    ),
+    (
+        "선택한 노드가 결과를 표로 내게 해 줘",
+        "Have the selected node answer as a table",
+    ),
+    (
+        "선택한 노드 뒤에 결과를 검토하는 노드를 붙여 줘",
+        "Add a node after the selected one that reviews its result",
+    ),
+    (
+        "선택한 노드들을 순서대로 연결해 줘",
+        "Link the selected nodes in order",
+    ),
+    (
+        "선택한 노드들의 결과를 합치는 노드를 만들어 줘",
+        "Make a node that combines the results of the selected nodes",
+    ),
+    ("AI 어시스트", "AI assistant"),
+    (
+        "AI와 대화하면서 노드·프롬프트·연결·설정을 만들고 고칩니다",
+        "Chat with an AI to make and change nodes, prompts, links and settings",
+    ),
+    (
+        "말로 캔버스를 만들고 고칩니다",
+        "Build and change the canvas in your own words",
+    ),
+    ("AI 고르기", "Choose an AI"),
+    (
+        "대화에 답할 AI를 고릅니다. 노드가 쓰는 AI는 바뀌지 않습니다.",
+        "Choose the AI that answers here. The AI your nodes use does not change.",
+    ),
+    ("어시스트 설정", "Assistant settings"),
+    ("캔버스 위로 되돌리기", "Put back over the canvas"),
+    (
+        "별도 창으로 (다른 프로그램 위에)",
+        "Open in its own window (above other programs)",
+    ),
+    ("대화 지우기", "Clear the conversation"),
+    (
+        "한 번 더 누르면 이 문서의 대화를 지웁니다",
+        "Press again to clear this document's conversation",
+    ),
+    ("새 대화", "New conversation"),
+    ("앱 설정과 같게 ({ai})", "Same as the app settings ({ai})"),
+    (
+        "이 PC의 Ollama가 답합니다. 캔버스가 밖으로 나가지 않습니다.",
+        "Ollama on this PC answers. The canvas never leaves it.",
+    ),
+    (
+        "키가 없습니다. 설정에서 키를 넣으면 쓸 수 있습니다.",
+        "No key yet. Add one in the settings to use it.",
+    ),
+    ("AI·모델·키 설정…", "AI, model and key settings…"),
+    ("바꾸는 것을 바로 적용", "Apply changes right away"),
+    (
+        "답이 오면 캔버스를 바로 바꿉니다(되돌리기 한 번으로 취소). 끄면 바꿀 것을 먼저 보여 줍니다. 웹·도구 글을 읽은 답은 켜져 있어도 먼저 보여 줍니다.",
+        "Changes the canvas as soon as the answer comes (one undo takes it back). When off, the changes are shown first. An answer that read text from the web or a tool is always shown first.",
+    ),
+    ("실행 결과도 함께 보내기", "Send run results too"),
+    (
+        "선택했거나 말에 나온 노드의 최근 결과를 함께 보냅니다. 이 PC의 AI(Ollama)로 만든 결과는 회사 AI로 보내지 않습니다.",
+        "Sends the latest results of the nodes you selected or mentioned. Results made by the AI on this PC (Ollama) are not sent to a company's AI.",
+    ),
+    ("실행은 묻지 않고 시작", "Start runs without asking"),
+    (
+        "부탁한 실행을 바로 시작합니다. 파일 저장·전송·코드 실행 노드가 있으면 켜져 있어도 묻습니다. 삭제는 늘 묻습니다.",
+        "Starts a run you asked for right away. It still asks when a node saves files, sends something or runs code. Deleting always asks.",
+    ),
+    ("캔버스에 단추 두기", "Keep the button on the canvas"),
+    (
+        "꺼도 Ctrl+J로 열 수 있습니다",
+        "Ctrl+J still opens it when off",
+    ),
+    ("다른 프로그램 위에 두기", "Keep above other programs"),
+    ("무엇을 만들까요?", "What shall we build?"),
+    (
+        "하고 싶은 일을 말로 적으면 노드와 프롬프트를 만들어 연결합니다. 이미 있는 것을 고치거나, 실패한 까닭을 찾거나, 결과를 요약해 달라고 해도 됩니다.",
+        "Say what you want to do, and it makes the nodes and prompts and links them. You can also ask it to change what is there, find out why something failed, or summarize the results.",
+    ),
+    (
+        "대화하려면 AI가 필요합니다. 설정에서 Claude·Gemini·OpenAI 등의 키를 넣거나, 이 PC의 Ollama를 고르세요.",
+        "Chatting needs an AI. Add a key for Claude, Gemini, OpenAI or another in the settings, or choose Ollama on this PC.",
+    ),
+    ("AI 연결하기", "Connect an AI"),
+    ("다시 시도", "Try again"),
+    ("AI 설정 열기", "Open the AI settings"),
+    ("이렇게 바꿀까요?", "Make these changes?"),
+    (
+        "웹이나 도구에서 온 글을 읽고 낸 제안입니다. 확인하고 적용하세요.",
+        "This suggestion read text from the web or a tool. Check it before you apply it.",
+    ),
+    (
+        "다른 곳에서 온 캔버스라 바로 바꾸지 않았습니다. 확인하고 적용하세요.",
+        "This canvas came from somewhere else, so nothing was changed yet. Check it before you apply it.",
+    ),
+    ("노드 {n}개째 쓰는 중", "Writing node {n}"),
+    ("답을 쓰는 중", "Writing the answer"),
+    ("노드 전문을 읽는 중", "Reading the nodes in full"),
+    (
+        "캔버스를 읽고 생각하는 중",
+        "Reading the canvas and thinking",
+    ),
+    ("캔버스에서 이 노드 보기", "Show this node on the canvas"),
+    ("바뀐 줄 보기 ({n})", "Show changed lines ({n})"),
+    (
+        "노드 {n}개를 삭제할까요? {names}",
+        "Delete {n} nodes? {names}",
+    ),
+    ("그대로 두기", "Keep them"),
+    ("▶ 실행 ({n}개)", "▶ Run ({n})"),
+    ("실행하고 결과 확인", "Run and check the results"),
+    (
+        "실행이 끝나면 결과를 AI에게 보내 확인하고, 문제가 있으면 고치게 합니다",
+        "Sends the results to the AI when the run ends, to check them and fix what went wrong",
+    ),
+    (
+        "이 답이 바꾼 것을 한 번에 되돌립니다",
+        "Undoes everything this answer changed",
+    ),
+    ("답 복사", "Copy answer"),
+    ("실행 중 {done}/{all}", "Running {done}/{all}"),
+    ("승인 대기 {n}개", "{n} waiting for approval"),
+    (
+        "끝나면 결과를 확인합니다",
+        "Checks the results when it ends",
+    ),
+    ("선택: {names}", "Selected: {names}"),
+    (
+        "'이 노드'라고 말하면 지금 선택한 노드를 가리킵니다",
+        "Say \"this node\" to mean the one selected now",
+    ),
+    (
+        "만들거나 바꿀 것을 말해 보세요",
+        "Say what to make or change",
+    ),
+    (
+        "Enter 보내기 · Shift+Enter 줄 바꿈",
+        "Enter sends · Shift+Enter new line",
+    ),
+    ("이 PC의 Ollama가 답합니다", "Ollama on this PC answers"),
+    (
+        "{ai}에 보냄: 노드 목록, 관련 노드의 글과 결과",
+        "Sent to {ai}: the list of nodes, texts and results of those that matter",
+    ),
+    (
+        "{ai}에 보냄: 노드 목록, 관련 노드의 글",
+        "Sent to {ai}: the list of nodes, texts of those that matter",
+    ),
+    ("이 대화에 든 금액", "Cost of this conversation"),
+    (
+        "키와 비밀로 보이는 값은 가려서 보냅니다. 대화는 이 PC에만 저장하고 캔버스 파일에는 넣지 않습니다.",
+        "Keys and values that look secret are hidden before sending. The conversation is kept on this PC only, never in the canvas file.",
+    ),
+    ("답을 복사했습니다.", "Answer copied."),
+    ("AI에게 부탁하기…", "Ask the AI…"),
+    (
+        "이 노드를 고치거나 설명해 달라고 AI 어시스트에 말합니다 · Ctrl+J",
+        "Ask the AI assistant to change or explain this node · Ctrl+J",
+    ),
+    ("AI와 대화로 만들기", "Build by chatting with AI"),
+    (
+        "하고 싶은 일을 말로 적으면 노드와 프롬프트를 만들어 연결합니다 · Ctrl+J",
+        "Say what you want to do, and it makes the nodes and prompts and links them · Ctrl+J",
+    ),
+    (
+        " · 에이전트 {n}개는 기록이 없어 최대 단계의 절반으로 셈",
+        " · {n} agents have no record, counted at half their max steps",
+    ),
+    (
+        " · 검색 API 호출 {n}번의 요금은 금액에 없음",
+        " · fees of {n} search API calls are not in the amount",
+    ),
+    (
+        " · 하위 캔버스 {n}개는 안을 읽지 못해 금액에 없음",
+        " · {n} sub-canvases could not be read and are not in the amount",
+    ),
+    (
+        " · 평가가 다시 시키면 최대 {n}번 더 부름 (금액에 없음)",
+        " · up to {n} more calls if a judge asks for another try (not in the amount)",
+    ),
+    (
+        "입력과 최대 토큰을 합한 양이 모델의 문맥 창을 넘습니다. 노드의 최대 토큰을 낮추거나, 넘기는 입력(앞 결과·파일·지식)을 줄이세요.",
+        "The input and the max tokens together are more than the model's context window. Lower the node's max tokens, or pass it less (earlier results, files, knowledge).",
+    ),
+    (
+        "입력이 모델의 문맥 창을 채워 답을 끝까지 쓸 자리가 없었습니다. 넘기는 입력(앞 결과·파일·지식)을 줄이거나, 문맥 창이 더 큰 모델을 고르세요.",
+        "The input filled the model's context window and left no room for a whole answer. Pass it less (earlier results, files, knowledge), or choose a model with a larger window.",
+    ),
+    (
+        "대화가 모델의 문맥 창을 다 채웠습니다. 에이전트의 최대 단계나 넘기는 자료를 줄이거나, 문맥 창이 더 큰 모델을 고르세요",
+        "The conversation filled the model's context window. Lower the agent's max steps, pass it less, or choose a model with a larger window",
+    ),
+    (
+        "지금은 데모 답입니다 · AI 연결",
+        "These are demo answers · Connect an AI",
+    ),
+    (
+        "데모는 키 없이 흐름만 보여 줍니다. 실제 답을 받으려면 Claude·Gemini·OpenAI 등의 키를 넣거나 이 PC의 Ollama를 고르세요.",
+        "The demo needs no key and only shows how it works. For real answers, add a key for Claude, Gemini, OpenAI or another, or choose Ollama on this PC.",
+    ),
+    (
+        "키가 없어도 데모로 흐름을 볼 수 있습니다.",
+        "Without a key, the demo shows how it works.",
+    ),
+    ("데모로 바꾸기", "Switch to the demo"),
+    (
+        "새 판이 나왔습니다: {v} · 설정 → 정보에서 받기",
+        "A new version is out: {v} · get it in Settings → About",
+    ),
+    ("새 판 확인", "Check for a new version"),
+    (
+        "누를 때만 GitHub에 최신 판 번호를 물어봅니다",
+        "Asks GitHub for the latest version number, only when you press",
+    ),
+    ("확인하는 중…", "Checking…"),
+    (
+        "최신 판을 쓰고 있습니다 ({v})",
+        "You have the latest version ({v})",
+    ),
+    ("새 판 {v} 받기", "Get version {v}"),
+    (
+        "받는 곳을 브라우저로 엽니다. 저장한 캔버스와 설정은 그대로 남습니다.",
+        "Opens the download page in your browser. Your canvases and settings stay as they are.",
+    ),
+    ("하루에 한 번 스스로 확인", "Check by itself once a day"),
+    (
+        "앱이 켜져 있을 때 하루에 한 번 GitHub에 최신 판 번호를 물어보고, 새 판이 있으면 아래 상태 줄에 알립니다. 이 PC의 정보는 보내지 않습니다.",
+        "While the app is open, asks GitHub for the latest version number once a day and tells you in the status line below when there is a new one. Nothing about this PC is sent.",
+    ),
+    (
+        "GitHub에 연결하지 못했습니다. 인터넷 연결을 확인하세요.",
+        "Could not reach GitHub. Check your internet connection.",
+    ),
+    (
+        "GitHub가 지금은 답하지 않습니다. 조금 뒤에 다시 확인하세요.",
+        "GitHub is not answering right now. Check again in a little while.",
+    ),
+    (
+        "GitHub에서 판 정보를 읽지 못했습니다.",
+        "The version could not be read from GitHub.",
+    ),
+    ("밝은 테마", "Light themes"),
+    ("어두운 테마", "Dark themes"),
+    ("이대로 쓰기", "Keep it"),
+    ("디자인 고르기", "Choose a design"),
+    ("이전 테마로", "Back to my old theme"),
+    (
+        "도구로 쓰거나 보낸 에이전트라 평가가 다시 실행하지 않음: {names} (그 노드의 자동 재시도를 1 이상으로 두면 다시 실행)",
+        "Not run again by the judge, as these agents wrote or sent something with a tool: {names} (set the node's automatic retries to 1 or more to run it again)",
+    ),
+    (
+        "이 에이전트의 도구(쓰기·보내기 포함)가 AI {n}개에서 한 번씩 모두 실행됩니다. 그래도 비교하려면 한 번 더 누르세요.",
+        "This agent's tools, including those that write or send, will run once for each of {n} AIs. Press again to compare anyway.",
+    ),
+    (
+        " · 중간에 멈춘 {n}행은 채점하지 않음",
+        " · {n} rows stopped midway were not graded",
+    ),
+    ("[평가: 하지 않음] {what}", "[Suite: not done] {what}"),
+    (
+        "행마다 실제로 보내고 저장하기",
+        "Really send and save for every row",
+    ),
+    (
+        "끄면 알림·HTTP 전송·파일 저장은 하지 않고 보낼 글만 다음으로 넘기며, 승인과 대기는 그냥 지나갑니다",
+        "When off, alerts, HTTP sends and file saves are not done and only pass on what they would send; approvals and waits are passed over",
+    ),
+    (
+        "행마다 실제로 함: {names}",
+        "Really done for every row: {names}",
+    ),
+    (
+        "평가 중에는 하지 않음: {names}",
+        "Not done during a suite: {names}",
+    ),
+    (
+        "행마다 다시 도는 도구·코드: {names}",
+        "Tools and code run again for every row: {names}",
+    ),
+    (
+        "이 버전이 모르는 검사:",
+        "A check this version does not know:",
+    ),
+    (
+        "비밀로 보이는 변수의 값은 넣지 않음: {names}",
+        "Values of variables that look secret were left out: {names}",
+    ),
+    (
+        "키나 비밀번호처럼 보이는 글이 든 노드가 있으니 넘기기 전에 확인하세요: {names}",
+        "Some nodes hold text that looks like a key or a password. Check them before you share: {names}",
+    ),
+    (
+        "이 버전이 모르는 값 {n}개({names})를 기본값으로 읽었습니다. 저장하면 원래 값이 사라집니다.",
+        "Read {n} values this version does not know ({names}) as defaults. Saving loses the original values.",
+    ),
+    (
+        "파일에 표가 {n}개 있어 첫 표를 가져왔습니다.",
+        "The file has {n} tables; the first one was taken.",
+    ),
+    (
+        "지식 묶음을 고르지 않았습니다. 카드에서 고르세요.",
+        "No knowledge base is chosen. Pick one on the card.",
+    ),
+    (
+        "지식 묶음 '{wrote}'이 없습니다. 카드에서 고르세요.",
+        "There is no knowledge base '{wrote}'. Pick one on the card.",
+    ),
+    (
+        "외부 글(웹·HTTP·에이전트)이 섞인 입력이라 하위 캔버스의 이 노드를 실행하지 않았습니다. 이 노드를 바깥 캔버스로 옮겨 승인을 거치게 하세요. 바깥에서 들어온 글이면 바깥 하위 캔버스 노드의 '외부 글이 와도 실행'을 켜도 됩니다",
+        "Outside text (web, HTTP, an agent) is in the input, so this sub-canvas node did not run. Move the node to the outer canvas so that it goes through approval. If the text came in from outside, you can also turn on 'Run even with outside text' for the sub-canvas node on the outer canvas",
+    ),
+    (
+        "하위 캔버스의 '{title}' 노드는 {} 모드라 여기서 실행할 수 없습니다 (승인·시스템 출력은 사람이 필요하고, 기억 쓰기는 저장되지 않습니다)",
+        "The sub-canvas node '{title}' is in {} mode and cannot run here (approval and system output need a person, and memory writes would not be kept)",
+    ),
+    ("만든 그림과 소리", "Made pictures and sounds"),
+    ("폴더 열기", "Open folder"),
+    ("쓰지 않는 파일 찾기", "Find unused files"),
+    (
+        "실행할 때마다 새 파일을 만들어 이 PC에 둡니다. 저장한 캔버스, 판 이력, 실행 기록 어디에도 나오지 않는 파일만 찾습니다.",
+        "Every run makes new files and keeps them on this PC. Only files that no saved canvas, version or run record names are found.",
+    ),
+    ("쓰지 않는 파일이 없습니다.", "There are no unused files."),
+    ("쓰지 않는 파일: {what}", "Unused files: {what}"),
+    (
+        "읽지 못한 파일이 있어, 거기서 쓰는 그림도 들어 있을 수 있습니다: {names}",
+        "Some files could not be read, so pictures they use may be among these: {names}",
+    ),
+    ("휴지통으로 옮기기", "Move to the recycle bin"),
+    (
+        "앱이 모르는 곳으로 옮긴 캔버스 파일이 쓰는 그림은 가려내지 못합니다. 필요하면 휴지통에서 되살리세요.",
+        "Pictures used by a canvas file you moved to a place the app does not know cannot be told apart. Restore them from the recycle bin if you need them.",
+    ),
+    (
+        "휴지통으로 옮겼습니다: {what}",
+        "Moved to the recycle bin: {what}",
+    ),
+    (
+        "옮기지 못한 파일: {names}",
+        "Files that could not be moved: {names}",
+    ),
+    (
+        "휴지통으로 옮기지 못했습니다 (코드 {code})",
+        "Could not be moved to the recycle bin (code {code})",
+    ),
+    (
+        "휴지통으로 옮기지 않았습니다",
+        "Not moved to the recycle bin",
+    ),
+    ("HOME 폴더를 알 수 없습니다", "The HOME folder is not known"),
+    (
+        "휴지통에 같은 이름의 파일이 있습니다",
+        "The recycle bin has a file of the same name",
+    ),
     // 12-19 i18n-text
     ("행 {rows}개 · 열 {cols}개", "{rows} rows · {cols} columns"),
     ("숫자 열", "Number columns"),
@@ -2736,8 +3301,8 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("기본 엔진:", "Default engine:"),
     ("말하는 언어:", "Spoken language:"),
     (
-        "ISO 639-1 (ko·en·ja…). OpenAI·Gemini·RTZR whisper에 보냅니다. CLOVA와 Gnani는 아래 각자의 언어를 씁니다",
-        "ISO 639-1 (ko, en, ja …). Sent to OpenAI, Gemini and RTZR whisper. CLOVA and Gnani use their own language below",
+        "ISO 639-1 (ko·en·ja…). OpenAI·Gemini·ElevenLabs·RTZR whisper에 보냅니다. CLOVA와 Gnani는 아래 각자의 언어를 씁니다",
+        "ISO 639-1 (ko, en, ja …). Sent to OpenAI, Gemini, ElevenLabs and RTZR whisper. CLOVA and Gnani use their own language below",
     ),
     ("화자 구분", "Tell speakers apart"),
     (
@@ -2816,6 +3381,32 @@ const EN_TABLE: &[(&str, &str)] = &[
         "With a second voice the text is read as a talk of two people. Write it as 'name: words' lines.",
     ),
     ("말투 (예: 차분하게):", "Tone (e.g. calm):"),
+    // ElevenLabs (settings and an audio node).
+    (
+        "글과 녹음이 ElevenLabs로 나갑니다 · 읽기 1,000자에 약 {read}, 받아 적기 1시간에 약 {hear} · 키는 이 PC에 암호화해 보관하고 내보내기·공유에서 뺍니다.",
+        "Text and recordings go to ElevenLabs · about {read} for 1,000 characters read, about {hear} for an hour transcribed · the key is kept encrypted on this PC and left out of exports and sharing.",
+    ),
+    ("목소리 불러오기", "Load voices"),
+    ("목소리 {n}개를 불러왔습니다.", "Voices loaded: {n}."),
+    ("목소리 ID:", "Voice ID:"),
+    (
+        "목소리 설정 직접 조절 (끄면 ElevenLabs에 저장된 값)",
+        "Adjust the voice here (off: as saved at ElevenLabs)",
+    ),
+    ("안정감:", "Stability:"),
+    (
+        "글이 ElevenLabs로 나갑니다. 1,000자에 약 {usd}입니다. 듣는 사람에게 AI 목소리라고 알려 주세요.",
+        "The text goes to ElevenLabs. About {usd} for 1,000 characters. Tell listeners that the voice is AI.",
+    ),
+    (
+        "글에 [whispers], [laughs] 같은 태그를 넣으면 그대로 연기합니다.",
+        "Tags in the text such as [whispers] or [laughs] are acted out.",
+    ),
+    (
+        "{where}의 ElevenLabs에 API 키를 넣으면 계정의 목소리를 고를 수 있습니다.",
+        "Enter an API key under ElevenLabs in {where} to pick from your account's voices.",
+    ),
+    ("미리 듣기", "Listen"),
     (
         "Gnani.ai 음성 (읽기·받아 적기)",
         "Gnani.ai speech (reading out and transcribing)",
@@ -2948,7 +3539,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("모든 앞 노드", "All upstream nodes"),
     ("바로 앞 노드만", "Directly linked only"),
-    ("입력 범위:", "Inputs:"),
     (
         "이 노드가 받을 앞 노드 출력: 모든 앞 노드는 긴 체인의 첫 글까지 따라옵니다",
         "Which upstream outputs this node gets: all upstream carries a long chain's first text along",
@@ -3939,8 +4529,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("[에이전트 {n}단계]", "[agent: {n} steps]"),
     ("노드별 출력", "Per node"),
     ("세부 옵션", "Details"),
-    ("온도:", "Temperature:"),
-    ("최대 토큰:", "Max tokens:"),
     ("기본값", "Default"),
     ("노드를 바둑판으로 정렬했습니다.", "Tiled the nodes."),
     ("노드를 복제했습니다.", "Node cloned."),
@@ -3951,7 +4539,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("노드형 멀티 프롬프트", "Node-based multi prompt"),
     ("직접", "Custom"),
-    ("테마 미리 보기", "Theme preview"),
     ("실행", "Run"),
     ("노드", "Nodes"),
     ("화면", "Display"),
@@ -4002,7 +4589,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("검색:", "Search:"),
     ("제목·메모 검색", "Search titles & memos"),
     ("메모:", "Memo:"),
-    ("첨부 파일:", "Files:"),
     ("파일 추가", "Add files"),
     (
         "실행할 때 AI에게 함께 보내 분석하게 합니다. 글·CSV·코드·docx·xlsx·pptx·hwpx·이미지(최대 10개), PDF는 Claude·Gemini",
@@ -4199,7 +4785,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("이미지 지우기", "Remove image"),
     ("대표 이미지를 설정했습니다.", "Set the node image."),
     ("(이미지를 찾을 수 없음)", "(image not found)"),
-    ("0이면 기본값 사용", "0 = use default"),
     ("보기", "Preview"),
     ("삭제 확인", "Confirm delete"),
     ("한 번 더 누르면 삭제됩니다.", "Press again to delete."),
@@ -4261,6 +4846,14 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("오디오", "Audio"),
     ("음성 → 텍스트", "Speech → text"),
     (" · 녹음 {d} · {cost}", " · recording {d} · {cost}"),
+    (
+        "소리로 읽을 글 (쓴 그대로 읽음 · 입력이 있으면 선택):",
+        "Text to say aloud (word for word · optional with inputs):",
+    ),
+    (
+        "예: 안녕하세요, 오늘의 소식입니다. {{input}}",
+        "e.g. Hello, here is today's news. {{input}}",
+    ),
     (
         "인식을 도울 낱말 (선택, 한 줄에 하나):",
         "Words to expect (optional, one per line):",
@@ -4606,10 +5199,9 @@ const EN_TABLE: &[(&str, &str)] = &[
         "평일 10–13시·15–19시(한국 시간) 피크를 피해 반값 시간으로 미룹니다. 중국 공휴일은 반영하지 않습니다",
         "Moves runs out of the weekday peaks (10–13 and 15–19 KST) to the half-price hours. Chinese public holidays are not counted",
     ),
-    ("추론 깊이:", "Reasoning:"),
     (
-        "Claude effort·Gemini 추론 수준·OpenAI reasoning.effort. 낮추면 빠르고 싸며, 다른 AI는 무시합니다",
-        "Claude effort / Gemini thinking level / OpenAI reasoning.effort. Lower is faster and cheaper; other AIs ignore it",
+        "AI가 답하기 전에 얼마나 깊이 생각할지 정합니다. 낮추면 빠르고 싸지만 얕아집니다. low에서 DeepSeek과 이 PC의 AI(Ollama)는 생각하지 않고 바로 답합니다. Meta는 이 설정을 쓰지 않습니다",
+        "How deeply the AI thinks before it answers. Lower is faster and cheaper, but shallower. At low, DeepSeek and this PC's AI (Ollama) answer without thinking. Meta does not use this setting",
     ),
     ("Claude 프롬프트 캐시", "Claude prompt cache"),
     (
@@ -4887,7 +5479,6 @@ const EN_TABLE: &[(&str, &str)] = &[
         "설정 → MCP 연결 → 스킬에서 승인하세요",
         "Approve skills in Settings → MCP → Skills",
     ),
-    ("Claude 샌드박스 스킬:", "Claude sandbox skills:"),
     (
         "Claude가 코드 실행 샌드박스에서 돌리는 스킬(pptx·xlsx·docx·pdf 또는 올린 스킬). 만든 파일은 파일 노드 폴더에 저장됩니다",
         "Skills Claude runs in its code-execution sandbox (pptx, xlsx, docx, pdf or uploaded ones). Files they make are saved to the file-node folder",
@@ -6279,6 +6870,10 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("정렬·접기", "Arrange and fold"),
     ("되돌릴 수 있는 단계 {n}개", "{n} steps to undo"),
     (
+        "다른 칸에 글을 쓰고 있어 화면을 옮기지 않았습니다.",
+        "You are writing in another box, so the view was not moved.",
+    ),
+    (
         "모든 노드의 출력을 지웁니다 (두 번 눌러 확인)",
         "Clears every node's output (press twice to confirm)",
     ),
@@ -7368,6 +7963,34 @@ mod tests {
         out
     }
 
+    /// The packed tables hold what the locale files say, all of it, for every language that
+    /// has a file; Korean and English have none.
+    #[test]
+    fn the_packed_tables_are_the_locale_files() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/locales");
+        for lang in Lang::ALL {
+            let file = dir.join(format!("{}.json", lang.code()));
+            let Some(table) = locale(lang) else {
+                assert!(matches!(lang, Lang::Ko | Lang::En) && !file.exists());
+                continue;
+            };
+            let text = std::fs::read_to_string(&file).unwrap();
+            let said: HashMap<String, String> = serde_json::from_str(&text).unwrap();
+            assert!(said.len() > 2000, "{lang:?}");
+            for (ko, text) in &said {
+                assert_eq!(table.get(ko), Some(text.as_str()), "{lang:?}: {ko}");
+            }
+            assert_eq!(
+                table.0.iter().filter(|s| **s != "\u{1}").count(),
+                said.len()
+            );
+        }
+        // Each text once: "[저장됨]" of 34 languages, the ones that say the same together.
+        let marks = in_every_language("[저장됨] {path}");
+        assert!(marks.contains(&"[저장됨] {path}") && marks.contains(&"[Saved] {path}"));
+        assert!(marks.len() > 20 && marks.len() <= Lang::ALL.len());
+    }
+
     /// Every language has every key, with the English's placeholders and line breaks: a
     /// lost `{n}` would print the brace, a lost line break run two lines together.
     #[test]
@@ -7507,7 +8130,10 @@ mod tests {
             assert!(!saved.is_empty() && saved != "저장", "{lang:?}: {saved}");
             assert_eq!(t(lang, "없는 키"), "없는 키");
         }
-        assert_eq!(t(Lang::Ja, "저장"), locale(Lang::Ja).unwrap()["저장"]);
+        assert_eq!(
+            Some(t(Lang::Ja, "저장")),
+            locale(Lang::Ja).unwrap().get("저장")
+        );
         // A run-time message with a value, in the language's own words around the value.
         let ja = translated(Lang::Ja, "실행 모드: 순차");
         assert_ne!(ja, "실행 모드: 순차");

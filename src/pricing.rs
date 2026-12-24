@@ -230,6 +230,8 @@ pub fn format_cost(cost: Option<f64>) -> String {
     match cost {
         None => "—".to_string(),
         Some(c) if c > 0.0 && c < 0.0001 => "<$0.0001".to_string(),
+        // The sum of nothing is -0.0, and was written so.
+        Some(0.0) => "$0.0000".to_string(),
         Some(c) if c < 1.0 => format!("${c:.4}"),
         Some(c) => format!("${c:.2}"),
     }

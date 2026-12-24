@@ -333,14 +333,30 @@ impl App {
         self.status = t(lang, "이미지를 저장하는 중…").to_string();
     }
 
-    fn use_picked(&mut self, purpose: FileFor, path: &Path, paths: Vec<PathBuf>) {
+    pub(crate) fn use_picked(&mut self, purpose: FileFor, path: &Path, paths: Vec<PathBuf>) {
         let lang = self.config.lang;
         match purpose {
             FileFor::OpenCanvas => self.request_open(path.to_path_buf()),
             FileFor::ExportCanvas => {
                 // A file meant for sharing: no saved key or alarm tokens.
-                self.status = match export_to(path, &self.snapshot().for_sharing()) {
-                    Ok(()) => t(lang, "캔버스를 내보냈습니다.").to_string(),
+                let doc = self.snapshot().for_sharing();
+                self.status = match export_to(path, &doc) {
+                    Ok(()) => {
+                        let done = t(lang, "캔버스를 내보냈습니다.");
+                        // What the person typed goes as it is: a key in it is told.
+                        let held = crate::store::holds_credentials(&doc);
+                        if held.is_empty() {
+                            done.to_string()
+                        } else {
+                            let held: Vec<&str> = held.iter().map(String::as_str).collect();
+                            let note = t(
+                                lang,
+                                "키나 비밀번호처럼 보이는 글이 든 노드가 있으니 넘기기 전에 확인하세요: {names}",
+                            )
+                            .replace("{names}", &crate::state::some_names(&held));
+                            format!("{done} {note}")
+                        }
+                    }
                     Err(e) => t(lang, "내보내기 실패: {e}").replace("{e}", &e.to_string()),
                 };
             }

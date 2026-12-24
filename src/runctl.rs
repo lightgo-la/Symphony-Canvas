@@ -113,10 +113,14 @@ pub(crate) struct LateBill {
     pub(crate) rx: std::sync::mpsc::Receiver<crate::run::JobResult>,
     /// The model of the node as it was sent.
     pub(crate) model: String,
+    /// A discount batch's node: billed at half the price.
+    pub(crate) half: bool,
     /// The run it was part of.
     pub(crate) run: Option<String>,
-    /// The stopped card's text: anything else there is a newer run's.
-    pub(crate) said: String,
+    /// The stopped card's text: anything else there is a newer run's. None: the card is gone.
+    pub(crate) said: Option<String>,
+    /// Which stop it is of (see `RunCtl::last_stop`).
+    pub(crate) stop: u64,
     pub(crate) until: std::time::Instant,
 }
 
@@ -125,9 +129,14 @@ pub(crate) struct LateBill {
 pub(crate) struct RunCtl {
     /// A deep discount run was warned about: a second press soon after starts it.
     pub(crate) discount_armed: Option<std::time::Instant>,
-    /// A provider that answered "too many requests": no new call to it starts before this
-    /// (a node waiting to retry gave its slot to the next, which went into the same limit).
-    pub(crate) cooldown: HashMap<crate::store::Provider, std::time::Instant>,
+    /// What the canvas and the sub-canvases running in it have under way and have spent, and
+    /// the providers that rest after a rate limit: no new call to one starts before the rest
+    /// is over (a node waiting to retry gave its slot to the next, which went into the same
+    /// limit).
+    pub(crate) flow: crate::flow::Flow,
+    /// When the last readiness pass left a node waiting for a slot that a sub-canvas has, or
+    /// for a provider's rest to end: neither says when it is free.
+    pub(crate) look_again: Option<std::time::Instant>,
     /// When the running batch's record was last written, and whether it changed since:
     /// a node's end is written at most once a second (each write serializes the whole
     /// record on the UI thread; at 500 nodes that froze a frame for seconds).
@@ -179,6 +188,16 @@ pub(crate) struct RunCtl {
     /// `vars_override` holds an evaluation suite's row, the person's own data, not values
     /// an MCP caller passed: nothing waits for approval over them.
     pub(crate) vars_from_suite: bool,
+    /// The batch is a row of an evaluation suite, one that does not send, save, ask or wait
+    /// (see `App::pretend_run`), and one of its nodes was stopped by hand.
+    pub(crate) suite_row: bool,
+    /// What such a row remembers: a copy of the canvas's memory as it is when the row
+    /// starts. The canvas's own is left alone: put in its place and back again after, it was
+    /// what another document opened meanwhile got, what an undo step held, and what the
+    /// person had corrected in the window was lost (12-24).
+    pub(crate) row_memory: Option<Vec<crate::memory::MemoryItem>>,
+    pub(crate) pretend: bool,
+    pub(crate) hand_stopped: bool,
     /// Last seen state of each watched node's files.
     pub(crate) watch: HashMap<usize, Vec<FileStamp>>,
     pub(crate) watch_checked: Option<Instant>,
@@ -244,8 +263,25 @@ pub(crate) struct RunCtl {
     pub(crate) carry: (f64, u64),
     /// Jobs a person stopped whose bill may still come (see `App::keep_bill`).
     pub(crate) bills: Vec<LateBill>,
+    /// Stops counted so far, and the last one of each node whose bill may still come.
+    pub(crate) stops: u64,
+    pub(crate) last_stop: HashMap<usize, u64>,
     /// The file list each watched node had at the last look.
     pub(crate) watch_spec: HashMap<usize, String>,
+    /// Whether the last run of each agent called a tool that may have changed something.
+    pub(crate) acted: HashMap<usize, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// What the running batch has to say at its end besides how it went.
+    pub(crate) notes: Vec<String>,
+    /// "Compare AIs" on an agent whose tools change things was warned about: a second press
+    /// soon after on the same card starts it.
+    pub(crate) compare_armed: Option<(usize, std::time::Instant)>,
+    /// Places for a text of the person's that a start was held for (card, place), and when
+    /// it was last pressed (`App::held_for_blanks`).
+    pub(crate) blanks_held: Option<(std::time::Instant, Vec<(usize, String)>)>,
+    /// Those that were run as they are: not asked about again.
+    pub(crate) blanks_ok: HashSet<(usize, String)>,
+    /// Another program starts the run (`canvas_run`): there is no one to press again.
+    pub(crate) called: bool,
     /// The job whose result is being handled right now (still listed as pending).
     pub(crate) finishing: Option<usize>,
     /// What each node of the batch was given when it started (`RunNode::key`).
@@ -271,6 +307,18 @@ type RecordWriter = (
     std::thread::JoinHandle<()>,
 );
 
+/// The values a record holds, but for those it was not given because they are secret: the
+/// canvas's own, `now`, stand. Taken as they are in it, they were empty.
+pub(crate) fn recorded_vars<'a>(
+    rec: &'a [RunVar],
+    now: &'a [RunVar],
+) -> impl Iterator<Item = &'a RunVar> {
+    rec.iter().filter(move |v| {
+        !crate::store::looks_secret(&v.name)
+            && !(v.value.is_empty() && now.iter().any(|c| c.name == v.name && c.is_secret()))
+    })
+}
+
 impl RunCtl {
     /// Drops everything tied to running jobs (cancel all, document swap).
     pub(crate) fn clear_jobs(&mut self) {
@@ -284,6 +332,9 @@ impl RunCtl {
         self.fingerprints.clear();
         self.vars_override = None;
         self.vars_from_suite = false;
+        self.suite_row = false;
+        self.row_memory = None;
+        self.pretend = false;
         self.unknown.clear();
         self.held.clear();
         self.cleared.clear();
@@ -297,6 +348,7 @@ impl RunCtl {
         self.to_batch.clear();
         self.batched.clear();
         self.reattach.clear();
+        self.notes.clear();
     }
 
     /// The nodes something of a run waits for or is kept for.
@@ -325,6 +377,11 @@ impl RunCtl {
         self.held.remove(&id);
         self.cleared.remove(&id);
         self.held_text.remove(&id);
+        // Brought back by undo, a card deleted while its discount batch ran cost half and
+        // took no run slot in its next, ordinary run.
+        self.batched.remove(&id);
+        self.to_batch.retain(|slot| slot.id != id);
+        self.acted.remove(&id);
     }
 
     /// Drops what belongs to the outgoing canvas. Node ids restart per document, so the
@@ -335,6 +392,11 @@ impl RunCtl {
         self.record = None;
         self.resume = None;
         self.bills.clear();
+        self.last_stop.clear();
+        self.acted.clear();
+        self.compare_armed = None;
+        self.blanks_held = None;
+        self.blanks_ok.clear();
         self.carried_spent = (0.0, 0);
         self.watch.clear();
         self.watch_spec.clear();
@@ -386,7 +448,8 @@ impl RunCtl {
     }
 }
 
-fn write_file(path: &Path, json: &str) {
+/// Writes a file of the app's own folder, whole or not at all.
+pub(crate) fn write_file(path: &Path, json: &str) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -748,6 +811,12 @@ pub struct RunNode {
 }
 
 impl RunNode {
+    /// It ran and did not come through. One that no branch led to did not run: the history
+    /// and the trace counted it as failed, as the MCP report did (12-23, r9; 12-24, C9).
+    pub fn failed(&self) -> bool {
+        !self.ok && !self.skipped
+    }
+
     pub fn of(node: &PromptNode, tries: u32) -> RunNode {
         RunNode {
             id: node.id,
@@ -781,7 +850,7 @@ impl RunRecord {
                 .iter()
                 .map(|v| RunVar {
                     name: v.name.clone(),
-                    value: if crate::store::looks_secret(&v.name) {
+                    value: if v.is_secret() {
                         String::new()
                     } else {
                         v.value.clone()
@@ -817,6 +886,21 @@ impl RunRecord {
                 self.at.insert(node.id, self.nodes.len());
                 self.nodes.push(node);
             }
+        }
+    }
+
+    /// What a stopped node turned out to have cost, added to its entry. `card` is the node as
+    /// it is now, for a run that was closed before the node had an entry (everything
+    /// stopped at once): an entry that is there keeps its answer, key and tries.
+    pub fn bill(&mut self, card: RunNode, used: &Usage, cost: Option<f64>) {
+        match self.nodes.iter_mut().find(|n| n.id == card.id) {
+            Some(entry) => {
+                entry.usage.get_or_insert_with(Default::default).add(used);
+                if let Some(c) = cost {
+                    *entry.cost.get_or_insert(0.0) += c;
+                }
+            }
+            None => self.put(card),
         }
     }
 

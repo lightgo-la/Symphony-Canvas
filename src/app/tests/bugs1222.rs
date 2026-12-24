@@ -279,7 +279,9 @@ fn a_suite_does_not_grade_a_target_it_did_not_run() {
         checks: vec![crate::evals::Check {
             kind: crate::evals::CheckKind::Contains,
             value: "{{city}}".into(),
+            ..Default::default()
         }],
+        ..Default::default()
     });
     app.start_suite(0);
     let started = app.suite_drive.is_some();
@@ -318,7 +320,9 @@ fn a_suite_row_reads_its_own_inputs_in_parallel_mode() {
         checks: vec![crate::evals::Check {
             kind: crate::evals::CheckKind::Contains,
             value: "{{city}}".into(),
+            ..Default::default()
         }],
+        ..Default::default()
     });
     app.start_suite(0);
     suite_to_end(&mut app);
@@ -433,6 +437,7 @@ fn a_schedule_waits_for_a_running_suite() {
         dataset: data.display().to_string(),
         target: Some(1),
         checks: vec![],
+        ..Default::default()
     });
     app.start_suite(0);
     // The canvas's own schedule comes due once, while the first row runs.
@@ -879,7 +884,9 @@ fn a_suite_row_that_missed_the_target_fails() {
         checks: vec![crate::evals::Check {
             kind: crate::evals::CheckKind::Contains,
             value: "{{city}}".into(),
+            ..Default::default()
         }],
+        ..Default::default()
     });
     app.start_suite(0);
     suite_to_end(&mut app);
@@ -910,6 +917,7 @@ fn no_other_run_starts_during_a_suite() {
         dataset: data.display().to_string(),
         target: Some(1),
         checks: vec![],
+        ..Default::default()
     });
     app.start_suite(0);
     assert!(app.suite_drive.is_some(), "{}", app.status);

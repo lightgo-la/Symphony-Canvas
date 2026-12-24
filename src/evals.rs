@@ -26,6 +26,11 @@ pub struct Suite {
     pub target: Option<usize>,
     #[serde(default)]
     pub checks: Vec<Check>,
+    /// Its rows really send and save. Off, a node that would hands on what it would have
+    /// sent or saved: a suite of 200 rows sent 200 messages, and nothing said it would
+    /// (12-24, A5).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acts: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -71,10 +76,55 @@ impl CheckKind {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "SavedCheck", into = "SavedCheck")]
 pub struct Check {
     pub kind: CheckKind,
-    #[serde(default)]
     pub value: String,
+    /// The kind a newer build saved, which this one cannot check. It fails its rows (read
+    /// as another kind it would pass or fail them for nothing) and goes back into the file
+    /// under its own name; one such check failed the whole document (12-24, A3).
+    pub unknown: Option<String>,
+}
+
+/// A check as the file has it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedCheck {
+    #[serde(default)]
+    kind: serde_json::Value,
+    #[serde(default)]
+    value: String,
+}
+
+impl From<SavedCheck> for Check {
+    fn from(saved: SavedCheck) -> Self {
+        let (kind, unknown) = match serde_json::from_value::<CheckKind>(saved.kind.clone()) {
+            Ok(kind) => (kind, None),
+            Err(_) => {
+                let name = match saved.kind {
+                    serde_json::Value::String(name) => name,
+                    other => other.to_string(),
+                };
+                (CheckKind::default(), Some(name))
+            }
+        };
+        Check {
+            kind,
+            value: saved.value,
+            unknown,
+        }
+    }
+}
+
+impl From<Check> for SavedCheck {
+    fn from(check: Check) -> Self {
+        SavedCheck {
+            kind: match check.unknown {
+                Some(name) => name.into(),
+                None => serde_json::to_value(check.kind).unwrap_or_default(),
+            },
+            value: check.value,
+        }
+    }
 }
 
 pub type Row = BTreeMap<String, String>;
@@ -212,8 +262,14 @@ fn fill(value: &str, row: &Row) -> String {
 /// Said of a check whose value was empty.
 const EMPTY_VALUE: &str = "(검사 값이 비었습니다)";
 
+/// Said of a check only a newer build knows, before its name.
+const UNKNOWN_CHECK: &str = "이 버전이 모르는 검사:";
+
 /// A failed check as `grade` wrote it (kept in Korean in the run's record), in `lang`.
 pub fn fail_text(lang: crate::i18n::Lang, fail: &str) -> String {
+    if let Some(name) = fail.strip_prefix(UNKNOWN_CHECK) {
+        return format!("{}{name}", crate::i18n::t(lang, UNKNOWN_CHECK));
+    }
     let mut kinds = CheckKind::ALL.to_vec();
     // "포함하지 않음" before "포함", which starts it.
     kinds.sort_by_key(|k| std::cmp::Reverse(k.label().len()));
@@ -235,7 +291,7 @@ pub fn fail_text(lang: crate::i18n::Lang, fail: &str) -> String {
 pub fn grade(output: &str, failed: bool, row: &Row, checks: &[Check]) -> Vec<String> {
     let default = [Check {
         kind: CheckKind::NoError,
-        value: String::new(),
+        ..Check::default()
     }];
     let checks = if checks.is_empty() {
         &default[..]
@@ -244,6 +300,10 @@ pub fn grade(output: &str, failed: bool, row: &Row, checks: &[Check]) -> Vec<Str
     };
     let mut fails = Vec::new();
     for c in checks {
+        if let Some(name) = &c.unknown {
+            fails.push(format!("{UNKNOWN_CHECK} {name}"));
+            continue;
+        }
         let want = fill(&c.value, row);
         // An empty value (a blank cell, or nothing typed) checks nothing: "contains ''"
         // passed every answer and "does not contain ''" failed every one. An empty pattern
@@ -542,10 +602,12 @@ mod tests {
             Check {
                 kind: CheckKind::NotContains,
                 value: "{{expected}}".to_string(),
+                ..Check::default()
             },
             Check {
                 kind: CheckKind::Contains,
                 value: "서울".to_string(),
+                ..Check::default()
             },
         ];
         let fails = grade("부산", false, &row, &checks);
@@ -565,6 +627,7 @@ mod tests {
         let c = |kind, value: &str| Check {
             kind,
             value: value.to_string(),
+            ..Check::default()
         };
         let checks = vec![
             c(CheckKind::Contains, "{{expected}}"),

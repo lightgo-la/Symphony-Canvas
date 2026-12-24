@@ -166,6 +166,8 @@ pub struct MemoryTools<'a> {
     pub inner: &'a dyn crate::agent::ToolBackend,
     pub items: Vec<MemoryItem>,
     pub written: Written,
+    /// Nothing written would be kept (a sub-canvas): `remember` is not offered.
+    pub read_only: bool,
 }
 
 pub const MEMORY_SERVER: &str = "memory";
@@ -173,14 +175,19 @@ pub const MEMORY_SERVER: &str = "memory";
 impl crate::agent::ToolBackend for MemoryTools<'_> {
     fn catalog(&self) -> Vec<crate::agent::AgentTool> {
         let mut tools = self.inner.catalog();
+        if !self.read_only {
+            tools.push(crate::agent::AgentTool {
+                // The same key again replaces the note, and only a run that succeeds keeps it.
+                changes: false,
+                server: MEMORY_SERVER.to_string(),
+                name: "remember".to_string(),
+                description: "Keeps a note in this canvas's memory for later runs (replaces the note under the same key).".to_string(),
+                schema: serde_json::json!({"type": "object", "properties": {
+                    "key": {"type": "string"}, "text": {"type": "string"}}, "required": ["key", "text"]}),
+            });
+        }
         tools.push(crate::agent::AgentTool {
-            server: MEMORY_SERVER.to_string(),
-            name: "remember".to_string(),
-            description: "Keeps a note in this canvas's memory for later runs (replaces the note under the same key).".to_string(),
-            schema: serde_json::json!({"type": "object", "properties": {
-                "key": {"type": "string"}, "text": {"type": "string"}}, "required": ["key", "text"]}),
-        });
-        tools.push(crate::agent::AgentTool {
+            changes: false,
             server: MEMORY_SERVER.to_string(),
             name: "recall".to_string(),
             description:
@@ -192,22 +199,26 @@ impl crate::agent::ToolBackend for MemoryTools<'_> {
         tools
     }
 
-    fn call(
+    fn call_while(
         &self,
         server: &str,
         tool: &str,
         args: serde_json::Value,
         timeout: std::time::Duration,
+        going: &dyn Fn() -> bool,
     ) -> Result<String, String> {
         if !(server.is_empty() || server == MEMORY_SERVER) || !matches!(tool, "remember" | "recall")
         {
-            return self.inner.call(server, tool, args, timeout);
+            return self.inner.call_while(server, tool, args, timeout, going);
         }
         if tool == "recall" {
             let what = args["what"].as_str().unwrap_or("*");
             return Ok(read(&self.items, what)
                 .map(|(t, _)| t)
                 .unwrap_or_else(|| "(nothing remembered under that)".to_string()));
+        }
+        if self.read_only {
+            return Err("this memory can only be read here".to_string());
         }
         let key = args["key"].as_str().unwrap_or("").trim();
         if key.is_empty() {
@@ -222,6 +233,14 @@ impl crate::agent::ToolBackend for MemoryTools<'_> {
 }
 
 impl App {
+    /// What a run reads and writes: the canvas's memory, or an evaluation row's own copy.
+    pub(crate) fn run_memory(&mut self) -> &mut Vec<MemoryItem> {
+        match &mut self.runctl.row_memory {
+            Some(row) => row,
+            None => &mut self.extras.memory,
+        }
+    }
+
     /// Memory nodes: done at once, on this thread (memory belongs to the document).
     pub(crate) fn spawn_memory(&mut self, node_id: usize) {
         let lang = self.config.lang;
@@ -245,14 +264,7 @@ impl App {
                 Err(t(lang, "기억할 입력이 비어 있습니다").to_string())
             } else {
                 let outside = crate::runctl::outside_source(&self.nodes, node_id).is_some();
-                write(
-                    &mut self.extras.memory,
-                    &key,
-                    &text,
-                    append,
-                    outside,
-                    &node.title,
-                );
+                write(self.run_memory(), &key, &text, append, outside, &node.title);
                 self.mark_dirty();
                 Ok((
                     t(lang, "[기억함] {key} ({n}자)")
@@ -262,16 +274,15 @@ impl App {
                 ))
             }
         } else {
-            match read(
-                &self.extras.memory,
-                if spec.is_empty() { "*" } else { &spec },
-            ) {
+            // No key: everything the canvas remembers.
+            let spec = if spec.is_empty() { "*" } else { &spec };
+            match read(self.run_memory(), spec) {
                 Some(found) => Ok(found),
                 None if node.memory_optional => Ok((
-                    t(lang, "(기억 없음: {spec})").replace("{spec}", &spec),
+                    t(lang, "(기억 없음: {spec})").replace("{spec}", spec),
                     false,
                 )),
-                None => Err(t(lang, "기억에 그런 것이 없습니다: {spec}").replace("{spec}", &spec)),
+                None => Err(t(lang, "기억에 그런 것이 없습니다: {spec}").replace("{spec}", spec)),
             }
         };
         let outside = matches!(result, Ok((_, true)));
@@ -312,7 +323,7 @@ impl App {
             .unwrap_or_default();
         let items: Vec<(String, String)> = written.lock().map(|w| w.clone()).unwrap_or_default();
         for (key, text) in items {
-            write(&mut self.extras.memory, &key, &text, false, true, &title);
+            write(self.run_memory(), &key, &text, false, true, &title);
         }
         self.mark_dirty();
     }

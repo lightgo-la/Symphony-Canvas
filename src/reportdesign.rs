@@ -68,7 +68,7 @@ impl Typeface {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Design {
     /// The ready-made design it started from.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::store::lenient")]
     pub preset: Preset,
     pub band: [u8; 3],
     pub band_text: [u8; 3],
@@ -83,9 +83,9 @@ pub struct Design {
     pub line: [u8; 3],
     pub warn: [u8; 3],
     pub text: [u8; 3],
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::store::lenient")]
     pub band_kind: Band,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::store::lenient")]
     pub typeface: Typeface,
     /// Corner rounding (points).
     #[serde(default = "default_radius")]
@@ -142,7 +142,9 @@ impl Design {
     pub fn auto(pal: &Palette) -> Self {
         let a = pal.accent;
         let accent = [a.r(), a.g(), a.b()];
-        let fill = if pal.dark {
+        // Deeper where white does not read on it. A gradient's accent is deep already: once
+        // more, the band was nearly black (12-24, D7).
+        let fill = if pal.dark && crate::theme::contrast(Color32::WHITE, a) < 4.5 {
             mix(accent, [0, 0, 0], 0.38)
         } else {
             accent
@@ -767,6 +769,30 @@ mod tests {
         theme.radius = 1;
         assert_eq!(theme.preset, Preset::Auto);
         assert!(theme.edited());
+    }
+
+    /// 2026-12-24, D7: white reads on every gradient design's accent already, so the band is
+    /// that colour (once more darkened it was nearly black). A bright accent of a flat dark
+    /// theme is still made deep enough to be written on.
+    #[test]
+    fn the_band_of_a_theme_is_deepened_only_where_white_needs_it() {
+        let white_on = |c: [u8; 3]| {
+            crate::theme::contrast(Color32::WHITE, Color32::from_rgb(c[0], c[1], c[2]))
+        };
+        let mut deepened = 0;
+        for theme in crate::theme::Theme::ALL {
+            let pal = crate::theme::palette(theme);
+            let accent = [pal.accent.r(), pal.accent.g(), pal.accent.b()];
+            let band = Design::auto(&pal).band;
+            if crate::gradient::of(theme).is_some() {
+                assert_eq!(band, accent, "{theme:?}");
+            }
+            if band != accent {
+                deepened += 1;
+                assert!(white_on(band) > white_on(accent), "{theme:?}");
+            }
+        }
+        assert!(deepened > 0);
     }
 
     /// A design kept in the settings reads back the same; an older one without the newer

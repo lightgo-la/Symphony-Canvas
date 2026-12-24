@@ -242,6 +242,14 @@ fn render_vars_apart(
     }
 }
 
+/// Whether `text` says where its inputs go (`{{1}}`, `{{input}}`, a title).
+pub fn names_inputs(text: &str) -> bool {
+    text.split("{{").skip(1).any(|rest| {
+        rest.split_once("}}")
+            .is_some_and(|(name, _)| !name.trim_start().starts_with("var."))
+    })
+}
+
 fn placeholder(name: &str, inputs: &[InputDoc]) -> Result<String, ()> {
     if name == "input" || name == "입력" {
         return Ok(joined(inputs));

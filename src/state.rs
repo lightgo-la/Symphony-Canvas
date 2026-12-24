@@ -248,6 +248,29 @@ impl SnapNodes {
             })
     }
 
+    /// What may name a made picture or sound in these cards: their answers and their
+    /// pictures' paths. A text shared with a step read before (`seen`) is not given again.
+    pub(crate) fn texts_into(
+        &self,
+        seen: &mut std::collections::HashSet<*const u8>,
+        out: &mut Vec<std::sync::Arc<str>>,
+    ) {
+        let answers = self
+            .texts
+            .iter()
+            .flat_map(|(o, p)| std::iter::once(o).chain(p));
+        for text in answers.filter(|t| !t.is_empty()) {
+            if seen.insert(text.as_ptr()) {
+                out.push(text.clone());
+            }
+        }
+        for n in &self.nodes {
+            for path in [&n.image_path, &n.audio_path].into_iter().flatten() {
+                out.push(path.as_str().into());
+            }
+        }
+    }
+
     /// The cards as they were, texts back in place.
     pub(crate) fn into_nodes(self) -> Vec<PromptNode> {
         self.nodes
@@ -774,9 +797,8 @@ pub struct App {
     pub(crate) clip: Option<String>,
     /// The copied cards came from an untrusted canvas: pasting them is not "my own copy".
     pub(crate) clip_untrusted: bool,
-    /// Pictures of the copied cards that are not the app's own (card, path): left out of
-    /// the text.
-    pub(crate) clip_pictures: Vec<(usize, String)>,
+    /// The copied cards with the paths their text leaves out: a paste into this app has them.
+    pub(crate) clip_nodes: Vec<PromptNode>,
     /// Canvas point where the canvas context menu was opened.
     pub(crate) menu_at: Option<[f32; 2]>,
     /// Group frames (saved with the document, part of undo).
@@ -814,6 +836,8 @@ pub struct App {
     pub(crate) note_cell: Option<(usize, usize, usize)>,
     /// The cell above takes the keyboard on its next frame (just picked, or moved to).
     pub(crate) note_cell_focus: bool,
+    /// It was so at the end of the last frame: this one gives it the keyboard, or none will.
+    pub(crate) note_cell_due: bool,
     /// The note whose font and size bar is showing (it was being typed in).
     pub(crate) note_bar: Option<usize>,
     /// The memo the "text format" window edits, when it is open.
@@ -846,6 +870,20 @@ pub struct App {
     pub(crate) write_on_for: Option<usize>,
     /// AI summary / insight / remark / report on the live results (web-grounded).
     pub(crate) live_ai: crate::liveai::LiveAi,
+    /// The assistant: its widget and the conversation about this document.
+    pub(crate) assist: crate::assist::Assist,
+    /// Settings' part about the size of made pictures and sounds, and clearing them out.
+    pub(crate) tidy: crate::tidy::Tidy,
+    /// What the About window knows of the newest release.
+    pub(crate) newer: crate::newer::Look,
+    /// The ElevenLabs account's voices being asked for.
+    pub(crate) voice_list: crate::speech_ui::VoiceList,
+    /// The server a test asks for it.
+    #[cfg(test)]
+    pub(crate) newer_from: Option<String>,
+    /// Goes up with every undo step made, taken or put back: whether a step made earlier is
+    /// still the last thing that happened to the canvas.
+    pub(crate) undo_serial: u64,
     /// MCP server skills whose SKILL.md is being read after approval.
     pub(crate) mcp_skill_fetch: Vec<std::sync::mpsc::Receiver<SkillFetch>>,
     /// Skill upload waiting for its second click (name, when armed).
@@ -1051,7 +1089,7 @@ impl App {
             sched_open: false,
             clip: None,
             clip_untrusted: false,
-            clip_pictures: Vec::new(),
+            clip_nodes: Vec::new(),
             menu_at: None,
             groups: Vec::new(),
             group_edit: None,
@@ -1075,6 +1113,7 @@ impl App {
             note_focus: None,
             note_cell: None,
             note_cell_focus: false,
+            note_cell_due: false,
             note_bar: None,
             memo_format: None,
             memo_fonts: Default::default(),
@@ -1090,6 +1129,11 @@ impl App {
             trace_id: None,
             trace_root: None,
             kb_job: None,
+            tidy: Default::default(),
+            newer: Default::default(),
+            voice_list: Default::default(),
+            #[cfg(test)]
+            newer_from: None,
             asks: Default::default(),
             agent_memory: Default::default(),
             memory_open: false,
@@ -1107,6 +1151,8 @@ impl App {
             write_on: Default::default(),
             write_on_for: None,
             live_ai: Default::default(),
+            assist: Default::default(),
+            undo_serial: 0,
             skill_report: String::new(),
             mcp_skill_fetch: Vec::new(),
             upload_armed: None,
@@ -1118,6 +1164,7 @@ impl App {
         if store_path().is_none_or(|p| !p.exists()) {
             app.config.lang = crate::i18n::Lang::of_system();
             app.config.theme = crate::theme::Theme::Aurora;
+            app.start_on_demo();
         }
         // Samples (and their autosave) only where they replace nothing: with the save file
         // unreadable and not set aside, the empty canvas waits for the person.
@@ -1177,6 +1224,7 @@ impl App {
                 ai_answers: self.live_ai.saved(),
                 ..self.extras.clone()
             },
+            unread: Vec::new(),
         }
     }
 
@@ -1231,6 +1279,13 @@ impl App {
         if doc.nodes.is_empty() && doc.next_id == 0 {
             return false;
         }
+        // A newer build's file: the next save writes it without what this one did not know,
+        // so it is kept as it is first, and the person is told (12-24, A3).
+        let unread =
+            unread_note(lang, &doc.unread).map(|note| match crate::store::keep_newer(&path) {
+                Some(aside) => format!("{note} · {}", aside.display()),
+                None => note,
+            });
         self.nodes = doc.nodes;
         let moved = crate::media::keep_old_media(&mut self.nodes);
         self.zoom = clamp_zoom(doc.zoom);
@@ -1271,6 +1326,7 @@ impl App {
             if self.config.theme == crate::theme::Theme::Light {
                 self.config.theme = crate::theme::Theme::Aurora;
                 dressed = true;
+                self.config.design_note = true;
             }
         }
         self.canvas = doc.canvas;
@@ -1278,29 +1334,35 @@ impl App {
         self.prune_stale_refs();
         // Saved, or the file went on naming the temp folder's copy until that was cleared.
         self.dirty |= moved;
-        // Language comes from the file just loaded, not the pre-restore default.
-        if let Some(note) = backup_note {
-            self.status = note;
-        } else if self.autosave_blocked.is_none() && !self.config.rail5_noted {
-            // Once, for who knew the seven-page rail: where its make and edit pages went.
-            self.config.rail5_noted = true;
-            self.dirty = true;
-            let lang = self.config.lang;
-            self.status = t(
-                lang,
-                "왼쪽 메뉴를 다섯 칸으로 줄였습니다. {make}·{edit}은 이제 {node} 페이지에 있고, Alt+숫자도 새 순서를 따릅니다.",
-            )
-            .replace("{make}", t(lang, "만들기"))
-            .replace("{edit}", t(lang, "편집"))
-            .replace("{node}", crate::menupage::MenuPage::Node.label(lang));
-        } else if self.autosave_blocked.is_none() && dressed {
-            self.status = t(
-                self.config.lang,
-                "그라디언트 디자인을 입혔습니다. 설정 › 화면에서 20가지 중에 고르거나 이전 테마로 되돌릴 수 있습니다.",
-            )
-            .to_string();
-        } else if self.autosave_blocked.is_none() {
-            self.status = t(self.config.lang, "이전 작업을 불러왔습니다.").to_string();
+        // Language comes from the file just loaded, not the pre-restore default. All there is
+        // to say, in one line: with one note standing for all, who came from before the
+        // five-page rail heard of the rail and not of the new look (12-24, D1).
+        let lang = self.config.lang;
+        let mut news: Vec<String> = backup_note.into_iter().chain(unread).collect();
+        if self.autosave_blocked.is_none() && news.is_empty() {
+            if !self.config.rail5_noted {
+                // Once, for who knew the seven-page rail: where its make and edit pages went.
+                self.config.rail5_noted = true;
+                self.dirty = true;
+                news.push(
+                    t(
+                        lang,
+                        "왼쪽 메뉴를 다섯 칸으로 줄였습니다. {make}·{edit}은 이제 {node} 페이지에 있고, Alt+숫자도 새 순서를 따릅니다.",
+                    )
+                    .replace("{make}", t(lang, "만들기"))
+                    .replace("{edit}", t(lang, "편집"))
+                    .replace("{node}", crate::menupage::MenuPage::Node.label(lang)),
+                );
+            }
+            if dressed {
+                news.push(t(lang, DESIGN_NOTE).to_string());
+            }
+            if news.is_empty() {
+                news.push(t(lang, "이전 작업을 불러왔습니다.").to_string());
+            }
+        }
+        if !news.is_empty() {
+            self.status = news.join(" ");
         }
         true
     }
@@ -1381,14 +1443,23 @@ impl App {
         self.dirty = true;
     }
 
+    /// New settings start on a provider that has no key yet, so the first press of "run all"
+    /// was refused. The demo answers without one, and says beside its answers how to get
+    /// real ones (12-24, E1). With the key in the environment, that provider it is.
+    fn start_on_demo(&mut self) {
+        if !self.provider_ready(self.config.provider) {
+            self.switch_provider(crate::store::Provider::Mock);
+        }
+    }
+
     /// Resets API settings to the first-run state. Clears connection values, saved key, and session key,
     /// and marks for autosave. Not an undo target.
     pub(crate) fn reset_api_settings(&mut self) {
-        let _lang = self.config.lang;
         self.config.reset_api();
         self.session_key.clear();
         self.session_keys.clear();
         self.test_status.clear();
+        self.start_on_demo();
         self.mark_dirty();
     }
 
@@ -1527,7 +1598,11 @@ impl App {
         ctx.pointer_hover_pos().is_some_and(|p| {
             self.overlay_rects
                 .iter()
-                .filter(|&&r| Some(r) != self.minimap_rect && Some(r) != self.zoom_bar_rect)
+                .filter(|&&r| {
+                    Some(r) != self.minimap_rect
+                        && Some(r) != self.zoom_bar_rect
+                        && Some(r) != self.assist.dot_rect
+                })
                 .any(|&r| point_in_rect([p.x, p.y], r))
         })
     }
@@ -1786,13 +1861,26 @@ impl App {
             Ok(()) => {
                 if forked && !old_id.is_empty() {
                     crate::versions::fork_history(&old_id, &self.extras.doc_id);
+                    self.assist.renamed(&old_id, &self.extras.doc_id);
                 }
                 crate::versions::note_file(&self.extras.doc_id, path);
                 self.config.doc_stamp = Self::file_stamp(path);
                 self.note_own_doc(path, own);
                 self.overwrite_confirm = None;
                 self.doc_dirty = false;
-                let saved = t(lang, "저장했습니다: {name}").replace("{name}", &doc_name(path));
+                let mut saved = t(lang, "저장했습니다: {name}").replace("{name}", &doc_name(path));
+                // Told, or the empty value came as a surprise on the next PC (12-24, A10).
+                let left_out: Vec<&str> = self
+                    .vars
+                    .iter()
+                    .filter(|v| !v.value.is_empty() && v.is_secret())
+                    .map(|v| v.name.as_str())
+                    .collect();
+                if !left_out.is_empty() {
+                    let note = t(lang, "비밀로 보이는 변수의 값은 넣지 않음: {names}")
+                        .replace("{names}", &some_names(&left_out));
+                    saved = format!("{saved} · {note}");
+                }
                 let blocked = self.autosave_blocked.is_some();
                 if self.save_now() {
                     self.status = if blocked {
@@ -1844,6 +1932,7 @@ impl App {
                     own,
                 );
                 self.keep_replaced_canvas();
+                let unread = unread_note(self.config.lang, &doc.unread);
                 self.apply_doc_as(doc, own);
                 // The file itself could not be read and its `.bak`, an older save, was used:
                 // said, and not tied to the file, or Ctrl+S wrote the older canvas over it
@@ -1888,6 +1977,9 @@ impl App {
                 } else {
                     opened.to_string()
                 };
+                if let Some(note) = unread {
+                    self.status = format!("{opened} · {note}");
+                }
                 true
             }
             Err(e) => {
@@ -2196,9 +2288,9 @@ impl App {
         SnapNodes::of(&mut self.nodes, self.undo.last().map(|s| &s.nodes))
     }
 
-    /// Snapshots before a structural change (max 50).
-    pub(crate) fn push_undo(&mut self) {
-        let snap = UndoSnap {
+    /// The canvas as it is now, as an undo step.
+    pub(crate) fn snap_here(&mut self) -> UndoSnap {
+        UndoSnap {
             nodes: self.snap_nodes(),
             next_id: self.next_id,
             groups: self.groups.clone(),
@@ -2209,38 +2301,42 @@ impl App {
             doc_swap: false,
             with_vars: false,
             doc_file: None,
-        };
+        }
+    }
+
+    /// Snapshots before a structural change (max 50).
+    pub(crate) fn push_undo(&mut self) {
+        let snap = self.snap_here();
         self.push_snap(snap);
+    }
+
+    /// The steps made since `undo_serial` was `serial` become one, taken back together.
+    pub(crate) fn merge_steps_since(&mut self, serial: u64) {
+        let made = usize::try_from(self.undo_serial.saturating_sub(serial)).unwrap_or(usize::MAX);
+        if made > 1 {
+            let first = self.undo.len().saturating_sub(made);
+            self.undo.truncate(first + 1);
+        }
     }
 
     /// Undo for a text field: focusing it only remembers the state, and the first real change
     /// makes the step. Stepping on focus left empty undo steps and wiped redo on a mere click.
     pub(crate) fn settle_text_undo(&mut self, armed: bool, typed: bool) {
         if armed {
-            self.focus_snap = Some(UndoSnap {
-                nodes: self.snap_nodes(),
-                next_id: self.next_id,
-                groups: self.groups.clone(),
-                notes: self.notes.clone(),
-                vars: self.vars.clone(),
-                untrusted: self.untrusted,
-                extras: self.snap_extras(),
-                doc_swap: false,
-                with_vars: false,
-                doc_file: None,
-            });
+            self.focus_snap = Some(self.snap_here());
         } else if typed && let Some(snap) = self.focus_snap.take() {
             self.push_snap(snap);
         }
     }
 
-    fn push_snap(&mut self, snap: UndoSnap) {
+    pub(crate) fn push_snap(&mut self, snap: UndoSnap) {
         // This step already covers the gesture: the release must not make another.
         self.press_fields.clear();
         if let Some((_, before)) = &mut self.key_fields {
             before.clear();
         }
         self.focus_snap = None;
+        self.undo_serial += 1;
         self.undo.push(snap);
         if self.undo.len() > 50 {
             self.undo.remove(0);
@@ -2261,18 +2357,7 @@ impl App {
             // Held since the press: the press's snapshot (or none, once a gesture used it).
             return;
         }
-        self.frame_snap = Some(UndoSnap {
-            nodes: self.snap_nodes(),
-            next_id: self.next_id,
-            groups: self.groups.clone(),
-            notes: self.notes.clone(),
-            vars: self.vars.clone(),
-            untrusted: self.untrusted,
-            extras: self.snap_extras(),
-            doc_swap: false,
-            with_vars: false,
-            doc_file: None,
-        });
+        self.frame_snap = Some(self.snap_here());
     }
 
     /// Cards whose click-edited settings differ from when the pointer went down, on the frame
@@ -2388,6 +2473,7 @@ impl App {
             self.undo.pop();
         }
         if let Some(snap) = self.undo.pop() {
+            self.undo_serial += 1;
             self.redo.push(UndoSnap {
                 nodes: SnapNodes::of(&mut self.nodes, self.redo.last().map(|s| &s.nodes)),
                 next_id: self.next_id,
@@ -2442,6 +2528,7 @@ impl App {
         let lang = self.config.lang;
         self.focus_snap = None;
         if let Some(snap) = self.redo.pop() {
+            self.undo_serial += 1;
             let nodes = self.snap_nodes();
             self.undo.push(UndoSnap {
                 nodes,
@@ -2493,7 +2580,19 @@ impl App {
     /// so undoing a card move no longer silently abandons a batch.
     fn keep_live_jobs(&mut self) {
         let live: HashSet<usize> = self.nodes.iter().map(|n| n.id).collect();
-        self.pending.retain(|id, _| live.contains(id));
+        let dropped: Vec<usize> = self
+            .pending
+            .keys()
+            .copied()
+            .filter(|id| !live.contains(id))
+            .collect();
+        for id in dropped {
+            // Its run paid for what was sent, though no card is left to show it.
+            if let Some(job) = self.pending.remove(&id) {
+                let half = self.runctl.batched.contains(&id);
+                self.keep_bill(id, job, String::new(), half);
+            }
+        }
         let gone: Vec<usize> = self
             .batch
             .queue()
@@ -2561,6 +2660,9 @@ impl App {
         self.name_edit = None;
         // The answers speak of the outgoing document's results.
         self.live_ai.clear();
+        // A run to be checked when it ends was the outgoing document's: kept, the next
+        // document's run (or none) sent a paid message about its nodes (12-24).
+        self.assist.follow = None;
         // An evaluation suite grades a node id of the outgoing document and runs its rows
         // there: on the new canvas it graded an unrelated card and ran paid rows on it.
         self.suite_drive = None;
@@ -2623,6 +2725,8 @@ impl App {
     /// Stops all running jobs.
     pub(crate) fn cancel_all(&mut self) {
         let lang = self.config.lang;
+        // Stopped by hand: its results are not what the person wanted looked at.
+        self.assist.follow = None;
         let n = self.pending.len() + self.runctl.retry.len();
         if let BatchState::Running {
             queue,
@@ -2666,10 +2770,9 @@ impl App {
             self.mark_dirty();
         }
         for (id, job) in std::mem::take(&mut self.pending) {
-            if !self.runctl.batched.contains(&id) {
-                let model = self.model_sent(id);
-                self.keep_bill(id, job, model);
-            }
+            let model = self.model_sent(id);
+            let half = self.runctl.batched.contains(&id);
+            self.keep_bill(id, job, model, half);
         }
         self.batch = BatchState::Idle;
         self.clear_runtime_maps();
@@ -2833,11 +2936,8 @@ impl App {
         // switched it (and Ctrl+Z did not switch it back).
         let file = doc.config;
         self.config.mode = file.mode;
-        // A canvas of before the gradients says "light" because it was the first theme, not a
-        // choice: it does not take the gradient off.
-        if file.gradient_noted || file.theme != crate::theme::Theme::Light {
-            self.config.theme = file.theme;
-        }
+        // Not the design either, for the same reason: opened, a canvas saved in another one
+        // took off the design picked here (12-24, D6).
         self.config.canvas_bg = file.canvas_bg;
         self.config.grid = file.grid;
         self.config.board_w = file.board_w;
@@ -2853,7 +2953,10 @@ impl App {
         self.forget_document_state();
         // Its answers came from elsewhere too: they count as outside text.
         self.live_ai.load(answers, true);
-        self.untrusted = self.nodes.iter().any(|n| n.needs_trust());
+        // Somebody else's words, in whatever kind of card: the assistant reads them all, and
+        // was told by them what to do (12-24). Runs ask only for the cards that act.
+        self.untrusted =
+            (!own && !self.nodes.is_empty()) || self.nodes.iter().any(|n| n.needs_trust());
         self.prune_stale_refs();
         self.status = t(self.config.lang, "캔버스를 가져왔습니다.").to_string();
         self.mark_dirty();
@@ -2940,9 +3043,8 @@ impl App {
         self.refocus = Some((id, 1));
     }
 
-    /// Selects and shows the next failed (or skipped) node after the selected one, round
-    /// the canvas in id order. Says so when there is none.
-    pub(crate) fn focus_next_failed(&mut self) {
+    /// The nodes that failed or were skipped, in id order.
+    pub(crate) fn failed_nodes(&self) -> Vec<usize> {
         let lang = self.config.lang;
         let mut failed: Vec<usize> = self
             .nodes
@@ -2956,6 +3058,14 @@ impl App {
             .map(|n| n.id)
             .collect();
         failed.sort_unstable();
+        failed
+    }
+
+    /// Selects and shows the next failed (or skipped) node after the selected one, round
+    /// the canvas in id order. Says so when there is none.
+    pub(crate) fn focus_next_failed(&mut self) {
+        let lang = self.config.lang;
+        let failed = self.failed_nodes();
         let after = self.selected.iter().copied().max().unwrap_or(0);
         let Some(next) = failed
             .iter()
@@ -2997,7 +3107,7 @@ impl App {
         let Some(node) = self.nodes.iter().find(|n| n.id == id) else {
             return;
         };
-        let (cx, cy) = match self.central_rect {
+        let (cx, cy) = match self.clear_view() {
             Some(r) => ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0),
             None => (550.0, 350.0),
         };
@@ -3042,8 +3152,54 @@ impl App {
         self.fit_area(ids, &[])
     }
 
+    /// The part of the canvas that can be seen: beside the assistant's widget when that is
+    /// open over it and leaves a card's width, else all of it.
+    pub(crate) fn clear_view(&self) -> Option<[f32; 4]> {
+        let c = self.central_rect?;
+        let Some(w) = self.assist.over else {
+            return Some(c);
+        };
+        let (left, right) = (w[0].min(c[2]) - c[0], c[2] - w[2].max(c[0]));
+        if left.max(right) < 300.0 {
+            return Some(c);
+        }
+        Some(if left >= right {
+            [c[0], c[1], w[0].min(c[2]), c[3]]
+        } else {
+            [w[2].max(c[0]), c[1], c[2], c[3]]
+        })
+    }
+
+    /// Where the minimap's bottom right corner goes: the canvas's own, or beside the
+    /// assistant's widget when that is over it there. All that could be seen of the map was
+    /// an edge of its frame (12-24, on a real window). None when that leaves no room for it.
+    pub(crate) fn minimap_corner(&self) -> Option<[f32; 2]> {
+        let c = self.central_rect?;
+        let hits = |at: [f32; 2], r: Option<[f32; 4]>| {
+            r.is_some_and(|r| {
+                let (left, top) = (at[0] - MINIMAP_ROOM[0], at[1] - MINIMAP_ROOM[1]);
+                r[0] < at[0] && left < r[2] && r[1] < at[1] && top < r[3]
+            })
+        };
+        let own = [c[2] - 10.0, c[3] - 10.0];
+        if !hits(own, self.assist.over) {
+            return Some(own);
+        }
+        let v = self.clear_view()?;
+        let beside = [v[2] - 10.0, v[3] - 10.0];
+        let taken = hits(beside, self.assist.over) || hits(beside, self.zoom_bar_rect);
+        (!taken).then_some(beside)
+    }
+
     fn fit_area(&mut self, ids: &[usize], around: &[[f32; 4]]) -> bool {
-        let (ox, oy, w, h) = match self.central_rect {
+        // The minimap's corner, when that is in the part that can be seen.
+        let map = self.show_minimap
+            && match (self.clear_view(), self.minimap_corner()) {
+                (Some(v), Some(at)) => v[0] < at[0] && at[0] <= v[2],
+                (Some(_), None) => false,
+                _ => true,
+            };
+        let (ox, oy, w, h) = match self.clear_view() {
             Some(r) => (r[0], r[1], r[2] - r[0], r[3] - r[1]),
             None => (0.0, 0.0, 1100.0, 700.0),
         };
@@ -3080,7 +3236,7 @@ impl App {
         // The minimap covers the bottom-right corner: leave its width or its height free,
         // whichever costs less zoom, so the fitted cards are not under it.
         let fit = |w: f32, h: f32| ((w - 80.0) / bw).min((h - 80.0) / bh);
-        let (w, h) = if self.show_minimap {
+        let (w, h) = if map {
             let beside = fit(w - MINIMAP_ROOM[0], h);
             let above = fit(w, h - MINIMAP_ROOM[1]);
             if beside >= above {
@@ -3199,29 +3355,35 @@ impl App {
         if picked.is_empty() {
             return None;
         }
-        // The text goes wherever it is pasted, a chat too: no path of this PC's files, whose
-        // folders name the person (12-22, N5), and no answers, which a paste leaves out
-        // anyway. The app's own pictures go by name; any other is kept here.
+        // No answers: a paste leaves them out anyway.
         let mut picked = picked;
-        self.clip_pictures.clear();
         for n in &mut picked {
             n.attachments.clear();
             n.form_file = None;
             n.output.clear();
             n.prev_output = None;
             n.kept_edit = None;
-            if let Some(p) = n.image_path.take() {
-                if crate::media::is_own_media(&p) {
-                    n.image_path = crate::media::file_name(&p);
-                } else {
-                    self.clip_pictures.push((n.id, p));
-                }
-            }
-            n.audio_path = n
-                .audio_path
+        }
+        // The text goes wherever it is pasted, a chat too: no path of this PC's files, whose
+        // folders name the person (12-22, N5; in tool results and prompts too, 12-24, A9).
+        // The app's own pictures go by name. The cards as they are stay here, for a paste
+        // into this app.
+        self.clip_nodes.clone_from(&picked);
+        let by_name = |path: &mut Option<String>| {
+            *path = path
                 .take()
                 .filter(|p| crate::media::is_own_media(p))
                 .and_then(|p| crate::media::file_name(&p));
+        };
+        for n in &mut picked {
+            by_name(&mut n.image_path);
+            by_name(&mut n.audio_path);
+            for block in &mut n.context {
+                block.text = crate::store::without_paths(&block.text);
+            }
+            for text in [&mut n.prompt, &mut n.system, &mut n.memo] {
+                *text = crate::store::without_home(text);
+            }
         }
         let clip = CanvasClip {
             symphony_canvas: 1,
@@ -3282,6 +3444,9 @@ impl App {
             // someone else.
             let own_text = self.clip.as_deref() == Some(text);
             let foreign = !own_text || self.clip_untrusted;
+            if own_text {
+                clip.nodes.clone_from(&self.clip_nodes);
+            }
             // The app's own pictures and sounds are written by name (see `copy_selection`).
             for n in &mut clip.nodes {
                 for path in [&mut n.image_path, &mut n.audio_path] {
@@ -3290,9 +3455,6 @@ impl App {
                     {
                         *name = crate::media::own_media_named(name).display().to_string();
                     }
-                }
-                if own_text && let Some((_, p)) = self.clip_pictures.iter().find(|c| c.0 == n.id) {
-                    n.image_path = Some(p.clone());
                 }
             }
             let x0 = clip.nodes.iter().map(|n| n.pos[0]).fold(f32::MAX, f32::min);
@@ -3346,9 +3508,7 @@ impl App {
                 copy.form_file = None;
                 if foreign {
                     copy.trust_inputs = false;
-                    if copy.needs_trust() {
-                        self.untrusted = true;
-                    }
+                    self.untrusted = true;
                 }
                 if copy
                     .audio_path
@@ -3728,10 +3888,15 @@ impl App {
             let Some(i) = self.nodes.iter().position(|n| n.id == *id) else {
                 continue;
             };
+            let model = self.model_sent(*id);
             let removed = self.nodes.remove(i);
             removed_title = removed.title;
             removed_count += 1;
-            self.pending.remove(id);
+            // Its run paid for what was sent, though no card is left to show it.
+            if let Some(job) = self.pending.remove(id) {
+                let half = self.runctl.batched.contains(id);
+                self.keep_bill(*id, job, model, half);
+            }
             self.approvals.remove(id);
             self.runctl.forget_node(*id);
             self.streams.remove(id);
@@ -3819,9 +3984,7 @@ impl App {
                 self.mark_dirty();
                 self.status = t(lang, "단방향으로 되돌렸습니다.").to_string();
             }
-            LinkMenuAction::Run(id) => {
-                self.spawn_generate(id);
-            }
+            LinkMenuAction::Run(id) => self.run_card(id),
             LinkMenuAction::SetBranch { src, dst, branch } => {
                 let names = self
                     .nodes
@@ -4146,6 +4309,38 @@ pub(crate) fn is_canvas_file(path: &str) -> bool {
             .is_ok_and(|d| !d.nodes.is_empty() || !d.notes.is_empty() || !d.groups.is_empty())
 }
 
+/// Said when the first theme gave way to a gradient one.
+pub(crate) const DESIGN_NOTE: &str = "그라디언트 디자인을 입혔습니다. 설정 › 화면에서 20가지 중에 고르거나 이전 테마로 되돌릴 수 있습니다.";
+
+/// The first few of `names` in a line, and how many there are when that is not all.
+pub(crate) fn some_names(names: &[&str]) -> String {
+    const SHOWN: usize = 5;
+    let shown = names
+        .iter()
+        .take(SHOWN)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > SHOWN {
+        format!("{shown} … ({})", names.len())
+    } else {
+        shown
+    }
+}
+
+/// Said of a file some of whose values this build does not know (`StoredDoc::unread`).
+fn unread_note(lang: crate::i18n::Lang, unread: &[String]) -> Option<String> {
+    let names: Vec<&str> = unread.iter().map(String::as_str).collect();
+    (!names.is_empty()).then(|| {
+        t(
+            lang,
+            "이 버전이 모르는 값 {n}개({names})를 기본값으로 읽었습니다. 저장하면 원래 값이 사라집니다.",
+        )
+        .replace("{n}", &names.len().to_string())
+        .replace("{names}", &some_names(&names))
+    })
+}
+
 /// A document file's name as shown in the title bar and status line.
 pub(crate) fn doc_name(path: &std::path::Path) -> String {
     path.file_name()
@@ -4430,6 +4625,7 @@ mod tests {
                 earlier: "앞 답".to_string(),
                 question: "왜?".to_string(),
             }),
+            here: false,
             before: None,
             cites: Default::default(),
         };

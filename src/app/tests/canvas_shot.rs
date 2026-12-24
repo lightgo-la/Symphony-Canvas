@@ -187,6 +187,45 @@ fn the_whole_canvas_is_fitted_for_the_picture_and_the_view_comes_back() {
     );
 }
 
+/// 12-24, E4: the view fitted to the whole canvas brings in pictures that were out of it.
+/// The file waits for them; they were left blank in it.
+#[test]
+fn the_canvas_is_taken_with_its_pictures_loaded() {
+    let ctx = egui::Context::default();
+    let (mut app, mut frame) = headless_app(&ctx);
+    let dir = crate::store::TestDir::new("canvas-shot-pictures");
+    let photo = dir.path().join("photo.png");
+    // Large enough to take a while to read.
+    image::RgbImage::from_pixel(2600, 2600, image::Rgb([10, 200, 40]))
+        .save(&photo)
+        .unwrap();
+    app.add_note(Some([0.0, 0.0]));
+    app.add_note(Some([6000.0, 4000.0]));
+    app.notes[1].image = Some(photo.display().to_string());
+    app.note_focus = None;
+    app.note_textures.on_threads();
+    settle(&mut app, &mut frame, &ctx);
+    let id = app.notes[1].id;
+    assert!(!app.note_textures.contains_key(&id), "not in view yet");
+    app.shoot_canvas(&dir.path().join("all.png"), true);
+    let started = std::time::Instant::now();
+    loop {
+        let out = frame_out(&mut app, &mut frame, &ctx, vec![]);
+        if asked(&out).is_some() {
+            break;
+        }
+        assert!(
+            started.elapsed().as_secs() < 14,
+            "never asked for the picture"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        app.note_textures.contains_key(&id),
+        "taken before the picture was read"
+    );
+}
+
 #[test]
 fn a_picture_that_never_comes_is_said_and_the_view_comes_back() {
     let ctx = egui::Context::default();

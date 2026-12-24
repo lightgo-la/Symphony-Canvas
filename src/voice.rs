@@ -1,9 +1,10 @@
-//! Audio nodes read out by Gemini's speech models, in one voice or as a talk of two.
+//! Audio nodes read out by a voice that is paid for, in one voice or as a talk of two:
+//! Gemini's speech models here, ElevenLabs' in `eleven`.
 
 use crate::llm::Usage;
 use crate::picture::{FINAL_CODES, gemini_refusal, gemini_url, key_of, paid_send_failed, spent};
 use crate::run::JobError;
-use crate::speech::{self, Pace, Try};
+use crate::speech::{self, Pace, SpeechConfig, Try, TtsEngine};
 use std::time::{Duration, Instant};
 
 pub const MODELS: [&str; 2] = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"];
@@ -92,16 +93,119 @@ impl VoiceOpts {
 /// minutes), and slow Korean speech is about four characters a second.
 pub const PIECE_CHARS: usize = 1_500;
 
+/// How long one request of a paid voice may take.
+pub fn piece_time(engine: TtsEngine, node: Duration) -> Duration {
+    // ElevenLabs' models that act are slower than they speak well.
+    let least = if engine == TtsEngine::ElevenLabs {
+        300
+    } else {
+        180
+    };
+    node.max(Duration::from_secs(least))
+}
+
+/// How long the whole of `text` may take.
+fn whole_time(engine: TtsEngine, text: &str, node: Duration) -> Duration {
+    let piece = if engine == TtsEngine::ElevenLabs {
+        crate::eleven::PIECE_CHARS
+    } else {
+        PIECE_CHARS
+    };
+    let n = text.chars().count().div_ceil(piece).max(1) as u32;
+    // Pieces end at sentences, so there can be more of them than the length says.
+    piece_time(engine, node).saturating_mul(n * 2)
+}
+
+/// A paid voice and the text it is to read.
+pub enum Reader {
+    Gemini(VoiceJob),
+    ElevenLabs(crate::eleven::Reading),
+}
+
+impl Reader {
+    /// The voice `node` picks. None: a free one, or Gnani's (`gnani::speak`).
+    pub fn of(
+        node: &crate::node::PromptNode,
+        speech: &SpeechConfig,
+        access: &crate::picture::MediaAccess,
+        text: &str,
+    ) -> Option<Reader> {
+        let text = text.to_string();
+        match node.tts_engine {
+            TtsEngine::Gemini => Some(Reader::Gemini(VoiceJob {
+                endpoint: access.gemini_endpoint.clone(),
+                key: access.gemini_key.clone(),
+                settings: speech.gemini_voice.clone(),
+                opts: node.voice.clone(),
+                text,
+            })),
+            TtsEngine::ElevenLabs => Some(Reader::ElevenLabs(crate::eleven::Reading {
+                key: speech.eleven.key(),
+                cfg: speech.eleven.clone(),
+                opts: node.eleven.clone(),
+                text,
+            })),
+            TtsEngine::Windows | TtsEngine::Gnani => None,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Reader::Gemini(_) => "Gemini",
+            Reader::ElevenLabs(_) => "ElevenLabs",
+        }
+    }
+
+    pub fn model(&self) -> &str {
+        match self {
+            Reader::Gemini(job) => job.settings.model.trim(),
+            Reader::ElevenLabs(job) => job.cfg.model.trim(),
+        }
+    }
+
+    /// How long one request and the whole text may take.
+    pub fn times(&self, node: Duration) -> (Duration, Duration) {
+        let (engine, text) = match self {
+            Reader::Gemini(job) => (TtsEngine::Gemini, &job.text),
+            Reader::ElevenLabs(job) => (TtsEngine::ElevenLabs, &job.text),
+        };
+        (piece_time(engine, node), whole_time(engine, text, node))
+    }
+
+    pub fn run(
+        &self,
+        node: Duration,
+        stop: &dyn Fn() -> bool,
+        progress: &dyn Fn(usize, usize),
+    ) -> Result<Spoken, JobError> {
+        let (each, limit) = self.times(node);
+        match self {
+            Reader::Gemini(job) => job.run(each, limit, stop, progress),
+            Reader::ElevenLabs(job) => job.run(each, limit, stop, progress),
+        }
+    }
+}
+
+/// `e` after earlier pieces were `bought`: not a try the run repeats, which would buy them
+/// again.
+pub(crate) fn late(e: JobError, bought: bool) -> JobError {
+    if bought && e.is_retryable() {
+        JobError::Other(e.display(crate::i18n::Lang::Ko))
+    } else {
+        e
+    }
+}
+
 /// Who says what.
 #[derive(Clone, Debug, PartialEq)]
-struct Line {
-    speaker: Option<String>,
-    text: String,
+pub(crate) struct Line {
+    pub speaker: Option<String>,
+    pub text: String,
 }
 
 /// The `name: words` lines of a talk of exactly two people. A line without a name goes on
 /// with the one before.
-fn talk(text: &str) -> Result<(Vec<Line>, [String; 2]), JobError> {
+pub(crate) fn talk(text: &str) -> Result<(Vec<Line>, [String; 2]), JobError> {
     let mut lines: Vec<Line> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     for raw in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -142,19 +246,19 @@ fn not_two(n: usize) -> JobError {
     ))
 }
 
-/// The requests: lines together up to `PIECE_CHARS`, a longer line cut at its sentences.
-fn pieces(lines: Vec<Line>) -> Vec<Vec<Line>> {
+/// The requests: lines together up to `most` characters, a longer line cut at its sentences.
+pub(crate) fn pieces(lines: Vec<Line>, most: usize) -> Vec<Vec<Line>> {
     let mut out: Vec<Vec<Line>> = Vec::new();
     let mut held = 0;
     for line in lines {
-        for text in crate::gnani::split_text(&line.text, PIECE_CHARS) {
+        for text in crate::gnani::split_text(&line.text, most) {
             let n = text.chars().count();
             let part = Line {
                 speaker: line.speaker.clone(),
                 text,
             };
             match out.last_mut() {
-                Some(last) if held + n <= PIECE_CHARS => {
+                Some(last) if held + n <= most => {
                     held += n;
                     last.push(part);
                 }
@@ -223,20 +327,10 @@ pub struct VoiceJob {
 }
 
 impl VoiceJob {
-    /// How long the whole text may take: three minutes or more for each request.
-    pub fn limit(&self, node: Duration) -> Duration {
-        let n = self.text.chars().count().div_ceil(PIECE_CHARS).max(1) as u32;
-        // Pieces end at sentences, so there can be more of them than the length says.
-        self.piece_limit(node).saturating_mul(n * 2)
-    }
-
-    fn piece_limit(&self, node: Duration) -> Duration {
-        node.max(Duration::from_secs(180))
-    }
-
-    pub fn run(
+    fn run(
         &self,
-        node: Duration,
+        each: Duration,
+        limit: Duration,
         stop: &dyn Fn() -> bool,
         progress: &dyn Fn(usize, usize),
     ) -> Result<Spoken, JobError> {
@@ -266,14 +360,13 @@ impl VoiceJob {
             let second = pick(&self.opts.second);
             (lines, Some([(a, voice.clone()), (b, second)]))
         };
-        let pieces = pieces(lines);
-        let each = self.piece_limit(node);
+        let pieces = pieces(lines, PIECE_CHARS);
         let client = crate::http::api_client(each).map_err(JobError::Network)?;
         let secrets = vec![key.to_string()];
         let t = Try {
             gate: None,
             pace: Pace::for_app(),
-            deadline: Instant::now() + self.limit(node),
+            deadline: Instant::now() + limit,
             stop,
             secrets: &secrets,
             final_codes: FINAL_CODES,
@@ -314,12 +407,7 @@ impl VoiceJob {
             });
             let v = match sent {
                 Ok(v) => v,
-                // Not a try the run repeats: that would buy the earlier pieces again.
-                Err(e) if used.is_some() && e.is_retryable() => {
-                    let e = JobError::Other(e.display(crate::i18n::Lang::Ko));
-                    return Err(failed(e, used));
-                }
-                Err(e) => return Err(failed(e, used)),
+                Err(e) => return Err(failed(late(e, used.is_some()), used)),
             };
             let u = &v["usageMetadata"];
             if u.is_object() {
@@ -383,7 +471,8 @@ mod tests {
     }
 
     fn go(j: &VoiceJob) -> Result<Spoken, JobError> {
-        j.run(Duration::from_secs(20), &|| false, &|_, _| {})
+        let each = Duration::from_secs(20);
+        j.run(each, each * 9, &|| false, &|_, _| {})
     }
 
     #[test]

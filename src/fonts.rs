@@ -131,6 +131,15 @@ pub(crate) fn definitions(lang: crate::i18n::Lang) -> (FontDefinitions, String) 
             .or_default()
             .push(key);
     }
+    // Last of all, what none of those draw: an AI's answers are full of newer emoji (🟢, 🥇,
+    // 🧠), and each was a box.
+    if let Some((_, font)) = find_emoji_font() {
+        fonts.font_data.insert("app-emoji".to_string(), font.into());
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            let list = fonts.families.entry(family).or_default();
+            list.push("app-emoji".to_string());
+        }
+    }
     // A bold face for titles and primary buttons: egui's `strong` only changes the color.
     // Falls back to the regular list, so a glyph missing in it still comes from there.
     let mut bold = fonts
@@ -459,6 +468,41 @@ fn find_latin_font(bold: bool) -> Option<(String, FontData)> {
     first_font(files, "", 'ế')
 }
 
+/// A font that draws emoji as outlines: Segoe UI Emoji (its plain shapes) or Segoe UI Symbol
+/// on Windows, Noto Sans Symbols 2 or Symbola on Linux. The Mac's emoji are pictures, which
+/// egui does not draw.
+fn find_emoji_font() -> Option<(String, FontData)> {
+    let files = [
+        ("Segoe UI Emoji", "seguiemj.ttf"),
+        ("Segoe UI Symbol", "seguisym.ttf"),
+        (
+            "Noto Sans Symbols 2",
+            "truetype/noto/NotoSansSymbols2-Regular.ttf",
+        ),
+        (
+            "Noto Sans Symbols 2",
+            "google-noto/NotoSansSymbols2-Regular.ttf",
+        ),
+        ("Noto Sans Symbols 2", "noto/NotoSansSymbols2-Regular.ttf"),
+        ("Symbola", "truetype/ancient-scripts/Symbola_hint.ttf"),
+    ];
+    // (A green circle.)
+    let (label, font) = first_font(&files, "", '\u{1F7E2}')?;
+    // As large as the letters beside them, and in their line: Segoe's stood over it (its
+    // ascent is that of its small letters).
+    let (scale, down) = if label == "Segoe UI Emoji" {
+        (0.85, 0.16)
+    } else {
+        (0.9, 0.0)
+    };
+    let tweak = eframe::egui::FontTweak {
+        scale,
+        y_offset_factor: down,
+        ..Default::default()
+    };
+    Some((label, font.tweak(tweak)))
+}
+
 /// The bold face of the Korean font (Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK), when
 /// the system has it.
 fn find_bold_font() -> Option<FontData> {
@@ -709,6 +753,66 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "drawn as boxes: {missing:#?}");
+    }
+
+    /// The emoji an AI writes in its answers are drawn, whatever the UI's language, in its
+    /// titles and in code too; and only what no other font has comes from the emoji font.
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn the_emoji_of_an_answer_are_drawn() {
+        use crate::i18n::Lang;
+        for lang in [Lang::Ko, Lang::De, Lang::Ja] {
+            let (fonts, _) = definitions(lang);
+            for family in [
+                FontFamily::Proportional,
+                FontFamily::Monospace,
+                FontFamily::Name(crate::theme::BOLD_FAMILY.into()),
+            ] {
+                let list = &fonts.families[&family];
+                assert_eq!(list.last().map(String::as_str), Some("app-emoji"));
+                let drawn: Vec<(String, Vec<u8>, u32)> = list
+                    .iter()
+                    .map(|name| {
+                        let data = &fonts.font_data[name];
+                        (name.clone(), data.bytes().to_vec(), data.index)
+                    })
+                    .collect();
+                let missing: String = "✅❌📌💡🚀🎯📊⭐🟢🟡🟠🥇🥈🥉🧠🧩🧪🤔🤝🤖🪄🛒🧾"
+                    .chars()
+                    .filter(|c| !covered(&drawn, *c))
+                    .collect();
+                assert_eq!(missing, "", "{lang:?} {family:?}");
+            }
+        }
+    }
+
+    /// Emoji stand in the line beside its letters, and a line is not higher for one.
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn an_emoji_stands_in_its_line() {
+        use eframe::egui::epaint::text::{Fonts, TextOptions};
+        for (lang, letter) in [(crate::i18n::Lang::Ko, '가'), (crate::i18n::Lang::De, 'H')] {
+            let mut fonts = Fonts::new(TextOptions::default(), definitions(lang).0);
+            let mut fonts = fonts.with_pixels_per_point(1.0);
+            for size in [12.0_f32, 15.0, 24.0] {
+                let mut line = |text: String| {
+                    let ink = eframe::egui::Color32::WHITE;
+                    let g = fonts.layout_no_wrap(text, FontId::proportional(size), ink);
+                    let drawn = g.rows[0].glyphs.last().unwrap();
+                    let top = drawn.pos.y + drawn.uv_rect.offset.y;
+                    (g.size().y, top, top + drawn.uv_rect.size.y)
+                };
+                let (high, top, bottom) = line(letter.to_string());
+                for emoji in ['\u{1F7E2}', '\u{1F947}', '\u{1F9E0}'] {
+                    let (h, t, b) = line(format!("{letter}{emoji}"));
+                    let at = format!("{emoji} in {lang:?} at {size}: {t}..{b} of {h}");
+                    assert_eq!(h, high, "{at}");
+                    assert!(t >= 0.0 && b <= h && b - t > size * 0.7, "{at}");
+                    let off = (t + b - top - bottom) / 2.0;
+                    assert!(off.abs() < size * 0.12, "{at}, letters {top}..{bottom}");
+                }
+            }
+        }
     }
 
     #[test]

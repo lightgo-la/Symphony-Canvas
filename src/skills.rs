@@ -152,6 +152,16 @@ pub fn is_approved(approvals: &[Approval], skill: &Skill) -> bool {
             .any(|a| a.name == skill.name && a.location == skill.location() && a.hash == skill.hash)
 }
 
+/// The names of the skills a node may carry: usable there, and approved as they are now.
+/// `own` are the person's, `served` the ones MCP servers offer.
+pub fn for_nodes(own: &[Skill], served: &[Skill], approvals: &[Approval]) -> Vec<String> {
+    own.iter()
+        .chain(served)
+        .filter(|s| s.usable_in_node() && is_approved(approvals, s))
+        .map(|s| s.name.clone())
+        .collect()
+}
+
 pub fn approval_for(skill: &Skill) -> Approval {
     Approval {
         name: skill.name.clone(),

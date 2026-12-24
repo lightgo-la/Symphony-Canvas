@@ -1,6 +1,6 @@
 //! Which nodes of a run may start now: a pure state machine over the run's order and each
-//! node's inputs, with a limit on how many run at once. It knows nothing of models or
-//! windows, so it can be tested on random graphs. The sub-canvas runner uses it.
+//! node's inputs. It knows nothing of models, windows or how many may run at once, so it can
+//! be tested on random graphs. The sub-canvas runner uses it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,7 +11,6 @@ pub struct Sched {
     deps: HashMap<usize, Vec<usize>>,
     started: HashSet<usize>,
     finished: HashSet<usize>,
-    limit: usize,
     /// Group of each node (nodes linked to each other, see `groups`): with it, at most one
     /// node of a group runs at a time, while separate groups run side by side.
     group: Option<HashMap<usize, usize>>,
@@ -46,7 +45,7 @@ pub fn groups(order: &[usize], deps: impl Fn(usize) -> Vec<usize>) -> HashMap<us
 
 impl Sched {
     /// `deps(id)` lists a node's inputs; those outside `order` are not waited for.
-    pub fn new(order: &[usize], deps: impl Fn(usize) -> Vec<usize>, limit: usize) -> Self {
+    pub fn new(order: &[usize], deps: impl Fn(usize) -> Vec<usize>) -> Self {
         let inside: HashSet<usize> = order.iter().copied().collect();
         let pos: HashMap<usize, usize> = order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
         let raw: HashMap<usize, Vec<usize>> = order
@@ -80,26 +79,23 @@ impl Sched {
             deps,
             started: HashSet::new(),
             finished: HashSet::new(),
-            limit: limit.max(1),
             group: None,
         }
     }
 
-    /// One node at a time in each group of linked nodes; separate groups at once (still
-    /// within the limit).
+    /// One node at a time in each group of linked nodes; separate groups at once.
     pub fn one_per_group(mut self) -> Self {
         self.group = Some(groups(&self.order, |id| self.deps[&id].clone()));
         self
     }
 
+    #[cfg(test)]
     pub fn running(&self) -> usize {
         self.started.len() - self.finished.len()
     }
 
-    /// Nodes that may start now, in run order: not started, every input finished, and no
-    /// more than the limit running.
+    /// Nodes that may start now, in run order: not started, and every input finished.
     pub fn ready(&self) -> Vec<usize> {
-        let room = self.limit.saturating_sub(self.running());
         let ready = self
             .order
             .iter()
@@ -107,17 +103,14 @@ impl Sched {
             .filter(|id| !self.started.contains(id))
             .filter(|id| self.deps[id].iter().all(|d| self.finished.contains(d)));
         let Some(group) = &self.group else {
-            return ready.take(room).collect();
+            return ready.collect();
         };
         let mut taken: HashSet<usize> = self
             .started
             .difference(&self.finished)
             .map(|id| group[id])
             .collect();
-        ready
-            .filter(|id| taken.insert(group[id]))
-            .take(room)
-            .collect()
+        ready.filter(|id| taken.insert(group[id])).collect()
     }
 
     pub fn start(&mut self, id: usize) {
@@ -135,6 +128,7 @@ impl Sched {
 
     /// Nothing runs, nothing can start, and nodes are left: their inputs wait on each
     /// other (a loop of links).
+    #[cfg(test)]
     pub fn stuck(&self) -> bool {
         !self.done() && self.running() == 0 && self.ready().is_empty()
     }
@@ -149,7 +143,7 @@ mod tests {
     #[test]
     fn a_pair_linked_both_ways_runs_in_order() {
         let links: HashMap<usize, Vec<usize>> = [(1, vec![2]), (2, vec![1]), (3, vec![2])].into();
-        let mut s = Sched::new(&[1, 2, 3], |id| links[&id].clone(), 4);
+        let mut s = Sched::new(&[1, 2, 3], |id| links[&id].clone());
         assert!(!s.stuck());
         assert_eq!(s.ready(), vec![1]);
         s.start(1);
@@ -159,7 +153,7 @@ mod tests {
         s.finish(2);
         assert_eq!(s.ready(), vec![3]);
         let ring: HashMap<usize, Vec<usize>> = [(1, vec![3]), (2, vec![1]), (3, vec![2])].into();
-        assert!(Sched::new(&[1, 2, 3], |id| ring[&id].clone(), 4).stuck());
+        assert!(Sched::new(&[1, 2, 3], |id| ring[&id].clone()).stuck());
     }
 
     /// A small deterministic generator for random graphs.
@@ -174,10 +168,10 @@ mod tests {
         }
     }
 
-    /// Random graphs, random limits, random finishing order: a node never starts before
-    /// its inputs end, never more than the limit run, and every node ends.
+    /// Random graphs, random limits (kept by the caller), random finishing order: a node
+    /// never starts before its inputs end, and every node ends.
     #[test]
-    fn random_graphs_keep_order_limit_and_end() {
+    fn random_graphs_keep_order_and_end() {
         let mut rng = Lcg(42);
         for _ in 0..300 {
             let n = 1 + rng.next(12) as usize;
@@ -197,14 +191,14 @@ mod tests {
             }
             let order: Vec<usize> = (0..n).collect();
             let limit = 1 + rng.next(4) as usize;
-            let mut s = Sched::new(&order, |id| inputs[&id].clone(), limit);
+            let mut s = Sched::new(&order, |id| inputs[&id].clone());
             let mut running: Vec<usize> = Vec::new();
             let mut ended: Vec<usize> = Vec::new();
             let mut steps = 0;
             while !s.done() {
                 steps += 1;
                 assert!(steps < 1000, "no end");
-                for id in s.ready() {
+                for id in s.ready().into_iter().take(limit - s.running()) {
                     assert!(
                         inputs[&id]
                             .iter()
@@ -215,7 +209,6 @@ mod tests {
                     s.start(id);
                     running.push(id);
                 }
-                assert!(s.running() <= limit, "over the limit");
                 assert!(!s.stuck(), "an acyclic graph never sticks");
                 let pick = rng.next(running.len() as u64) as usize;
                 let id = running.remove(pick);
@@ -252,14 +245,14 @@ mod tests {
                     assert_eq!(group[id], group[d], "linked nodes in one group");
                 }
             }
-            let mut s = Sched::new(&order, |id| inputs[&id].clone(), limit).one_per_group();
+            let mut s = Sched::new(&order, |id| inputs[&id].clone()).one_per_group();
             let mut running: Vec<usize> = Vec::new();
             let mut ended: Vec<usize> = Vec::new();
             let mut steps = 0;
             while !s.done() {
                 steps += 1;
                 assert!(steps < 1000, "no end");
-                for id in s.ready() {
+                for id in s.ready().into_iter().take(limit - s.running()) {
                     assert!(inputs[&id].iter().all(|d| ended.contains(d)));
                     s.start(id);
                     running.push(id);
@@ -271,7 +264,6 @@ mod tests {
                         "two of one group at once: {running:?}"
                     );
                 }
-                assert!(running.len() <= limit, "over the limit");
                 // Every group with a ready node has one running, up to the limit.
                 let idle: HashSet<usize> = order
                     .iter()
@@ -316,19 +308,19 @@ mod tests {
     fn a_loop_of_links_is_stuck_not_endless() {
         // Three in a ring (a pair linked both ways is allowed, as on the canvas).
         let order = [1, 2, 3];
-        let s = Sched::new(&order, |id| vec![if id == 1 { 3 } else { id - 1 }], 2);
+        let s = Sched::new(&order, |id| vec![if id == 1 { 3 } else { id - 1 }]);
         assert!(s.ready().is_empty());
         assert!(s.stuck());
     }
 
     #[test]
-    fn limit_one_runs_in_order() {
+    fn one_at_a_time_runs_in_order() {
         let order = [5, 3, 9];
-        let mut s = Sched::new(&order, |_| Vec::new(), 1);
+        let mut s = Sched::new(&order, |_| Vec::new());
         let mut seen = Vec::new();
         while !s.done() {
             let r = s.ready();
-            assert_eq!(r.len(), 1);
+            assert_eq!(r.len(), 3 - seen.len());
             seen.push(r[0]);
             s.start(r[0]);
             s.finish(r[0]);

@@ -48,6 +48,9 @@ pub struct LlmRequest {
     pub web_search: bool,
     /// The screen's language, for the heading of those sources (set with `web_search`).
     pub lang: crate::i18n::Lang,
+    /// The system text goes out again soon with another message: Claude keeps it for that,
+    /// and the message not, whatever the setting says (`ClaudeClient::cache`).
+    pub keep_system: bool,
 }
 
 impl LlmRequest {
@@ -65,7 +68,13 @@ impl LlmRequest {
             documents: Vec::new(),
             web_search: false,
             lang: crate::i18n::Lang::Ko,
+            keep_system: false,
         }
+    }
+
+    pub fn with_kept_system(mut self) -> Self {
+        self.keep_system = true;
+        self
     }
 
     pub fn with_images(mut self, images: Vec<ImageInput>) -> Self {
@@ -1585,6 +1594,12 @@ impl OllamaClient {
         if let Some(schema) = &req.json_schema {
             body["format"] = schema.clone();
         }
+        // What a model thinks counts as its answer (`num_predict`), and it can think until
+        // nothing is left. Low effort is no thinking; a model that cannot stop thinks as
+        // little as it can, and one that never thinks takes the switch as well.
+        if req.effort.as_deref() == Some("low") {
+            body["think"] = false.into();
+        }
         let resp = client
             .post(&self.endpoint)
             .json(&body)
@@ -1612,13 +1627,28 @@ fn ollama_error(v: &serde_json::Value) -> Option<LlmError> {
         .map(|e| LlmError::BadResponse(trim_error(e)))
 }
 
-fn ollama_empty(done_reason: Option<&str>) -> LlmError {
-    if done_reason == Some("length") {
-        return LlmError::BadResponse(
-            "출력 한도에 닿아 답이 비었습니다. 최대 토큰을 늘리거나 추론을 끄세요".to_string(),
-        );
+/// Why an Ollama answer is of no use, if it is not: empty, or JSON that stops part way. One
+/// the model's thinking took the room of is `NoAnswer`: asked again without the thinking.
+fn ollama_lost(
+    text: &str,
+    done_reason: Option<&str>,
+    structured: bool,
+    thought: bool,
+    usage: Option<Usage>,
+) -> Option<LlmError> {
+    let full = done_reason == Some("length");
+    let why = match (text.is_empty(), full) {
+        (true, true) => "출력 한도에 닿아 답이 비었습니다. 최대 토큰을 늘리거나 추론을 끄세요",
+        (true, false) => "응답에 텍스트가 없습니다",
+        (false, true) if structured => JSON_CUT,
+        _ => return None,
     }
-    LlmError::BadResponse("응답에 텍스트가 없습니다".to_string())
+    .to_string();
+    Some(if thought {
+        LlmError::NoAnswer(why, usage)
+    } else {
+        LlmError::BadResponse(why)
+    })
 }
 
 impl LlmClient for OllamaClient {
@@ -1640,17 +1670,15 @@ impl LlmClient for OllamaClient {
             .unwrap_or("")
             .trim()
             .to_string();
-        if text.is_empty() {
-            return Err(ollama_empty(v["done_reason"].as_str()));
+        let thought = v["message"]["thinking"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty());
+        let reason = v["done_reason"].as_str();
+        let usage = ollama_usage(&v);
+        if let Some(e) = ollama_lost(&text, reason, req.json_schema.is_some(), thought, usage) {
+            return Err(e);
         }
-        if req.json_schema.is_some() && v["done_reason"] == "length" {
-            return Err(LlmError::BadResponse(JSON_CUT.to_string()));
-        }
-        Ok(LlmOutput {
-            text,
-            usage: ollama_usage(&v),
-        }
-        .cut_if(v["done_reason"] == "length"))
+        Ok(LlmOutput { text, usage }.cut_if(reason == Some("length")))
     }
 
     /// The answer as newline-delimited JSON objects, the last one with `done` and the counts.
@@ -1664,6 +1692,7 @@ impl LlmClient for OllamaClient {
         let mut usage = None;
         let mut reason: Option<String> = None;
         let mut ended = false;
+        let mut thought = false;
         for line in std::io::BufRead::lines(std::io::BufReader::new(resp)) {
             let line = line.map_err(read_error)?;
             if line.trim().is_empty() {
@@ -1682,6 +1711,9 @@ impl LlmClient for OllamaClient {
             if !on_delta(piece) {
                 return Err(LlmError::Cancelled);
             }
+            thought |= v["message"]["thinking"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty());
             if v["done"] == true {
                 usage = ollama_usage(&v);
                 reason = v["done_reason"].as_str().map(str::to_string);
@@ -1694,13 +1726,11 @@ impl LlmClient for OllamaClient {
             return Err(stream_broke());
         }
         let text = text.trim().to_string();
-        if text.is_empty() {
-            return Err(ollama_empty(reason.as_deref()));
+        let reason = reason.as_deref();
+        if let Some(e) = ollama_lost(&text, reason, req.json_schema.is_some(), thought, usage) {
+            return Err(e);
         }
-        if req.json_schema.is_some() && reason.as_deref() == Some("length") {
-            return Err(LlmError::BadResponse(JSON_CUT.to_string()));
-        }
-        Ok(LlmOutput { text, usage }.cut_if(reason.as_deref() == Some("length")))
+        Ok(LlmOutput { text, usage }.cut_if(reason == Some("length")))
     }
 }
 
@@ -2101,9 +2131,9 @@ pub struct ClaudeClient {
     /// Uses `ANTHROPIC_API_KEY` when `None`.
     pub api_key: Option<String>,
     pub timeout: Duration,
-    /// Asks for automatic prompt caching (top-level `cache_control`). Repeated system text
-    /// and context are then billed at the cache-read price; a prompt below the model's
-    /// minimum cacheable length is simply not cached.
+    /// Asks Claude to keep what may come again (`mark`). Repeated system text and context
+    /// are then billed at the cache-read price; a prompt below the model's minimum cacheable
+    /// length is simply not cached.
     pub cache: bool,
     /// Agent turns go on in a message thread: after the first, only the new turns are
     /// sent (lower latency on long loops, same price; not eligible for ZDR).
@@ -2459,6 +2489,14 @@ fn parse_claude(
     if structured && stop == Some("max_tokens") {
         return Err(LlmError::NoAnswer(JSON_CUT.to_string(), usage));
     }
+    // The input took the whole window: more max tokens is the opposite of what helps. No
+    // `NoAnswer`, which is asked again with less thinking: the same input fills it again,
+    // and is paid for twice.
+    let filled = || LlmError::BadResponse(WINDOW_FILLED.to_string()).with_usage(usage);
+    let window = stop == Some("model_context_window_exceeded");
+    if structured && window {
+        return Err(filled());
+    }
     let blocks: Vec<&str> = resp
         .content
         .iter()
@@ -2486,7 +2524,48 @@ fn parse_claude(
             usage,
         ));
     }
+    if window {
+        return Err(filled());
+    }
     Err(LlmError::BadResponse("응답에 텍스트가 없습니다".to_string()).with_usage(usage))
+}
+
+/// What a call whose input left no room for its answer says. A lower max tokens would only
+/// cut the answer sooner.
+const WINDOW_FILLED: &str = "입력이 모델의 문맥 창을 채워 답을 끝까지 쓸 자리가 없었습니다. 넘기는 입력(앞 결과·파일·지식)을 줄이거나, 문맥 창이 더 큰 모델을 고르세요.";
+
+/// What tells Claude to keep all that stands before it, for five minutes.
+fn keep() -> serde_json::Value {
+    serde_json::json!({"type": "ephemeral"})
+}
+
+/// Sets the data before the prompt (files, pictures, reference text) apart in the user turn
+/// of `body` and marks its end. A prompt with nothing before it stays as it is.
+fn keep_data(body: &mut serde_json::Value, prompt: &str) {
+    let text = |text: &str| serde_json::json!({"type": "text", "text": text});
+    // The API takes no empty text.
+    if prompt.trim().is_empty() {
+        return;
+    }
+    let content = &mut body["messages"][0]["content"];
+    let mut parts = match content.take() {
+        serde_json::Value::Array(parts) => parts,
+        whole => vec![serde_json::json!({"type": "text", "text": whole})],
+    };
+    // The prompt ends the last of them (`LlmRequest::split`).
+    let last = parts.pop().unwrap_or_default();
+    let last = last["text"].as_str().unwrap_or_default();
+    let (data, prompt) = last.split_at(last.len().saturating_sub(prompt.len()));
+    if !data.is_empty() {
+        parts.push(text(data));
+    }
+    let Some(end) = parts.last_mut() else {
+        *content = prompt.into();
+        return;
+    };
+    end["cache_control"] = keep();
+    parts.push(text(prompt));
+    *content = parts.into();
 }
 
 /// Whether a Claude answer stopped at the output limit (or filled the context window).
@@ -2495,6 +2574,31 @@ fn claude_cut(stop: Option<&str>) -> bool {
 }
 
 impl ClaudeClient {
+    /// Marks in `body` (made of `req`, tools and all) what may come again, where it ends:
+    /// the system text with the tools before it, the data before the prompt, and the whole.
+    ///
+    /// Claude writes one entry for a mark, of all that stands before it and at 1.25 times the
+    /// price, and reads only what an earlier request had marked. The one mark
+    /// `cache_control` on top puts at the end was all there was: a batch of one instruction
+    /// and many questions paid for the writing every time and read nothing, and an agent's
+    /// turns had none. (platform.claude.com, "Prompt caching", 2026-12)
+    fn mark(&self, body: &mut serde_json::Value, req: &LlmRequest) {
+        if !self.cache && !req.keep_system {
+            return;
+        }
+        let system = body.get("system").and_then(serde_json::Value::as_str);
+        if let Some(system) = system.map(str::to_string) {
+            body["system"] =
+                serde_json::json!([{"type": "text", "text": system, "cache_control": keep()}]);
+        }
+        // The message is another one each time: kept, it would only cost more.
+        if req.keep_system {
+            return;
+        }
+        keep_data(body, &req.prompt);
+        body["cache_control"] = keep();
+    }
+
     fn send(
         &self,
         req: &LlmRequest,
@@ -2509,9 +2613,7 @@ impl ClaudeClient {
         if stream {
             body["stream"] = serde_json::Value::Bool(true);
         }
-        if self.cache {
-            body["cache_control"] = serde_json::json!({"type": "ephemeral"});
-        }
+        self.mark(&mut body, req);
         self.send_body(&key, &client, &body, fallbacks)
     }
 
@@ -2535,9 +2637,7 @@ impl ClaudeClient {
         let key = resolve_key(self.api_key.as_deref(), "ANTHROPIC_API_KEY")?;
         let client = crate::http::api_client(self.timeout).map_err(LlmError::Transport)?;
         let (mut body, fallbacks) = claude_body(req);
-        if self.cache {
-            body["cache_control"] = serde_json::json!({"type": "ephemeral"});
-        }
+        self.mark(&mut body, req);
         let mut usage: Option<Usage> = None;
         // The paused turns' blocks, read with the last turn's as one answer (citations too).
         let mut before = Vec::new();
@@ -2733,9 +2833,7 @@ impl ClaudeClient {
                 if let Some(params) = params.as_object_mut() {
                     params.remove("fallbacks");
                 }
-                if self.cache {
-                    params["cache_control"] = serde_json::json!({"type": "ephemeral"});
-                }
+                self.mark(&mut params, req);
                 serde_json::json!({"custom_id": id, "params": params})
             })
             .collect();
@@ -2978,6 +3076,8 @@ impl LlmClient for ClaudeClient {
                 })).collect::<Vec<_>>(),
             }),
         };
+        // Every turn sends the ones before it again: those come from the cache.
+        self.mark(&mut body, req);
         if let Some(messages) = body["messages"].as_array_mut() {
             messages.extend(steps.iter().map(turn));
         }
@@ -3221,9 +3321,7 @@ impl ClaudeClient {
             })).collect::<Vec<_>>()
         });
         body["tools"] = serde_json::json!([{"type": CODE_EXECUTION, "name": "code_execution"}]);
-        if self.cache {
-            body["cache_control"] = serde_json::json!({"type": "ephemeral"});
-        }
+        self.mark(&mut body, req);
         let mut blocks: Vec<String> = Vec::new();
         let mut files = Vec::new();
         let mut usage: Option<Usage> = None;
@@ -5135,6 +5233,117 @@ mod tests {
         (url, rx)
     }
 
+    /// With the setting on, what may come again is marked where it ends, on every way to
+    /// Claude: the system text, the data before the prompt, and the whole (12-24: the end
+    /// alone was marked, and nothing in an agent's turns). What the model reads stays the
+    /// same text.
+    #[test]
+    fn claude_is_told_where_what_comes_again_ends() {
+        let done = serde_json::json!({"id": "m", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "끝"}]});
+        let sent = |cache: bool, how: &str, req: &LlmRequest| -> serde_json::Value {
+            let (url, got) = claude_script(vec![(200, done.clone())]);
+            let client =
+                ClaudeClient::new(url, Some("k".into()), Duration::from_secs(10)).with_cache(cache);
+            let mut req = req.clone();
+            req.web_search = how == "search";
+            match how {
+                "tools" => drop(client.chat_tools(&req, &[], &echo_tool())),
+                "hosted" => drop(client.generate_hosted(&req, &[])),
+                "batch" => drop(client.batch_create(&[("a".to_string(), req.clone())])),
+                _ => drop(client.generate_full(&req)),
+            }
+            let body = got.recv().unwrap().1;
+            match how {
+                "batch" => body["requests"][0]["params"].clone(),
+                _ => body,
+            }
+        };
+        let marks = |body: &serde_json::Value| body.to_string().matches("cache_control").count();
+        let mark = serde_json::json!({"type": "ephemeral"});
+        let data = vec![ContextBlock::new("문서", "긴 자료".to_string())];
+        let model = "claude-haiku-5-5".to_string();
+        let mut req = LlmRequest::new("질문".to_string(), data, model.clone());
+        req.system = "규칙".into();
+        let system = serde_json::json!([{"type": "text", "text": "규칙", "cache_control": mark}]);
+        for how in ["plain", "search", "hosted", "batch", "tools"] {
+            let plain = sent(false, how, &req);
+            assert_eq!(marks(&plain), 0, "{how}");
+            assert_eq!(plain["system"], "규칙");
+            let whole = plain["messages"][0]["content"].as_str().unwrap();
+            let body = sent(true, how, &req);
+            assert_eq!((&body["system"], marks(&body)), (&system, 3), "{how}");
+            assert_eq!(body["cache_control"], mark, "{how}");
+            let content = &body["messages"][0]["content"];
+            assert_eq!(
+                content.as_array().map(Vec::len),
+                Some(2),
+                "{how}: {content}"
+            );
+            assert_eq!(content[0]["cache_control"], mark, "{how}");
+            assert_eq!(content[1]["text"], "질문", "{how}");
+            let (data, prompt) = (&content[0]["text"], &content[1]["text"]);
+            let read = [data, prompt].map(|t| t.as_str().unwrap()).concat();
+            assert_eq!(read, whole, "{how}");
+            // One whose message never comes again: the system text and nothing else.
+            for cache in [false, true] {
+                let body = sent(cache, how, &req.clone().with_kept_system());
+                assert_eq!((&body["system"], marks(&body)), (&system, 1), "{how}");
+                assert_eq!(body["messages"][0]["content"], whole, "{how}");
+            }
+        }
+        // A picture is data too. A prompt with nothing before it goes as it did.
+        let picture = ImageInput {
+            media_type: "image/png".into(),
+            data: "AA==".into(),
+        };
+        let alone = LlmRequest::new("질문".to_string(), Vec::new(), model);
+        let body = sent(true, "plain", &alone.clone().with_images(vec![picture]));
+        let content = &body["messages"][0]["content"];
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["cache_control"], mark);
+        assert_eq!((&content[1]["text"], marks(&body)), (&"질문".into(), 2));
+        let body = sent(true, "plain", &alone);
+        assert_eq!(body["messages"][0]["content"], "질문");
+        assert_eq!((body.get("system"), marks(&body)), (None, 1));
+        // An empty text is a 400: data alone stays in one piece.
+        req.prompt = " ".into();
+        let body = sent(true, "batch", &req);
+        assert!(body["messages"][0]["content"].is_string(), "{body}");
+    }
+
+    /// The turns of an agent begin with the same bytes, marks and all: that is what the
+    /// cache is read by. The end that moves on is the one `cache_control` on top marks.
+    #[test]
+    fn an_agents_turns_begin_alike() {
+        let tool_use = serde_json::json!({"id": "m1", "stop_reason": "tool_use",
+            "content": [{"type": "tool_use", "id": "tu1", "name": "s__echo", "input": {}}]});
+        let done = serde_json::json!({"id": "m2", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "끝"}]});
+        let (url, got) = claude_script(vec![(200, tool_use), (200, done)]);
+        let client =
+            ClaudeClient::new(url, Some("k".into()), Duration::from_secs(10)).with_cache(true);
+        let data = vec![ContextBlock::new("문서", "긴 자료".to_string())];
+        let mut req = LlmRequest::new("찾아".to_string(), data, "claude-opus-5-6".to_string());
+        req.system = "규칙".into();
+        let first = client.chat_tools(&req, &[], &echo_tool()).unwrap();
+        let steps = [
+            ToolStep::Model(first.raw.clone()),
+            ToolStep::Results(vec![ToolOutcome {
+                call: first.calls[0].clone(),
+                content: "결과".into(),
+                is_error: false,
+            }]),
+        ];
+        client.chat_tools(&req, &steps, &echo_tool()).unwrap();
+        let (one, two) = (got.recv().unwrap().1, got.recv().unwrap().1);
+        for part in ["system", "tools", "cache_control"] {
+            assert!(one[part] == two[part] && !one[part].is_null(), "{part}");
+        }
+        assert_eq!(one["messages"][0], two["messages"][0]);
+        assert_eq!(two["messages"].as_array().map(Vec::len), Some(3));
+    }
+
     /// X9: in a message thread the first agent turn creates it with everything; the next
     /// sends only the tool results, without system and tools, continuing from the reply's
     /// id, under the beta header. A lost thread sends the whole conversation again as a
@@ -6086,6 +6295,90 @@ mod tests {
             OllamaClient::new(url, Duration::from_secs(10)).generate_stream(&req, &mut |_| false);
         assert_eq!(stopped.unwrap_err(), LlmError::Cancelled);
     }
+
+    /// A thinking model that used all its room on its thoughts is asked once more without
+    /// them, whole or streamed; one that did not think is not asked again (12-24, qwen3.5).
+    #[test]
+    fn ollama_is_asked_again_without_the_thinking() {
+        // Answers as `bodies` go, and hands over the requests.
+        let server = |bodies: Vec<&'static str>| {
+            use std::io::{Read as _, Write as _};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/api/chat", listener.local_addr().unwrap());
+            let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+            std::thread::spawn(move || {
+                for (body, stream) in bodies.into_iter().zip(listener.incoming()) {
+                    let mut s = stream.unwrap();
+                    let mut got: Vec<u8> = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let sent = loop {
+                        let n = s.read(&mut buf).unwrap();
+                        got.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&got).into_owned();
+                        if let Some((_, json)) = text.split_once("\r\n\r\n")
+                            && let Ok(v) = serde_json::from_str(json)
+                        {
+                            break v;
+                        }
+                    };
+                    let _ = tx.send(sent);
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n";
+                    let _ = write!(
+                        s,
+                        "{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            (url, rx)
+        };
+        const LOST: &str = "{\"message\":{\"content\":\"\",\"thinking\":\"음\"},\"done\":true,\"done_reason\":\"length\",\"prompt_eval_count\":5,\"eval_count\":300}\n";
+        const CUT: &str = "{\"message\":{\"content\":\"{\\\"a\\\":\",\"thinking\":\"음\"},\"done\":true,\"done_reason\":\"length\",\"prompt_eval_count\":5,\"eval_count\":300}\n";
+        const SILENT: &str = "{\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"length\",\"prompt_eval_count\":5,\"eval_count\":300}\n";
+        const GOOD: &str = "{\"message\":{\"content\":\"{}\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":5,\"eval_count\":2}\n";
+        let ten = Duration::from_secs(10);
+        let req = LlmRequest::new("질문".to_string(), vec![], "qwen3.5:4b".to_string())
+            .with_schema(serde_json::json!({"type": "object"}));
+        for lost in [LOST, CUT] {
+            for whole in [true, false] {
+                let (url, rx) = server(vec![lost, GOOD]);
+                let client = OllamaClient::new(url, ten);
+                let out = if whole {
+                    full_retrying(&client, &req)
+                } else {
+                    let first = client.generate_stream(&req, &mut |_| true);
+                    ask_again(&client, &req, first, |r| {
+                        client.generate_stream(r, &mut |_| true)
+                    })
+                };
+                let out = out.unwrap();
+                assert_eq!(out.text, "{}");
+                let used = out.usage.unwrap();
+                assert_eq!((used.output, used.calls), (302, 2), "both calls count");
+                let (first, second) = (rx.recv().unwrap(), rx.recv().unwrap());
+                assert!(first.get("think").is_none(), "the model's own way first");
+                assert_eq!(second["think"], false);
+            }
+        }
+        // Nothing was thought: the same question would end the same way.
+        let (url, rx) = server(vec![SILENT, GOOD]);
+        let client = OllamaClient::new(url, ten);
+        let err = full_retrying(&client, &req).unwrap_err();
+        assert!(
+            matches!(&err, LlmError::BadResponse(m) if m.contains("한도")),
+            "{err}"
+        );
+        assert_eq!(rx.try_iter().count(), 1);
+        // Asked without thinking from the start, it is not asked twice.
+        let (url, rx) = server(vec![LOST, GOOD]);
+        let low = req.clone().with_effort(Some("low"));
+        let err = full_retrying(&OllamaClient::new(url, ten), &low).unwrap_err();
+        assert!(matches!(err, LlmError::NoAnswer(_, Some(u)) if u.output == 300));
+        let sent: Vec<serde_json::Value> = rx.try_iter().collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["think"], false);
+    }
+
     /// Against a real local Ollama (run by hand: `cargo test ollama_real -- --ignored`):
     /// a prompt far past Ollama's default window still reaches the model whole.
     #[test]
@@ -6566,6 +6859,40 @@ mod tests {
             };
             assert!(t.truncated(), "{s}");
         }
+    }
+    /// 12-24, N8: an input that fills the window leaves no answer. That is not the output
+    /// limit, and half a JSON object is no answer either; prose cut there still stands.
+    #[test]
+    fn r24_n8_a_filled_window_says_so() {
+        let answer = |text: &str, structured: bool| {
+            let resp: ClaudeResponse = serde_json::from_value(serde_json::json!({
+                "content": if text.is_empty() { vec![] } else {
+                    vec![serde_json::json!({"type": "text", "text": text})]
+                },
+                "stop_reason": "model_context_window_exceeded",
+                "usage": {"input_tokens": 900, "output_tokens": 0},
+            }))
+            .unwrap();
+            parse_claude(&resp, structured, crate::i18n::Lang::Ko)
+        };
+        for (text, structured) in [("", false), ("", true), ("{\"a\": [1, 2", true)] {
+            match answer(text, structured) {
+                Err(LlmError::Spent(why, usage)) => {
+                    assert_eq!(
+                        *why,
+                        LlmError::BadResponse(WINDOW_FILLED.into()),
+                        "{text:?}"
+                    );
+                    assert_eq!(usage.input, 900, "{text:?}: billed");
+                }
+                other => panic!("{text:?} {structured}: {other:?}"),
+            }
+            // It fills the window again: not asked, and paid for, a second time.
+            let first = answer(text, structured).map(|text| LlmOutput { text, usage: None });
+            let req = LlmRequest::new("질문".into(), vec![], "m".into());
+            assert!(again_if_thought_out(&req, first, |_| panic!("asked again")).is_err());
+        }
+        assert_eq!(answer("여기까지 썼", false).unwrap(), "여기까지 썼");
     }
     #[test]
     fn r23_n3_gemini_agent_unbilled() {

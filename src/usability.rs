@@ -668,13 +668,9 @@ pub fn eval_table(seed: u64) -> Vec<String> {
             }
             // Copied out for a spreadsheet, pasted back into a new table.
             8 => {
+                // The mark before what a spreadsheet would run comes off again.
                 let back = parse_tsv(&t.to_tsv());
-                let want: Vec<Vec<String>> = t
-                    .rows
-                    .iter()
-                    .map(|r| r.iter().map(|c| crate::filegen::safe_cell(c)).collect())
-                    .collect();
-                if back != want {
+                if back != t.rows {
                     fails.push(format!(
                         "seed {seed} {what}: 엑셀용 복사→붙여넣기 {}×{} → {}×{}",
                         cols,

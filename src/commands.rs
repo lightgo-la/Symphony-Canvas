@@ -47,6 +47,8 @@ pub(crate) enum Cmd {
     Mode(RunMode),
     // Node
     NewNode,
+    /// The assistant's widget.
+    Assist,
     Blueprint,
     /// Loads built-in plan n (`samples::BUILTIN`) into the blueprint preview.
     Sample(u8),
@@ -389,6 +391,7 @@ pub(crate) static TABLE: LazyLock<Vec<Spec>> = LazyLock::new(|| {
 
     let g = Group::Node;
     add(g, Cmd::NewNode, "new-node", "Ctrl+N", Canvas, "N");
+    add(g, Cmd::Assist, "assist", "Ctrl+J", Anywhere, "J");
     add(g, Cmd::Blueprint, "blueprint", "", Canvas, "B");
     for n in 0..crate::samples::BUILTIN.len() as u8 {
         add(
@@ -572,6 +575,7 @@ impl Cmd {
             Cmd::CancelAll => t(lang, "실행 모두 취소"),
             Cmd::Mode(mode) => return of("실행 모드", mode.label(lang)),
             Cmd::NewNode => t(lang, "새 노드"),
+            Cmd::Assist => t(lang, "AI 어시스트"),
             Cmd::Blueprint => t(lang, "블루프린트"),
             Cmd::Sample(n) => {
                 let name = crate::samples::BUILTIN
@@ -849,6 +853,10 @@ impl App {
                 });
                 (!any).then(|| t(lang, "실패한 노드가 없습니다."))
             }
+            Cmd::NextFailed => self
+                .failed_nodes()
+                .is_empty()
+                .then(|| t(lang, "실패한 노드가 없습니다.")),
             Cmd::SaveResults | Cmd::SaveImage => self
                 .nodes
                 .iter()
@@ -887,7 +895,9 @@ impl App {
                 .ask(crate::filedialog::FileFor::SaveResultImage, lang),
             Cmd::SaveCanvas => self.ask_canvas_picture(false),
             Cmd::SaveCanvasWhole => self.ask_canvas_picture(true),
-            Cmd::RunAll => self.run_batch(),
+            Cmd::RunAll => {
+                self.run_batch();
+            }
             Cmd::RunSelected => self.run_selected(),
             Cmd::RunFailed => {
                 self.run_failed_again();
@@ -925,6 +935,8 @@ impl App {
                     String::new(),
                 );
             }
+            Cmd::Assist if toggles => self.toggle_assist(),
+            Cmd::Assist => self.open_assist(),
             Cmd::Blueprint => {
                 self.blueprint_open = true;
                 self.blueprint_status.clear();
@@ -1489,7 +1501,7 @@ mod tests {
     fn the_table_has_the_keys_it_names() {
         let total: usize = TABLE.iter().map(|s| s.keys.len()).sum();
         // 9 + 9 slots, 5 + 4 pages, 4 directions, and the single commands' keys.
-        assert_eq!(total, 18 + 9 + 4 + 40);
+        assert_eq!(total, 18 + 9 + 4 + 41);
         let shown = |cmd: Cmd| chords_shown(&cmd.spec().keys);
         assert_eq!(shown(Cmd::ZoomIn), "Ctrl+＋");
         assert_eq!(shown(Cmd::ZoomOut), "Ctrl+−");

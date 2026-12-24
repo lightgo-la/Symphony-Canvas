@@ -1086,7 +1086,13 @@ fn tables_go_to_files_and_come_back() {
         .expect("a table");
     let back = table(&app, made).rows.clone();
     assert_eq!(back[1], vec!["사과, 국산", "두\n줄"]);
-    assert_eq!(back[2], vec!["'=1+1", "007"], "a formula stays words");
+    assert_eq!(
+        back[2],
+        vec!["=1+1", "007"],
+        "as it was, without the file's mark"
+    );
+    let written = std::fs::read_to_string(&csv).unwrap();
+    assert!(written.contains("'=1+1"), "a formula is words in the file");
     let xlsx = dir.join("t.xlsx");
     app.save_table_file(id, crate::tables::TableFile::Xlsx, &xlsx);
     let made = app.import_table_file(&xlsx, None).expect("a table");

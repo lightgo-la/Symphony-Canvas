@@ -227,16 +227,14 @@ mod tests {
     use crate::blueprint::{PlanEnv, parse_plan_with};
     use crate::node::NodeMode;
 
-    /// Modes that act outside the app: a built-in plan has none of them.
-    const ACTS: &[NodeMode] = &[
-        NodeMode::FileWrite,
-        NodeMode::Http,
-        NodeMode::Notify,
-        NodeMode::SystemWrite,
-        NodeMode::SubCanvas,
-        NodeMode::Agent,
-        NodeMode::Python,
-    ];
+    /// It acts outside the app: a built-in plan has no such node.
+    fn acts(mode: NodeMode) -> bool {
+        use crate::modes::Leaves;
+        !matches!(
+            mode.traits().leaves,
+            Leaves::Nothing | Leaves::Memory | Leaves::Question
+        )
+    }
 
     fn hangul(s: &str) -> bool {
         s.chars().any(|c| {
@@ -278,12 +276,7 @@ mod tests {
                         b.name,
                         n.title
                     );
-                    assert!(
-                        !ACTS.contains(&n.mode),
-                        "{}: {} acts outside",
-                        b.name,
-                        n.title
-                    );
+                    assert!(!acts(n.mode), "{}: {} acts outside", b.name, n.title);
                 }
             }
         }

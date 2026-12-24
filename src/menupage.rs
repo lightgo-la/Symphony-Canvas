@@ -3,10 +3,9 @@
 //! Pressing the open page's icon again folds the page away and gives the canvas its room.
 use std::time::{Duration, Instant};
 
-use eframe::egui::{
-    self, Color32, CornerRadius, Margin, Rect, RichText, Sense, Stroke, pos2, vec2,
-};
+use eframe::egui::{self, Color32, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 
+use crate::ahead::Need;
 use crate::cards::{MENU_PANEL_ID, MENU_WIDTH, SEARCH_ROWS};
 use crate::commands::Cmd;
 use crate::filedialog::FileFor;
@@ -266,27 +265,22 @@ impl App {
         self.menu_edge_grip(ctx, menu.response.rect);
     }
 
-    /// Whether a key is needed at all, and the providers the ON nodes lack a key for.
-    fn menu_missing_keys(&self) -> (bool, Vec<crate::store::Provider>) {
+    /// Whether a key is needed at all, and the ones the ON nodes lack.
+    fn menu_missing_keys(&self) -> (bool, Vec<Need>) {
         let on_ids: Vec<usize> = self
             .nodes
             .iter()
             .filter(|n| n.enabled)
             .map(|n| n.id)
             .collect();
-        let mut missing = self.missing_keys(&on_ids);
+        let mut missing = self.missing_needs(&on_ids);
         // The default provider answers the blueprint and the AI analysis too, with or
         // without ON nodes: no key for it is never "key OK".
-        let default = self.config.provider;
-        if default.bills() && !self.provider_ready(default) && !missing.contains(&default) {
+        let default = Need::Ai(self.config.provider);
+        if !self.has_key(default) && !missing.contains(&default) {
             missing.insert(0, default);
         }
-        let needs_key = self.config.provider.bills()
-            || self.nodes.iter().any(|n| {
-                n.enabled
-                    && (n.media_provider().is_some()
-                        || (n.mode.calls_provider() && self.node_provider(n).bills()))
-            });
+        let needs_key = self.config.provider.bills() || self.needs_a_key();
         (needs_key, missing)
     }
 
@@ -373,54 +367,15 @@ impl App {
     ) -> egui::Response {
         let lang = self.config.lang;
         let label = page.label(lang);
-        let w = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, 50.0), Sense::click());
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, open, label));
-        if ui.is_rect_visible(rect) {
-            let fill = if open {
-                pal.accent
-            } else if resp.is_pointer_button_down_on() {
-                mix(rail, pal.accent, 0.35)
-            } else if resp.hovered() {
-                mix(rail, pal.accent, 0.18)
-            } else {
-                rail
-            };
-            let ink = if open {
-                on_fill(pal.accent)
-            } else {
-                legible_on(ui.visuals().text_color(), fill)
-            };
-            let painter = ui.painter();
-            let on_gradient = crate::gradient::here(ui.ctx()).is_some();
-            let (ink, badge) = if on_gradient {
-                crate::gradient::rail_plate(painter, rect, open, &resp);
-                (
-                    Color32::WHITE,
-                    badge.map(|c| if c == pal.accent { Color32::WHITE } else { c }),
-                )
-            } else {
-                painter.rect_filled(rect, CornerRadius::same(10), fill);
-                (ink, badge)
-            };
-            let icon =
-                Rect::from_center_size(pos2(rect.center().x, rect.top() + 17.0), vec2(20.0, 20.0));
-            paint_icon(painter, icon, page.icon(), ink);
-            // Fitted to the rail: long words (Greek, German, Finnish) ran past it.
-            let (text, size) = fit_text(painter, label, rect.width() - 4.0, TEXT_SMALL - 1.0);
-            painter.text(
-                pos2(rect.center().x, rect.bottom() - 9.0),
-                egui::Align2::CENTER_CENTER,
-                text,
-                egui::FontId::proportional(size),
-                ink,
-            );
-            if let Some(dot) = badge {
-                let at = pos2(icon.right() + 3.0, icon.top() + 1.0);
-                painter.circle_filled(at, 5.0, if open { on_fill(pal.accent) } else { dot });
-            }
-            focus_ring(ui, &resp, rect, 10);
-        }
+        let button = RailButton {
+            icon: page.icon(),
+            label,
+            text: label,
+            open,
+            dim: false,
+            badge,
+        };
+        let resp = button.show(ui, pal, rail);
         let mut tip = page.hint(lang).to_string();
         if let Some(key) = self.keys.map.keys_of(Cmd::Page(page)).first() {
             tip = format!("{tip} · {}", key.shown());
@@ -552,11 +507,51 @@ impl App {
         }
     }
 
+    /// Whether an answer on the canvas is the demo's, whichever AI is on now.
+    pub(crate) fn has_demo_answer(&self) -> bool {
+        use crate::store::Provider::Mock;
+        self.nodes.iter().any(|n| {
+            !n.output.is_empty()
+                && match n.made_by {
+                    Some(by) => by == Mock,
+                    // Answered before that was noted.
+                    None => {
+                        n.mode.asks_model()
+                            && n.last_usage.is_none()
+                            && self.node_provider(n) == Mock
+                    }
+                }
+        })
+    }
+
+    /// While the demo answers: what that is, and the way to an AI (12-24, E1).
+    pub(crate) fn demo_row(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.config.lang;
+        // Two lines: the page is too narrow for both, and what got cut off was the part to press.
+        let both = t(lang, "지금은 데모 답입니다 · AI 연결");
+        let (what, go) = both.split_once(" · ").unwrap_or(("", both));
+        if !what.is_empty() {
+            ui.label(subtle(what));
+        }
+        if MenuRow::new(Icon::Info, go)
+            .value("›")
+            .tip(t(
+                lang,
+                "데모는 키 없이 흐름만 보여 줍니다. 실제 답을 받으려면 Claude·Gemini·OpenAI 등의 키를 넣거나 이 PC의 Ollama를 고르세요.",
+            ))
+            .show(ui, pal)
+            .clicked()
+        {
+            self.open_ai_settings();
+            crate::winreg::Win::Settings.raise(ui.ctx());
+        }
+    }
+
     fn page_run(
         &mut self,
         ui: &mut egui::Ui,
         pal: &Palette,
-        (needs_key, missing): &(bool, Vec<crate::store::Provider>),
+        (needs_key, missing): &(bool, Vec<Need>),
     ) {
         let lang = self.config.lang;
         // What a run would use: how many cards, which AI, and whether it has its key.
@@ -584,7 +579,7 @@ impl App {
         });
         // No key: one row at the top that opens the key box.
         if *needs_key && !missing.is_empty() {
-            let names: Vec<&str> = missing.iter().map(|p| p.label(lang)).collect();
+            let names: Vec<&str> = missing.iter().map(|n| n.label(lang)).collect();
             let text = t(lang, "○ 키 없음: {names}").replace("{names}", &names.join(", "));
             if MenuRow::new(Icon::Warn, unmarked(&text))
                 .value("›")
@@ -593,10 +588,12 @@ impl App {
                 .show(ui, pal)
                 .clicked()
             {
-                self.key_missing = missing.clone();
-                self.open_key_settings();
+                self.open_settings_for(missing);
                 crate::winreg::Win::Settings.raise(ui.ctx());
             }
+        }
+        if self.config.provider == crate::store::Provider::Mock {
+            self.demo_row(ui, pal);
         }
         ui.add_space(4.0);
         // The one filled button. While anything runs it is the stop button, with the
@@ -901,6 +898,20 @@ impl App {
             .clicked()
         {
             self.add_table_note(None, 3, 3);
+        }
+        let assist = self.keys_of(Cmd::Assist);
+        if MenuRow::new(Icon::Chat, t(lang, "AI 어시스트"))
+            .value(&assist)
+            .tip(t(
+                lang,
+                "AI와 대화하면서 노드·프롬프트·연결·설정을 만들고 고칩니다",
+            ))
+            .open(self.assist.visible())
+            .show(ui, pal)
+            .clicked()
+        {
+            self.open_assist();
+            crate::winreg::Win::Assist.raise(ui.ctx());
         }
         if MenuRow::new(Icon::Sparkle, t(lang, "블루프린트"))
             .tip(t(lang, "프롬프트로 노드 여러 개 만들기"))

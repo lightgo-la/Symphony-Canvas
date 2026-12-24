@@ -56,6 +56,10 @@ pub(crate) enum Icon {
     Copy,
     Mail,
     Picture,
+    Chat,
+    Send,
+    Stop,
+    Popout,
 }
 
 /// Points of an arc around `c` (radius `r`, angles in radians, y down).
@@ -539,6 +543,48 @@ fn icon_shapes(rect: Rect, icon: Icon, color: Color32) -> Vec<egui::Shape> {
                 at(-0.55, 0.3),
             ]),
         ],
+        // A speech bubble with its tail, and a spark in it.
+        Icon::Chat => vec![
+            closed(vec![
+                at(-0.62, -0.82),
+                at(0.62, -0.82),
+                at(0.88, -0.56),
+                at(0.88, 0.2),
+                at(0.62, 0.46),
+                at(-0.05, 0.46),
+                at(-0.5, 0.88),
+                at(-0.5, 0.46),
+                at(-0.62, 0.46),
+                at(-0.88, 0.2),
+                at(-0.88, -0.56),
+            ]),
+            filled(vec![at(0.0, -0.62), at(0.13, -0.18), at(-0.13, -0.18)]),
+            filled(vec![at(0.0, 0.26), at(-0.13, -0.18), at(0.13, -0.18)]),
+            filled(vec![at(-0.44, -0.18), at(0.0, -0.31), at(0.0, -0.05)]),
+            filled(vec![at(0.44, -0.18), at(0.0, -0.05), at(0.0, -0.31)]),
+        ],
+        Icon::Send => vec![
+            line(vec![at(0.0, 0.8), at(0.0, -0.72)]),
+            line(vec![at(-0.58, -0.16), at(0.0, -0.78), at(0.58, -0.16)]),
+        ],
+        Icon::Stop => vec![filled(vec![
+            at(-0.55, -0.55),
+            at(0.55, -0.55),
+            at(0.55, 0.55),
+            at(-0.55, 0.55),
+        ])],
+        // A window with an arrow out of its corner.
+        Icon::Popout => vec![
+            line(vec![
+                at(0.0, -0.62),
+                at(-0.82, -0.62),
+                at(-0.82, 0.82),
+                at(0.62, 0.82),
+                at(0.62, 0.0),
+            ]),
+            line(vec![at(-0.12, 0.12), at(0.85, -0.85)]),
+            line(vec![at(0.3, -0.85), at(0.85, -0.85), at(0.85, -0.3)]),
+        ],
         Icon::Mail => vec![
             egui::Shape::rect_stroke(
                 Rect::from_min_max(at(-0.9, -0.62), at(0.9, 0.62)),
@@ -655,6 +701,83 @@ pub(crate) fn focus_ring(ui: &egui::Ui, resp: &egui::Response, rect: Rect, radiu
     }
 }
 
+/// A button of an icon rail: a picture over a short name, with a dot in its corner when
+/// something waits on its page. Both rails draw theirs with it.
+pub(crate) struct RailButton<'a> {
+    pub(crate) icon: Icon,
+    /// Its name for screen readers, and what is written on it.
+    pub(crate) label: &'a str,
+    pub(crate) text: &'a str,
+    pub(crate) open: bool,
+    /// Its page has nothing to show now.
+    pub(crate) dim: bool,
+    pub(crate) badge: Option<Color32>,
+}
+
+impl RailButton<'_> {
+    /// `rail` is the rail's own fill.
+    pub(crate) fn show(self, ui: &mut egui::Ui, pal: &Palette, rail: Color32) -> egui::Response {
+        let Self { open, dim, .. } = self;
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, open, self.label));
+        if !ui.is_rect_visible(rect) {
+            return resp;
+        }
+        let painter = ui.painter();
+        let on_gradient = crate::gradient::here(ui.ctx()).is_some();
+        let ink = if on_gradient {
+            crate::gradient::rail_plate(painter, rect, open, &resp);
+            Color32::WHITE.gamma_multiply(if dim && !open { 0.6 } else { 1.0 })
+        } else {
+            let fill = if open {
+                pal.accent
+            } else if resp.is_pointer_button_down_on() {
+                mix(rail, pal.accent, 0.35)
+            } else if resp.hovered() {
+                mix(rail, pal.accent, 0.18)
+            } else {
+                rail
+            };
+            painter.rect_filled(rect, CornerRadius::same(10), fill);
+            if open {
+                on_fill(pal.accent)
+            } else {
+                let ink = legible_on(ui.visuals().text_color(), fill);
+                if dim { ink.gamma_multiply(0.5) } else { ink }
+            }
+        };
+        let center = pos2(rect.center().x, rect.top() + 17.0);
+        let icon = Rect::from_center_size(center, vec2(20.0, 20.0));
+        paint_icon(painter, icon, self.icon, ink);
+        // Fitted to the rail: long words (Greek, German, Finnish) ran past it.
+        let (text, size) = fit_text(painter, self.text, rect.width() - 4.0, TEXT_SMALL - 1.0);
+        painter.text(
+            pos2(rect.center().x, rect.bottom() - 9.0),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::proportional(size),
+            ink,
+        );
+        if let Some(dot) = self.badge {
+            let at = pos2(icon.right() + 3.0, icon.top() + 1.0);
+            if open {
+                painter.circle_filled(at, 5.0, on_fill(pal.accent));
+            } else if on_gradient {
+                // On a white dot of its own: a failure's red was under 3:1 on eleven of the
+                // designs (12-24, D4).
+                painter.circle_filled(at, 6.5, Color32::WHITE);
+                if dot != pal.accent {
+                    painter.circle_filled(at, 4.5, readable_over(dot, &[Color32::WHITE], 3.5));
+                }
+            } else {
+                painter.circle_filled(at, 5.0, dot);
+            }
+        }
+        focus_ring(ui, &resp, rect, 10);
+        resp
+    }
+}
+
 /// How a tile reads: plain, a warning (loses work), or the page's primary action.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tone {
@@ -745,7 +868,7 @@ pub(crate) fn tile(
             vec2(TILE_ICON, TILE_ICON),
         );
         let icon_ink = if tone != Tone::Warn && enabled {
-            if crate::gradient::here(ui.ctx()).is_some() {
+            if crate::gradient::here(ui.ctx()).is_some_and(|g| g.palette.dark) {
                 Color32::WHITE
             } else {
                 legible_on(pal.accent, fill)

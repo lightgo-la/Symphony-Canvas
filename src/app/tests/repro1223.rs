@@ -188,7 +188,9 @@ fn r23_r10_stopped_suite_row_fails() {
         checks: vec![crate::evals::Check {
             kind: crate::evals::CheckKind::Contains,
             value: "{{city}}".into(),
+            ..Default::default()
         }],
+        ..Default::default()
     });
     a.start_suite(0);
     assert!(a.batch.is_active(), "setup {}", a.status);
@@ -412,6 +414,8 @@ fn r23_n7_ask_while_connecting_is_cancelled() {
         reply: tx,
         waiting: std::sync::Arc::downgrade(&live),
     });
+    let (_connecting, job) = std::sync::mpsc::channel();
+    a.mcp_connecting.insert("s".into(), job);
     a.poll_asks();
     assert_eq!(a.asks.queue.len(), 1, "answered {}", rx.try_recv().is_ok());
 }
@@ -550,7 +554,7 @@ fn the_table_menu_takes_the_last_row_in_sight() {
         col: 0,
         value: "가".into(),
     });
-    let pick = crate::cards::TablePick::Op(crate::state::TableOp::DelRow);
+    let pick = crate::tableview::TablePick::Op(crate::state::TableOp::DelRow);
     a.apply_table_pick(&ctx, id, pick, None);
     let table = a.notes.iter().find(|n| n.id == id).unwrap().table.clone();
     let rows = table.unwrap().rows;

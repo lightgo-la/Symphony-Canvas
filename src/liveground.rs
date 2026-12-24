@@ -798,21 +798,11 @@ fn root_rules(node: &PromptNode, nodes: &[PromptNode], lang: Lang) -> Vec<String
             .to_string(),
         );
     }
-    // Asked for more than the model can write: "raise it" was the wrong way (12-23, n8).
-    if out.contains("max_tokens")
-        && says(
-            out,
-            &[
-                "maximum allowed",
-                "max allowed",
-                "at most",
-                "less than or equal",
-            ],
-        )
-    {
-        facts.push(t(lang, "최대 토큰이 이 모델이 낼 수 있는 양보다 큽니다. 노드의 최대 토큰을 오류에 적힌 최댓값 이하로 낮추거나 비우세요.").to_string());
-    } else if out.contains("max_tokens")
-        || out.contains("출력 한도")
+    // An answer that hit the limit, in the app's own words: raise it. Any other error that
+    // names the setting is the provider refusing its value, each in words of its own ("valid
+    // range", "at most", "exceed context limit"): "raise it" was the wrong way (12-23, n8).
+    let hit = out.contains("출력 한도")
+        || out.contains("(stop: max_tokens)")
         || says_app(
             out,
             &[
@@ -820,10 +810,25 @@ fn root_rules(node: &PromptNode, nodes: &[PromptNode], lang: Lang) -> Vec<String
                 "출력 한도에 닿아 답이 비었습니다. 최대 토큰을 늘리거나 추론을 끄세요",
                 "출력 한도(max_tokens)에 닿아 답이 비었습니다. 최대 토큰을 늘리세요",
                 "출력 한도에 닿아 답이 비었습니다. 추론도 한도를 씁니다 — 최대 토큰을 늘리거나 추론 강도를 낮추세요",
+                "출력 한도에 닿아 답이 비었습니다. 추론도 한도를 씁니다 — 최대 토큰을 늘리거나 추론 깊이를 낮추세요",
                 "출력 한도에 닿아 JSON이 완성되지 않았습니다. 최대 토큰을 늘리거나 추론 강도를 낮추세요",
             ],
-        )
-    {
+        );
+    let refused = !hit
+        && says(
+            out,
+            &[
+                "max_tokens",
+                "max_output_tokens",
+                "max_completion_tokens",
+                "maxOutputTokens",
+            ],
+        );
+    if refused && says(out, &["context limit", "context length", "context window"]) {
+        facts.push(t(lang, "입력과 최대 토큰을 합한 양이 모델의 문맥 창을 넘습니다. 노드의 최대 토큰을 낮추거나, 넘기는 입력(앞 결과·파일·지식)을 줄이세요.").to_string());
+    } else if refused {
+        facts.push(t(lang, "최대 토큰이 이 모델이 낼 수 있는 양보다 큽니다. 노드의 최대 토큰을 오류에 적힌 최댓값 이하로 낮추거나 비우세요.").to_string());
+    } else if hit {
         facts.push(t(lang, "출력 한도에 닿아 답이 비었습니다: 생각(추론)에 한도를 다 썼습니다. 최대 토큰을 늘리거나(예: 32000) 노력(effort)을 낮추세요. 앱은 이미 한 번 낮은 노력으로 다시 물었습니다.").to_string());
         if let Some(u) = node.last_usage {
             facts.push(
@@ -1088,6 +1093,42 @@ mod tests {
         let out = "[오류] API 오류 400: max_tokens: 200000 > 64000, which is the maximum allowed number of output tokens";
         let r = root_rules(&node(1, NodeMode::Normal, "", &[], out), &[], Lang::Ko).join("\n");
         assert!(!r.contains("늘리"), "{r}");
+        // Each provider in its own words (12-24): none of them is helped by a larger one.
+        for (out, way) in [
+            (
+                "Invalid max_tokens value, the valid range of max_tokens is [1, 8192]",
+                "낮추거나 비우",
+            ),
+            (
+                "Invalid 'max_output_tokens': integer above maximum value. Expected a value <= 128000, but got 200000 instead.",
+                "낮추거나 비우",
+            ),
+            (
+                "max_tokens is too large: 100000. This model supports at most 16384 completion tokens",
+                "낮추거나 비우",
+            ),
+            (
+                "Unable to submit request because it has a maxOutputTokens value of 100000 but the supported range is from 1 (inclusive) to 65537 (exclusive).",
+                "낮추거나 비우",
+            ),
+            (
+                "input length and `max_tokens` exceed context limit: 180000 + 32000 > 200000, decrease input length or `max_tokens` and try again",
+                "문맥 창",
+            ),
+        ] {
+            let said = format!("[오류] API 오류 400: {out}");
+            let r =
+                root_rules(&node(1, NodeMode::Normal, "", &[], &said), &[], Lang::Ko).join("\n");
+            assert!(r.contains(way) && !r.contains("늘리"), "{out}: {r}");
+        }
+        // An answer that did hit the limit, in either language: raise it.
+        for (lang, out) in [
+            (Lang::Ko, "[오류] 모델이 빈 답을 냈습니다 (stop: max_tokens). 최대 토큰을 늘리거나 다시 실행하세요".to_string()),
+            (Lang::En, format!("[Error] {}", crate::i18n::translated(Lang::En, "출력 한도(max_tokens)에 닿아 답이 비었습니다. 최대 토큰을 늘리세요"))),
+        ] {
+            let r = root_rules(&node(1, NodeMode::Normal, "", &[], &out), &[], Lang::Ko).join("\n");
+            assert!(r.contains("늘리"), "{lang:?}: {r}");
+        }
     }
 
     /// 2026-12-01 A8/G7: with the last batch known, only its cards count; a new card

@@ -1,10 +1,13 @@
 //! What a batch will roughly cost before it starts: input tokens from the text each paid
 //! node will be sent, output tokens from what the same node answered in earlier runs (a
 //! fixed guess when there is no record), prices from `pricing`. A model without a known
-//! price adds tokens but no money, and the result says so instead of pretending.
+//! price adds tokens but no money, and the result says so instead of pretending. `ahead`
+//! works out what each node sends.
+
+use std::collections::HashMap;
 
 use crate::llm::Usage;
-use crate::runctl::RunRecord;
+use crate::runctl::{RunNode, RunRecord};
 
 /// Output tokens assumed for a call nobody has a record of.
 pub const OUTPUT_GUESS: u64 = 500;
@@ -18,29 +21,65 @@ pub fn rough_tokens(text: &str) -> u64 {
     ascii.div_ceil(4) + other
 }
 
-/// The middle of what the node (same id and title) answered in the records, per call.
-pub fn past_output<R: std::borrow::Borrow<RunRecord>>(
-    records: &[R],
-    id: usize,
-    title: &str,
-) -> Option<u64> {
-    let mut seen: Vec<u64> = records
-        .iter()
-        .flat_map(|r| r.borrow().nodes.iter())
-        .filter(|n| n.id == id && n.title == title && n.ok && !n.reused)
-        .filter_map(|n| n.usage.as_ref())
-        .map(|u| u.output / u.calls.max(1))
-        .filter(|o| *o > 0)
-        .collect();
-    if seen.is_empty() {
-        return None;
+/// Characters a token of `rough_tokens` stands for in these texts.
+pub fn chars_a_token<'a>(texts: impl Iterator<Item = &'a str>) -> f64 {
+    let (chars, tokens) = texts.fold((0, 0), |(chars, tokens), text| {
+        (chars + text.chars().count(), tokens + rough_tokens(text))
+    });
+    if tokens == 0 {
+        1.0
+    } else {
+        chars as f64 / tokens as f64
     }
-    seen.sort_unstable();
-    Some(seen[seen.len() / 2])
+}
+
+/// What the nodes used in earlier runs, by node: read through once for a whole canvas.
+#[derive(Default)]
+pub struct Past<'a>(HashMap<usize, Vec<&'a RunNode>>);
+
+impl<'a> Past<'a> {
+    pub fn of<R: std::borrow::Borrow<RunRecord>>(records: &'a [R]) -> Past<'a> {
+        let mut by_id: HashMap<usize, Vec<&RunNode>> = HashMap::new();
+        for n in records.iter().flat_map(|r| r.borrow().nodes.iter()) {
+            if n.ok && !n.reused && n.usage.is_some() {
+                by_id.entry(n.id).or_default().push(n);
+            }
+        }
+        Past(by_id)
+    }
+
+    /// The runs of the node: the same id and title.
+    fn runs(&self, id: usize, title: &str) -> impl Iterator<Item = (Usage, Option<f64>)> {
+        let its = self.0.get(&id).map_or(&[][..], Vec::as_slice);
+        its.iter()
+            .filter(move |n| n.title == title)
+            .filter_map(|n| n.usage.map(|u| (u, n.cost)))
+    }
+
+    /// The middle of what the node answered, per call.
+    pub fn output(&self, id: usize, title: &str) -> Option<u64> {
+        let mut seen: Vec<u64> = self
+            .runs(id, title)
+            .map(|(u, _)| u.output / u.calls.max(1))
+            .filter(|o| *o > 0)
+            .collect();
+        seen.sort_unstable();
+        seen.get(seen.len() / 2).copied()
+    }
+
+    /// What the middle one of the node's runs used in all, and what it cost.
+    pub fn run(&self, id: usize, title: &str) -> Option<(Usage, Option<f64>)> {
+        let mut seen: Vec<(Usage, Option<f64>)> = self
+            .runs(id, title)
+            .filter(|(u, _)| u.prompt() + u.output > 0)
+            .collect();
+        seen.sort_by_key(|(u, _)| u.prompt() + u.output);
+        seen.get(seen.len() / 2).copied()
+    }
 }
 
 /// One paid node's share.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NodeGuess {
     pub id: usize,
     pub model: String,
@@ -48,10 +87,18 @@ pub struct NodeGuess {
     pub calls: u64,
     pub input: u64,
     pub output: u64,
+    /// The part of `input` that the text there now does not show: files, what a search
+    /// finds, answers still to come.
+    pub unseen: u64,
+    /// Web searches of the provider's own, billed apart.
+    pub searches: u64,
     /// Input tokens counted by the provider rather than guessed.
     pub counted: bool,
     /// Output taken from earlier runs rather than the fixed guess.
     pub from_records: bool,
+    /// All of it as an earlier run of the node used it: priced by the parts, as a cache
+    /// read costs a fraction of a new token.
+    pub from_run: Option<Usage>,
     pub usd: Option<f64>,
 }
 
@@ -62,13 +109,25 @@ impl NodeGuess {
 
     /// Prices it from the model's rate at `at` (None: no known price).
     pub fn priced(mut self, at: chrono::DateTime<chrono::Utc>) -> Self {
-        let usage = Usage {
+        let usage = self.from_run.unwrap_or(Usage {
             input: self.input,
             output: self.output,
             calls: self.calls.max(1),
+            searches: self.searches,
             ..Default::default()
-        };
+        });
         self.usd = crate::pricing::cost(&self.model, &usage, at);
+        self
+    }
+
+    /// What it took in an earlier run.
+    pub fn used(mut self, usage: Usage) -> Self {
+        self.calls = usage.calls.max(1);
+        self.input = usage.prompt();
+        self.output = usage.output;
+        self.searches = usage.searches;
+        self.from_records = true;
+        self.from_run = Some(usage);
         self
     }
 }
@@ -79,9 +138,29 @@ pub struct Estimate {
     pub nodes: Vec<NodeGuess>,
     /// Map nodes whose item count is not known yet (their input is not there): counted once.
     pub unknown_items: usize,
+    /// Agents nobody has a record of: counted as half the steps they may take.
+    pub unknown_steps: usize,
+    /// Searches of a service that bills by the search: its price is the person's plan.
+    pub searches: usize,
+    /// Calls that judges may ask for again.
+    pub rounds: u64,
+    /// Sub-canvases whose file could not be looked into.
+    pub unread: usize,
 }
 
 impl Estimate {
+    /// Adds a call that canvas node `node` costs for.
+    pub fn add(&mut self, mut guess: NodeGuess, node: usize) {
+        guess.id = node;
+        self.nodes.push(guess);
+    }
+
+    /// How many of the canvas's nodes cost something: one may make calls of several kinds.
+    fn paid(&self) -> usize {
+        let ids: std::collections::HashSet<usize> = self.nodes.iter().map(|n| n.id).collect();
+        ids.len()
+    }
+
     pub fn usd(&self) -> f64 {
         self.nodes.iter().filter_map(|n| n.usd).sum()
     }
@@ -98,13 +177,13 @@ impl Estimate {
     /// One line for the menu: "about $0.12 · about 34,000 tokens (3 nodes …)".
     pub fn line(&self, lang: crate::i18n::Lang) -> String {
         use crate::i18n::t;
-        if self.nodes.is_empty() {
+        if self.nodes.is_empty() && self.searches == 0 && self.unread == 0 {
             return t(lang, "유료 AI 노드가 없어 비용이 들지 않습니다").to_string();
         }
         let mut out = t(lang, "예상: 약 {usd} · 약 {tokens}토큰 (유료 노드 {n}개)")
             .replace("{usd}", &crate::pricing::format_cost(Some(self.usd())))
             .replace("{tokens}", &group(self.tokens()))
-            .replace("{n}", &self.nodes.len().to_string());
+            .replace("{n}", &self.paid().to_string());
         let counted = self.nodes.iter().filter(|n| n.counted).count();
         if counted > 0 {
             out.push_str(
@@ -133,6 +212,33 @@ impl Estimate {
                 &t(lang, " · 반복 {n}개는 항목 수를 몰라 1회로 셈")
                     .replace("{n}", &self.unknown_items.to_string()),
             );
+        }
+        let notes = [
+            (
+                self.unknown_steps as u64,
+                t(
+                    lang,
+                    " · 에이전트 {n}개는 기록이 없어 최대 단계의 절반으로 셈",
+                ),
+            ),
+            (
+                self.searches as u64,
+                t(lang, " · 검색 API 호출 {n}번의 요금은 금액에 없음"),
+            ),
+            (
+                self.unread as u64,
+                t(lang, " · 하위 캔버스 {n}개는 안을 읽지 못해 금액에 없음"),
+            ),
+            (
+                self.rounds,
+                t(
+                    lang,
+                    " · 평가가 다시 시키면 최대 {n}번 더 부름 (금액에 없음)",
+                ),
+            ),
+        ];
+        for (n, text) in notes.into_iter().filter(|(n, _)| *n > 0) {
+            out.push_str(&text.replace("{n}", &n.to_string()));
         }
         out
     }
@@ -212,9 +318,7 @@ mod tests {
             calls: 1,
             input,
             output,
-            counted: false,
-            from_records: false,
-            usd: None,
+            ..Default::default()
         }
         .priced(at())
     }
@@ -253,8 +357,10 @@ mod tests {
             ]),
             rec(vec![node(1, "a", 99_999, false)]),
         ];
-        assert_eq!(past_output(&records, 1, "a"), Some(200));
-        assert_eq!(past_output(&records, 3, "a"), None);
+        let past = Past::of(&records);
+        assert_eq!(past.output(1, "a"), Some(200));
+        assert_eq!(past.output(3, "a"), None);
+        assert_eq!(past.run(1, "a").map(|(u, _)| u.output), Some(200));
     }
 
     #[test]
@@ -265,7 +371,7 @@ mod tests {
                 guess("claude-sonnet-5-5", 100_000, 10_000),
                 guess("unknown-m", 50, 50),
             ],
-            unknown_items: 0,
+            ..Default::default()
         };
         assert!((est.usd() - 0.30).abs() < 1e-9, "{}", est.usd());
         assert_eq!(est.tokens(), 110_100);

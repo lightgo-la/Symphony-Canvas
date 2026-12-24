@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::i18n::{Lang, t};
-use crate::node::{NodeMode, PromptNode};
+use crate::node::PromptNode;
 use crate::run::JobResult;
 use crate::state::App;
 
@@ -143,32 +143,10 @@ pub(crate) fn join(kept: &str, rest: &str) -> String {
     format!("{kept}{between}{rest}")
 }
 
-impl NodeMode {
-    /// One answer in prose from one call, which can be gone on with when it was cut.
-    /// (An extraction is JSON, a search answer ends in its sources, the others call the
-    /// model several times.)
-    pub(crate) fn writes_on(self) -> bool {
-        self.calls_provider()
-            && !matches!(
-                self,
-                NodeMode::Agent
-                    | NodeMode::Image
-                    | NodeMode::Audio
-                    | NodeMode::Extract
-                    | NodeMode::Judge
-                    | NodeMode::Map
-                    | NodeMode::SubCanvas
-                    | NodeMode::WebAnswer
-                    | NodeMode::KnowledgeAnswer
-                    | NodeMode::AiSearch
-            )
-    }
-}
-
 impl App {
     /// Whether a cut answer can be gone on with: what the card's button needs to know.
     pub(crate) fn can_write_on(node: &PromptNode) -> bool {
-        node.answer_cut() && node.mode.writes_on() && node.hosted_skills.is_empty()
+        node.answer_cut() && node.traits().prose
     }
 
     /// Asks the node's AI for the rest of its cut answer.
@@ -220,19 +198,16 @@ impl App {
             return None;
         }
         let guess = crate::estimate::NodeGuess {
-            id: 0,
             model: model.to_string(),
             calls: 1,
             input,
             output,
-            counted: false,
-            from_records: false,
-            usd: None,
+            ..Default::default()
         }
         .priced(chrono::Utc::now());
         let guess = crate::estimate::Estimate {
             nodes: vec![guess],
-            unknown_items: 0,
+            ..Default::default()
         };
         let (usd, tokens) = (self.config.budget_usd, self.config.budget_tokens);
         guess.over(self.config.lang, usd, tokens)?;
@@ -625,8 +600,9 @@ mod tests {
 
     #[test]
     fn only_single_answers_in_prose_can_be_gone_on_with() {
+        use crate::node::NodeMode;
         for mode in [NodeMode::Normal, NodeMode::Summarize, NodeMode::DataAnswer] {
-            assert!(mode.writes_on(), "{mode:?}");
+            assert!(mode.traits().prose, "{mode:?}");
         }
         for mode in [
             NodeMode::Agent,
@@ -637,7 +613,7 @@ mod tests {
             NodeMode::Python,
             NodeMode::Judge,
         ] {
-            assert!(!mode.writes_on(), "{mode:?}");
+            assert!(!mode.traits().prose, "{mode:?}");
         }
     }
 }

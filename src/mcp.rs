@@ -55,6 +55,8 @@ pub struct McpTool {
     /// It may change or delete things: not marked read-only, and not marked
     /// `destructiveHint: false`. A missing hint counts as destructive, as MCP defines it.
     pub destructive: bool,
+    /// Its server says it changes nothing (`readOnlyHint`).
+    pub read_only: bool,
 }
 
 /// MCP failure reason.
@@ -138,6 +140,7 @@ pub fn parse_tools(server: &str, resp: &serde_json::Value) -> Result<Vec<McpTool
             // older servers) may delete or run things, so it is not offered as safe.
             destructive: t["annotations"]["readOnlyHint"] != true
                 && t["annotations"]["destructiveHint"] != false,
+            read_only: t["annotations"]["readOnlyHint"] == true,
         });
     }
     Ok(out)
@@ -426,6 +429,8 @@ const INPUT_ROUNDS: usize = 8;
 const ASK_WAIT: Duration = Duration::from_secs(15 * 60);
 /// Task polling interval bounds (ms).
 const POLL_MIN_MS: u64 = 500;
+/// How often a wait looks whether anybody still wants its answer.
+const LOOK: Duration = Duration::from_millis(250);
 const POLL_MAX_MS: u64 = 60_000;
 
 /// The MCP Skills extension id (SEP-2640).
@@ -860,9 +865,21 @@ impl McpClient {
         params: serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value, McpError> {
+        self.call_while(method, params, timeout, &|| true)
+    }
+
+    /// The same, given up (and cancelled on the server) once `going` says that nobody wants
+    /// the answer.
+    fn call_while(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        going: &dyn Fn() -> bool,
+    ) -> Result<serde_json::Value, McpError> {
         let mut params = params;
         for _ in 0..INPUT_ROUNDS {
-            let resp = self.call_raw(method, params.clone(), timeout)?;
+            let resp = self.call_raw_while(method, params.clone(), timeout, going)?;
             check_rpc_error(&resp)?;
             match resp["result"]["resultType"].as_str() {
                 Some("input_required") => {
@@ -880,7 +897,9 @@ impl McpClient {
                         }
                     }
                 }
-                Some("task") if method == "tools/call" => return self.follow_task(&resp, timeout),
+                Some("task") if method == "tools/call" => {
+                    return self.follow_task(&resp, timeout, going);
+                }
                 _ => return Ok(resp),
             }
         }
@@ -944,6 +963,7 @@ impl McpClient {
         &self,
         created: &serde_json::Value,
         timeout: Duration,
+        going: &dyn Fn() -> bool,
     ) -> Result<serde_json::Value, McpError> {
         let task = &created["result"];
         let id = task["taskId"]
@@ -953,9 +973,10 @@ impl McpClient {
         // On disk while followed: an app closed meanwhile cancels it on the next connect.
         let _logged = tasklog::Following::start(&self.server_name, &self.place, &id);
         let mut over = false;
-        let got = self.task_result(task, &id, timeout, &mut over);
+        let got = self.task_result(task, &id, timeout, &mut over, going);
         // However it is given up (time, a question nobody could answer, a server that sent
-        // nonsense), a task still going goes on doing what it does (12-23, n4).
+        // nonsense, a node that was cancelled), a task still going goes on doing what it does
+        // (12-23, n4).
         if got.is_err() && !over {
             let _ = self.call_raw(
                 "tasks/cancel",
@@ -973,6 +994,7 @@ impl McpClient {
         id: &str,
         timeout: Duration,
         over: &mut bool,
+        going: &dyn Fn() -> bool,
     ) -> Result<serde_json::Value, McpError> {
         let mut deadline = Instant::now() + timeout;
         let mut answered: std::collections::HashSet<String> = Default::default();
@@ -1028,9 +1050,13 @@ impl McpClient {
                 .as_u64()
                 .unwrap_or(2000)
                 .clamp(POLL_MIN_MS, POLL_MAX_MS);
-            std::thread::sleep(
-                Duration::from_millis(wait).min(deadline.saturating_duration_since(Instant::now())),
-            );
+            let next = (Instant::now() + Duration::from_millis(wait)).min(deadline);
+            while going() && Instant::now() < next {
+                std::thread::sleep(LOOK.min(next.saturating_duration_since(Instant::now())));
+            }
+            if !going() {
+                return Err(McpError::Protocol("취소됨".to_string()));
+            }
             let resp = self.call_raw("tasks/get", serde_json::json!({"taskId": id}), timeout)?;
             check_rpc_error(&resp)?;
             state = resp["result"].clone();
@@ -1064,6 +1090,16 @@ impl McpClient {
         params: serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value, McpError> {
+        self.call_raw_while(method, params, timeout, &|| true)
+    }
+
+    fn call_raw_while(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        going: &dyn Fn() -> bool,
+    ) -> Result<serde_json::Value, McpError> {
         let params = if self.is_modern() {
             crate::mcpwire::with_meta(params)
         } else {
@@ -1078,6 +1114,9 @@ impl McpClient {
                 Err(std::sync::TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
                         return Err(McpError::Timeout);
+                    }
+                    if !going() {
+                        return Err(McpError::Protocol("취소됨".to_string()));
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -1126,9 +1165,9 @@ impl McpClient {
         )?;
         // On a time-out the server is told to stop the work: it went on (paid tool calls,
         // writes) with nobody waiting for it.
-        let cancelled = || {
+        let cancelled = |reason: &str| {
             let note = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
-                "params": {"requestId": id, "reason": "timeout"}});
+                "params": {"requestId": id, "reason": reason}});
             stdin.post(note.to_string());
         };
         loop {
@@ -1136,7 +1175,11 @@ impl McpClient {
             if now >= deadline {
                 break;
             }
-            match inbox.recv_timeout(deadline - now) {
+            if !going() {
+                cancelled("cancelled");
+                return Err(McpError::Protocol("취소됨".to_string()));
+            }
+            match inbox.recv_timeout(LOOK.min(deadline - now)) {
                 // A server-to-client request or notification can carry an id that equals ours;
                 // it is never our response. Pings get the empty result the spec asks for, any
                 // other request "not supported", as over HTTP: left unanswered (roots/list,
@@ -1146,14 +1189,15 @@ impl McpClient {
                 }
                 Ok(msg) if msg.id == Some(id) => return Ok(msg.body),
                 Ok(_) => continue, // ignore unrelated notifications/responses
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                // Looked at the clock again above.
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(McpError::Io("서버 출력 종료".to_string()));
                 }
             }
         }
         // Every way the time runs out ends here.
-        cancelled();
+        cancelled("timeout");
         Err(McpError::Timeout)
     }
 
@@ -1270,16 +1314,30 @@ impl McpClient {
     }
 
     /// Calls a tool and returns the text result. `arguments` must be a JSON object.
+    #[cfg(test)]
     pub fn call_tool(
         &self,
         tool: &str,
         arguments: serde_json::Value,
         timeout: Duration,
     ) -> Result<String, McpError> {
-        let resp = self.call(
+        self.call_tool_while(tool, arguments, timeout, &|| true)
+    }
+
+    /// The same, given up and cancelled on the server once `going` says that nobody wants the
+    /// result: a cancelled node left its task running there to the time limit (12-24, n4).
+    pub fn call_tool_while(
+        &self,
+        tool: &str,
+        arguments: serde_json::Value,
+        timeout: Duration,
+        going: &dyn Fn() -> bool,
+    ) -> Result<String, McpError> {
+        let resp = self.call_while(
             "tools/call",
             serde_json::json!({"name": tool, "arguments": arguments}),
             timeout,
+            going,
         )?;
         parse_tool_result(&resp)
     }
@@ -2044,6 +2102,60 @@ mod tests {
         );
     }
 
+    /// n4 (12-24): a task whose node was cancelled is cancelled on the server at once, not at
+    /// the tool's time limit.
+    #[test]
+    fn a_task_nobody_wants_is_cancelled_at_once() {
+        let working = |kind: &str| {
+            serde_json::json!({"jsonrpc": "2.0", "id": "ID", "result": {"resultType": kind,
+                "taskId": "T-7", "status": "working", "ttlMs": null, "pollIntervalMs": 60000}})
+            .to_string()
+        };
+        let (url, rx) = scripted(4, move |method, _| match method {
+            "server/discover" => (200, DISCOVER.to_string()),
+            "tools/call" => (200, working("task")),
+            "tasks/get" => (200, working("complete")),
+            _ => (
+                200,
+                r#"{"jsonrpc":"2.0","id":"ID","result":{"resultType":"complete"}}"#.to_string(),
+            ),
+        });
+        let client = McpClient::connect(&remote(url), Duration::from_secs(10)).unwrap();
+        let started = Instant::now();
+        let going = || started.elapsed() < Duration::from_millis(600);
+        let got = client.call_tool_while(
+            "long",
+            serde_json::json!({}),
+            Duration::from_secs(60),
+            &going,
+        );
+        assert!(got.is_err(), "{got:?}");
+        assert!(started.elapsed() < Duration::from_secs(10), "waited on");
+        let mut seen = Vec::new();
+        while let Ok(r) = rx.recv_timeout(Duration::from_millis(300)) {
+            seen.push(r);
+        }
+        assert!(
+            seen.iter().any(|r| r.contains("\"tasks/cancel\"")),
+            "{seen:?}"
+        );
+        assert!(!tasklog::has("T-7"));
+    }
+
+    /// 12-24: a call that waits for another one's end stops waiting once its node is.
+    #[test]
+    fn a_call_in_line_is_given_up_at_once() {
+        let (url, _rx) = scripted(1, |_, _| (200, DISCOVER.to_string()));
+        let client = McpClient::connect(&remote(url), Duration::from_secs(10)).unwrap();
+        let _other = client.call_lock.lock().unwrap();
+        let started = Instant::now();
+        let going = || started.elapsed() < Duration::from_millis(100);
+        let long = Duration::from_secs(20);
+        let got = client.call_tool_while("t", serde_json::json!({}), long, &going);
+        assert!(matches!(got, Err(McpError::Protocol(_))), "{got:?}");
+        assert!(started.elapsed() < Duration::from_secs(5), "waited on");
+    }
+
     /// n4: a task the server says is over is not cancelled as well.
     #[test]
     fn a_failed_task_is_not_cancelled() {
@@ -2218,7 +2330,7 @@ mod tests {
         let _ = std::fs::remove_file(&marker);
         std::fs::write(
             &script,
-            r#"import sys, json
+            r#"import sys, json, os
 def send(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 for line in sys.stdin:
@@ -2235,7 +2347,10 @@ for line in sys.stdin:
     elif meth == "tools/call":
         pass
     elif meth == "notifications/cancelled":
-        open(sys.argv[1], "w").write(json.dumps(m["params"]))
+        # Under its name once it is whole: the test read it while it was still empty.
+        with open(sys.argv[1] + ".part", "w") as f:
+            f.write(json.dumps(m["params"]))
+        os.replace(sys.argv[1] + ".part", sys.argv[1])
     elif "id" in m:
         send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "no"}})
 "#,

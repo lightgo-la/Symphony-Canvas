@@ -251,16 +251,17 @@ impl crate::agent::ToolBackend for TracedTools<'_> {
         self.inner.catalog()
     }
 
-    fn call(
+    fn call_while(
         &self,
         server: &str,
         tool: &str,
         args: serde_json::Value,
         timeout: Duration,
+        going: &dyn Fn() -> bool,
     ) -> Result<String, String> {
         let shown_args = self.content.then(|| args.to_string());
         let start_ns = now_ns();
-        let out = self.inner.call(server, tool, args, timeout);
+        let out = self.inner.call_while(server, tool, args, timeout, going);
         let span = ToolSpan {
             trace_id: self.trace_id.clone(),
             parent: self.parent.clone(),

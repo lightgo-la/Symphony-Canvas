@@ -185,13 +185,47 @@ fn rule_aligns(rule: &str) -> Vec<CellAlign> {
         .collect()
 }
 
+/// A paragraph's lines as they are to be read. A model breaks a line where it means one: a
+/// speaker's turn, "To:" under "From:" (a transcript saved as a Word file was one paragraph,
+/// 12-24). Only a text wrapped at a column (a mail, a README), which breaks inside its
+/// sentences where the next word did not fit, is put together again.
+fn unwrapped(lines: &[String]) -> String {
+    let wide = |s: &str| -> usize { s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum() };
+    let edge = lines.iter().map(|l| wide(l)).max().unwrap_or(0);
+    let at_edge = |pair: &[String]| {
+        let next = pair[1].split_whitespace().next().unwrap_or("");
+        wide(&pair[0]) + 1 + wide(next) > edge
+    };
+    let ends = |line: &String| {
+        line.trim_end_matches(|c| "*_`\"'”’」』)]）".contains(c))
+            .ends_with(['.', '!', '?', ':', ';', '。', '！', '？', '：', '…'])
+    };
+    let wrapped = (60..=120).contains(&edge)
+        && lines.windows(2).all(at_edge)
+        && !lines.iter().rev().skip(1).all(ends);
+    lines.join(if wrapped { " " } else { "\n" })
+}
+
+/// A paragraph's lines one by one, bold that runs over a line break kept on both sides.
+fn para_lines(text: &str) -> Vec<String> {
+    let bold = text.matches("**").count().is_multiple_of(2);
+    let mut open = false;
+    text.split('\n')
+        .map(|line| {
+            let before = if open { "**" } else { "" };
+            open ^= bold && line.matches("**").count() % 2 == 1;
+            format!("{before}{line}{}", if open { "**" } else { "" })
+        })
+        .collect()
+}
+
 /// `blocks`, each with the lines it came from.
 pub(crate) fn placed(text: &str) -> Vec<Placed> {
     /// Ends the paragraph being gathered; `at` is the line after it.
     fn flush(para: &mut Vec<String>, at: usize, out: &mut Vec<Placed>) {
         if !para.is_empty() {
             out.push(Placed {
-                block: Block::Para(para.join(" ")),
+                block: Block::Para(unwrapped(para)),
                 lines: at - para.len()..at,
                 indent: 0,
                 aligns: Vec::new(),
@@ -623,6 +657,46 @@ fn delimited_rows(text: &str) -> Option<Vec<Vec<String>>> {
     .or_else(|| same(lines.iter().flat_map(|l| csv_rows(l)).collect()))
 }
 
+/// The tables of text in rows: the whole of it, or several parted by blank rows as the app
+/// writes them. Saved again, two tables came out as one (12-24, B3).
+fn delimited_tables(text: &str) -> Vec<Vec<Vec<String>>> {
+    for sep in ['\t', ','] {
+        let records = crate::node::parse_delimited(text, sep);
+        let tables = crate::dataprof::tables_of(&records);
+        if tables.len() < 2 {
+            continue;
+        }
+        let found: Vec<Vec<Vec<String>>> = tables
+            .iter()
+            .filter(|rows| {
+                let wide = records[rows[0]].len();
+                rows.len() >= 2 && wide >= 2 && rows.iter().all(|&r| records[r].len() == wide)
+            })
+            .map(|rows| {
+                let filled = |r: &Vec<String>| r.iter().rposition(|c| !c.trim().is_empty());
+                // Excel writes every row as wide as the widest table's.
+                let wide = rows
+                    .iter()
+                    .filter_map(|&r| filled(&records[r]))
+                    .max()
+                    .map_or(1, |i| i + 1);
+                rows.iter()
+                    .map(|&r| {
+                        records[r][..wide]
+                            .iter()
+                            .map(|c| c.trim().to_string())
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        if found.len() == tables.len() {
+            return found;
+        }
+    }
+    delimited_rows(text).into_iter().collect()
+}
+
 fn sheets(lang: Lang, text: &str) -> Vec<Sheet> {
     let inner = unfenced(text);
     let parsed = placed(text);
@@ -658,19 +732,29 @@ fn sheets(lang: Lang, text: &str) -> Vec<Sheet> {
                 aligns: p.aligns.clone(),
                 ..Default::default()
             }),
-            Block::Bullet(t) | Block::Numbered(t) | Block::Para(t) => rest.push(vec![plain(t)]),
+            Block::Bullet(t) | Block::Numbered(t) => rest.push(vec![plain(t)]),
+            Block::Para(t) => rest.extend(plain(t).split('\n').map(|l| vec![l.to_string()])),
             Block::Code(lines) => rest.extend(lines.iter().map(|l| vec![l.clone()])),
             Block::Rule => {}
         }
     }
     if out.is_empty() {
-        if let Some(rows) = delimited_rows(&inner) {
-            return vec![Sheet {
-                name: t(lang, "데이터").to_string(),
-                rows,
-                header: true,
-                ..Default::default()
-            }];
+        let tables = delimited_tables(&inner);
+        if !tables.is_empty() {
+            let many = tables.len() > 1;
+            return tables
+                .into_iter()
+                .enumerate()
+                .map(|(i, rows)| Sheet {
+                    name: match many {
+                        true => t(lang, "표 {n}").replace("{n}", &(i + 1).to_string()),
+                        false => t(lang, "데이터").to_string(),
+                    },
+                    rows,
+                    header: true,
+                    ..Default::default()
+                })
+                .collect();
         }
         return vec![Sheet {
             name: t(lang, "내용").to_string(),
@@ -1060,13 +1144,6 @@ impl Written<'_> {
     }
 }
 
-/// A telephone number with its country (`+821012345678`): as a number it lost its `+`
-/// (12-23, x7).
-fn dialled(t: &str) -> bool {
-    t.strip_prefix('+')
-        .is_some_and(|d| d.len() >= 8 && d.bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// The number `t` is, if it is one. `None` for what `xlsx_value` keeps as words too: a code
 /// with a leading zero, more digits than Excel keeps (a card number).
 pub(crate) fn written_number(t: &str) -> Option<Written<'_>> {
@@ -1076,7 +1153,7 @@ pub(crate) fn written_number(t: &str) -> Option<Written<'_>> {
     });
     let caps = NUMBER.captures(t)?;
     let (sign_a, sign_b) = (&caps[1], &caps[3]);
-    if (!sign_a.is_empty() && !sign_b.is_empty()) || dialled(t) {
+    if (!sign_a.is_empty() && !sign_b.is_empty()) || crate::dataprof::dialled(t) {
         return None;
     }
     let suffix = caps.get(6).map(|m| m.as_str());
@@ -1378,8 +1455,13 @@ fn fixed_range(range: &str) -> String {
 /// CSV and TSV the app writes goes through this (results tables, node files); an `.xlsx`
 /// writes its text cells as inline strings, which Excel never runs.
 pub(crate) fn safe_cell(cell: &str) -> String {
-    // `-` by itself is how a table says "none", and no formula.
-    if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) && cell != "-" && !plain_number(cell) {
+    // `-` by itself is how a table says "none", and no formula. A cell that has the mark
+    // already gets another, or reading the file back would take its own off.
+    let marked = cell.starts_with('\'');
+    let start = cell.trim_start_matches('\'');
+    if start.starts_with(['=', '+', '-', '@', '\t', '\r'])
+        && (marked || (cell != "-" && !plain_number(cell)))
+    {
         format!("'{cell}")
     } else {
         cell.to_string()
@@ -1395,7 +1477,9 @@ fn plain_number(cell: &str) -> bool {
     static NUMBER: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"^[+-]?[₩$]?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?(%|원)?$").unwrap()
     });
-    !dialled(cell) && (is_number(cell) || NUMBER.is_match(cell))
+    // Not a telephone number: a spreadsheet reads `+821012345678` as an amount and its `+` is
+    // gone. The app takes its own mark off when it reads the file back (12-24, B2).
+    !crate::dataprof::dialled(cell) && (is_number(cell) || NUMBER.is_match(cell))
 }
 
 #[cfg(test)]
@@ -1415,6 +1499,8 @@ mod safe_cell_tests {
             "-4,000원",
             "-₩1,200",
             "-$3.50",
+            "+15000000",
+            "+15000000000",
         ] {
             assert_eq!(super::safe_cell(cell), cell, "a number was marked");
         }
@@ -1423,13 +1509,29 @@ mod safe_cell_tests {
             "=1+1",
             "-1+2",
             "+82 10 1234 5678",
+            // Read as a number, the `+` is lost.
             "+821012345678",
+            "+82212345000",
             "-4,000원+1",
             "-1,23",
             "@SUM(A1)",
             "-2+3+cmd|' /C calc'!A0",
         ] {
             assert_eq!(super::safe_cell(cell), format!("'{cell}"), "not marked");
+        }
+        // The app reads its own mark back off, whatever was in the cell (12-24, B2).
+        for cell in [
+            "=1+1",
+            "- 항목",
+            "'=1+1",
+            "''-x",
+            "'quoted'",
+            "가",
+            "+821012345678",
+        ] {
+            let mut back = super::safe_cell(cell);
+            crate::dataprof::unmark(&mut back);
+            assert_eq!(back, cell);
         }
     }
 }
@@ -1526,31 +1628,59 @@ fn delimited(lang: Lang, text: &str, separator: char, excel_bom: bool) -> String
     out
 }
 
+/// A table's rows as a JSON array of objects, its lines `pad` in. Written by hand so the
+/// fields keep the table's column order.
+fn json_array(table: &Sheet, pad: &str) -> String {
+    let quoted = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    let objects: Vec<String> = table.rows[1..]
+        .iter()
+        .map(|row| {
+            let fields: Vec<String> = table.rows[0]
+                .iter()
+                .zip(row)
+                .map(|(k, v)| format!("{pad}    {}: {}", quoted(k), quoted(v)))
+                .collect();
+            format!("{pad}  {{\n{}\n{pad}  }}", fields.join(",\n"))
+        })
+        .collect();
+    format!("[\n{}\n{pad}]", objects.join(",\n"))
+}
+
 fn json(lang: Lang, text: &str) -> String {
     let inner = unfenced(text);
     // Valid JSON is kept as written: parsing and printing it would sort its keys.
     if serde_json::from_str::<serde_json::Value>(&inner).is_ok() {
         return inner;
     }
-    let found = sheets(lang, text);
     let quoted = |s: &str| serde_json::to_string(s).unwrap_or_default();
-    match found.iter().find(|s| s.header).filter(|s| s.rows.len() > 1) {
-        // Written by hand so the fields keep the table's column order.
-        Some(table) => {
-            let objects: Vec<String> = table.rows[1..]
+    let found = sheets(lang, text);
+    let tables: Vec<&Sheet> = found
+        .iter()
+        .filter(|s| s.header && s.rows.len() > 1)
+        .collect();
+    match tables.as_slice() {
+        [] => format!("{{\n  \"text\": {}\n}}", quoted(text.trim())),
+        [one] => json_array(one, ""),
+        // Each by its name: only the first was saved, and nothing said there were more
+        // (12-24, B4).
+        many => {
+            let mut names: Vec<String> = Vec::new();
+            for table in many {
+                let mut name = table.name.clone();
+                let mut n = 2;
+                while names.contains(&name) {
+                    name = format!("{} ({n})", table.name);
+                    n += 1;
+                }
+                names.push(name);
+            }
+            let parts: Vec<String> = names
                 .iter()
-                .map(|row| {
-                    let fields: Vec<String> = table.rows[0]
-                        .iter()
-                        .zip(row)
-                        .map(|(k, v)| format!("    {}: {}", quoted(k), quoted(v)))
-                        .collect();
-                    format!("  {{\n{}\n  }}", fields.join(",\n"))
-                })
+                .zip(many)
+                .map(|(name, table)| format!("  {}: {}", quoted(name), json_array(table, "  ")))
                 .collect();
-            format!("[\n{}\n]", objects.join(",\n"))
+            format!("{{\n{}\n}}", parts.join(",\n"))
         }
-        None => format!("{{\n  \"text\": {}\n}}", quoted(text.trim())),
     }
 }
 
@@ -1715,7 +1845,10 @@ fn slides(lang: Lang, text: &str, title: &str) -> Vec<Slide> {
                 titled = true;
             }
             Block::Heading(_, t) => add(&mut out, t, LineKind::Heading, 0),
-            Block::Para(t) => add(&mut out, t, LineKind::Words, 0),
+            // Line by line: a long transcript goes on over the slides.
+            Block::Para(t) => para_lines(&t)
+                .into_iter()
+                .for_each(|l| add(&mut out, l, LineKind::Words, 0)),
             Block::Bullet(t) => add(&mut out, t, LineKind::Bullet, level),
             Block::Numbered(t) => {
                 let (n, rest) = t.split_once(". ").unwrap_or(("1", &t));
@@ -2331,9 +2464,10 @@ fn html_page(text: &str, title: &str, design: &Design) -> String {
                 }
                 body.push_str(&format!("<li>{}</li>\n", html_inline(&t)));
             }
-            Block::Numbered(t) | Block::Para(t) => {
-                body.push_str(&format!("<p>{}</p>\n", html_inline(&t)))
-            }
+            Block::Numbered(t) | Block::Para(t) => body.push_str(&format!(
+                "<p>{}</p>\n",
+                html_inline(&t).replace('\n', "<br>\n")
+            )),
             Block::Table(rows) => {
                 body.push_str("<table>\n");
                 for (r, row) in rows.iter().enumerate() {
@@ -2425,7 +2559,9 @@ fn rtf(text: &str) -> String {
         match block {
             Block::Heading(_, t) => line(plain(&t), true),
             Block::Bullet(t) => line(format!("• {}", plain(&t)), false),
-            Block::Numbered(t) | Block::Para(t) => line(plain(&t), false),
+            Block::Numbered(t) | Block::Para(t) => plain(&t)
+                .split('\n')
+                .for_each(|l| line(l.to_string(), false)),
             Block::Table(rows) => {
                 for row in rows {
                     line(
@@ -2558,7 +2694,13 @@ fn pdf_by(browser: &Path, page: &str) -> Result<Vec<u8>, String> {
         ));
         std::fs::create_dir_all(&dir).map_err(|e| format!("PDF 만들기 실패: {e}"))?;
         let result = print_pdf(browser, &dir, page);
-        let _ = std::fs::remove_dir_all(&dir);
+        // The browser's helpers, ended a moment ago, may still hold files of the profile.
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         result
     };
     // A headless Edge on a busy machine now and then ends without the file: one more try,
@@ -2610,20 +2752,44 @@ fn print_pdf(edge: &Path, dir: &Path, page: &str) -> Result<Vec<u8>, String> {
     // Edge's helper processes go when the tree is dropped.
     let (mut child, _tree) = crate::proctree::spawn_in_tree(&mut command, flags)
         .map_err(|e| format!("PDF 만들기 실패: {e}"))?;
+    let result = printed(&mut child, &output, std::time::Duration::from_secs(60));
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+/// The PDF, as soon as the file is whole. Edge stays on after it wrote it: for 1.5 to 16
+/// seconds on a busy machine, and one of 66 had not ended a minute later (12-24). The
+/// finished PDF was thrown away then.
+fn printed(
+    browser: &mut std::process::Child,
+    output: &Path,
+    limit: std::time::Duration,
+) -> Result<Vec<u8>, String> {
     let started = std::time::Instant::now();
+    let mut size = 0;
     loop {
-        match child.try_wait() {
+        match browser.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() > std::time::Duration::from_secs(60) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("PDF 만들기 시간이 초과됐습니다".to_string());
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
             Err(e) => return Err(format!("PDF 만들기 실패: {e}")),
+            Ok(None) => {}
         }
+        let now = std::fs::metadata(output).map_or(0, |m| m.len());
+        if now > 0
+            && now == size
+            && let Ok(bytes) = std::fs::read(output)
+            && bytes.starts_with(b"%PDF")
+            && bytes.trim_ascii_end().ends_with(b"%%EOF")
+        {
+            return Ok(bytes);
+        }
+        if started.elapsed() > limit {
+            return Err("PDF 만들기 시간이 초과됐습니다".to_string());
+        }
+        size = now;
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    match std::fs::read(&output) {
+    match std::fs::read(output) {
         Ok(bytes) if bytes.starts_with(b"%PDF") => Ok(bytes),
         _ => Err(NO_FILE.to_string()),
     }
@@ -2832,6 +2998,67 @@ mod tests {
         assert!(matches!(blocks("3. 셋")[0], Block::Numbered(_)));
         assert!(matches!(blocks("2026. 11월")[0], Block::Para(_)));
         assert_eq!(blocks("---")[0], Block::Rule);
+    }
+
+    /// 2026-12-24, a real run: the names under "참석자" stood in one line of the Word file, and
+    /// a transcript saved as a document was one paragraph.
+    #[test]
+    fn a_line_stays_a_line_in_every_document() {
+        let turns = "화자 1: 지금부터 신제품 앱 출시 회의를 시작하겠습니다. 어디까지 됐습니까?\n화자 2: 네.\n화자 1: **2월 3일\n수요일**로 하겠습니다.";
+        assert_eq!(blocks(turns), [Block::Para(turns.to_string())]);
+        let docx = entry(&made("a.docx", turns), "word/document.xml");
+        assert_eq!(docx.matches("<w:br/>").count(), 3, "{docx}");
+        let hwpx = entry(&made("a.hwpx", turns), "Contents/section0.xml");
+        assert_eq!(hwpx.matches("<hp:lineBreak/>").count(), 3, "{hwpx}");
+        let page = string("a.html", turns);
+        assert!(page.contains("됐습니까?<br>\n화자 2: 네.<br>\n"), "{page}");
+        assert_eq!(string("a.rtf", turns).matches("\\par\n").count(), 4);
+        let sheet = sheets(Lang::Ko, turns);
+        assert_eq!(sheet[0].rows.len(), 4);
+        assert_eq!(sheet[0].rows[3], ["수요일로 하겠습니다."]);
+        let slide = entry(&made("a.pptx", turns), "ppt/slides/slide1.xml");
+        for words in ["화자 2: 네.", "2월 3일", "수요일"] {
+            assert!(
+                slide.contains(&format!("<a:t>{words}</a:t>")),
+                "{words}: {slide}"
+            );
+        }
+        assert!(!slide.contains("**"), "{slide}");
+        // An hour of talk does not run off the end of one slide.
+        let long = slides(
+            Lang::Ko,
+            &"화자 1: 네, 그렇게 하겠습니다.\n".repeat(80),
+            "회의",
+        );
+        assert!(long.len() > 3, "{}", long.len());
+        assert!(
+            long.iter()
+                .all(|s| s.parts.iter().map(OnSlide::height).sum::<u32>() <= SLIDE_H)
+        );
+    }
+
+    /// A text wrapped at a column is put together again, whatever its lines end with.
+    #[test]
+    fn a_wrapped_text_is_put_together_again() {
+        let one = |text: &str| match blocks(text).remove(0) {
+            Block::Para(t) => t,
+            other => panic!("{other:?}"),
+        };
+        let mail = "Thank you for your order. We have received the payment and the beans\nwill be roasted on Monday morning. The parcel leaves the same day, and\nyou can follow it with the number below.";
+        assert_eq!(one(mail), mail.replace('\n', " "));
+        let korean = "지난주에 말씀드린 신제품 시음회 일정이 바뀌어 다시 알려 드립니다. 새\n날짜는 1월 12일이고 장소는 그대로 3층 회의실입니다.";
+        assert_eq!(one(korean), korean.replace('\n', " "));
+        // Lines that are lines: short ones, ones that end where a sentence does, and ones
+        // where the next word would have fitted.
+        for lines in [
+            "받는 사람: 김민수\n보낸 사람: 박지영",
+            "안녕하세요, 김민수 팀장님. 지난주에 부탁하신 견적서를 보내 드립니다.\n확인 부탁드립니다.",
+            "The parcel leaves the same day, and you can follow it with the number\nBest regards,\nJane, on behalf of the whole roastery",
+        ] {
+            assert_eq!(one(lines), lines);
+        }
+        let fits = "a line that is well short of the widest one\nThe parcel leaves the same day, and you can follow it with the number\nbelow";
+        assert_eq!(one(fits), fits);
     }
 
     #[test]
@@ -3245,6 +3472,47 @@ mod tests {
         assert!(page.contains("&lt;script&gt;"));
     }
 
+    /// A browser that stays on after it wrote the file: the PDF is taken once it is whole,
+    /// not before, and one that writes none ends at the limit.
+    #[test]
+    fn a_pdf_is_taken_from_a_browser_that_stays() {
+        let dir = crate::store::TestDir::new("pdf-stays");
+        let output = dir.path().join("page.pdf");
+        let stays = || {
+            let mut c = if cfg!(windows) {
+                let mut c = std::process::Command::new("ping");
+                c.args(["-n", "60", "127.0.0.1"]);
+                c
+            } else {
+                let mut c = std::process::Command::new("sleep");
+                c.arg("60");
+                c
+            };
+            c.stdout(std::process::Stdio::null()).spawn().unwrap()
+        };
+        let secs = std::time::Duration::from_secs_f32;
+        let mut browser = stays();
+        std::fs::write(&output, "%PDF-1.4\nhalf of it").unwrap();
+        let half = printed(&mut browser, &output, secs(0.4));
+        assert_eq!(half.unwrap_err(), "PDF 만들기 시간이 초과됐습니다");
+        let whole = "%PDF-1.4\nall of it\n%%EOF\n";
+        std::fs::write(&output, whole).unwrap();
+        let taken = printed(&mut browser, &output, secs(30.0));
+        assert!(
+            browser.try_wait().unwrap().is_none(),
+            "it had ended by itself"
+        );
+        browser.kill().unwrap();
+        browser.wait().unwrap();
+        assert_eq!(taken.unwrap(), whole.as_bytes());
+        // One that is gone: what it left counts as it is.
+        std::fs::remove_file(&output).unwrap();
+        assert_eq!(
+            printed(&mut browser, &output, secs(5.0)).unwrap_err(),
+            NO_FILE
+        );
+    }
+
     /// Runs the real Edge when this PC has one.
     #[test]
     fn pdf_is_printed_by_edge() {
@@ -3420,7 +3688,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.xlsx");
         std::fs::write(&path, &bytes).unwrap();
-        let back = crate::tables::read_table_file(&path);
+        let back = crate::tables::read_table_file(&path).map(|(rows, _)| rows);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(back.unwrap(), rows);
     }
@@ -3800,6 +4068,59 @@ mod repro1223 {
         let t = crate::dataprof::tables_from_text(Lang::Ko, "a.csv", &s, false);
         assert_eq!(t.len(), 2, "{s:?}");
     }
+    /// 2026-12-24, P3: a second table whose head row holds numbers is still its own table.
+    #[test]
+    fn r1224_p3_second_table_with_year_heads() {
+        let count = |second: &str| {
+            let s = csv(&format!(
+                "| 품목 | 수량 |\n|---|---|\n| 가 | 1 |\n| 나 | 2 |\n\n글\n\n{second}"
+            ));
+            crate::dataprof::tables_from_text(Lang::Ko, "a.csv", &s, false).len()
+        };
+        let words = count("| 지역 | 매출 |\n|---|---|\n| 서울 | 10 |\n| 부산 | 20 |\n");
+        let year = count("| 구분 | 2026 |\n|---|---|\n| 서울 | 10 |\n| 부산 | 20 |\n");
+        let wider = count(
+            "| 구분 | 2025 | 2026 |\n|---|---|---|\n| 서울 | 10 | 11 |\n| 부산 | 20 | 21 |\n",
+        );
+        assert_eq!(words, 2, "control");
+        assert_eq!((year, wider), (2, 2), "tables found (year head, wider)");
+    }
+    /// 2026-12-24, P4: a gain written with its sign is a number, as the loss beside it is.
+    #[test]
+    fn r1224_p4_signed_gain_is_text() {
+        assert!(xlsx_value("-15000000").is_some(), "control");
+        assert!(
+            xlsx_value("+15000000").is_some(),
+            "the gain is text, the loss a number"
+        );
+        assert_eq!(safe_cell("+15000000"), "+15000000");
+    }
+    /// 2026-12-24, B3: rows of text with two tables, parted as the app writes them, are two
+    /// sheets when they are saved again.
+    #[test]
+    fn r1224_b3_two_tables_in_rows_are_two_sheets() {
+        for sep in [",", "\t"] {
+            let text = "품목,수량\n가,1\n나,2\n\n\n지역,2024\n서울,10\n".replace(',', sep);
+            let made = sheets(Lang::Ko, &text);
+            let names: Vec<&str> = made.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, ["표 1", "표 2"], "{sep:?}");
+            assert_eq!(
+                made[0].rows,
+                [["품목", "수량"], ["가", "1"], ["나", "2"]],
+                "{sep:?}"
+            );
+            assert_eq!(made[1].rows, [["지역", "2024"], ["서울", "10"]], "{sep:?}");
+        }
+    }
+    /// 2026-12-24, P7: both tables of an answer reach the .json file.
+    #[test]
+    fn r1224_p7_json_keeps_the_first_table_only() {
+        let s = json(
+            Lang::Ko,
+            "| 품목 | 수량 |\n|---|---|\n| 가 | 1 |\n\n글\n\n| 지역 | 매출 |\n|---|---|\n| 서울 | 10 |\n",
+        );
+        assert!(s.contains("가") && s.contains("서울"), "{s}");
+    }
     #[test]
     fn r23_x4_negative_currency() {
         assert_eq!(safe_cell("-4,000원"), "-4,000원");
@@ -3844,6 +4165,7 @@ mod repro1223 {
         let c = [crate::evals::Check {
             kind: crate::evals::CheckKind::Regex,
             value: String::new(),
+            ..Default::default()
         }];
         assert!(!crate::evals::grade("x", false, &row, &c).is_empty());
     }

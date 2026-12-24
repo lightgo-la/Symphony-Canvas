@@ -17,9 +17,13 @@ use crate::state::App;
 /// window is not drawn, so it never comes).
 const SHOT_WAIT_FRAMES: u16 = 180;
 
+/// How long the canvas's own pictures may take to load before it is taken without them.
+const PICTURES_WAIT: Duration = Duration::from_secs(15);
+
 /// A picture of the canvas on its way to a file.
 pub(crate) struct CanvasShot {
     path: PathBuf,
+    asked: std::time::Instant,
     /// Frames to wait before the picture is taken: the view fitted to the whole canvas is
     /// laid out again first.
     wait: u8,
@@ -51,6 +55,7 @@ impl App {
         }
         self.canvas_shot = Some(CanvasShot {
             path: path.to_path_buf(),
+            asked: std::time::Instant::now(),
             wait: if back.is_some() { 2 } else { 0 },
             pixels: None,
             rect: egui::Rect::NOTHING,
@@ -72,6 +77,15 @@ impl App {
         if shot.wait > 0 {
             shot.wait -= 1;
             ctx.request_repaint();
+            return;
+        }
+        // The canvas's own pictures first: with the view fitted to everything, the ones that
+        // were out of it until now were still being read, and left blank in the file.
+        if shot.pixels.is_none()
+            && shot.asked.elapsed() < PICTURES_WAIT
+            && (self.note_textures.waiting(ctx) || self.node_textures.waiting(ctx))
+        {
+            ctx.request_repaint_after(Duration::from_millis(16));
             return;
         }
         self.shooting = true;

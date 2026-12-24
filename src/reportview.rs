@@ -475,6 +475,18 @@ fn body(ui: &mut egui::Ui, look: &Look, sections: &[Section], section: &str, con
     });
 }
 
+/// Markdown in the app's own colours with no title band or section table around it: an
+/// answer in a conversation.
+pub(crate) fn words(ui: &mut egui::Ui, pal: &Palette, size: f32, blocks: &[Block]) {
+    let look = Look::new(ui, pal, size, None);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for b in blocks {
+            block(ui, &look, b);
+        }
+    });
+}
+
 /// One piece of a section's content.
 fn block(ui: &mut egui::Ui, look: &Look, b: &Block) {
     match b {
@@ -1319,7 +1331,9 @@ fn html_blocks(blocks: &[Block]) -> String {
             in_list = false;
         }
         match b {
-            Block::Para(t) => out.push_str(&format!("<p>{}</p>", html_runs(t))),
+            Block::Para(t) => {
+                out.push_str(&format!("<p>{}</p>", html_runs(t).replace('\n', "<br>")))
+            }
             Block::Heading(_, t) => out.push_str(&format!("<h4>{}</h4>", html_runs(t))),
             Block::Bullet(t) => {
                 if !in_list {
@@ -1743,8 +1757,11 @@ mod tests {
         // A10: the page says its language.
         assert!(page.contains("<html lang=\"ko\">"));
         let mut english = sample(d.clone());
-        english.text = "# Report\n\n## Summary\nAll good.".to_string();
-        assert!(report_html(&english).contains("<html lang=\"en\">"));
+        english.text = "# Report\n\n## Summary\nAll good.\nOwner: Kim".to_string();
+        let english = report_html(&english);
+        assert!(english.contains("<html lang=\"en\">"));
+        // A line of its own stays one (12-24).
+        assert!(english.contains("<p>All good.<br>Owner: Kim</p>"));
         assert!(page.contains(&format!(".band.solid{{background:#{}}}", hex(d.band))));
         assert!(page.contains(d.typeface.css()));
         assert!(

@@ -31,9 +31,31 @@ pub enum Provider {
     Gnani,
 }
 
+std::thread_local! {
+    /// The values the document being read on this thread holds and this build does not know.
+    static UNREAD: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `value` as a `T`, or None when this build cannot read it: noted, so the person is told
+/// that saving loses it.
+fn read_or_note<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Option<T> {
+    let shown = match &value {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    match serde_json::from_value(value) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            UNREAD.with(|u| u.borrow_mut().push(shown.chars().take(40).collect()));
+            None
+        }
+    }
+}
+
 /// A value this build does not know (a newer build's provider, theme, effort …) loads as
-/// the field's default instead of failing the whole document. Only `NodeMode` keeps the
-/// unknown name (see `StoredDoc::from_json`); the others are settings with a safe default.
+/// the field's default instead of failing the whole document. Only `NodeMode` and an
+/// evaluation's check keep the unknown name (see `StoredDoc::from_json`, `evals::Check`);
+/// the others are settings with a safe default.
 pub(crate) fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -41,7 +63,7 @@ where
 {
     use serde::Deserialize as _;
     let value = serde_json::Value::deserialize(d)?;
-    Ok(serde_json::from_value(value).unwrap_or_default())
+    Ok(read_or_note(value).unwrap_or_default())
 }
 
 /// A list whose entries this build cannot all read (a fallback on an unknown provider)
@@ -53,9 +75,23 @@ where
 {
     use serde::Deserialize as _;
     Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Array(items) => items.into_iter().filter_map(read_or_note).collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// The same for a list whose places mean something (a table's column alignments): an entry
+/// this build cannot read is the default in its place.
+pub(crate) fn lenient_each<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    use serde::Deserialize as _;
+    Ok(match serde_json::Value::deserialize(d)? {
         serde_json::Value::Array(items) => items
             .into_iter()
-            .filter_map(|v| serde_json::from_value(v).ok())
+            .map(|v| read_or_note(v).unwrap_or_default())
             .collect(),
         _ => Vec::new(),
     })
@@ -548,11 +584,18 @@ pub struct AppConfig {
     /// Domains its sources never come from.
     #[serde(default)]
     pub live_ai_block: String,
+    /// How the assistant works on this PC: which AI, and what it may do by itself.
+    #[serde(default, deserialize_with = "lenient")]
+    pub assist: crate::assist::Prefs,
     /// The design of AI reports (window and files); None follows the app's theme.
     #[serde(default, deserialize_with = "lenient")]
     pub report_design: Option<crate::reportdesign::Design>,
     /// Designs the person named (settings, not the canvas).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_vec"
+    )]
     pub report_designs: Vec<crate::reportdesign::SavedDesign>,
     /// Keys the person gave to commands: command id -> "Ctrl+Shift+K" (several apart by a
     /// space, empty: none). Commands not in it have the table's keys (`commands.rs`).
@@ -571,6 +614,16 @@ pub struct AppConfig {
     /// false, and a person still on the first theme gets one at the next start.
     #[serde(default)]
     pub gradient_noted: bool,
+    /// The note about that is still on the canvas, unanswered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub design_note: bool,
+    /// GitHub is asked for a newer version once a day (see `newer`); off, only when the
+    /// person presses for it.
+    #[serde(default)]
+    pub look_for_new: bool,
+    /// When it was asked last that way (Unix seconds).
+    #[serde(default)]
+    pub looked_for_new: u64,
     /// Speech to text engines and Gnani speech (credentials encrypted, never shared).
     #[serde(default)]
     pub speech: crate::speech::SpeechConfig,
@@ -760,6 +813,9 @@ impl Default for AppConfig {
             keymap: Default::default(),
             rail5_noted: true,
             gradient_noted: true,
+            design_note: false,
+            look_for_new: false,
+            looked_for_new: 0,
             image_h: default_image_h(),
             text_size: default_text_size(),
             text_mono: false,
@@ -818,6 +874,7 @@ impl Default for AppConfig {
             live_ai_native: false,
             live_ai_auto: false,
             live_ai_block: String::new(),
+            assist: crate::assist::Prefs::default(),
             report_design: None,
             report_designs: Vec::new(),
             speech: crate::speech::SpeechConfig::default(),
@@ -859,6 +916,10 @@ pub struct StoredDoc {
     /// The document's id and evaluation suites.
     #[serde(flatten, default)]
     pub extras: crate::versions::DocExtras,
+    /// Values of the file this build does not know, read as their defaults: saving over the
+    /// file loses them.
+    #[serde(skip)]
+    pub unread: Vec<String>,
 }
 
 /// One run variable of a canvas.
@@ -867,6 +928,14 @@ pub struct RunVar {
     pub name: String,
     #[serde(default)]
     pub value: String,
+}
+
+impl RunVar {
+    /// Whether its value unlocks something, by its name or by what it is (`내 것` =
+    /// `ghp_…`): it is left out of files and records.
+    pub fn is_secret(&self) -> bool {
+        looks_secret(&self.name) || is_credential(&self.value)
+    }
 }
 
 impl StoredDoc {
@@ -912,7 +981,11 @@ impl StoredDoc {
                 node.insert("mode_name".to_string(), serde_json::Value::String(name));
             }
         }
-        let mut doc: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        UNREAD.with(|u| u.borrow_mut().clear());
+        let read = serde_json::from_value(value);
+        let unread = UNREAD.with(|u| std::mem::take(&mut *u.borrow_mut()));
+        let mut doc: Self = read.map_err(|e| e.to_string())?;
+        doc.unread = unread;
         // Migrates the legacy single input of old saves to multiple inputs.
         for node in &mut doc.nodes {
             if node.inputs.is_empty() {
@@ -1275,11 +1348,21 @@ impl Drop for TestDir {
 /// cannot overwrite it (e.g. a file written by a newer build with unknown values).
 /// Returns where it went.
 pub fn quarantine(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    keep_aside(path, "unreadable")
+}
+
+/// A copy of a save file of a newer build, before this one saves over it without what it
+/// did not know (`StoredDoc::unread`). Returns where it went.
+pub fn keep_newer(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    keep_aside(path, "newer")
+}
+
+fn keep_aside(path: &std::path::Path, why: &str) -> Option<std::path::PathBuf> {
     if !path.exists() {
         return None;
     }
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let aside = path.with_extension(format!("unreadable-{stamp}.json"));
+    let aside = path.with_extension(format!("{why}-{stamp}.json"));
     std::fs::copy(path, &aside).ok()?;
     let bak = backup_path(path);
     if bak.exists() {
@@ -1302,10 +1385,8 @@ impl StoredDoc {
         doc.config.own_docs.clear();
         // A variable named like a secret keeps its name, not its value: this is the file
         // that gets passed around.
-        for var in &mut doc.vars {
-            if looks_secret(&var.name) {
-                var.value.clear();
-            }
+        for var in doc.vars.iter_mut().filter(|v| v.is_secret()) {
+            var.value.clear();
         }
         doc.config.saved_key.clear();
         doc.config.remember_key = false;
@@ -1338,13 +1419,15 @@ impl StoredDoc {
         // Whether this PC's person heard the rail went to five pages: not the next PC's.
         doc.config.rail5_noted = true;
         doc.config.gradient_noted = true;
+        doc.config.design_note = false;
+        doc.config.look_for_new = false;
+        doc.config.looked_for_new = 0;
         doc.config.brave_key.clear();
         doc.config.tavily_key.clear();
         doc.config.serper_key.clear();
-        for server in &mut doc.mcp_servers {
-            server.auth.clear();
-            redact_server(server);
-        }
+        // Programs of this PC, by paths that name the person. Opening a file never takes
+        // servers from it: in a shared one they only told where things are (12-24, A9).
+        doc.mcp_servers.clear();
         doc.config.mcp_serve = false;
         doc.config.mcp_serve_token.clear();
         // A folder on this PC means nothing (or the wrong thing) on another.
@@ -1400,16 +1483,28 @@ impl StoredDoc {
             {
                 *text = without_paths(text);
             }
+            // The person's own words are theirs to share, but for the folder that has their
+            // name: a sub-canvas's or a system output's path is of no use elsewhere.
+            for text in [&mut node.prompt, &mut node.system, &mut node.memo] {
+                *text = without_home(text);
+            }
         }
+        for var in &mut doc.vars {
+            var.value = without_home(&var.value);
+        }
+        // What was asked about too: the results it holds say where files were saved.
         for a in &mut doc.extras.ai_answers {
-            a.text = without_paths(&a.text);
-            a.error = a.error.as_deref().map(without_paths);
+            a.each_text(&|text| *text = without_paths(text));
         }
         // A picture note's copy sits in this PC's app folder, under the user's name: the
         // note stays a picture note, shown as missing on the next PC.
         for note in &mut doc.notes {
             if note.image.is_some() {
                 note.image = Some(String::new());
+            }
+            note.text = without_home(&note.text);
+            for cell in note.table.iter_mut().flat_map(|t| &mut t.rows).flatten() {
+                *cell = without_home(cell);
             }
         }
         // This PC's speech settings: engines, languages and service addresses (a company's
@@ -1423,6 +1518,7 @@ impl StoredDoc {
         doc.config.presets.clear();
         doc.config.report_designs.clear();
         doc.config.keymap.clear();
+        doc.config.assist = crate::assist::Prefs::default();
         // Switches that loosen this PC's safety: the next one decides for itself.
         doc.config.mcp_approvals = false;
         doc.config.agent_destructive = false;
@@ -1436,13 +1532,53 @@ impl StoredDoc {
     }
 }
 
+/// What looks like a key or a login in someone's own words.
+pub(crate) static CREDENTIAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        // Keys by their makers' marks.
+        r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}",
+        r"|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,}|AKIA[A-Z0-9]{16}\b)",
+        // A login typed into a header or an address, not `{{env:…}}`.
+        r"|(?i:(?:authorization|api[_-]?key|token|password)\s*[:=]\s*(?:bearer\s+|basic\s+)?)[A-Za-z0-9+/_.~-]{12,}",
+        r"|://[^/\s:@]+:[^/\s@{]+@",
+    ))
+    .unwrap()
+});
+
+/// Whether `value` is a key or a login and nothing else, as its maker writes them.
+fn is_credential(value: &str) -> bool {
+    let one = value.trim();
+    let one = one
+        .strip_prefix("Bearer ")
+        .or_else(|| one.strip_prefix("Basic "))
+        .unwrap_or(one);
+    !one.contains(char::is_whitespace) && CREDENTIAL.is_match(one)
+}
+
+/// The nodes of a canvas to hand on whose own words hold what looks like a key or a login
+/// (an HTTP node's header typed in, a token in a prompt), and its variables that do. The
+/// words are the person's, so they are left as they are, and the person is told.
+pub fn holds_credentials(doc: &StoredDoc) -> Vec<String> {
+    let nodes = doc
+        .nodes
+        .iter()
+        .filter(|n| CREDENTIAL.is_match(&n.prompt) || CREDENTIAL.is_match(&n.system))
+        .map(|n| n.title.clone());
+    let vars = doc
+        .vars
+        .iter()
+        .filter(|v| CREDENTIAL.is_match(&v.value))
+        .map(|v| format!("{{{{var.{}}}}}", v.name));
+    nodes.chain(vars).collect()
+}
+
 /// `url` without its login and without query values whose names look like secrets.
 /// Anything that is not a URL (a `{model}` template still parses) is left as it is.
 fn redact_url(url: &str) -> String {
     let Ok(mut parsed) = reqwest::Url::parse(url.trim()) else {
         return url.to_string();
     };
-    let secret_query = parsed.query_pairs().any(|(k, _)| looks_secret(&k));
+    let secret_query = parsed.query_pairs().any(|(k, _)| may_be_secret(&k));
     if !secret_query && parsed.username().is_empty() && parsed.password().is_none() {
         return url.to_string();
     }
@@ -1451,7 +1587,7 @@ fn redact_url(url: &str) -> String {
     if secret_query {
         let kept: Vec<(String, String)> = parsed
             .query_pairs()
-            .filter(|(k, _)| !looks_secret(k))
+            .filter(|(k, _)| !may_be_secret(k))
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
         if kept.is_empty() {
@@ -1579,65 +1715,365 @@ impl DocHeld {
     }
 }
 
-/// Argument names that usually precede a secret value.
-const SECRET_FLAGS: &[&str] = &[
-    "token",
-    "key",
-    "secret",
-    "password",
-    "passwd",
-    "auth",
-    "bearer",
-    "credential",
-];
-
-/// Everyday words with a secret's word in them. A variable named so was saved empty
-/// (`keyword`, `author`; 12-23, s4).
-const PLAIN_WORDS: &[&str] = &[
-    "keyword",
-    "keyboard",
-    "keynote",
-    "keyframe",
-    "keystone",
-    "hotkey",
-    "monkey",
-    "donkey",
-    "turkey",
-    "hockey",
-    "jockey",
-    "whiskey",
-    "authority",
-    "authorities",
-    "authentic",
-    "author",
-];
-
-pub fn looks_secret(name: &str) -> bool {
-    let mut n = name.trim_start_matches('-').to_ascii_lowercase();
-    for (word, real) in [
-        ("authoriz", "auth"),
-        ("authoris", "auth"),
-        ("authentica", "auth"),
-    ] {
-        n = n.replace(word, real);
+/// The words of a name, in small letters: `max_tokens`, `maxTokens`, `API-KEY2`.
+fn name_words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = vec![String::new()];
+    for (i, c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            out.push(String::new());
+            continue;
+        }
+        let before = i.checked_sub(1).map(|p| chars[p]);
+        let after = chars.get(i + 1);
+        let hump = c.is_uppercase()
+            && before.is_some_and(|b| {
+                b.is_lowercase() || (b.is_uppercase() && after.is_some_and(|a| a.is_lowercase()))
+            });
+        let digits =
+            before.is_some_and(|b| b.is_alphanumeric() && b.is_ascii_digit() != c.is_ascii_digit());
+        if hump || digits {
+            out.push(String::new());
+        }
+        if let Some(word) = out.last_mut() {
+            word.extend(c.to_lowercase());
+        }
     }
-    for word in PLAIN_WORDS {
-        // Parted, so what stands on its two sides does not make a word.
-        n = n.replace(word, " ");
-    }
-    SECRET_FLAGS.iter().any(|w| n.contains(w))
+    out.retain(|w| !w.is_empty());
+    out
 }
 
-/// `text` without where its files are on this PC: a line that says where something was saved
-/// (`[이미지 저장됨] C:\…\a.png`) keeps the file's name, and the person's own folder, whose
-/// name is theirs, is `~`.
-fn without_paths(text: &str) -> String {
+/// Everyday words that end in `key`.
+const PLAIN_KEYS: &[&str] = &[
+    "monkey", "donkey", "turkey", "hockey", "jockey", "whiskey", "hotkey", "mickey", "turnkey",
+    "lackey", "flunkey", "malarkey", "pokey", "smokey",
+];
+
+/// What a `key` is of when it opens nothing: a table's, a map's, a keyboard's.
+const PLAIN_KEY_OF: &[&str] = &[
+    "primary",
+    "foreign",
+    "public",
+    "sort",
+    "partition",
+    "group",
+    "map",
+    "json",
+    "dict",
+    "cache",
+    "object",
+    "row",
+    "column",
+    "col",
+    "item",
+    "index",
+    "lookup",
+    "join",
+    "hot",
+    "answer",
+    "shortcut",
+    "composite",
+    "unique",
+    "natural",
+    "message",
+    "field",
+];
+
+/// What `key` stands before when it means the main one.
+const MAIN_THING: &[&str] = &[
+    "point", "message", "takeaway", "feature", "metric", "idea", "finding", "insight", "result",
+    "fact", "figure", "term", "word", "phrase", "question", "issue", "risk", "player", "account",
+    "person",
+];
+
+/// Whose keys and tokens people keep: `KEY_OPENAI`, `slack_tokens`.
+const SERVICES: &[&str] = &[
+    "github",
+    "gitlab",
+    "slack",
+    "discord",
+    "telegram",
+    "notion",
+    "stripe",
+    "twilio",
+    "jira",
+    "figma",
+    "npm",
+    "naver",
+    "kakao",
+    "aws",
+    "azure",
+    "google",
+    "supabase",
+    "firebase",
+    "vercel",
+    "cloudflare",
+    "ssh",
+];
+
+/// Those whose `tokens` are counted: `KEY_CLAUDE` opens something, `claude_tokens` do not.
+const MODEL_MAKERS: &[&str] = &[
+    "openai",
+    "anthropic",
+    "claude",
+    "gemini",
+    "deepseek",
+    "meta",
+    "mistral",
+    "cohere",
+    "groq",
+    "openrouter",
+    "huggingface",
+    "hf",
+    "brave",
+    "tavily",
+    "serper",
+];
+
+/// What stands before `tokens` that open something.
+const OPENING: &[&str] = &[
+    "api", "access", "refresh", "bot", "bearer", "secret", "private", "personal", "deploy",
+    "service",
+];
+
+/// What stands before `token` when it is a number of them.
+const COUNT_OF: &[&str] = &[
+    "max",
+    "maximum",
+    "min",
+    "minimum",
+    "num",
+    "number",
+    "total",
+    "sum",
+    "average",
+    "avg",
+    "per",
+    "used",
+    "remaining",
+    "context",
+];
+
+/// What stands after `token` when it is a number of them, or a setting of one.
+const TOKENS_WHAT: &[&str] = &[
+    "count",
+    "counts",
+    "counter",
+    "limit",
+    "limits",
+    "budget",
+    "total",
+    "sum",
+    "used",
+    "usage",
+    "price",
+    "cost",
+    "costs",
+    "size",
+    "length",
+    "len",
+    "rate",
+    "left",
+    "remaining",
+    "window",
+    "per",
+    "num",
+    "number",
+    "max",
+    "min",
+    "type",
+    "kind",
+    "format",
+    "name",
+    "symbol",
+    "address",
+    "id",
+    "url",
+    "uri",
+    "expiry",
+    "expires",
+    "ttl",
+];
+
+/// What stands after `auth` when the two name a setting, not a login.
+const AUTH_SETTING: &[&str] = &[
+    "type", "method", "mode", "url", "uri", "server", "provider", "enabled", "required", "scheme",
+    "domain", "level", "flow", "status",
+];
+
+/// Whether a variable, an option or a setting of this name holds something that unlocks:
+/// its value is left out of files and records. Told by the words of the name and what the
+/// name is of: `bot_token` and `api_key` are, `max_tokens`, `token_count`, `key_points` and
+/// `primary_key` are not. Told by any part of it, those were saved empty (12-24, A10).
+pub fn looks_secret(name: &str) -> bool {
+    let flat = name.to_lowercase().replace([' ', '_', '-'], "");
+    if [
+        "비밀번호",
+        "비번",
+        "암호",
+        "인증키",
+        "비밀키",
+        "api키",
+        "인증토큰",
+        "접근토큰",
+    ]
+    .iter()
+    .any(|w| flat.contains(w))
+    {
+        return true;
+    }
+    let words = name_words(name);
+    let opens = |w: &String| {
+        [
+            "password",
+            "passwd",
+            "passphrase",
+            "credential",
+            "bearer",
+            "apikey",
+        ]
+        .iter()
+        .any(|s| w.contains(s))
+            || w == "pwd"
+            || (w.contains("secret")
+                && !["secretar", "secreti", "secrete"]
+                    .iter()
+                    .any(|s| w.starts_with(s)))
+    };
+    if words.iter().any(opens) {
+        return true;
+    }
+    let login = |i: usize| {
+        (words[i].ends_with("auth")
+            || words[i].starts_with("authoriz")
+            || words[i].starts_with("authoris")
+            || words[i].starts_with("authenticat"))
+            // `authorized_users`, `authenticated`: who may, not what opens.
+            && !words[i].ends_with("ed")
+            && words.get(i + 1).is_none_or(|w| !AUTH_SETTING.contains(&w.as_str()))
+    };
+    if (0..words.len()).any(login) {
+        return true;
+    }
+    // `access_key_id`: a key's kind right before it.
+    let of_a_lock = |w: &String| {
+        [
+            "api",
+            "access",
+            "secret",
+            "private",
+            "signing",
+            "encryption",
+            "master",
+        ]
+        .contains(&w.as_str())
+    };
+    if words
+        .windows(2)
+        .any(|w| of_a_lock(&w[0]) && (w[1] == "key" || w[1] == "keys"))
+    {
+        return true;
+    }
+    // Whose it is may stand after it: `TOKEN_GITHUB`, `github_token_work`, `KEY_OPENAI`,
+    // `access_tokens`. Told by the last word only, their values were saved (12-24).
+    let is = |i: Option<usize>, lists: &[&[&str]]| {
+        let word = i.and_then(|i| words.get(i));
+        word.is_some_and(|w| lists.iter().any(|l| l.contains(&w.as_str())))
+    };
+    let whose = |i: usize| {
+        let (before, after) = (i.checked_sub(1), Some(i + 1));
+        match words[i].as_str() {
+            "tokens" => is(before, &[OPENING, SERVICES]) && !is(after, &[TOKENS_WHAT]),
+            "key" | "keys" => {
+                let main = words
+                    .get(i + 1)
+                    .is_some_and(|w| MAIN_THING.contains(&w.trim_end_matches('s')));
+                is(after, &[SERVICES, MODEL_MAKERS])
+                    || (is(before, &[SERVICES, MODEL_MAKERS]) && !main)
+            }
+            w => {
+                (w.ends_with("token") || w == "토큰")
+                    && !is(before, &[COUNT_OF])
+                    && !is(after, &[TOKENS_WHAT])
+            }
+        }
+    };
+    if (0..words.len()).any(whose) {
+        return true;
+    }
+    // What the name is of: its last word, but for a number or the place it is for.
+    let place = |w: &String| {
+        w.chars().all(|c| c.is_ascii_digit())
+            || [
+                "prod", "dev", "test", "live", "staging", "old", "new", "value",
+            ]
+            .contains(&w.as_str())
+    };
+    let Some(at) = words.iter().rposition(|w| !place(w)) else {
+        return false;
+    };
+    let word = words[at].as_str();
+    if word == "keys" {
+        return at == 0;
+    }
+    word.ends_with("key")
+        && !PLAIN_KEYS.contains(&word)
+        && (at == 0 || !PLAIN_KEY_OF.contains(&words[at - 1].as_str()))
+}
+
+/// The wide net, for where a miss costs more than a false alarm: an environment variable
+/// handed to a script, a value in an address.
+pub fn may_be_secret(name: &str) -> bool {
+    let n = name.trim_start_matches('-').to_ascii_lowercase();
+    looks_secret(name)
+        || [
+            "token",
+            "key",
+            "secret",
+            "passw",
+            "auth",
+            "bearer",
+            "credential",
+            "signature",
+        ]
+        .iter()
+        .any(|w| n.contains(w))
+}
+
+/// `text` without where its files are on this PC: a line the app wrote to say where it saved
+/// something (`[이미지 저장됨] C:\…\a.png`, in any language) or that lists a file keeps the
+/// file's name, and the person's own folder, whose name is theirs, is `~`.
+///
+/// Only those lines: any bracketed word before a slash was taken for one, and
+/// `[TIP] /clear …` lost its slash (12-24, A9).
+pub(crate) fn without_paths(text: &str) -> String {
     static SAVED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?m)^(\s*\[[^\]\n]+\] )(?:[A-Za-z]:[\\/]|\\\\|/)(?:[^\n]*[\\/])?([^\\/\n]+)$",
-        )
+        let marks: Vec<String> = [
+            "[저장됨] {path}",
+            "[이미지 저장됨] {path}",
+            "[오디오 저장됨] {path}",
+        ]
+        .into_iter()
+        .flat_map(crate::i18n::in_every_language)
+        .filter_map(|text| text.strip_suffix("{path}"))
+        .map(|mark| regex::escape(mark.trim()))
+        .collect();
+        regex::Regex::new(&format!(
+            r"(?m)^(\s*(?:{})\s*)(?:[A-Za-z]:[\\/]|\\\\|/)(?:[^\n]*[\\/])?([^\\/\n]+)$",
+            marks.join("|")
+        ))
         .unwrap()
     });
+    static LISTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?m)^(\s*- )(?:[A-Za-z]:[\\/]|\\\\)(?:[^\n]*[\\/])?([^\\/\n]+)$")
+            .unwrap()
+    });
+    let text = SAVED.replace_all(text, "$1$2");
+    without_home(&LISTED.replace_all(&text, "$1$2"))
+}
+
+/// `text` with the person's own folder, whose name is theirs, as `~`.
+pub(crate) fn without_home(text: &str) -> String {
     static HOME: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         let home = directories::UserDirs::new()?
             .home_dir()
@@ -1645,10 +2081,25 @@ fn without_paths(text: &str) -> String {
             .to_string();
         home_pattern(&home)
     });
-    let text = SAVED.replace_all(text, "$1$2");
     match &*HOME {
-        Some(home) => home.replace_all(&text, "~$1").into_owned(),
-        None => text.into_owned(),
+        Some(home) => home.replace_all(text, "~$1").into_owned(),
+        None => text.to_string(),
+    }
+}
+
+/// The canvas file a sub-canvas card names. With `~` for the person's own folder, as a
+/// copied card and a shared canvas have it (`without_home`): pasted into the app after a
+/// restart, the card named a file that is not there (12-24).
+pub(crate) fn canvas_path(spec: &str) -> std::path::PathBuf {
+    let spec = spec.trim().trim_matches('"');
+    let inside = spec
+        .strip_prefix('~')
+        .filter(|rest| rest.starts_with(['/', '\\']))
+        .map(|rest| rest.trim_start_matches(['/', '\\']));
+    match inside.zip(directories::UserDirs::new()) {
+        Some((rest, dirs)) if cfg!(windows) => dirs.home_dir().join(rest),
+        Some((rest, dirs)) => dirs.home_dir().join(rest.replace('\\', "/")),
+        None => spec.into(),
     }
 }
 
@@ -2079,6 +2530,7 @@ mod tests {
             vars: Vec::new(),
             untrusted: false,
             extras: Default::default(),
+            ..Default::default()
         };
         let json = doc.to_json().unwrap();
         let back = StoredDoc::from_json(&json).unwrap();
@@ -2090,7 +2542,11 @@ mod tests {
         assert_eq!(back.zoom, 1.5);
         assert_eq!(back.mcp_servers.len(), 1);
         assert_eq!(back.mcp_servers[0].auth, "MCP-TOKEN");
-        assert!(back.for_sharing().mcp_servers[0].auth.is_empty());
+        assert!(back.without_secrets().mcp_servers[0].auth.is_empty());
+        assert!(
+            back.for_sharing().mcp_servers.is_empty(),
+            "this PC's programs"
+        );
         let mut remote = McpServerConfig {
             name: "r".to_string(),
             command: "https://me:pw@mcp.example/s?api_key=SECRET".to_string(),
@@ -2626,6 +3082,8 @@ mod tests {
             ("speech and report sizes", {
                 let mut d = base();
                 d.config.speech.gnani.tts_speed = f32::INFINITY;
+                d.config.speech.eleven.speed = Some(f32::NAN);
+                d.config.speech.eleven.stability = Some(f32::INFINITY);
                 let mut design = crate::reportdesign::Preset::default().design();
                 design.title_pt = f32::NAN;
                 design.pad = f32::INFINITY;
@@ -2663,6 +3121,8 @@ mod tests {
                         let c = &back.config;
                         floats.extend([c.board_w, c.board_h, c.image_h, c.text_size, c.ui_scale]);
                         floats.push(c.speech.gnani.tts_speed);
+                        floats.extend(c.speech.eleven.speed);
+                        floats.extend(c.speech.eleven.stability);
                         for d in c
                             .report_design
                             .iter()
@@ -2779,6 +3239,97 @@ mod tests {
         assert_eq!(doc.nodes[1].effort, Some(crate::node::Effort::High));
     }
 
+    /// Settings with every field away from its default, so that every one is in the file.
+    pub(super) fn every_setting() -> AppConfig {
+        let mut cfg = AppConfig {
+            saved_key: "k".into(),
+            remember_key: true,
+            doc_path: "C:/me/doc.json".into(),
+            doc_dirty: true,
+            doc_stamp: Some([1, 2]),
+            own_docs: vec![("C:/me/doc.json".into(), [1, 2])],
+            otel_endpoint: "http://otel".into(),
+            otel_content: true,
+            skill_dirs: vec!["C:/me/skills".into()],
+            presets: vec![UserPreset {
+                name: "mine".into(),
+                system: "s".into(),
+            }],
+            outside_text_gate: false,
+            python_env_all: true,
+            file_dir: "C:/me".into(),
+            system_output: true,
+            system_output_auto: true,
+            auto_approve_nodes: AutoApprove::Now,
+            auto_approve_outside: AutoApprove::After,
+            auto_approve_secs: 9,
+            system_output_folders: vec!["C:/me/out".into()],
+            blueprint_history: vec!["my private plan".into()],
+            mcp_serve: true,
+            mcp_serve_token: "t".into(),
+            mcp_approvals: true,
+            agent_destructive: true,
+            brave_key: "b".into(),
+            tavily_key: "t".into(),
+            serper_key: "s".into(),
+            crawl_allow_private: true,
+            report_designs: vec![crate::reportdesign::SavedDesign {
+                name: "mine".into(),
+                design: crate::reportdesign::Preset::Forest.design(),
+            }],
+            rail5_noted: false,
+            gradient_noted: false,
+            design_note: true,
+            look_for_new: true,
+            looked_for_new: 9,
+            ..AppConfig::default()
+        };
+        cfg.keymap.insert("save".into(), "F5".into());
+        cfg.assist = crate::assist::Prefs {
+            provider: Some(Provider::Local),
+            apply: false,
+            auto_run: true,
+            ..Default::default()
+        };
+        // Every part of the speech settings away from its default: left at the default,
+        // the check below passed whatever sharing did with them.
+        cfg.speech.stt_engine = crate::speech::SttEngine::Gnani;
+        cfg.speech.stt_language = "en".into();
+        cfg.speech.stt_diarize = true;
+        cfg.speech.openai_model = "my-model".into();
+        cfg.speech.gemini_model = "my-gemini".into();
+        cfg.speech.gemini_voice.voice = "Puck".into();
+        cfg.image_models.gemini_model = "my-pictures".into();
+        cfg.speech.rtzr.base_url = "https://stt.my-company.example".into();
+        cfg.speech.rtzr.model = "my-rtzr".into();
+        cfg.speech.gnani.base_url = "https://gnani.my-company.example".into();
+        cfg.speech.gnani.stt_language = "ta-IN".into();
+        cfg.speech.clova.language = "ja".into();
+        cfg.speech.eleven.base_url = "https://voice.my-company.example".into();
+        cfg.speech.eleven.voices = vec![crate::eleven::Voice {
+            name: "My own voice".into(),
+            ..Default::default()
+        }];
+        assert_ne!(
+            serde_json::to_value(&cfg.speech).unwrap(),
+            serde_json::to_value(crate::speech::SpeechConfig::default()).unwrap(),
+            "setup: the speech settings are their defaults"
+        );
+        cfg.doc_held.memory.push(("k".into(), "v".into()));
+        cfg.alarm.telegram_token = "tg".into();
+        cfg.skill_approvals.push(crate::skills::Approval {
+            name: "n".into(),
+            location: "l".into(),
+            hash: "h".into(),
+        });
+        cfg.skill_uploads.push(SkillUpload {
+            name: "n".into(),
+            hash: "h".into(),
+            skill_id: "s".into(),
+        });
+        cfg
+    }
+
     /// An exported canvas carries no setting of this PC: every config field is either
     /// part of the shared canvas or reset by `for_sharing`. A new field fails here until
     /// it is put in one list or the other.
@@ -2867,82 +3418,15 @@ mod tests {
             "serper_key",
             "crawl_allow_private",
             "report_designs",
+            "assist",
             "keymap",
             "rail5_noted",
             "gradient_noted",
+            "design_note",
+            "look_for_new",
+            "looked_for_new",
         ];
-        let mut cfg = AppConfig {
-            saved_key: "k".into(),
-            remember_key: true,
-            doc_path: "C:/me/doc.json".into(),
-            doc_dirty: true,
-            doc_stamp: Some([1, 2]),
-            own_docs: vec![("C:/me/doc.json".into(), [1, 2])],
-            otel_endpoint: "http://otel".into(),
-            otel_content: true,
-            skill_dirs: vec!["C:/me/skills".into()],
-            presets: vec![UserPreset {
-                name: "mine".into(),
-                system: "s".into(),
-            }],
-            outside_text_gate: false,
-            python_env_all: true,
-            file_dir: "C:/me".into(),
-            system_output: true,
-            system_output_auto: true,
-            auto_approve_nodes: AutoApprove::Now,
-            auto_approve_outside: AutoApprove::After,
-            auto_approve_secs: 9,
-            system_output_folders: vec!["C:/me/out".into()],
-            blueprint_history: vec!["my private plan".into()],
-            mcp_serve: true,
-            mcp_serve_token: "t".into(),
-            mcp_approvals: true,
-            agent_destructive: true,
-            brave_key: "b".into(),
-            tavily_key: "t".into(),
-            serper_key: "s".into(),
-            crawl_allow_private: true,
-            report_designs: vec![crate::reportdesign::SavedDesign {
-                name: "mine".into(),
-                design: crate::reportdesign::Preset::Forest.design(),
-            }],
-            rail5_noted: false,
-            gradient_noted: false,
-            ..AppConfig::default()
-        };
-        cfg.keymap.insert("save".into(), "F5".into());
-        // Every part of the speech settings away from its default: left at the default,
-        // the check below passed whatever sharing did with them.
-        cfg.speech.stt_engine = crate::speech::SttEngine::Gnani;
-        cfg.speech.stt_language = "en".into();
-        cfg.speech.stt_diarize = true;
-        cfg.speech.openai_model = "my-model".into();
-        cfg.speech.gemini_model = "my-gemini".into();
-        cfg.speech.gemini_voice.voice = "Puck".into();
-        cfg.image_models.gemini_model = "my-pictures".into();
-        cfg.speech.rtzr.base_url = "https://stt.my-company.example".into();
-        cfg.speech.rtzr.model = "my-rtzr".into();
-        cfg.speech.gnani.base_url = "https://gnani.my-company.example".into();
-        cfg.speech.gnani.stt_language = "ta-IN".into();
-        cfg.speech.clova.language = "ja".into();
-        assert_ne!(
-            serde_json::to_value(&cfg.speech).unwrap(),
-            serde_json::to_value(crate::speech::SpeechConfig::default()).unwrap(),
-            "setup: the speech settings are their defaults"
-        );
-        cfg.doc_held.memory.push(("k".into(), "v".into()));
-        cfg.alarm.telegram_token = "tg".into();
-        cfg.skill_approvals.push(crate::skills::Approval {
-            name: "n".into(),
-            location: "l".into(),
-            hash: "h".into(),
-        });
-        cfg.skill_uploads.push(SkillUpload {
-            name: "n".into(),
-            hash: "h".into(),
-            skill_id: "s".into(),
-        });
+        let cfg = every_setting();
         let keys: std::collections::BTreeSet<String> = serde_json::to_value(&cfg)
             .unwrap()
             .as_object()
@@ -3067,52 +3551,401 @@ mod repro1223 {
             doc.for_sharing().nodes[0].output
         );
     }
+    /// 12-23, s3: a value this build does not know leaves the document readable. Each case
+    /// first writes a value it does know, and that must be read: two of them wrote keys the
+    /// file does not have, and passed whatever the code did (12-24, F3).
     #[test]
     fn r23_s3_unknown_values() {
-        let mut bad = Vec::new();
+        use serde_json::{Value, json};
+        type Write = fn(&mut Value, &str);
+        let cases: [(&str, &str, Write); 6] = [
+            ("node.stt_engine", "gnani", |v, x| {
+                v["nodes"][0]["stt_engine"] = x.into()
+            }),
+            ("speech.stt_engine", "clova", |v, x| {
+                v["config"]["speech"] = json!({"stt_engine": x})
+            }),
+            (
+                "kb.provider",
+                "gemini",
+                |v, x| {
+                    v["config"]["knowledge"] =
+                        json!([{"name": "k", "folders": [], "provider": x, "model": "m"}])
+                },
+            ),
+            ("node.tts_engine", "gnani", |v, x| {
+                v["nodes"][0]["tts_engine"] = x.into()
+            }),
+            (
+                "suite.check.kind",
+                "max_chars",
+                |v, x| {
+                    v["suites"] =
+                        json!([{"name": "s", "dataset": "d", "checks": [{"kind": x, "value": ""}]}])
+                },
+            ),
+            ("skill.how", "slash", |v, x| {
+                v["nodes"][0]["last_skills"] = json!([{"name": "s", "hash": "h", "how": x}])
+            }),
+        ];
         let doc = StoredDoc {
             nodes: vec![n()],
             ..Default::default()
         };
-        let base = serde_json::from_str::<serde_json::Value>(&doc.to_json().unwrap()).unwrap();
-        for (name, f) in [
-            (
-                "node.stt_engine",
-                Box::new(|v: &mut serde_json::Value| v["nodes"][0]["stt_engine"] = "future".into())
-                    as Box<dyn Fn(&mut serde_json::Value)>,
-            ),
-            (
-                "speech.stt_engine",
-                Box::new(|v| v["config"]["speech"] = serde_json::json!({"stt_engine":"future"})),
-            ),
-            (
-                "kb.provider",
-                Box::new(|v| {
-                    v["config"]["knowledge"] = serde_json::json!([{"name":"k","folders":[],"provider":"future","model":"m"}])
-                }),
-            ),
-            (
-                "tts_engine(control)",
-                Box::new(|v| v["nodes"][0]["tts_engine"] = "future".into()),
-            ),
-            (
-                "suite.check.kind",
-                Box::new(
-                    |v| v["extras"]["suites"] = serde_json::json!([{"name":"s","dataset":"d","checks":[{"kind":"future","value":""}]}]),
-                ),
-            ),
-            (
-                "skill.how",
-                Box::new(|v| v["nodes"][0]["skill_use"] = "future".into()),
-            ),
-        ] {
+        let base: Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
+        let read = |v: &Value| StoredDoc::from_json(&v.to_string()).map(|d| d.to_json().unwrap());
+        let count = |text: &str, word: &str| text.matches(&format!("\"{word}\"")).count();
+        let mut bad = Vec::new();
+        for (name, known, write) in cases {
             let mut v = base.clone();
-            f(&mut v);
-            if let Err(e) = StoredDoc::from_json(&v.to_string()) {
+            write(&mut v, known);
+            let got = read(&v).unwrap();
+            let before = count(&read(&base).unwrap(), known);
+            assert!(
+                count(&got, known) > before,
+                "{name}: written where nothing reads it"
+            );
+            write(&mut v, "future");
+            if let Err(e) = read(&v) {
                 bad.push(format!("{name}: {e}"));
             }
         }
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+    /// 2026-12-24, A3: a newer build's value anywhere in the file, one at a time, leaves the
+    /// rest readable. Every text of a document with everything in it is tried, and every
+    /// name of a one-name object (`{"Used": 3}`), so an enum added later without a lenient
+    /// reading fails here.
+    #[test]
+    fn a_value_of_a_newer_build_never_fails_the_document() {
+        use crate::node::{self, NodeMode};
+        use serde_json::Value;
+
+        let mut full = n();
+        full.mode = NodeMode::Agent;
+        full.provider = Some(Provider::Gemini);
+        full.fallbacks = vec![node::Fallback {
+            provider: Provider::Claude,
+            model: Some("m".into()),
+        }];
+        full.effort = Some(node::Effort::High);
+        full.input_scope = node::InputScope::Direct;
+        full.on_input_failed = node::FailPolicy::Available;
+        full.accent = node::NodeAccent::Custom([1, 2, 3]);
+        full.radius = node::NodeRadius::Soft;
+        full.last_skills = vec![crate::skillapp::SkillUse {
+            name: "s".into(),
+            hash: "h".into(),
+            how: crate::skillapp::SkillHow::Slash,
+            truncated: false,
+        }];
+        full.stt_engine = Some(crate::speech::SttEngine::Gnani);
+        full.tts_engine = crate::speech::TtsEngine::Gemini;
+        full.image.engine = crate::picture::ImageEngine::Gemini;
+        full.voice.voice = "Puck".into();
+        full.output = "답".into();
+        full.prev_output = Some("전".into());
+        let mut plain = full.clone();
+        plain.id = 2;
+        plain.accent = node::NodeAccent::Green;
+        plain.inputs = vec![1];
+        plain.input_branch.insert(1, "예".into());
+        let answer = |id: u64, web: crate::liveai::WebUse| crate::liveai::Answer {
+            id,
+            kind: crate::liveai::Kind::Report,
+            subject: "s".into(),
+            text: "t".into(),
+            error: None,
+            sources: vec![crate::liveai::Source {
+                title: "t".into(),
+                url: "https://a.example".into(),
+                excerpt: "e".into(),
+                origin: crate::liveai::Origin::Knowledge,
+                date: None,
+                outside: false,
+            }],
+            web,
+            model: "m".into(),
+            usage: None,
+            secs: 1.0,
+            asked: "a".into(),
+            fp: 1,
+            subject_outside: false,
+            pinned: false,
+            follow: None,
+            before: None,
+            cites: Default::default(),
+            here: false,
+        };
+        let table = node::NoteTable {
+            rows: vec![vec!["가".into(), "1".into()], vec!["나".into(), "2".into()]],
+            aligns: vec![node::CellAlign::Left, node::CellAlign::Right],
+            total: Some(node::TableTotal::Sum),
+            ..Default::default()
+        };
+        let doc = StoredDoc {
+            nodes: vec![full, plain],
+            config: super::tests::every_setting(),
+            mcp_servers: vec![McpServerConfig {
+                name: "s".into(),
+                command: "npx".into(),
+                args: vec!["-y".into()],
+                auth: String::new(),
+            }],
+            notes: vec![node::CanvasNote {
+                id: 1,
+                text: "x".into(),
+                pos: [0.0, 0.0],
+                size: [200.0, 150.0],
+                color: node::IMAGE_FRAME,
+                style: Default::default(),
+                image: None,
+                text_box: false,
+                table: Some(table),
+            }],
+            extras: crate::versions::DocExtras {
+                doc_id: "d".into(),
+                suites: vec![crate::evals::Suite {
+                    name: "s".into(),
+                    checks: vec![crate::evals::Check {
+                        kind: crate::evals::CheckKind::Regex,
+                        value: "v".into(),
+                        unknown: None,
+                    }],
+                    ..Default::default()
+                }],
+                ai_answers: vec![
+                    answer(1, crate::liveai::WebUse::Used(3)),
+                    answer(2, crate::liveai::WebUse::Off),
+                    answer(3, crate::liveai::WebUse::Failed("x".into())),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let base: Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
+
+        /// Every text, and every object of one name, by its way down from the top.
+        fn places(v: &Value, way: &mut Vec<String>, out: &mut Vec<(Vec<String>, bool)>) {
+            match v {
+                Value::String(_) => out.push((way.clone(), false)),
+                Value::Array(items) => {
+                    for (i, item) in items.iter().enumerate() {
+                        way.push(i.to_string());
+                        places(item, way, out);
+                        way.pop();
+                    }
+                }
+                Value::Object(map) => {
+                    // Not a map by node ids (`input_branch`): its key is no name.
+                    if map.len() == 1 && map.keys().all(|k| k.parse::<usize>().is_err()) {
+                        out.push((way.clone(), true));
+                    }
+                    for (key, item) in map {
+                        way.push(key.clone());
+                        places(item, way, out);
+                        way.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn at<'a>(v: &'a mut Value, way: &[String]) -> &'a mut Value {
+            way.iter().fold(v, |v, step| match v {
+                Value::Array(items) => &mut items[step.parse::<usize>().unwrap()],
+                v => &mut v[step.as_str()],
+            })
+        }
+        let mut found = Vec::new();
+        places(&base, &mut Vec::new(), &mut found);
+        assert!(found.len() > 150, "only {} places", found.len());
+        let mut bad = Vec::new();
+        let mut noted = 0;
+        for (way, renamed) in &found {
+            let mut v = base.clone();
+            let spot = at(&mut v, way);
+            if *renamed {
+                let inner = std::mem::take(spot.as_object_mut().unwrap())
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .1;
+                spot["zz-future"] = inner;
+            } else {
+                *spot = "zz-future".into();
+            }
+            match StoredDoc::from_json(&v.to_string()) {
+                Err(e) => bad.push(format!("{}: {e}", way.join("."))),
+                Ok(back) => {
+                    // The rest is all there, and what was not known is told.
+                    let kept = (back.nodes.len(), back.extras.ai_answers.len());
+                    if kept != (2, 3) || back.config.keep_runs != doc.config.keep_runs {
+                        bad.push(format!("{}: {kept:?} left", way.join(".")));
+                    }
+                    noted += usize::from(!back.unread.is_empty());
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} of {}: {bad:#?}", bad.len(), found.len());
+        assert!(noted > 20, "only {noted} of {} were told", found.len());
+        assert!(
+            StoredDoc::from_json(&base.to_string())
+                .unwrap()
+                .unread
+                .is_empty()
+        );
+    }
+
+    /// 2026-12-24, A3: a check only a newer build knows fails its rows, by its name, and
+    /// goes back into the file as it was.
+    #[test]
+    fn a_check_of_a_newer_build_is_kept() {
+        let json = r#"{"nodes":[],"suites":[{"name":"s","checks":[{"kind":"sentiment","value":"좋음"}]}]}"#;
+        let doc = StoredDoc::from_json(json).unwrap();
+        let check = &doc.extras.suites[0].checks[0];
+        assert_eq!(check.unknown.as_deref(), Some("sentiment"));
+        let fails = crate::evals::grade(
+            "좋음",
+            false,
+            &Default::default(),
+            &doc.extras.suites[0].checks,
+        );
+        assert_eq!(fails, ["이 버전이 모르는 검사: sentiment"]);
+        assert_eq!(
+            crate::evals::fail_text(crate::i18n::Lang::Ko, &fails[0]),
+            fails[0]
+        );
+        let back = doc.to_json().unwrap();
+        assert!(back.contains(r#""kind": "sentiment""#), "{back}");
+    }
+
+    /// 2026-12-24, A9: a shared canvas names no folder of the person's: not in what an AI
+    /// answer was asked about, nor in a prompt, a note, a table or a variable; the servers
+    /// of this PC stay here. Lines that only look like a path are as they were.
+    #[test]
+    fn a_shared_canvas_names_no_folder_of_the_person() {
+        let home = directories::UserDirs::new()
+            .unwrap()
+            .home_dir()
+            .display()
+            .to_string();
+        let sep = std::path::MAIN_SEPARATOR;
+        let inside = format!("{home}{sep}일{sep}a.png");
+        let mut node = n();
+        node.prompt = format!("{home}{sep}일{sep}요약.json");
+        node.memo = format!("원본: {inside}");
+        node.output = "[TIP] /clear 명령으로 초기화\n[a] / [b] 비율은 3/4 입니다".into();
+        let mut answer: crate::liveai::Answer = serde_json::from_value(serde_json::json!({
+            "id": 1, "kind": "Report", "subject": "s", "text": "t", "error": null,
+            "sources": [], "web": "Off", "model": "m", "usage": null, "secs": 1.0,
+            "asked": format!("[이미지 저장됨] {inside}\n- {inside}"),
+            "fp": 1, "subject_outside": false
+        }))
+        .unwrap();
+        answer.follow = Some(crate::liveai::Follow {
+            earlier: format!("[Saved] {inside}"),
+            question: format!("{inside} 는?"),
+        });
+        let doc = StoredDoc {
+            nodes: vec![node],
+            vars: vec![RunVar {
+                name: "폴더".into(),
+                value: inside.clone(),
+            }],
+            mcp_servers: vec![McpServerConfig {
+                name: "s".into(),
+                command: inside.clone(),
+                args: vec![inside.clone()],
+                auth: String::new(),
+            }],
+            extras: crate::versions::DocExtras {
+                ai_answers: vec![answer],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let shared = doc.for_sharing();
+        let json = shared.to_json().unwrap();
+        let written = serde_json::to_string(&home).unwrap();
+        assert!(!json.contains(written.trim_matches('"')), "{json}");
+        assert!(shared.mcp_servers.is_empty());
+        assert_eq!(shared.nodes[0].output, doc.nodes[0].output, "no path in it");
+        assert_eq!(shared.nodes[0].prompt, format!("~{sep}일{sep}요약.json"));
+        assert_eq!(
+            shared.extras.ai_answers[0].asked,
+            "[이미지 저장됨] a.png\n- a.png"
+        );
+        // The person's own file keeps them all.
+        assert_eq!(doc.without_secrets().nodes[0].prompt, doc.nodes[0].prompt);
+    }
+
+    /// 2026-12-24, A9: the cards whose own words hold a key or a login are named before the
+    /// file goes out; a place for one (`{{env:…}}`) and plain words are not.
+    #[test]
+    fn typed_in_keys_are_told_before_sharing() {
+        let said = |prompt: &str| {
+            let mut node = n();
+            node.prompt = prompt.into();
+            !holds_credentials(&StoredDoc {
+                nodes: vec![node],
+                ..Default::default()
+            })
+            .is_empty()
+        };
+        for held in [
+            "POST https://a.example\nAuthorization: Bearer abcDEF123456789xyz",
+            "GET https://kim:hunter2pass@a.example/x",
+            "키는 sk-ant-api03-abcdefghijklmnop 이야",
+            "x-api-key: 9f8e7d6c5b4a3f2e1d0c",
+            "ghp_abcdefghijklmnopqrstuvwxyz012345",
+        ] {
+            assert!(said(held), "{held}");
+        }
+        for plain in [
+            "POST https://a.example\nAuthorization: Bearer {{env:SYMPHONY_TOKEN}}",
+            "토큰 수를 세어 줘. token: 3개",
+            "비밀번호는 무엇이 좋을까?",
+            "GET https://a.example/x?page=2",
+            "",
+        ] {
+            assert!(!said(plain), "{plain}");
+        }
+    }
+
+    /// What copying writes as `~` is read as the folder it stood for.
+    #[test]
+    fn a_path_from_the_home_folder_is_found_again() {
+        let dirs = directories::UserDirs::new().unwrap();
+        let file = dirs.home_dir().join("일").join("요약.json");
+        let written = without_home(&file.display().to_string());
+        assert!(written.starts_with('~'), "setup: {written}");
+        assert_eq!(canvas_path(&written), file);
+        assert_eq!(canvas_path(&format!(" \"{written}\" ")), file);
+        assert_eq!(canvas_path("~/일/요약.json"), file);
+        for other in ["~", "~kim/a.json", "a~/b.json", "a.json"] {
+            assert_eq!(canvas_path(other), std::path::Path::new(other));
+        }
+    }
+
+    /// 2026-12-24, P2: sharing leaves alone a line that names no file.
+    #[test]
+    fn r1224_p2_sharing_rewrites_lines_that_name_no_file() {
+        for line in [
+            "[TIP] /clear 명령으로 초기화",
+            "[참고] /api/v1/users 엔드포인트를 부릅니다",
+        ] {
+            assert_eq!(without_paths(line), line);
+        }
+    }
+    /// 2026-12-24, P5: plain names that hold a secret word are not emptied.
+    #[test]
+    fn r1224_p5_plain_names_read_as_secrets() {
+        assert!(looks_secret("api_key") && looks_secret("token"), "control");
+        let taken: Vec<&str> = ["max_tokens", "key_points", "token_count", "primary_key"]
+            .into_iter()
+            .filter(|n| looks_secret(n))
+            .collect();
+        assert!(taken.is_empty(), "{taken:?}");
     }
     #[test]
     fn secret_names_are_still_told_from_words() {
@@ -3129,6 +3962,27 @@ mod repro1223 {
             "client-secret",
             "keyword_key",
             "x-goog-api-key",
+            "OPENAI_API_KEY",
+            "openaiKey",
+            "bot_token",
+            "accesstoken",
+            "aws_access_key_id",
+            "token_2",
+            "API_TOKEN_PROD",
+            "db_password_old",
+            "passphrase",
+            "pwd",
+            "비밀번호",
+            "API 키",
+            "auth_header",
+            "TOKEN_GITHUB",
+            "KEY_OPENAI",
+            "github_token_work",
+            "slack_token_team",
+            "openai_key_work",
+            "access_tokens",
+            "slack_tokens",
+            "id_token",
         ] {
             assert!(looks_secret(name), "{name}");
         }
@@ -3139,9 +3993,67 @@ mod repro1223 {
             "co_author",
             "키워드",
             "hotkeys",
+            "maxTokens",
+            "MAX-TOKENS",
+            "tokenizer",
+            "key_message",
+            "keypoint",
+            "public_key",
+            "secretary",
+            "Mickey",
+            "turnkey",
+            "authorized_users",
+            "auth_type",
+            "키",
+            "총토큰",
+            "max_token",
+            "token_limit",
+            "token_symbol",
+            "claude_tokens",
+            "api_tokens_used",
+            "tokens_per_day",
+            "google_key_metrics",
+            "slack_key_message",
+            "top_key_points",
         ] {
             assert!(!looks_secret(name), "{name}");
         }
+        // A key under any name is one, alone or as a header writes it; words around one are
+        // the person's, who is told before the file goes out.
+        let var = |value: &str| RunVar {
+            name: "내 것".into(),
+            value: value.into(),
+        };
+        let key = format!("ghp_{}", "a1B2".repeat(8));
+        for held in [
+            key.clone(),
+            format!(" Bearer {key} "),
+            "https://kim:pw12@h.kr/x".into(),
+        ] {
+            assert!(var(&held).is_secret(), "{held}");
+        }
+        for plain in [
+            "",
+            "서울",
+            "https://h.kr/x?page=2",
+            "sk-짧은 것",
+            &format!("메모: {key}"),
+        ] {
+            assert!(!var(plain).is_secret(), "{plain}");
+        }
+        let doc = StoredDoc {
+            vars: vec![var(&key), var(&format!("메모: {key}"))],
+            ..Default::default()
+        };
+        let saved = doc.without_secrets();
+        assert_eq!(saved.vars[0].value, "");
+        assert_eq!(saved.vars[1], doc.vars[1]);
+        assert_eq!(holds_credentials(&saved), ["{{var.내 것}}"]);
+        // Where a miss costs more, the wide net: a script's environment, an address.
+        for name in ["MY_KEYRING", "TOKENS", "X-Amz-Signature", "api_key"] {
+            assert!(may_be_secret(name), "{name}");
+        }
+        assert!(!may_be_secret("PATH") && !may_be_secret("page"));
     }
 
     /// Where files are on this PC is taken out of the answers a shared canvas has; other

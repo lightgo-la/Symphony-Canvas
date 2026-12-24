@@ -666,7 +666,15 @@ impl App {
         let lang = self.config.lang;
         let name = crate::attach::file_name(&path.to_string_lossy());
         match read_table_file(path) {
-            Ok(rows) => self.add_table_from_rows(rows, at, &name),
+            Ok((rows, tables)) => {
+                let id = self.add_table_from_rows(rows, at, &name);
+                if tables > 1 && id.is_some() {
+                    let note = t(lang, "파일에 표가 {n}개 있어 첫 표를 가져왔습니다.")
+                        .replace("{n}", &tables.to_string());
+                    self.status = format!("{} {note}", self.status);
+                }
+                id
+            }
             Err(e) => {
                 self.status = t(lang, "표를 가져오지 못했습니다: {e}")
                     .replace("{e}", &crate::i18n::translated(lang, &e));
@@ -870,15 +878,17 @@ impl App {
     }
 }
 
-/// The cells of a CSV, TSV or Excel file (its first sheet).
-pub(crate) fn read_table_file(path: &std::path::Path) -> Result<Vec<Vec<String>>, String> {
+/// The cells of a CSV, TSV or Excel file (its first sheet), and how many tables the file
+/// has: a CSV of several gives its first. Read as one table, the blank rows and the second
+/// header came along as rows of the first (12-24, B3).
+pub(crate) fn read_table_file(path: &std::path::Path) -> Result<(Vec<Vec<String>>, usize), String> {
     let shown = path.to_string_lossy().to_string();
     let lower = shown.to_lowercase();
     let limit = crate::attach::max_bytes(&shown);
     let bytes = crate::attach::read_capped(path, limit)?;
     if lower.ends_with(".xlsx") {
         // The first sheet, its numbers as Excel shows them and its cells' line breaks kept.
-        return crate::attach::excel_table(&bytes);
+        return crate::attach::excel_table(&bytes).map(|rows| (rows, 1));
     }
     let text = crate::attach::decode(&bytes)?;
     let text = text.trim_start_matches('\u{feff}');
@@ -897,5 +907,43 @@ pub(crate) fn read_table_file(path: &std::path::Path) -> Result<Vec<Vec<String>>
     {
         rows.pop();
     }
-    Ok(rows)
+    let mut tables = crate::dataprof::tables_of(&rows);
+    // A line by itself is a title or a note, no table: beside one table the file comes as it
+    // is. Taken for the first table, a title was all that came (12-24).
+    tables.retain(|t| t.len() > 1);
+    if let [first, _, ..] = tables.as_slice() {
+        let wide = first
+            .iter()
+            .filter_map(|&r| rows[r].iter().rposition(|c| !c.trim().is_empty()))
+            .max()
+            .map_or(1, |i| i + 1);
+        let picked = first
+            .iter()
+            .map(|&r| rows[r].iter().take(wide).cloned().collect())
+            .collect();
+        return Ok((picked, tables.len()));
+    }
+    Ok((rows, 1))
+}
+
+#[cfg(test)]
+mod tests {
+    /// 12-24: a CSV that starts with a title and a blank row comes whole, not as its title;
+    /// of two tables under a title the first comes, and how many there are is told.
+    #[test]
+    fn a_title_line_is_not_the_first_table() {
+        let dir = crate::store::TestDir::new("pc_title_csv");
+        let path = dir.path().join("a.csv");
+        let read = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            super::read_table_file(&path).unwrap()
+        };
+        let (rows, tables) = read("2026년 매출 보고서\n\n월,매출,비용\n1월,100,50\n2월,120,60\n");
+        assert_eq!(tables, 1);
+        assert_eq!(rows[0][0], "2026년 매출 보고서");
+        assert_eq!(rows.last().unwrap(), &["2월", "120", "60"]);
+        let (rows, tables) = read("보고서\n\n월,매출\n1월,100\n\n\n지역,점포,직원\n서울,3,9\n");
+        assert_eq!(tables, 2);
+        assert_eq!(rows, [["월", "매출"], ["1월", "100"]]);
+    }
 }

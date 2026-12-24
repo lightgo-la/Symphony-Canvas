@@ -21,6 +21,27 @@ pub(crate) struct SuiteDrive {
     pub target: usize,
     pub out: SuiteRun,
     pub stop: bool,
+    /// Rows a person stopped a node of: not graded.
+    pub cut: usize,
+}
+
+impl crate::node::PromptNode {
+    /// What an evaluation's row does not do: send, save, ask a person or wait. Code, tools,
+    /// other canvases and models run: their answers are what is graded.
+    pub(crate) fn is_pretended(&self) -> bool {
+        use crate::modes::{Leaves, Work};
+        let t = self.traits();
+        match t.work {
+            Work::Person | Work::Clock => true,
+            Work::Here | Work::Request => matches!(t.leaves, Leaves::Files | Leaves::Sent),
+            _ => false,
+        }
+    }
+
+    /// Runs in every row of an evaluation, and may do more than answer.
+    fn acts_every_row(&self) -> bool {
+        self.has_side_effects() && !self.is_pretended()
+    }
 }
 
 impl App {
@@ -81,6 +102,7 @@ impl App {
                 c.branch_taken = now.branch_taken.clone();
                 c.branch_skipped = now.branch_skipped;
                 c.answered_by = now.answered_by.clone();
+                c.made_by = now.made_by;
                 c.reused = now.reused;
                 c.last_fingerprint = now.last_fingerprint.clone();
                 // When it runs on its own stays as it is now: a schedule that ended or
@@ -255,6 +277,7 @@ impl App {
             running: false,
             target,
             stop: false,
+            cut: 0,
         });
         self.tick_suite();
         // Said after the first row's status, which would hide it.
@@ -286,6 +309,12 @@ impl App {
             });
         if cut {
             drive.running = false;
+        }
+        // One card of it stopped by hand is no answer to grade either: the row counted as
+        // failed (12-24, C9).
+        if drive.running && self.runctl.hand_stopped {
+            drive.running = false;
+            drive.cut += 1;
         }
         if drive.running {
             drive.running = false;
@@ -320,10 +349,15 @@ impl App {
             drive.out.rows.push(row);
         }
         if drive.stop || drive.next >= drive.rows.len() {
-            drive.out.stopped = cut || drive.next < drive.rows.len();
-            self.finish_suite(drive.out);
+            drive.out.stopped = cut || drive.cut > 0 || drive.next < drive.rows.len();
+            self.finish_suite(drive);
             return;
         }
+        // Each row starts with what the canvas remembers: one read what the rows before it
+        // had written.
+        self.runctl.row_memory = Some(self.extras.memory.clone());
+        self.runctl.pretend = !drive.suite.acts;
+        self.runctl.suite_row = true;
         self.runctl.vars_override = Some(evals::row_vars(&drive.rows[drive.next]));
         self.runctl.vars_from_suite = true;
         let before = self.runctl.last_run_id.clone();
@@ -342,7 +376,7 @@ impl App {
             self.runctl.blocked = None;
             drive.out.stopped = true;
             let why = self.status.clone();
-            self.finish_suite(drive.out);
+            self.finish_suite(drive);
             self.status = t(lang, "평가 스위트를 멈췄습니다: {e}").replace("{e}", &why);
             return;
         }
@@ -350,8 +384,13 @@ impl App {
         self.suite_drive = Some(drive);
     }
 
-    fn finish_suite(&mut self, run: SuiteRun) {
+    fn finish_suite(&mut self, drive: SuiteDrive) {
         let lang = self.config.lang;
+        self.runctl.pretend = false;
+        self.runctl.suite_row = false;
+        self.runctl.row_memory = None;
+        self.mark_dirty();
+        let run = drive.out;
         self.seen.suite_runs.clear();
         let doc = self.doc_id();
         let before = evals::list(&doc, &run.suite).into_iter().next();
@@ -369,7 +408,57 @@ impl App {
                     .replace("{w}", &c.worse.len().to_string()),
             );
         }
+        if drive.cut > 0 {
+            line.push_str(
+                &t(lang, " · 중간에 멈춘 {n}행은 채점하지 않음")
+                    .replace("{n}", &drive.cut.to_string()),
+            );
+        }
+        // Once, for the suite: every row ended with an alarm of its own.
+        self.launch_alarm(line.clone());
         self.status = line;
+    }
+
+    /// A row of an evaluation comes to a node that sends, saves, asks or waits: it hands on
+    /// what it would have sent or saved, or what it was given.
+    pub(crate) fn pretend_run(&mut self, id: usize) -> bool {
+        use crate::modes::Work;
+        let lang = self.config.lang;
+        let Some(node) = self.nodes.iter().find(|n| n.id == id) else {
+            return false;
+        };
+        if !self.runctl.pretend || !node.is_pretended() {
+            return false;
+        }
+        let inputs = crate::node::direct_inputs(node, &self.nodes);
+        let given = crate::exec::joined(&inputs);
+        let text = if matches!(node.traits().work, Work::Person | Work::Clock) {
+            given
+        } else {
+            let vars = self.active_vars();
+            // A message or a request with its inputs in it; a file by its name, then what
+            // goes in.
+            let own = if node.fills_places() && !node.prompt.trim().is_empty() {
+                crate::exec::render_template_vars(&node.prompt, &inputs, &vars)
+                    .unwrap_or_else(|_| node.prompt.clone())
+            } else {
+                let name = crate::runctl::fill_vars(&node.prompt, &vars)
+                    .unwrap_or_else(|_| node.prompt.clone());
+                [name.trim(), given.trim()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            };
+            let head =
+                t(lang, "[평가: 하지 않음] {what}").replace("{what}", t(lang, node.mode.label()));
+            format!("{head}\n{own}")
+        };
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+            Self::stash_output(node);
+            node.output = text;
+        }
+        true
     }
 
     /// The suites window.
@@ -386,6 +475,20 @@ impl App {
             .suite_drive
             .as_ref()
             .map(|d| (d.suite.name.clone(), d.next, d.rows.len()));
+        // What a row does besides answering, by the cards' titles.
+        let named = |f: &dyn Fn(&crate::node::PromptNode) -> bool| -> String {
+            let on: Vec<&str> = self
+                .nodes
+                .iter()
+                .filter(|n| n.enabled && f(n))
+                .map(|n| n.title.as_str())
+                .collect();
+            crate::state::some_names(&on)
+        };
+        let acts = RowActs {
+            pretended: named(&|n| n.is_pretended()),
+            real: named(&|n| n.acts_every_row()),
+        };
         let mut start = None;
         let mut stop = false;
         let mut pick_for = None;
@@ -457,6 +560,7 @@ impl App {
                                     i,
                                     s,
                                     &titles,
+                                    &acts,
                                     &mut pick_for,
                                     &mut name_event,
                                 );
@@ -654,13 +758,23 @@ impl App {
     }
 }
 
+/// The cards that do more than answer when a row runs, by their titles.
+struct RowActs {
+    /// Left out unless the suite says so: sending, saving, asking, waiting.
+    pretended: String,
+    /// Run in every row whatever it says: code, tools, other canvases, uploads.
+    real: String,
+}
+
 /// One suite's settings. True when something changed.
+#[allow(clippy::too_many_arguments)]
 fn suite_editor(
     ui: &mut egui::Ui,
     lang: crate::i18n::Lang,
     i: usize,
     s: &mut Suite,
     titles: &[(usize, String)],
+    acts: &RowActs,
     pick_for: &mut Option<usize>,
     name_event: &mut Option<(usize, bool, String)>,
 ) -> bool {
@@ -720,16 +834,23 @@ fn suite_editor(
     let mut drop = None;
     for (ci, c) in s.checks.iter_mut().enumerate() {
         ui.horizontal(|ui| {
+            let shown = match &c.unknown {
+                Some(name) => name.as_str(),
+                None => t(lang, c.kind.label()),
+            };
             egui::ComboBox::from_id_salt(("suite-check", i, ci))
-                .selected_text(t(lang, c.kind.label()))
+                .selected_text(shown)
                 .show_ui(ui, |ui| {
                     for k in CheckKind::ALL {
-                        changed |= ui
-                            .selectable_value(&mut c.kind, k, t(lang, k.label()))
-                            .changed();
+                        let on = c.unknown.is_none() && c.kind == k;
+                        if ui.selectable_label(on, t(lang, k.label())).clicked() && !on {
+                            c.kind = k;
+                            c.unknown = None;
+                            changed = true;
+                        }
                     }
                 });
-            if c.kind.takes_value() {
+            if c.unknown.is_none() && c.kind.takes_value() {
                 changed |= ui
                     .add(
                         egui::TextEdit::singleline(&mut c.value)
@@ -760,6 +881,30 @@ fn suite_editor(
             lang,
             "검사가 없으면 노드가 실패하지 않았는지만 봅니다.",
         )));
+    }
+    if !acts.pretended.is_empty() {
+        changed |= ui
+            .checkbox(&mut s.acts, t(lang, "행마다 실제로 보내고 저장하기"))
+            .on_hover_text(t(
+                lang,
+                "끄면 알림·HTTP 전송·파일 저장은 하지 않고 보낼 글만 다음으로 넘기며, 승인과 대기는 그냥 지나갑니다",
+            ))
+            .changed();
+        if s.acts {
+            ui.colored_label(
+                crate::theme::warn_ink(ui),
+                t(lang, "행마다 실제로 함: {names}").replace("{names}", &acts.pretended),
+            );
+        } else {
+            ui.label(subtle(
+                t(lang, "평가 중에는 하지 않음: {names}").replace("{names}", &acts.pretended),
+            ));
+        }
+    }
+    if !acts.real.is_empty() {
+        ui.label(subtle(
+            t(lang, "행마다 다시 도는 도구·코드: {names}").replace("{names}", &acts.real),
+        ));
     }
     changed
 }

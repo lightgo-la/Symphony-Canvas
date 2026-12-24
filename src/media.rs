@@ -440,7 +440,9 @@ pub(crate) fn own_media_named(name: &str) -> std::path::PathBuf {
 /// Pictures and sounds of `nodes` that earlier versions left in the temp folder get a place
 /// in the media folder, and the nodes name that one. A link where the disk allows; the old
 /// file stays, for other documents that name it. A document that still names an old file
-/// since cleared away gets the one kept here. Whether any path changed, to be saved.
+/// since cleared away gets the one kept here. Speech by this PC's own voices is left there:
+/// it costs nothing to make again, and each start brought 100 MB files along (12-24, B5).
+/// Whether any path changed, to be saved.
 pub(crate) fn keep_old_media(nodes: &mut [crate::node::PromptNode]) -> bool {
     let (old, new) = (passing_dir(), media_dir());
     let mut changed = false;
@@ -448,7 +450,9 @@ pub(crate) fn keep_old_media(nodes: &mut [crate::node::PromptNode]) -> bool {
         return changed;
     }
     for n in nodes {
-        for path in [&mut n.image_path, &mut n.audio_path] {
+        let free = n.mode == crate::node::NodeMode::Audio && n.tts_engine.is_default();
+        let sound = (!free).then_some(&mut n.audio_path);
+        for path in [Some(&mut n.image_path), sound].into_iter().flatten() {
             let Some(from) = path.as_deref().map(std::path::PathBuf::from) else {
                 continue;
             };
@@ -730,6 +734,22 @@ mod tests {
         assert!(is_own_media(&now) && is_own_media(&was));
         assert_eq!(nodes[1].image_path.as_deref(), Some("C:/mine/a.png"));
         let _ = std::fs::remove_file(now);
+        // 12-24, B5: speech that cost nothing stays where it was; paid speech is kept.
+        let wav = save_media_in(&passing_dir(), &unique_stem("said"), "wav", b"free").unwrap();
+        let mut n = crate::node::PromptNode::new(3, "c".into(), "p".into(), true, [0.0, 0.0]);
+        n.mode = crate::node::NodeMode::Audio;
+        n.audio_path = Some(wav.display().to_string());
+        let mut nodes = [n];
+        assert!(!keep_old_media(&mut nodes), "made again for nothing");
+        nodes[0].tts_engine = crate::speech::TtsEngine::Gemini;
+        assert!(keep_old_media(&mut nodes));
+        let paid = nodes[0].audio_path.clone().unwrap();
+        assert!(
+            std::path::Path::new(&paid).starts_with(media_dir()),
+            "{paid}"
+        );
+        let _ = std::fs::remove_file(paid);
+        let _ = std::fs::remove_file(wav);
     }
 
     /// Repro 2026-12-12: any length of text was read aloud, its WAV (gigabytes for a

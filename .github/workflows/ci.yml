@@ -4,9 +4,24 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  # An advisory can come out while nothing is pushed.
+  schedule:
+    - cron: "0 3 * * 1"
 
 jobs:
+  # Known vulnerabilities in the packages of Cargo.lock (https://rustsec.org) fail this.
+  # Packages that nobody keeps up any more are only listed: chrono, and four that eframe and
+  # zbus bring in.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
+
   check:
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:

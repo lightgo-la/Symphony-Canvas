@@ -37,7 +37,7 @@ enum SkillUi {
 }
 
 /// Where the source is (`Cargo.toml`).
-const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+pub(crate) const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// Who licenses it, and where to write.
 const LICENSOR: &str = "yhlee / lightgo1230@gmail.com";
 
@@ -324,6 +324,70 @@ impl App {
         }
     }
 
+    /// The app changed its look for the person: said on the canvas until it is read, with
+    /// the old look a click away. In the status line alone it was gone after a few seconds,
+    /// and who had picked the light theme on purpose had to find where to put it back
+    /// (12-24, D1, D2).
+    pub(crate) fn render_design_note(&mut self, ctx: &egui::Context) {
+        use crate::gui::Weight::{Plain, Primary};
+        let lang = self.config.lang;
+        let Some(cr) = self
+            .central_rect
+            .filter(|_| self.config.design_note && !self.shooting)
+        else {
+            return;
+        };
+        if self.modal_open() {
+            return;
+        }
+        let pal = palette(self.config.theme);
+        let mut close = false;
+        let mut back = false;
+        let mut choose = false;
+        let width = (cr[2] - cr[0] - 24.0).clamp(220.0, 440.0);
+        let shown = egui::Area::new(egui::Id::unique("design-note"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(egui::pos2((cr[0] + cr[2]) / 2.0, cr[3] - 54.0))
+            .show(ctx, |ui| {
+                egui::Frame::default()
+                    .fill(pal.window)
+                    .stroke(ui.visuals().widgets.inactive.bg_stroke)
+                    .shadow(ui.visuals().popup_shadow)
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.label(t(lang, crate::state::DESIGN_NOTE));
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let press = |ui: &mut egui::Ui, text: &'static str, weight| {
+                                crate::gui::weighted_button(ui, &pal, t(lang, text), weight, true)
+                                    .clicked()
+                            };
+                            close |= press(ui, "이대로 쓰기", Primary);
+                            choose |= press(ui, "디자인 고르기", Plain);
+                            back |= press(ui, "이전 테마로", Plain);
+                        });
+                    });
+            });
+        let r = shown.response.rect;
+        self.overlay_staging
+            .push([r.min.x, r.min.y, r.max.x, r.max.y]);
+        if back {
+            self.config.theme = crate::theme::Theme::Light;
+            self.mark_dirty();
+        }
+        if choose {
+            self.settings_tab = SettingsTab::View;
+            self.show_settings = true;
+        }
+        if close || back || choose {
+            self.config.design_note = false;
+            self.dirty = true;
+        }
+    }
+
     pub(crate) fn render_settings(&mut self, ctx: &egui::Context) {
         let lang = self.config.lang;
 
@@ -444,23 +508,41 @@ impl App {
                 });
             ui.label(t(lang, "테마"));
             let prev_theme = self.config.theme;
+            // The plain ones, light and dark apart, each with its look; the gradients are
+            // picked by their pictures below. All 54 stood here in one list of names, the
+            // gradients at its end and once more below (12-24, D8).
             egui::ComboBox::from_id_salt("app-theme")
                 .selected_text(self.config.theme.label(lang))
+                .height(420.0)
                 .show_ui(ui, |ui| {
-                    for theme in Theme::ALL {
-                        ui.selectable_value(&mut self.config.theme, theme, theme.label(lang));
+                    for (dark, heading) in [
+                        (false, t(lang, "밝은 테마")),
+                        (true, t(lang, "어두운 테마")),
+                    ] {
+                        ui.label(subtle(heading));
+                        for theme in Theme::ALL {
+                            if crate::gradient::of(theme).is_some() || palette(theme).dark != dark {
+                                continue;
+                            }
+                            ui.horizontal(|ui| {
+                                let size = egui::vec2(34.0, 20.0);
+                                let (rect, pic) =
+                                    ui.allocate_exact_size(size, egui::Sense::click());
+                                crate::gradient::thumb(ui.painter(), rect, theme);
+                                ui.selectable_value(
+                                    &mut self.config.theme,
+                                    theme,
+                                    theme.label(lang),
+                                );
+                                if pic.clicked() {
+                                    self.config.theme = theme;
+                                }
+                            });
+                        }
                     }
                 });
-            // Current theme preview (accent, menu, result, canvas, soft)
-            {
-                let p = palette(self.config.theme);
-                ui.horizontal(|ui| {
-                    ui.label(subtle(t(lang, "테마 미리 보기")));
-                    for c in [p.accent, p.menu, p.result, p.canvas, p.soft] {
-                        ui.label(egui::RichText::new("●").color(c).strong());
-                    }
-                });
-            }
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, 24.0), egui::Sense::hover());
+            crate::gradient::thumb(ui.painter(), rect, self.config.theme);
             if self.config.lang != prev_lang || self.config.theme != prev_theme {
                 crate::theme::apply_meta_theme(ctx, self.config.theme);
                 self.mark_dirty();
@@ -524,7 +606,7 @@ impl App {
             self.config.theme,
         )
         .subtitle(&version)
-        .size(420.0, 430.0)
+        .size(420.0, 520.0)
         .fixed()
         .scroll()
         .show(ctx, &mut open, |ui| {
@@ -558,6 +640,8 @@ impl App {
             {
                 self.status = t(lang, "브라우저를 열지 못했습니다.").to_string();
             }
+            ui.add_space(4.0);
+            self.newer_row(ui, &pal);
             ui.add_space(4.0);
             if crate::gui::action_row(
                 ui,
@@ -1024,6 +1108,26 @@ impl App {
                 {
                     key_field.request_focus();
                 }
+                // Refused for want of this key: what runs without one is a press away.
+                if self.key_missing.contains(&provider) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(subtle(t(lang, "키가 없어도 데모로 흐름을 볼 수 있습니다.")));
+                        if ui.small_button(t(lang, "데모로 바꾸기")).clicked() {
+                            self.switch_provider(Provider::Mock);
+                            // Cards that pick an AI of their own still want its key: their
+                            // boxes stay, under "keys this run needs".
+                            let on: Vec<usize> = self
+                                .nodes
+                                .iter()
+                                .filter(|n| n.enabled)
+                                .map(|n| n.id)
+                                .collect();
+                            let still = self.missing_needs(&on);
+                            self.key_missing
+                                .retain(|p| still.iter().any(|n| n.provider() == Some(*p)));
+                        }
+                    });
+                }
                 ui.checkbox(&mut self.config.remember_key, t(lang, "이 PC에 키 저장"));
                 ui.label(subtle(
                     t(lang, "우선순위: 세션 키 > 저장된 키 > {env} 환경 변수.")
@@ -1294,6 +1398,8 @@ impl App {
             lang,
             "파일 읽기·저장 노드는 이 폴더 안만 씁니다. 저장은 기존 파일을 덮어쓰지 않고 새 이름을 붙입니다.",
         )));
+        ui.separator();
+        self.settings_made_files(ui);
         ui.separator();
         ui.label(section_title(t(lang, "시스템 출력")));
         if ui

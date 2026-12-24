@@ -825,7 +825,8 @@ impl crate::node::PromptNode {
             crate::node::NodeMode::Audio => match self.tts_engine {
                 speech::TtsEngine::Gemini => Some(crate::store::Provider::Gemini),
                 speech::TtsEngine::Gnani => Some(crate::store::Provider::Gnani),
-                speech::TtsEngine::Windows => None,
+                // ElevenLabs has a key of its own, and is no provider of models.
+                speech::TtsEngine::Windows | speech::TtsEngine::ElevenLabs => None,
             },
             _ => None,
         }

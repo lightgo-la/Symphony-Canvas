@@ -616,19 +616,31 @@ fn own_number_code(xf: &str) -> Option<&'static str> {
 
 /// Number format `code` with `unit` before or after the digits of each of its sections (a
 /// number above zero, below it, zero).
+///
+/// A section's number is all its digit places, from the first one on, whatever words stand
+/// before it: `"△"#,##0` took a `₩` between its `##` and its `0`, and a loss read
+/// `△1,23₩4` (12-24, B1).
 fn with_unit(code: &str, unit: &str, before: bool) -> String {
-    // Where the digits of each section start and end.
-    let mut spots: Vec<(usize, usize)> = Vec::new();
-    let mut open = false;
-    // A section with words in place of a number (`"-"??`) is left as it is.
-    let mut worded = false;
+    /// One section as far as it is read.
+    #[derive(Default)]
+    struct Section {
+        /// Where its digit places start and end.
+        digits: Option<(usize, usize)>,
+        /// It shows a digit whatever the number (`0`), not only the ones there are (`#`).
+        zero: bool,
+        words: bool,
+    }
+    let mut sections = vec![Section::default()];
     let mut chars = code.char_indices();
     while let Some((i, c)) = chars.next() {
+        let Some(now) = sections.last_mut() else {
+            break;
+        };
         match c {
-            ';' => (open, worded) = (false, false),
+            ';' => sections.push(Section::default()),
             '"' => {
                 chars.by_ref().find(|(_, d)| *d == '"');
-                worded |= !open;
+                now.words = true;
             }
             '[' => {
                 chars.by_ref().find(|(_, d)| *d == ']');
@@ -636,21 +648,23 @@ fn with_unit(code: &str, unit: &str, before: bool) -> String {
             '\\' | '_' | '*' => {
                 chars.next();
             }
-            '0' | '#' | '?' if open => {
-                if let Some(last) = spots.last_mut() {
-                    last.1 = i + 1;
-                }
+            '0' | '#' => {
+                now.zero |= c == '0';
+                now.digits = Some((now.digits.map_or(i, |d| d.0), i + 1));
             }
-            '0' | '#' if !worded || c == '0' => {
-                spots.push((i, i + 1));
-                open = true;
-            }
+            // A place that only keeps room (`"-"??`) starts no number.
+            '?' => now.digits = now.digits.map(|(a, _)| (a, i + 1)),
             _ => {}
         }
     }
     let mut out = code.to_string();
-    for (a, b) in spots.into_iter().rev() {
-        out.insert_str(if before { a } else { b }, &format!("\"{unit}\""));
+    for s in sections.iter().rev() {
+        // Words in place of a number (`"없음"#`) are left as they are.
+        if let Some((a, b)) = s.digits
+            && (s.zero || !s.words)
+        {
+            out.insert_str(if before { a } else { b }, &format!("\"{unit}\""));
+        }
     }
     out
 }
@@ -2484,4 +2498,16 @@ fn full_calc(book: &str) -> String {
         }
     }
     book.to_string()
+}
+
+#[cfg(test)]
+mod r1224 {
+    /// 2026-12-24, P6: the unit goes before the number of each section, not into it.
+    #[test]
+    fn r1224_p6_unit_lands_inside_the_number() {
+        let got = super::with_unit(r##"#,##0;"△"#,##0"##, "₩", true);
+        assert!(!got.contains(r##"##"₩"0"##), "{got}");
+        let got = super::with_unit(r##""약 "#,##0"##, "$", true);
+        assert!(!got.contains(r##"##"$"0"##), "{got}");
+    }
 }

@@ -103,11 +103,11 @@ const MODE_GUIDE: &[(&str, &str)] = &[
     ("image", "makes an image from the prompt (and its inputs)"),
     (
         "audio",
-        "reads the prompt (and its inputs) out as speech audio",
+        "says its prompt and then its inputs aloud, word for word, as speech audio; with inputs the prompt is \"\", or words to say around them (`Good morning. {{input}} Goodbye.`), never an instruction to read",
     ),
     (
         "transcribe",
-        "turns the recordings a person attaches (and linked audio nodes) into a transcript; the prompt may list words to expect",
+        "turns the recordings a person attaches (and linked audio nodes) into a transcript; the prompt is \"\" or lists names and terms to expect, one a line",
     ),
     (
         "python",
@@ -123,7 +123,7 @@ const MODE_GUIDE: &[(&str, &str)] = &[
     ),
     (
         "merge",
-        "joins its inputs under their titles; prompt is an optional heading",
+        "joins its inputs under their titles as they are, without a model; the prompt is a short heading or \"\" (to have them written into one text, use normal)",
     ),
     (
         "regex",
@@ -171,11 +171,11 @@ const MODE_GUIDE: &[(&str, &str)] = &[
     ),
     (
         "web_search",
-        "searches the web for the query in the prompt and outputs the results",
+        "searches the web for its prompt as it is and outputs the results: a few search words and nothing else (what it reads is not searched for)",
     ),
     (
         "web_answer",
-        "searches the web and answers the question in the prompt, citing sources",
+        "searches the web for its prompt as it is, then answers it from the results, citing sources: one short question (what it reads is not searched for)",
     ),
     (
         "web_crawl",
@@ -187,11 +187,11 @@ const MODE_GUIDE: &[(&str, &str)] = &[
     ),
     (
         "knowledge",
-        "searches the person's own indexed documents for the prompt (or its input) and outputs the best passages with file names",
+        "searches the person's own indexed documents for the prompt (or its input) and outputs the best passages with file names; \"knowledge\" names the base",
     ),
     (
         "knowledge_answer",
-        "searches the person's own indexed documents and answers the question in the prompt from them, citing passages",
+        "searches the person's own indexed documents and answers the question in the prompt from them, citing passages; \"knowledge\" names the base",
     ),
     (
         "memory_read",
@@ -216,9 +216,15 @@ const PRESET_GUIDE: &str = "instruction presets for the model (the prompt adds w
      summarize, translate_en, translate_ko, polish, bullets, table, expand, critique, questions, \
      explain_code, write_code, email, sns, title, keywords, plan, pros_cons, eli5";
 
-/// A mode's wire name for outside readers (the canvas MCP server).
+/// A mode's wire name for outside readers (the canvas MCP server), records and messages.
 pub(crate) fn mode_name(mode: NodeMode) -> &'static str {
-    mode_key(mode).unwrap_or("unknown")
+    match mode_key(mode) {
+        Some(key) => key,
+        // Left out of what a plan may use, but it has a name: "unknown" said a person was
+        // asked to let a mode this version does not know write a file (12-24, C8).
+        None if mode == NodeMode::SystemWrite => "system_write",
+        None => "unknown",
+    }
 }
 
 /// The wire key of a mode (None for modes a plan cannot use).
@@ -245,6 +251,8 @@ pub(crate) struct PlanEnv {
     pub(crate) unavailable: Vec<(NodeMode, &'static str)>,
     /// Existing canvas nodes the plan may read from and feed into.
     pub(crate) existing: Vec<ExistingNode>,
+    /// The knowledge bases set up here, by name.
+    pub(crate) bases: Vec<String>,
 }
 
 /// A canvas node offered to the planner when extending the canvas.
@@ -276,6 +284,126 @@ impl PlanEnv {
     fn has_existing(&self, id: usize) -> bool {
         self.existing.iter().any(|e| e.id == id)
     }
+
+    /// The base a knowledge node searches, from what the plan wrote: that name, or the only
+    /// base there is. A planned node named none and failed when it ran (12-24, C7). The
+    /// error is the note for the person.
+    pub(crate) fn base_named(&self, wrote: &str) -> Result<String, String> {
+        let wrote = wrote.trim();
+        if let Some(b) = self
+            .bases
+            .iter()
+            .find(|b| b.as_str() == wrote)
+            .or_else(|| self.bases.iter().find(|b| b.eq_ignore_ascii_case(wrote)))
+        {
+            return Ok(b.clone());
+        }
+        match (self.bases.as_slice(), wrote) {
+            ([only], _) => Ok(only.clone()),
+            ([], _) => Ok(String::new()),
+            (_, "") => Err("지식 묶음을 고르지 않았습니다. 카드에서 고르세요.".to_string()),
+            _ => Err(format!(
+                "지식 묶음 '{wrote}'이 없습니다. 카드에서 고르세요."
+            )),
+        }
+    }
+}
+
+/// The modes a plan may use under `env`, one line each, and the line naming those the
+/// settings cannot run (empty: all can).
+pub(crate) fn mode_lines(env: &PlanEnv) -> (String, String) {
+    let mut modes: Vec<String> = MODE_GUIDE
+        .iter()
+        .filter(|(k, _)| parse_mode_key(k).is_some_and(|m| env.unavailable_reason(m).is_none()))
+        .map(|(k, what)| format!("  - {k}: {what}"))
+        .collect();
+    modes.push(format!("  - {PRESET_GUIDE}"));
+    let off: Vec<String> = env
+        .unavailable
+        .iter()
+        .filter_map(|(m, why)| mode_key(*m).map(|k| format!("{k} ({why})")))
+        .collect();
+    let off = if off.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "- Not available with the current settings, never use: {}.\n",
+            off.join(", ")
+        )
+    };
+    (modes.join("\n"), off)
+}
+
+/// The line naming the knowledge bases a node may search (empty: there is none).
+fn base_line(env: &PlanEnv) -> String {
+    if env.bases.is_empty() {
+        return String::new();
+    }
+    format!(
+        "- knowledge is \"\" except on knowledge and knowledge_answer nodes, which name one of \
+         these bases exactly: {}.\n",
+        env.bases.join(", ")
+    )
+}
+
+/// JSON Schema of one planned node. Every field is required and nothing else is allowed:
+/// the shape the providers' schema modes accept.
+fn node_schema(
+    modes: &[&str],
+    skills: serde_json::Value,
+    existing: serde_json::Value,
+    knowledge: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "prompt": {"type": "string"},
+            "mode": {"type": "string", "enum": modes},
+            "inputs": {"type": "array", "items": {"type": "integer"}},
+            "system": {"type": "string"},
+            "pass_score": {"type": "number"},
+            "retries": {"type": "integer"},
+            "branch": {"type": "string"},
+            "skills": skills,
+            "memo": {"type": "string"},
+            "knowledge": knowledge,
+            "existing_inputs": existing.clone(),
+            "feeds": existing
+        },
+        "required": ["title", "prompt", "mode", "inputs", "system", "pass_score",
+                     "retries", "branch", "skills", "memo", "knowledge", "existing_inputs",
+                     "feeds"],
+        "additionalProperties": false
+    })
+}
+
+/// `node_schema` with nothing of this canvas or these settings in it (no ids, no names, every
+/// mode). A provider compiles a schema the first time it sees it: one that changed with
+/// every card would be compiled for every message.
+pub(crate) fn any_node_schema() -> serde_json::Value {
+    let modes: Vec<&str> = MODE_KEYS.iter().map(|(k, _)| *k).collect();
+    let words = serde_json::json!({"type": "array", "items": {"type": "string"}});
+    let ids = serde_json::json!({"type": "array", "items": {"type": "integer"}});
+    let text = serde_json::json!({"type": "string"});
+    let mut node = node_schema(&modes, words, ids, text.clone());
+    // Who makes it. With no place for that, a model only said that the new node was read by
+    // ElevenLabs (12-24, two local ones in three of three flows).
+    node["properties"]["provider"] = text;
+    if let Some(required) = node["required"].as_array_mut() {
+        required.push("provider".into());
+    }
+    node
+}
+
+/// Nodes as a model wrote them (one JSON object each), read and repaired as a plan's are.
+/// What was repaired goes to `warnings` (Korean, for the person).
+pub(crate) fn nodes_from(
+    values: &[serde_json::Value],
+    env: &PlanEnv,
+    warnings: &mut Vec<String>,
+) -> Vec<BlueprintNode> {
+    repair_nodes(values.iter().map(raw_node).collect(), 0, env, warnings)
 }
 
 /// JSON Schema of a plan, sent so providers that can enforce one (Claude, Gemini) return a
@@ -303,33 +431,21 @@ pub(crate) fn plan_schema(skills: &[String], env: &PlanEnv) -> serde_json::Value
         let ids: Vec<usize> = env.existing.iter().map(|e| e.id).collect();
         serde_json::json!({"type": "array", "items": {"type": "integer", "enum": ids}})
     };
+    let knowledge = if env.bases.is_empty() {
+        serde_json::json!({"type": "string"})
+    } else {
+        let names: Vec<&str> = std::iter::once("")
+            .chain(env.bases.iter().map(String::as_str))
+            .collect();
+        serde_json::json!({"type": "string", "enum": names})
+    };
     serde_json::json!({
         "type": "object",
         "properties": {
             "title": {"type": "string"},
             "nodes": {
                 "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "title": {"type": "string"},
-                        "prompt": {"type": "string"},
-                        "mode": {"type": "string", "enum": env.allowed_keys()},
-                        "inputs": {"type": "array", "items": {"type": "integer"}},
-                        "system": {"type": "string"},
-                        "pass_score": {"type": "number"},
-                        "retries": {"type": "integer"},
-                        "branch": {"type": "string"},
-                        "skills": skill_items,
-                        "memo": {"type": "string"},
-                        "existing_inputs": existing_items.clone(),
-                        "feeds": existing_items
-                    },
-                    "required": ["title", "prompt", "mode", "inputs", "system", "pass_score",
-                                 "retries", "branch", "skills", "memo", "existing_inputs",
-                                 "feeds"],
-                    "additionalProperties": false
-                }
+                "items": node_schema(&env.allowed_keys(), skill_items, existing_items, knowledge)
             }
         },
         "required": ["title", "nodes"],
@@ -345,26 +461,9 @@ pub(crate) fn plan_system_prompt() -> String {
 
 /// System instructions for plan requests under `env`.
 pub(crate) fn plan_system_prompt_for(env: &PlanEnv) -> String {
-    let schema = r#"{"title":"pipeline name","nodes":[{"title":"short","prompt":"full runnable instruction","mode":"key","inputs":[0],"system":"","pass_score":0,"retries":0,"branch":"","skills":[],"memo":"one line: what this node does","existing_inputs":[],"feeds":[]}]}"#;
-    let mut modes: Vec<String> = MODE_GUIDE
-        .iter()
-        .filter(|(k, _)| parse_mode_key(k).is_some_and(|m| env.unavailable_reason(m).is_none()))
-        .map(|(k, what)| format!("  - {k}: {what}"))
-        .collect();
-    modes.push(format!("  - {PRESET_GUIDE}"));
-    let off: Vec<String> = env
-        .unavailable
-        .iter()
-        .filter_map(|(m, why)| mode_key(*m).map(|k| format!("{k} ({why})")))
-        .collect();
-    let off = if off.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "- Not available with the current settings, never use: {}.\n",
-            off.join(", ")
-        )
-    };
+    let schema = r#"{"title":"pipeline name","nodes":[{"title":"short","prompt":"full runnable instruction","mode":"key","inputs":[0],"system":"","pass_score":0,"retries":0,"branch":"","skills":[],"memo":"one line: what this node does","knowledge":"","existing_inputs":[],"feeds":[]}]}"#;
+    let (modes, off) = mode_lines(env);
+    let bases = base_line(env);
     let existing = if env.existing.is_empty() {
         "- existing_inputs and feeds are always [].\n".to_string()
     } else {
@@ -400,9 +499,9 @@ pub(crate) fn plan_system_prompt_for(env: &PlanEnv) -> String {
          - node title <= 20 chars; prompt is the complete instruction (<= 1500 chars); system is \"\" unless a role helps; memo is one short line telling a person what the node does.\n\
          - mode is one of:\n{modes}\n\
          {off}\
+         {bases}\
          {existing}\
          - Write the titles, prompts and memos in the same language as the user description.",
-        modes = modes.join("\n"),
     )
 }
 
@@ -438,6 +537,8 @@ struct RawNode {
     branch: String,
     skills: Vec<String>,
     memo: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    knowledge: String,
     existing_inputs: Vec<usize>,
     feeds: Vec<usize>,
     /// What reading it dropped (Korean, numbered when the node's place is final).
@@ -475,10 +576,23 @@ pub(crate) struct BlueprintNode {
     pub(crate) skills: Vec<String>,
     /// One line for the person: what the node does (goes to the node's memo).
     pub(crate) memo: String,
+    /// The knowledge base a knowledge node searches (empty: none named).
+    pub(crate) knowledge: String,
     /// Canvas nodes (ids) this node reads.
     pub(crate) existing_inputs: Vec<usize>,
     /// Canvas nodes (ids) that read this node.
     pub(crate) feeds: Vec<usize>,
+    /// Its place in the list it was read from: `order_part` can move it.
+    pub(crate) written: usize,
+}
+
+impl BlueprintNode {
+    /// As `PromptNode::needs_prompt`: with a title for a prompt, an audio node said that
+    /// before what it was to read.
+    pub(crate) fn needs_prompt(&self) -> bool {
+        let reads = !(self.inputs.is_empty() && self.existing_inputs.is_empty());
+        self.mode.needs_prompt() && !(self.mode == NodeMode::Audio && reads)
+    }
 }
 
 /// Request text for a one-request plan: exactly `count` nodes, or as many as the job needs.
@@ -651,7 +765,7 @@ pub(crate) fn parse_batch(
 
 /// Text of a field: strings as they are, numbers and booleans written out, anything else
 /// (missing, null, lists) empty.
-fn text_of(v: Option<&serde_json::Value>) -> String {
+pub(crate) fn text_of(v: Option<&serde_json::Value>) -> String {
     match v {
         Some(serde_json::Value::String(s)) => s.clone(),
         Some(serde_json::Value::Number(n)) => n.to_string(),
@@ -661,7 +775,7 @@ fn text_of(v: Option<&serde_json::Value>) -> String {
 }
 
 /// A node number or id: a non-negative whole number, also written as `3.0` or `"3"`.
-fn index_of(v: &serde_json::Value) -> Option<usize> {
+pub(crate) fn index_of(v: &serde_json::Value) -> Option<usize> {
     match v {
         serde_json::Value::Number(n) => n.as_u64().map(|u| u as usize).or_else(|| {
             n.as_f64()
@@ -675,7 +789,7 @@ fn index_of(v: &serde_json::Value) -> Option<usize> {
 
 /// A list of node numbers or ids; a lone number counts as a list of one. Entries that are
 /// no number are dropped and counted in `bad`.
-fn indices_of(v: Option<&serde_json::Value>, bad: &mut usize) -> Vec<usize> {
+pub(crate) fn indices_of(v: Option<&serde_json::Value>, bad: &mut usize) -> Vec<usize> {
     match v {
         Some(serde_json::Value::Array(items)) => items
             .iter()
@@ -760,6 +874,7 @@ fn raw_node(v: &serde_json::Value) -> RawNode {
         branch: text_of(obj.get("branch")),
         skills,
         memo: text_of(obj.get("memo")),
+        knowledge: text_of(obj.get("knowledge")),
         existing_inputs,
         feeds,
         issues,
@@ -849,6 +964,14 @@ fn repair_nodes(
                 "읽는 캔버스 노드로 다시 보내면 순환이 생겨 그 연결을 뺐습니다.".to_string(),
             ));
         }
+        let knowledge = if matches!(mode, NodeMode::Knowledge | NodeMode::KnowledgeAnswer) {
+            env.base_named(&r.knowledge).unwrap_or_else(|why| {
+                notes.push((k, why));
+                String::new()
+            })
+        } else {
+            String::new()
+        };
         nodes.push(BlueprintNode {
             title: cap(r.title.trim(), 60),
             prompt: cap(r.prompt.trim(), 8000),
@@ -868,8 +991,10 @@ fn repair_nodes(
                 .map(|b| cap(b, 60)),
             skills: r.skills.into_iter().take(4).collect(),
             memo: cap(r.memo.trim(), 300),
+            knowledge,
             existing_inputs,
             feeds,
+            written: i,
         });
     }
     let Ordered {
@@ -885,7 +1010,7 @@ fn repair_nodes(
         if node.title.is_empty() {
             node.title = format!("프롬프트 {}", offset + k + 1);
         }
-        if node.prompt.is_empty() && node.mode.needs_prompt() {
+        if node.prompt.is_empty() && node.needs_prompt() {
             numbered.push((k, "프롬프트가 비어 제목으로 채웠습니다.".to_string()));
             node.prompt = node.title.clone();
         }
@@ -1095,6 +1220,7 @@ pub(crate) fn plan_to_json(plan: &BlueprintPlan) -> String {
                 branch: n.branch.clone().unwrap_or_default(),
                 skills: n.skills.clone(),
                 memo: n.memo.clone(),
+                knowledge: n.knowledge.clone(),
                 existing_inputs: n.existing_inputs.clone(),
                 feeds: n.feeds.clone(),
                 issues: Vec::new(),
@@ -1193,6 +1319,10 @@ pub(crate) fn keep_only(plan: &BlueprintPlan, keep: &[bool]) -> BlueprintPlan {
             }
         }
         node.inputs = srcs.into_iter().filter_map(|s| new_index[s]).collect();
+        // What it was to read is left out.
+        if node.prompt.is_empty() && node.needs_prompt() {
+            node.prompt = node.title.clone();
+        }
         nodes.push(node);
     }
     BlueprintPlan {
@@ -1428,7 +1558,7 @@ mod tests {
         ]}"#;
         let env = PlanEnv {
             unavailable: vec![(NodeMode::Agent, "no MCP server")],
-            existing: Vec::new(),
+            ..Default::default()
         };
         let all = parse_plan_with(plan, &env).unwrap().warnings.join("\n");
         for word in [
@@ -1537,6 +1667,7 @@ mod tests {
                 mode: NodeMode::Summarize,
                 gist: "핵심만".to_string(),
             }],
+            ..Default::default()
         };
         let schema = plan_schema(&[], &env);
         let modes = &schema["properties"]["nodes"]["items"]["properties"]["mode"]["enum"];
@@ -1565,6 +1696,28 @@ mod tests {
         assert_eq!(kept.nodes.len(), 2);
         assert_eq!(kept.nodes[1].title, "t3");
         assert_eq!(kept.nodes[1].inputs, vec![0], "t3 now reads t0");
+    }
+
+    /// An audio node says its prompt aloud: with something to read, its title is not put
+    /// there. Without that (the node it read is left out) it is, as in any other node.
+    #[test]
+    fn an_audio_node_does_not_say_its_title() {
+        let plan = parse_plan(
+            r#"{"nodes":[
+            {"title":"글","prompt":"p","inputs":[]},
+            {"title":"읽기","prompt":"","mode":"audio","inputs":[0]},
+            {"title":"혼자","prompt":"","mode":"audio","inputs":[]}
+        ]}"#,
+        )
+        .unwrap();
+        let prompts = |plan: &BlueprintPlan| -> Vec<String> {
+            plan.nodes.iter().map(|n| n.prompt.clone()).collect()
+        };
+        assert_eq!(prompts(&plan), ["p", "", "혼자"]);
+        let told = plan.warnings.iter().filter(|w| w.contains("제목으로"));
+        assert_eq!(told.count(), 1, "{:?}", plan.warnings);
+        let kept = keep_only(&plan, &[false, true, true]);
+        assert_eq!(prompts(&kept), ["읽기", "혼자"]);
     }
 
     /// The layout follows the flow: readers sit right of what they read.
@@ -1698,6 +1851,7 @@ mod tests {
                 mode: NodeMode::Normal,
                 gist: String::new(),
             }],
+            ..Default::default()
         };
         let plan = parse_plan_with(
             r#"{"nodes":[{"title":"n","prompt":"p","existing_inputs":[5],"feeds":[5]}]}"#,

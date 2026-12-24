@@ -6,29 +6,36 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent;
+mod ahead;
 mod alarm;
 mod app;
 mod askui;
+mod assist;
+mod assistui;
 mod attach;
 mod blueprint;
 #[cfg(test)]
 mod bugs1222;
 mod canvasimage;
 mod canvasshot;
+mod cardparts;
 mod cards;
 mod commands;
 mod copytext;
 mod dataprof;
 mod editwin;
+mod eleven;
 mod estimate;
 mod evals;
 mod exec;
 mod filedialog;
 mod filegen;
+mod flow;
 mod fonts;
 mod formcheck;
 mod formfill;
 mod formsheet;
+mod frame;
 mod gnani;
 mod gradient;
 mod gui;
@@ -49,8 +56,11 @@ mod media;
 mod memofont;
 mod memory;
 mod menupage;
+mod modes;
+mod newer;
 mod node;
 mod nodeimage;
+mod nodeopts;
 mod officeread;
 mod otel;
 mod panels;
@@ -84,9 +94,11 @@ mod suiteapp;
 mod symbols;
 mod sysout;
 mod tables;
+mod tableview;
 #[cfg(test)]
 mod teststubs;
 mod theme;
+mod tidy;
 mod transcribe;
 #[cfg(test)]
 mod usability;

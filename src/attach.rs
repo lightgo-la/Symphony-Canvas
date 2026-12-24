@@ -1203,7 +1203,8 @@ impl crate::state::App {
 impl crate::state::App {
     /// Data files dropped on the canvas: onto a card that takes files they attach to it;
     /// elsewhere (or onto a card that does not) one new data analysis node gets them all,
-    /// at `at` (canvas coordinates) when the drop point is known.
+    /// at `at` (canvas coordinates) when the drop point is known. When it is not, the card
+    /// that has nothing to read yet is the one they were meant for.
     pub(crate) fn drop_data_files(
         &mut self,
         paths: Vec<String>,
@@ -1213,12 +1214,26 @@ impl crate::state::App {
         let lang = self.config.lang;
         // Recordings make (or go to) a speech-to-text node instead.
         let audio = !paths.is_empty() && paths.iter().all(|p| kind_of(p) == Kind::Audio);
+        let mode = if audio {
+            crate::node::NodeMode::Transcribe
+        } else {
+            crate::node::NodeMode::DataProfile
+        };
         let target = hit.filter(|id| {
             self.nodes.iter().any(|n| {
                 n.id == *id
                     && n.mode.takes_files()
                     && (audio == (n.mode == crate::node::NodeMode::Transcribe))
             })
+        });
+        let empty = |n: &&crate::node::PromptNode| {
+            n.mode == mode && n.attachments.is_empty() && n.inputs.is_empty()
+        };
+        let empty: Vec<usize> = self.nodes.iter().filter(empty).map(|n| n.id).collect();
+        let target = target.or_else(|| match empty.as_slice() {
+            _ if at.is_some() => None,
+            [one] => Some(*one),
+            many => many.iter().copied().find(|id| self.selected.contains(id)),
         });
         if let Some(id) = target {
             self.push_undo();
@@ -1234,11 +1249,7 @@ impl crate::state::App {
         // add_node takes the undo snapshot itself.
         self.add_node(title, String::new(), true);
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
-            node.mode = if audio {
-                crate::node::NodeMode::Transcribe
-            } else {
-                crate::node::NodeMode::DataProfile
-            };
+            node.mode = mode;
             if let Some(pos) = at {
                 node.pos = pos;
             }

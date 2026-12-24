@@ -370,7 +370,8 @@ fn delimited(lang: Lang, name: &str, text: &str, delim: Option<char>) -> Vec<Tab
         let best = counts.into_iter().max_by_key(|(_, n)| *n);
         best.filter(|b| b.1 > 0).map_or(',', |b| b.0)
     });
-    let parts = parted(parse_records(text, delim));
+    let records = parse_records(text, delim);
+    let parts = whole_tables(&records);
     let many = parts.len() > 1;
     let named = |i: usize| match many {
         true => {
@@ -386,53 +387,27 @@ fn delimited(lang: Lang, name: &str, text: &str, delim: Option<char>) -> Vec<Tab
         .collect()
 }
 
-/// A delimited file's rows as its tables, without its blank rows. After a blank row another
-/// table starts where the next rows have a header of their own: no number in the first of
-/// them, and two blank rows before it (as this app writes tables in a CSV), or another
-/// width, or numbers under it. A table with blank rows in it stays one.
-fn parted(records: Vec<Vec<String>>) -> Vec<Vec<Vec<String>>> {
-    let width = |r: &[String]| {
-        r.iter()
-            .rposition(|c| !c.trim().is_empty())
-            .map_or(0, |i| i + 1)
-    };
-    let number = |c: &String| number(c).is_some();
+/// The rows of each table in `records`, without the blank ones: `tables_of`, and a table
+/// whose parts do not fit together after all (rows of another width) as its parts.
+fn whole_tables(records: &[Vec<String>]) -> Vec<Vec<Vec<String>>> {
     let mut out: Vec<Vec<Vec<String>>> = Vec::new();
-    let mut gap = 0;
-    // The rows between blank ones, each with how many blank ones come before it.
-    let mut runs: Vec<(usize, Vec<Vec<String>>)> = Vec::new();
-    for r in records {
-        if width(&r) == 0 {
-            gap += 1;
-        } else if let Some((_, run)) = runs.last_mut().filter(|_| gap == 0) {
-            run.push(r);
+    let tables = parted(records);
+    let many = tables.len() > 1;
+    for runs in tables {
+        let rows = |run: &[usize]| -> Vec<Vec<String>> {
+            run.iter().map(|&i| records[i].clone()).collect()
+        };
+        let all = rows(&runs.concat());
+        if runs.len() == 1 || even(&all) {
+            out.push(all);
         } else {
-            runs.push((gap, vec![r]));
-            gap = 0;
-        }
-        if runs.is_empty() {
-            gap = 0;
+            out.extend(runs.iter().map(|run| rows(run)));
         }
     }
-    for (gap, run) in runs {
-        let head = &run[0];
-        let wide = width(head);
-        let starts = out.last().is_none_or(|before| {
-            let numbered = |c: usize| run[1..].iter().any(|r| r.get(c).is_some_and(number));
-            run.len() > 1
-                && !head.iter().any(number)
-                && head[..wide].iter().all(|c| !c.trim().is_empty())
-                && (gap > 1 || (wide > 1 && (wide != width(&before[0]) || (0..wide).any(numbered))))
-        });
-        match out.last_mut().filter(|_| !starts) {
-            Some(table) => table.extend(run),
-            None => out.push(run),
-        }
-    }
-    if out.len() > 1 {
+    if many || out.len() > 1 {
         // Excel writes every row as wide as the widest table's.
         for table in &mut out {
-            let wide = table.iter().map(|r| width(r)).max().unwrap_or(0);
+            let wide = table.iter().map(|r| row_width(r)).max().unwrap_or(0);
             for r in table {
                 r.truncate(wide.max(1));
             }
@@ -441,14 +416,113 @@ fn parted(records: Vec<Vec<String>>) -> Vec<Vec<Vec<String>>> {
     out
 }
 
+/// A row's cells up to its last one with something in it.
+fn row_width(row: &[String]) -> usize {
+    row.iter()
+        .rposition(|c| !c.trim().is_empty())
+        .map_or(0, |i| i + 1)
+}
+
+/// Rows enough of the header's width to be one table (`records_table`).
+fn even(rows: &[Vec<String>]) -> bool {
+    let Some((header, rest)) = rows.split_first() else {
+        return true;
+    };
+    let off = rest.iter().filter(|r| r.len() != header.len()).count();
+    header.len() <= 1 || off * 5 <= rest.len()
+}
+
+/// The places of each table's rows in `records`, blank rows left out. For whoever reads
+/// comma- or tab-separated text of more than one table: the table editor, a file saved
+/// again and a table note each read two tables as one (12-24, B3).
+pub(crate) fn tables_of(records: &[Vec<String>]) -> Vec<Vec<usize>> {
+    parted(records)
+        .into_iter()
+        .map(|runs| runs.concat())
+        .collect()
+}
+
+/// Numbers that name columns: years, or `1, 2, 3` on from one. Any two one after another
+/// were: `감,5,6` in the middle of a table began another (12-24).
+fn number_labels(numbers: &[f64]) -> bool {
+    let years = numbers
+        .iter()
+        .all(|n| n.fract() == 0.0 && (1900.0..=2100.0).contains(n));
+    let counted = numbers.len() > 2 && numbers.iter().zip(1..).all(|(n, i)| *n == f64::from(i));
+    years || counted
+}
+
+/// The tables in `records`, each as its runs of rows between blank ones. After a blank row
+/// another table starts where the next rows have a header of their own:
+///
+/// * two blank rows before it, as this app parts tables in a CSV: a name in its first row,
+///   which is as wide as any under it, and another width, or numbers there only as names
+///   (`구분,2025,2026`);
+/// * one blank row: names in all of the first row and no number, and another width, or
+///   numbers under it, and no name that is a value of the table before (`없음`).
+///
+/// A table with blank rows in it stays one.
+fn parted(records: &[Vec<String>]) -> Vec<Vec<Vec<usize>>> {
+    let mut gap = 0;
+    // The rows between blank ones, each with how many blank ones come before it.
+    let mut runs: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (i, r) in records.iter().enumerate() {
+        if row_width(r) == 0 {
+            gap += 1;
+            continue;
+        }
+        match runs.last_mut() {
+            Some((_, run)) if gap == 0 => run.push(i),
+            _ => runs.push((gap, vec![i])),
+        }
+        gap = 0;
+    }
+    let mut out: Vec<Vec<Vec<usize>>> = Vec::new();
+    for (gap, run) in runs {
+        let starts = out.last().is_none_or(|before| {
+            let head = &records[run[0]];
+            let wide = row_width(head);
+            let numbers: Vec<f64> = head.iter().filter_map(|c| number(c)).collect();
+            let names = head[..wide]
+                .iter()
+                .filter(|c| !c.trim().is_empty() && number(c).is_none())
+                .count();
+            let other_width = wide != row_width(&records[before[0][0]]);
+            if run.len() < 2 || names == 0 {
+                return false;
+            }
+            if gap > 1 {
+                return run.iter().all(|&r| row_width(&records[r]) <= wide)
+                    && (other_width || numbers.is_empty() || number_labels(&numbers));
+            }
+            let under = |c: usize| {
+                run[1..]
+                    .iter()
+                    .any(|&r| records[r].get(c).is_some_and(|v| number(v).is_some()))
+            };
+            let a_value_before = |c: usize| {
+                let mut above = before.iter().flatten().skip(1);
+                !head[c].trim().is_empty() && above.any(|&r| records[r].get(c) == Some(&head[c]))
+            };
+            numbers.is_empty()
+                && names == wide
+                && wide > 1
+                && (other_width || ((0..wide).any(under) && !(0..wide).any(a_value_before)))
+        });
+        match out.last_mut().filter(|_| !starts) {
+            Some(table) => table.push(run),
+            None => out.push(vec![run]),
+        }
+    }
+    out
+}
+
 fn records_table(lang: Lang, name: &str, mut records: Vec<Vec<String>>) -> Option<Table> {
-    let header = records.remove(0);
-    let width = header.len();
     // Rows of another width than the header: more than a fifth and it is no table.
-    let off = records.iter().filter(|r| r.len() != width).count();
-    if width > 1 && off * 5 > records.len() {
+    if !even(&records) {
         return None;
     }
+    let header = records.remove(0);
     Some(shaped(lang, name, header, records))
 }
 
@@ -507,7 +581,17 @@ fn parse_records(text: &str, delim: char) -> Vec<Vec<String>> {
         row.push(cell);
         records.push(row);
     }
+    records.iter_mut().flatten().for_each(unmark);
     records
+}
+
+/// Takes off the `'` a CSV or TSV of the app has before what a spreadsheet would run as a
+/// formula (`filegen::safe_cell`): read back, the cell is what it was.
+pub(crate) fn unmark(cell: &mut String) {
+    let start = cell.trim_start_matches('\'');
+    if start.len() < cell.len() && start.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        cell.remove(0);
+    }
 }
 
 /// Names every column (blank ones `열N`, repeats `이름 (2)`) and makes every row as wide as
@@ -557,11 +641,64 @@ fn blank(s: &str) -> bool {
     )
 }
 
+/// A telephone number with its country (`+821012345678`): read as a number it lost its `+`
+/// (12-23, x7). Told from an amount with its sign (`+15000000`) by its ten digits at least,
+/// not round ones: the shorter rule made words of a gain beside a loss that stayed a
+/// number, and the sum was wrong without a sign of it (12-24, B2). Of eleven or twelve
+/// digits, as most telephone numbers have, only a very round one is an amount: an office's
+/// often ends in `000`.
+pub(crate) fn dialled(t: &str) -> bool {
+    t.strip_prefix('+').is_some_and(|d| {
+        let round = if matches!(d.len(), 11 | 12) {
+            "00000"
+        } else {
+            "000"
+        };
+        (10..=15).contains(&d.len())
+            && d.bytes().all(|b| b.is_ascii_digit())
+            && !d.starts_with('0')
+            && !d.ends_with(round)
+    })
+}
+
+/// Digits that name something: a code with zeros in front (`00123`), more than a number
+/// keeps (a card number). Words, as in the workbooks the app writes.
+fn names_something(t: &str) -> bool {
+    let digits = t.trim_start_matches(['+', '-']);
+    digits.bytes().all(|b| b.is_ascii_digit())
+        && ((digits.len() > 1 && digits.starts_with('0')) || digits.len() > 15)
+}
+
+/// The order of two cells in a sorted column: numbers by value, before words. A code with
+/// zeros in front goes by its number too (`007` before `12`), though it is none to add up:
+/// among numbers, such codes were all put last (12-24). None: words both.
+pub(crate) fn by_value(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    // With its letters where there are more digits than a number keeps (two card numbers).
+    fn value(s: &str) -> Option<(f64, &str)> {
+        let t = s.trim();
+        if let Some(n) = number(t) {
+            return Some((n, ""));
+        }
+        let n = t.parse().ok().filter(|_| names_something(t))?;
+        Some((n, if t.len() > 15 { t } else { "" }))
+    }
+    match (value(a), value(b)) {
+        (Some(x), Some(y)) => Some(x.0.total_cmp(&y.0).then(x.1.cmp(y.1))),
+        (Some(_), None) => Some(Ordering::Less),
+        (None, Some(_)) => Some(Ordering::Greater),
+        (None, None) => None,
+    }
+}
+
 /// A number as people write it in tables: `1,234.5`, `₩3,000`, `12%`, `5원`.
 pub fn number(s: &str) -> Option<f64> {
     static THOUSANDS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$").unwrap());
     let t = s.trim();
+    if dialled(t) || names_something(t) {
+        return None;
+    }
     // The sign before the currency or after it (`-₩3,000`, `₩-3,000`).
     let (minus, t) = match t.strip_prefix(['-', '\u{2212}']) {
         Some(rest) if rest.starts_with(['₩', '$', '€', '£', '¥']) => (true, rest),
@@ -1158,6 +1295,71 @@ mod tests {
         assert_eq!(kind_of(&col(3)), Kind::Number);
         assert_eq!(kind_of(&col(4)), Kind::Date);
         assert_eq!(kind_of(&col(0)), Kind::Text);
+    }
+
+    /// What names something is not added up, yet goes by its number in a sorted column; and
+    /// what is a telephone number is told from an amount.
+    #[test]
+    fn codes_sort_by_their_number_and_calls_are_no_amounts() {
+        let mut cells = [
+            "가",
+            "12",
+            "007",
+            "0100",
+            "7",
+            "₩50",
+            "1234567890123456782",
+            "1234567890123456781",
+            "나",
+            "+821012345678",
+        ];
+        cells.sort_by(|a, b| by_value(a, b).unwrap_or_else(|| a.cmp(b)));
+        assert_eq!(
+            cells,
+            [
+                "007",
+                "7",
+                "12",
+                "₩50",
+                "0100",
+                "1234567890123456781",
+                "1234567890123456782",
+                "+821012345678",
+                "가",
+                "나",
+            ]
+        );
+        assert_eq!(number("007"), None);
+        for call in [
+            "+821012345678",
+            "+82212345000",
+            "+821012345000",
+            "+15005550000",
+        ] {
+            assert!(dialled(call), "{call}");
+        }
+        for amount in [
+            "+15000000",
+            "+15000000000",
+            "+1500000000",
+            "821012345678",
+            "+0123456789",
+        ] {
+            assert!(!dialled(amount), "{amount}");
+        }
+    }
+
+    /// Two blank rows part tables where a header comes next, not before any row: one of the
+    /// same table with numbers one after another began a table of its own (12-24).
+    #[test]
+    fn a_gap_in_a_table_does_not_part_it() {
+        let count = |text: &str| tables_of(&crate::node::parse_delimited(text, ',')).len();
+        let head = "이름,수량,단가\n사과,1,20\n배,3,40\n\n\n";
+        assert_eq!(count(&format!("{head}감,5,6\n귤,7,8\n")), 1);
+        assert_eq!(count(&format!("{head}합계,8\n평균,2,30\n")), 1);
+        assert_eq!(count(&format!("{head}구분,2025,2026\n서울,1,2\n")), 2);
+        assert_eq!(count(&format!("{head}월,1,2,3\n서울,4,5,6\n")), 2);
+        assert_eq!(count(&format!("{head}지역,매출,비용\n서울,10,5\n")), 2);
     }
 
     #[test]

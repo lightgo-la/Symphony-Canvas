@@ -149,7 +149,10 @@ impl EditWin {
     fn pick_table_at(&mut self, line: usize) {
         let at = tables_in(&self.text)
             .iter()
-            .position(|g| matches!(&g.source, Source::Markdown(l) if l.end > line))
+            .position(|g| match &g.source {
+                Source::Markdown(l) | Source::DelimitedPart(_, l) => l.end > line,
+                _ => false,
+            })
             .unwrap_or(0);
         self.pick_table(at);
     }
@@ -230,6 +233,8 @@ pub(crate) enum Source {
     Markdown(Range<usize>),
     /// The whole text, its values split by this character (CSV, TSV).
     Delimited(char),
+    /// One of several such tables, parted by blank rows: on these lines of the text.
+    DelimitedPart(char, Range<usize>),
     /// The whole text, a JSON array of objects (in a code fence or not); what each column
     /// and each cell held (by place, not by name: a renamed column's numbers went back as
     /// words), so a number goes back as a number and a missing field stays missing.
@@ -655,6 +660,22 @@ impl Grid {
                 return out;
             }
             Source::Delimited(sep) => delimited(&self.rows, *sep),
+            Source::DelimitedPart(sep, lines) => {
+                let sep = *sep;
+                let mut all: Vec<String> = text.split('\n').map(str::to_string).collect();
+                let start = lines.start.min(all.len());
+                let end = lines.end.min(all.len()).max(start);
+                // The line ends of the lines it takes the place of.
+                let cr = all.get(start).is_some_and(|l| l.ends_with('\r'));
+                let new: Vec<String> = delimited(&self.rows, sep)
+                    .split('\n')
+                    .map(|l| if cr { format!("{l}\r") } else { l.to_string() })
+                    .collect();
+                let count = new.len();
+                all.splice(start..end, new);
+                self.source = Source::DelimitedPart(sep, start..start + count);
+                return all.join("\n");
+            }
             Source::Json { fenced, kinds } => {
                 let body = json_text(&self.rows, kinds);
                 if *fenced {
@@ -670,13 +691,7 @@ impl Grid {
 
 /// Numbers by their value, before words; words as written.
 fn compare(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (crate::dataprof::number(a), crate::dataprof::number(b)) {
-        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => a.cmp(b),
-    }
+    crate::dataprof::by_value(a, b).unwrap_or_else(|| a.cmp(b))
 }
 
 /// A table as Markdown lines: a `|` in a cell written `\|`, a line break `<br>`, and the
@@ -941,6 +956,45 @@ fn delimited_grid(text: &str) -> Option<Grid> {
         .then(|| Grid::new(rows, Vec::new(), Source::Delimited(sep)))
 }
 
+/// The tables of comma- or tab-separated text: the whole of it, or several parted by blank
+/// rows, as the app writes them. Read as one, two tables of one width were joined for good
+/// by the first correction, and two of another width had no table to correct (12-24, B3).
+fn delimited_grids(text: &str) -> Vec<Grid> {
+    let first = text.lines().find(|l| !l.trim().is_empty());
+    let sep = match first {
+        Some(l) if l.contains('\t') => '\t',
+        Some(l) if l.contains(',') => ',',
+        _ => return Vec::new(),
+    };
+    let at = crate::node::parse_delimited_at(text, sep);
+    let records: Vec<Vec<String>> = at.iter().map(|(_, row)| row.clone()).collect();
+    let tables = crate::dataprof::tables_of(&records);
+    let grid = |rows: &Vec<usize>| -> Option<Grid> {
+        let wide = rows
+            .iter()
+            .map(|&r| records[r].iter().rposition(|c| !c.trim().is_empty()))
+            .max()??
+            + 1;
+        let same = rows
+            .iter()
+            .all(|&r| records[r].len() == records[rows[0]].len());
+        let lines = at[*rows.first()?].0.start..at[*rows.last()?].0.end;
+        // A blank row inside it would be lost: the lines hold more than its rows.
+        let whole = rows.len() == rows[rows.len() - 1] - rows[0] + 1;
+        (wide >= 2 && rows.len() >= 2 && same && whole).then(|| {
+            let cells = rows.iter().map(|&r| records[r][..wide].to_vec()).collect();
+            Grid::new(cells, Vec::new(), Source::DelimitedPart(sep, lines))
+        })
+    };
+    if tables.len() > 1 {
+        let found: Vec<Grid> = tables.iter().filter_map(grid).collect();
+        if found.len() == tables.len() {
+            return found;
+        }
+    }
+    delimited_grid(text).into_iter().collect()
+}
+
 /// The tables of a text: its Markdown tables, or else the whole of it when it is a JSON
 /// array of objects or comma- or tab-separated values.
 pub(crate) fn tables_in(text: &str) -> Vec<Grid> {
@@ -954,10 +1008,10 @@ pub(crate) fn tables_in(text: &str) -> Vec<Grid> {
     if !found.is_empty() {
         return found;
     }
-    json_grid(text)
-        .or_else(|| delimited_grid(text))
-        .into_iter()
-        .collect()
+    match json_grid(text) {
+        Some(grid) => vec![grid],
+        None => delimited_grids(text),
+    }
 }
 
 /// What a format button puts on the text.
