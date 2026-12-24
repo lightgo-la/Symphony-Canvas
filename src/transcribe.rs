@@ -272,7 +272,7 @@ fn openai(
                         calls: i as u64,
                         ..Usage::default()
                     },
-                    priced.then(|| seconds / 60.0 * OPENAI_USD_PER_MIN),
+                    priced.then_some(seconds / 60.0 * OPENAI_USD_PER_MIN),
                 ));
             }
             Err(e) => return Err(e),
@@ -295,7 +295,7 @@ fn openai(
             .collect::<Vec<_>>()
             .join("\n"),
         seconds: all_known.then_some(seconds),
-        cost: priced.then(|| seconds / 60.0 * OPENAI_USD_PER_MIN),
+        cost: priced.then_some(seconds / 60.0 * OPENAI_USD_PER_MIN),
         usage: Some(Usage {
             calls: pieces.len() as u64,
             ..Usage::default()
@@ -873,7 +873,7 @@ fn rtzr(ctx: &Ctx<'_>, cfg: &speech::RtzrConfig, path: &Path) -> Result<Heard, J
                         .collect::<Vec<_>>()
                         .join("\n"),
                     segments,
-                    seconds: (end_ms > 0).then(|| end_ms as f64 / 1000.0),
+                    seconds: (end_ms > 0).then_some(end_ms as f64 / 1000.0),
                     ..Heard::default()
                 });
             }
@@ -1003,7 +1003,7 @@ fn clova_heard(v: &serde_json::Value) -> Heard {
     Heard {
         text: v["text"].as_str().unwrap_or("").trim().to_string(),
         segments,
-        seconds: (end > 0).then(|| end as f64 / 1000.0),
+        seconds: (end > 0).then_some(end as f64 / 1000.0),
         ..Heard::default()
     }
 }
