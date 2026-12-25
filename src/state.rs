@@ -19,6 +19,17 @@ use crate::zoom::{clamp_zoom, point_in_rect};
 
 /// How far each paste onto the same spot moves from the one before.
 const PASTE_STEP: f32 = 30.0;
+/// Most cards one paste brings (text from elsewhere may hold any number).
+const PASTE_MAX: usize = 20_000;
+/// Cards from which a canvas just opened is written to the app's copy aside.
+const BIG_CANVAS: usize = 1_000;
+/// Bytes from which a canvas file is read aside.
+const OPEN_ASIDE_FROM: u64 = 4 << 20;
+/// A canvas file being read, and what comes of it.
+type Opening = (
+    std::path::PathBuf,
+    std::sync::mpsc::Receiver<Result<crate::store::Loaded, String>>,
+);
 
 use crate::winreg::{Kind as WinKind, Win};
 
@@ -632,6 +643,15 @@ pub struct App {
     /// Each result row's height last drawn: a row out of sight takes its space without
     /// being laid out (500 rows of answers were laid out every frame).
     pub(crate) result_heights: HashMap<usize, f32>,
+    /// The words looked for in the results, and the nodes that have them.
+    pub(crate) results_search: String,
+    pub(crate) results_found: Option<crate::rightpage::ResultsFound>,
+    /// What is being written to the developer in the About window, and whether its field is
+    /// open. Kept until the app closes: a mail program that never came up lost nothing.
+    pub(crate) feedback: String,
+    pub(crate) feedback_open: bool,
+    /// A file being read aside, to be opened when it is there.
+    pub(crate) opening: Option<Opening>,
     /// Heights of the blueprint preview's rows last drawn, by row (see
     /// `blueprint_preview_ui`).
     pub(crate) blueprint_row_heights: HashMap<usize, f32>,
@@ -832,6 +852,14 @@ pub struct App {
     pub(crate) runctl: crate::runctl::RunCtl,
     /// A just-added note whose text takes the keyboard.
     pub(crate) note_focus: Option<usize>,
+    /// The note picked as a whole (its header, or a picture): what Delete pressed twice
+    /// takes out. Never at the same time as picked cards (`settle_note_sel`).
+    pub(crate) note_sel: Option<usize>,
+    /// Two-step delete of that note: (note id, first press).
+    pub(crate) confirm_note_delete: Option<(usize, Instant)>,
+    /// Notes deleted since the last frame: a later note may get their number, and must not
+    /// get their text history.
+    pub(crate) note_forget: Vec<usize>,
     /// The table cell being typed in: note id, row, column.
     pub(crate) note_cell: Option<(usize, usize, usize)>,
     /// The cell above takes the keyboard on its next frame (just picked, or moved to).
@@ -876,6 +904,12 @@ pub struct App {
     pub(crate) tidy: crate::tidy::Tidy,
     /// What the About window knows of the newest release.
     pub(crate) newer: crate::newer::Look,
+    /// That release on its way in, and whether the app starts again once it is.
+    pub(crate) update: crate::selfupdate::Update,
+    pub(crate) update_restart: bool,
+    /// The exe a test lets it change.
+    #[cfg(test)]
+    pub(crate) update_exe: Option<std::path::PathBuf>,
     /// The ElevenLabs account's voices being asked for.
     pub(crate) voice_list: crate::speech_ui::VoiceList,
     /// The server a test asks for it.
@@ -1000,6 +1034,11 @@ impl App {
             ai_seen_upto: 0,
             results_filter: crate::cards::ResultsFilter::All,
             result_heights: HashMap::new(),
+            results_search: String::new(),
+            results_found: None,
+            feedback: String::new(),
+            feedback_open: false,
+            opening: None,
             blueprint_row_heights: HashMap::new(),
             focus_search: false,
             menu_page: Some(crate::menupage::MenuPage::Run),
@@ -1111,6 +1150,9 @@ impl App {
             seen: Seen::default(),
             runctl: Default::default(),
             note_focus: None,
+            note_sel: None,
+            confirm_note_delete: None,
+            note_forget: Vec::new(),
             note_cell: None,
             note_cell_focus: false,
             note_cell_due: false,
@@ -1131,6 +1173,10 @@ impl App {
             kb_job: None,
             tidy: Default::default(),
             newer: Default::default(),
+            update: Default::default(),
+            update_restart: false,
+            #[cfg(test)]
+            update_exe: None,
             voice_list: Default::default(),
             #[cfg(test)]
             newer_from: None,
@@ -1296,6 +1342,7 @@ impl App {
         crate::node::clean_note_tables(&mut self.notes);
         self.note_cell = None;
         self.table_sel = None;
+        self.drop_note_sel();
         self.vars = doc.vars.clone();
         self.untrusted = doc.untrusted;
         self.extras = doc.extras;
@@ -1412,6 +1459,21 @@ impl App {
         if pointer_down && self.last_save.elapsed() < Duration::from_secs(5) {
             return;
         }
+        self.start_autosave();
+    }
+
+    /// `save_now` for a canvas just put there: the app's copy is written aside, as an
+    /// autosave is (a canvas of 5,000 cards held the window for the whole write).
+    fn save_aside(&mut self) {
+        if cfg!(test) || self.nodes.len() < BIG_CANVAS || self.autosave_blocked.is_some() {
+            self.save_now();
+            return;
+        }
+        self.autosaver.wait();
+        self.start_autosave();
+    }
+
+    fn start_autosave(&mut self) {
         if let Some(path) = store_path() {
             // The cards go to the writing thread shared with the newest undo step where they
             // did not change; only that thread copies them out. Copied here, 5,000 cards
@@ -1921,9 +1983,53 @@ impl App {
     /// Opens the save file at the given path into the canvas. Returns true on success.
     /// The file-menu button, Ctrl+O, and tests pick the path.
     pub(crate) fn open_from_path(&mut self, path: &std::path::Path) -> bool {
+        self.open_loaded(path, crate::store::load_checked(path))
+    }
+
+    /// Opens a file the person picked; a big one is read aside first (100 MB held the window
+    /// 2.4 s), and the canvas stays as it is until it is there.
+    pub(crate) fn open_picked(&mut self, path: &std::path::Path) {
+        self.opening = None;
+        if std::fs::metadata(path).map_or(0, |m| m.len()) < OPEN_ASIDE_FROM {
+            self.open_from_path(path);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let file = path.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::store::load_checked(&file));
+        });
+        self.opening = Some((path.to_path_buf(), rx));
+        self.status = t(self.config.lang, "파일을 여는 중…").to_string();
+    }
+
+    /// Puts a file read aside on the canvas once it is there.
+    pub(crate) fn poll_opening(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        let Some((_, rx)) = &self.opening else {
+            return;
+        };
+        let read = match rx.try_recv() {
+            Ok(read) => read,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(30));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => Err("reading stopped".to_string()),
+        };
+        if let Some((path, _)) = self.opening.take() {
+            self.open_loaded(&path, read);
+        }
+    }
+
+    fn open_loaded(
+        &mut self,
+        path: &std::path::Path,
+        read: Result<crate::store::Loaded, String>,
+    ) -> bool {
         // A file this app wrote and nobody changed since: the person's own document.
         let own = self.is_own_doc(path);
-        match crate::store::load_checked(path) {
+        match read {
             Ok(crate::store::Loaded { doc, main_failed }) => {
                 let held = crate::store::DocHeld::of(
                     &doc,
@@ -1968,7 +2074,7 @@ impl App {
                     stamp: Self::file_stamp(path),
                 });
                 let blocked = self.autosave_blocked.is_some();
-                self.save_now();
+                self.save_aside();
                 let lang = self.config.lang;
                 let opened = t(lang, "저장된 파일을 열었습니다.");
                 self.status = if blocked && self.autosave_blocked.is_none() {
@@ -2019,7 +2125,7 @@ impl App {
     /// Opens a picked (or dropped) file, asking first when that would replace cards on the canvas.
     pub(crate) fn request_open(&mut self, path: std::path::PathBuf) {
         if self.nodes.is_empty() && self.notes.is_empty() {
-            self.open_from_path(&path);
+            self.open_picked(&path);
         } else {
             self.pending_open = Some(path);
         }
@@ -2044,7 +2150,7 @@ impl App {
 
     // ── Node operations ───────────────────────────────────────────
 
-    /// Three sample nodes for the first screen. Shared by first run and fresh start.
+    /// Three sample nodes for the first screen of the first run.
     pub(crate) fn seed_sample_nodes(&mut self) {
         let lang = self.config.lang;
         self.add_node(
@@ -2118,7 +2224,9 @@ impl App {
         }
     }
 
-    /// Resets the board to the first screen. Keeps settings, connections, and the session key.
+    /// Empties the board: the next card is number 1 again and the results list has no rows.
+    /// (It put the three samples back: the next card was "prompt 4" and the results listed
+    /// theirs, 12-25.) Keeps settings, connections, and the session key.
     /// Keeps one pre-reset snapshot so undo can restore it.
     pub(crate) fn reset_workspace(&mut self) {
         let lang = self.config.lang;
@@ -2139,6 +2247,7 @@ impl App {
         self.notes.clear();
         self.note_cell = None;
         self.table_sel = None;
+        self.drop_note_sel();
         self.vars.clear();
         self.untrusted = false;
         self.extras = crate::versions::DocExtras {
@@ -2190,6 +2299,7 @@ impl App {
         self.show_about = false;
         self.show_minimap = true;
         self.results_open = true;
+        self.results_tab = crate::rightpage::RightPage::Results;
         self.new_confirm_open = false;
         self.show_combined_zoom = false;
         self.show_results_window = false;
@@ -2199,7 +2309,8 @@ impl App {
         self.results_win_wrap = true;
         self.output_window = None;
         self.edit_win = None;
-        self.seed_sample_nodes();
+        // The canvas's corner goes to the corner in sight, not under the menu.
+        self.frame_view_pending = true;
         self.undo.clear();
         if let Some(s) = safety {
             self.undo.push(s);
@@ -2701,7 +2812,10 @@ impl App {
         // document's: "failed only" stayed on for the next one.
         self.results_filter = crate::cards::ResultsFilter::All;
         self.result_heights.clear();
+        self.results_search.clear();
+        self.results_found = None;
         self.scroll_results_to = None;
+        self.opening = None;
     }
 
     /// The card whose output port a press at `p` grabs. Ports are drawn under cards and notes,
@@ -2938,6 +3052,7 @@ impl App {
         crate::node::clean_note_tables(&mut self.notes);
         self.note_cell = None;
         self.table_sel = None;
+        self.drop_note_sel();
         self.vars = doc.vars.clone();
         // The file's lineage: its versions and suites go on under the same id.
         self.extras = doc.extras.clone();
@@ -3449,11 +3564,20 @@ impl App {
             // pasted as one huge prompt made of their JSON.
             let Some(mut clip) = clip
                 .ok()
-                .filter(|c| c.symphony_canvas != 0 && !c.nodes.is_empty() && c.nodes.len() <= 500)
+                .filter(|c| c.symphony_canvas != 0 && !c.nodes.is_empty())
             else {
                 self.status = t(lang, "복사한 노드를 읽지 못했습니다.").to_string();
                 return false;
             };
+            if clip.nodes.len() > PASTE_MAX {
+                self.status = t(
+                    lang,
+                    "복사한 노드가 너무 많습니다: {n}개 (한 번에 {max}개까지)",
+                )
+                .replace("{n}", &clip.nodes.len().to_string())
+                .replace("{max}", &PASTE_MAX.to_string());
+                return false;
+            }
             // Someone else's JSON can hold numbers past f32 (1e39): they load as infinity,
             // and the next save wrote them as `null`.
             for n in clip.nodes.iter_mut() {
@@ -3906,14 +4030,22 @@ impl App {
         self.push_undo();
         let mut removed_count = 0usize;
         let mut removed_title = String::new();
-        for id in &gone {
-            let Some(i) = self.nodes.iter().position(|n| n.id == *id) else {
-                continue;
-            };
-            let model = self.model_sent(*id);
-            let removed = self.nodes.remove(i);
-            removed_title = removed.title;
+        let mut models: HashMap<usize, String> = gone
+            .iter()
+            .filter(|id| self.pending.contains_key(id))
+            .map(|id| (*id, self.model_sent(*id)))
+            .collect();
+        // In one pass: taken out one by one, 5,000 cards held the window 0.4 s.
+        self.nodes.retain_mut(|n| {
+            if !gone.contains(&n.id) {
+                return true;
+            }
+            removed_title = std::mem::take(&mut n.title);
             removed_count += 1;
+            false
+        });
+        for id in &gone {
+            let model = models.remove(id).unwrap_or_default();
             // Its run paid for what was sent, though no card is left to show it.
             if let Some(job) = self.pending.remove(id) {
                 let half = self.runctl.batched.contains(id);
@@ -3922,18 +4054,6 @@ impl App {
             self.approvals.remove(id);
             self.runctl.forget_node(*id);
             self.streams.remove(id);
-            // Drops it from the batch queue so nothing lingers after finishing.
-            if let BatchState::Running {
-                queue,
-                done,
-                failed,
-                ..
-            } = &mut self.batch
-            {
-                queue.retain(|c| c != id);
-                done.retain(|c| c != id);
-                failed.retain(|c| c != id);
-            }
             self.node_textures.remove(id);
             self.touched.remove(id);
             self.open_ctx.retain(|(nid, _)| nid != id);
@@ -3949,6 +4069,18 @@ impl App {
             }
             if self.linking == Some(*id) {
                 self.linking = None;
+            }
+        }
+        // Drops them from the batch queue so nothing lingers after finishing.
+        if let BatchState::Running {
+            queue,
+            done,
+            failed,
+            ..
+        } = &mut self.batch
+        {
+            for list in [queue, done, failed] {
+                list.retain(|c| !gone.contains(c));
             }
         }
         // Cleans up all severed input links.
@@ -4203,9 +4335,84 @@ impl App {
         self.linking = None;
     }
 
+    /// Picks a note as a whole; the picked cards and cells are let go, so that Delete can
+    /// only mean one thing.
+    pub(crate) fn select_note(&mut self, id: usize) {
+        if self.note_sel != Some(id) {
+            self.confirm_note_delete = None;
+        }
+        self.note_sel = Some(id);
+        self.selected.clear();
+        self.note_cell = None;
+        self.table_sel = None;
+    }
+
+    pub(crate) fn drop_note_sel(&mut self) {
+        self.note_sel = None;
+        self.confirm_note_delete = None;
+    }
+
+    /// Lets the picked note go once something else is picked or typed in, or it is gone.
+    pub(crate) fn settle_note_sel(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.note_sel else {
+            return;
+        };
+        if !self.selected.is_empty()
+            || self.table_sel.is_some()
+            || self.note_cell.is_some()
+            || self.note_focus.is_some()
+            || crate::app::text_focused(ctx)
+            || !self.notes.iter().any(|n| n.id == id)
+        {
+            self.drop_note_sel();
+        }
+    }
+
+    /// Takes a note off the canvas (one undo step).
+    pub(crate) fn delete_note(&mut self, id: usize) {
+        let Some(n) = self.notes.iter().find(|n| n.id == id) else {
+            return;
+        };
+        let said = if n.is_image() {
+            "이미지를 삭제했습니다."
+        } else if n.is_table() {
+            "표를 삭제했습니다."
+        } else if n.is_text_box() {
+            "텍스트를 삭제했습니다."
+        } else {
+            "메모지를 삭제했습니다."
+        };
+        self.push_undo();
+        self.notes.retain(|n| n.id != id);
+        // Its links go with it: the next note may get its number.
+        self.refresh_note_feeds();
+        self.note_textures.remove(&id);
+        if self.note_cell.is_some_and(|c| c.0 == id) {
+            self.note_cell = None;
+        }
+        if self.table_sel.is_some_and(|s| s.id == id) {
+            self.table_sel = None;
+        }
+        if self.note_sel == Some(id) {
+            self.drop_note_sel();
+        }
+        self.note_forget.push(id);
+        self.status = t(self.config.lang, said).to_string();
+        self.mark_dirty();
+    }
+
     /// Delete key: deletes the selection (two-step confirm).
     pub(crate) fn delete_selected(&mut self, lang: Lang) {
-        if self.selected.len() == 1 {
+        if let Some(id) = self.note_sel.filter(|_| self.selected.is_empty()) {
+            let armed = matches!(self.confirm_note_delete,
+                Some((cid, at)) if cid == id && at.elapsed() <= Duration::from_secs(4));
+            if armed {
+                self.delete_note(id);
+            } else {
+                self.confirm_note_delete = Some((id, Instant::now()));
+                self.status = t(lang, "한 번 더 누르면 삭제됩니다.").to_string();
+            }
+        } else if self.selected.len() == 1 {
             let id = *self.selected.iter().next().unwrap();
             let armed = matches!(self.confirm_delete,
                 Some((cid, at)) if cid == id && at.elapsed() <= Duration::from_secs(4));

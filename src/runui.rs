@@ -348,8 +348,15 @@ impl App {
     pub(crate) fn run_alerts(&self) -> Vec<&'static str> {
         let lang = self.config.lang;
         let mut alerts = Vec::new();
-        if self.runctl.blocked.is_some() {
-            alerts.push(t(lang, "예상 비용이 상한을 넘어 멈춘 실행이 있습니다"));
+        if let Some(b) = &self.runctl.blocked {
+            alerts.push(t(
+                lang,
+                if b.why.is_some() {
+                    "시작 전 확인을 기다리는 실행이 있습니다"
+                } else {
+                    "예상 비용이 상한을 넘어 멈춘 실행이 있습니다"
+                },
+            ));
         }
         if self.asks_trust() {
             alerts.push(t(lang, "다른 곳에서 온 캔버스"));
@@ -366,11 +373,12 @@ impl App {
     /// foot they were out of sight below the schedule.
     pub(crate) fn run_alert_rows(&mut self, ui: &mut egui::Ui) {
         let lang = self.config.lang;
-        if self.runctl.blocked.is_some() {
-            ui.label(
-                egui::RichText::new(t(lang, "예상 비용이 상한을 넘어 멈춘 실행이 있습니다"))
-                    .color(crate::theme::warn_ink(ui)),
-            );
+        if let Some(b) = &self.runctl.blocked {
+            let why = b
+                .why
+                .as_deref()
+                .unwrap_or_else(|| t(lang, "예상 비용이 상한을 넘어 멈춘 실행이 있습니다"));
+            ui.label(egui::RichText::new(why).color(crate::theme::warn_ink(ui)));
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .button(t(lang, "그래도 실행"))
@@ -532,9 +540,7 @@ impl App {
             Some(0) => {
                 self.runctl.history_open = !self.runctl.history_open;
                 self.runctl.history = None;
-                if !self.runctl.history_open {
-                    crate::runctl::forget_kept_records();
-                }
+                self.runctl.history_whole = None;
             }
             Some(1) => self.versions_open = !self.versions_open,
             Some(2) => self.memory_open = !self.memory_open,
@@ -707,15 +713,11 @@ impl App {
         if !self.runctl.history_open {
             return;
         }
-        if self.runctl.history.is_none() {
-            let max = self.config.keep_runs.max(1) as usize;
-            self.runctl.history = Some(
-                crate::runctl::runs_dir()
-                    .map(|dir| crate::runctl::list_records_kept(&dir, max))
-                    .unwrap_or_default(),
-            );
-        }
+        self.read_history(ctx);
         self.stage_modal_rect(ctx, "modal-history");
+        let reading = self.runctl.history.is_none();
+        // Let go for the frame, as the list below; put back at its end.
+        let whole = self.runctl.history_whole.take();
         // Borrowed for the frame, not copied: each record holds every node's output, and
         // this copied all of them every frame the window was open.
         let records = self.runctl.history.take().unwrap_or_default();
@@ -745,6 +747,13 @@ impl App {
                         refresh = true;
                     }
                 });
+                if reading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(subtle(t(lang, "기록을 읽는 중…")));
+                    });
+                    return;
+                }
                 if records.is_empty() {
                     ui.add_space(20.0);
                     ui.vertical_centered(|ui| {
@@ -791,8 +800,19 @@ impl App {
                         return;
                     };
                     let rec = &records[i];
-                    // The run before it, to show what changed.
-                    let older = records.get(i + 1);
+                    let whole = whole.as_ref().filter(|w| w.id == rec.id);
+                    // With its answers, and the run before it to show what changed.
+                    let (rec, older) = match whole.map(|w| (&w.got.0, &w.got.1)) {
+                        Some((Some(rec), older)) => (rec, older.as_ref()),
+                        _ => {
+                            ui.label(section_title(&when(rec.started)));
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(subtle(t(lang, "기록을 읽는 중…")));
+                            });
+                            return;
+                        }
+                    };
                     ui.label(section_title(&when(rec.started)));
                     ui.label(subtle(format!(
                         "{} · {}",
@@ -815,7 +835,7 @@ impl App {
                         ))
                         .clicked()
                     {
-                        restore = Some((**rec).clone());
+                        restore = Some(rec.clone());
                     }
                     ui.horizontal_wrapped(|ui| {
                         if ui
@@ -829,7 +849,7 @@ impl App {
                             ))
                             .clicked()
                         {
-                            replay = Some((**rec).clone());
+                            replay = Some(rec.clone());
                         }
                         ui.checkbox(
                             &mut self.runctl.replay_offline,
@@ -843,7 +863,29 @@ impl App {
                     egui::ScrollArea::vertical()
                         .id_salt("history-detail")
                         .show(ui, |ui| {
+                            let before: std::collections::HashMap<usize, &str> = older
+                                .map(|o| o.nodes.iter().map(|m| (m.id, m.output.as_str())))
+                                .into_iter()
+                                .flatten()
+                                .collect();
+                            // Thousands of rows: a folded one out of sight takes its space
+                            // only.
+                            let view = ui.clip_rect().expand(100.0);
+                            let mut folded_h: Option<f32> = None;
                             for n in &rec.nodes {
+                                let salt = ("history-node", &rec.id, n.id);
+                                let top = ui.cursor().min.y;
+                                let folded = !egui::collapsing_header::CollapsingState::load(
+                                    ui.ctx(),
+                                    ui.make_persistent_id(salt),
+                                )
+                                .is_some_and(|s| s.is_open());
+                                if let Some(h) = folded_h.filter(|_| folded)
+                                    && (top + h < view.min.y || top > view.max.y)
+                                {
+                                    ui.allocate_space(egui::vec2(1.0, h));
+                                    continue;
+                                }
                                 let mark = if n.reused {
                                     t(lang, "재사용")
                                 } else if n.ok {
@@ -865,23 +907,25 @@ impl App {
                                 if let Some(c) = n.cost {
                                     head.push_str(&format!(" · ${c:.4}"));
                                 }
-                                let changed = older
-                                    .and_then(|o| o.nodes.iter().find(|m| m.id == n.id))
-                                    .is_some_and(|m| m.output != n.output);
+                                let changed = before.get(&n.id).is_some_and(|m| *m != n.output);
                                 if changed {
                                     head.push_str(t(lang, " · 지난 실행과 다름"));
                                 }
-                                egui::CollapsingHeader::new(head)
-                                    .id_salt(("history-node", &rec.id, n.id))
+                                let row = egui::CollapsingHeader::new(head)
+                                    .id_salt(salt)
                                     .show(ui, |ui| {
                                         let preview: String = n.output.chars().take(3000).collect();
                                         ui.add(egui::Label::new(preview).wrap());
                                     });
+                                if folded && row.body_returned.is_none() {
+                                    folded_h = Some(row.header_response.rect.height());
+                                }
                             }
                         });
                 });
             });
-        self.runctl.history = (!refresh).then_some(records);
+        self.runctl.history = (!refresh && !reading).then_some(records);
+        self.runctl.history_whole = whole.filter(|_| !refresh);
         if let Some(rec) = restore {
             self.restore_run_outputs(&rec);
         }
@@ -889,12 +933,86 @@ impl App {
             let offline = self.runctl.replay_offline;
             self.replay_run(rec, offline);
         }
-        self.runctl.history_pick = pick;
+        if self.runctl.history_pick != pick {
+            self.runctl.history_pick = pick;
+            ctx.request_repaint();
+        }
         if !open {
             self.runctl.history = None;
-            crate::runctl::forget_kept_records();
+            self.runctl.history_job = None;
+            self.runctl.history_whole = None;
         }
         self.runctl.history_open = open;
+    }
+
+    /// Reads what the history window shows, aside: the runs without their answers, then the
+    /// picked one with them. (Tests read at once.)
+    fn read_history(&mut self, ctx: &egui::Context) {
+        fn aside<T: Send + 'static>(
+            ctx: &egui::Context,
+            read: impl FnOnce() -> T + Send + 'static,
+        ) -> std::sync::mpsc::Receiver<T> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ctx.clone();
+            let work = move || {
+                let _ = tx.send(read());
+                ctx.request_repaint();
+            };
+            if cfg!(test) {
+                work();
+            } else {
+                std::thread::spawn(work);
+            }
+            rx
+        }
+        use std::sync::mpsc::TryRecvError;
+        let Some(dir) = crate::runctl::runs_dir() else {
+            self.runctl.history = Some(Vec::new());
+            return;
+        };
+        if self.runctl.history.is_none() {
+            let max = self.config.keep_runs.max(1) as usize;
+            let job = self.runctl.history_job.get_or_insert_with(|| {
+                self.runctl.history_whole = None;
+                let dir = dir.clone();
+                aside(ctx, move || crate::runctl::list_record_heads(&dir, max))
+            });
+            match job.try_recv() {
+                Ok(list) => self.runctl.history = Some(list),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.runctl.history = Some(Vec::new()),
+            }
+            self.runctl.history_job = None;
+        }
+        let records = self.runctl.history.as_deref().unwrap_or_default();
+        let picked = self.runctl.history_pick.as_ref();
+        let Some(i) = picked.and_then(|id| records.iter().position(|r| &r.id == id)) else {
+            return;
+        };
+        let id = records[i].id.clone();
+        if self
+            .runctl
+            .history_whole
+            .as_ref()
+            .is_none_or(|w| w.id != id)
+        {
+            let path = |r: &RunRecord| crate::runctl::record_path(&dir, &r.id);
+            let (this, older) = (path(&records[i]), records.get(i + 1).map(|r| path(r)));
+            self.runctl.history_whole = Some(crate::runctl::WholeRun {
+                id,
+                rx: Some(aside(ctx, move || {
+                    let read = |p: &std::path::Path| crate::runctl::load_record(p);
+                    (read(&this), older.as_deref().and_then(read))
+                })),
+                got: (None, None),
+            });
+        }
+        if let Some(whole) = self.runctl.history_whole.as_mut()
+            && let Some(got) = whole.rx.as_ref().and_then(|rx| rx.try_recv().ok())
+        {
+            whole.got = got;
+            whole.rx = None;
+        }
     }
 
     /// Puts a recorded run's answers back on the nodes it ran (same id and title).

@@ -2,6 +2,8 @@
 //! picked on it beside the canvas: results, the selected node, AI analysis, sharing.
 //! Pressing the open page's icon again folds the page away (as Ctrl+R).
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, vec2};
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::cards::{
     Outcome, RESULTS_PANEL_ID, RESULTS_START_WIDTH, RESULTS_WIDTH, ResultsFilter, WAIT_AMBER,
@@ -202,6 +204,70 @@ pub(crate) fn keep_min_window(ctx: &egui::Context) {
         least = least.min(screen * 0.9);
     }
     ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(least));
+}
+
+/// What the results' search found last (see `results_search_row`).
+pub(crate) struct ResultsFound {
+    words: String,
+    stamp: u64,
+    at: f64,
+    ids: Arc<HashSet<usize>>,
+}
+
+/// The height a row of a long list not laid out yet is taken for: that of the rows known.
+/// None for a short list, whose rows are all laid out (5,000 of them held the first frame
+/// 70 ms).
+pub(crate) fn guess_height<'a>(
+    rows: usize,
+    known: impl ExactSizeIterator<Item = &'a f32>,
+) -> Option<f32> {
+    let n = known.len();
+    (rows > 200).then(|| {
+        if n == 0 {
+            110.0
+        } else {
+            known.sum::<f32>() / n as f32
+        }
+    })
+}
+
+/// The part of an answer its row shows, and whether that is not all of it: the start, or
+/// from a little before the words looked for when they come later.
+fn shown_part<'a>(output: &'a str, words: Option<&str>) -> (&'a str, bool) {
+    let max = crate::node::PREVIEW_CHARS;
+    let (start, cut) = crate::node::head(output, max);
+    let at = words.and_then(|q| crate::node::find_words(output, q));
+    match at.filter(|at| at.end > start.len()) {
+        Some(at) => {
+            let (before, _) = crate::node::tail(&output[..at.start], 80);
+            let from = at.start - before.len();
+            (crate::node::head(&output[from..], max).0, true)
+        }
+        None => (start, cut),
+    }
+}
+
+/// `text` with every place of `words` in it marked.
+fn marked(ui: &egui::Ui, text: &str, words: Option<&str>) -> egui::WidgetText {
+    let Some(q) = words else {
+        return text.into();
+    };
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let plain = egui::TextFormat::simple(font, ui.visuals().text_color());
+    let mark = egui::TextFormat {
+        background: ui.visuals().selection.bg_fill,
+        color: ui.visuals().selection.stroke.color,
+        ..plain.clone()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    let mut rest = text;
+    while let Some(at) = crate::node::find_words(rest, q) {
+        job.append(&rest[..at.start], 0.0, plain.clone());
+        job.append(&rest[at.clone()], 0.0, mark.clone());
+        rest = &rest[at.end..];
+    }
+    job.append(rest, 0.0, plain);
+    job.into()
 }
 
 impl App {
@@ -579,11 +645,13 @@ impl App {
             self.demo_row(ui, pal);
         }
         ui.add_space(6.0);
+        let search = self.results_search_row(ui);
         let filter = self.results_filter;
         let mut row_rects: Vec<(usize, [f32; 4])> = Vec::new();
         let mut heights: Vec<(usize, f32)> = Vec::new();
         let mut target_listed = false;
         let mut write_on: Option<(usize, bool)> = None;
+        let mut zoom_to: Option<usize> = None;
         egui::ScrollArea::vertical()
             .id_salt("results-panel-scroll")
             .auto_shrink([false, false])
@@ -600,6 +668,7 @@ impl App {
                         ),
                         ResultsFilter::Running => self.pending.contains_key(&n.id),
                     })
+                    .filter(|n| search.as_ref().is_none_or(|(_, ids)| ids.contains(&n.id)))
                     .collect();
                 listed.sort_by_key(|n| n.id);
                 if listed.is_empty() {
@@ -607,7 +676,9 @@ impl App {
                     ui.vertical_centered(|ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
                         paint_icon(ui.painter(), r, Icon::ListCheck, subtle_ink());
-                        ui.label(subtle(if filter == ResultsFilter::All {
+                        ui.label(subtle(if search.is_some() {
+                            t(lang, "일치하는 항목 없음")
+                        } else if filter == ResultsFilter::All {
                             t(lang, "실행되면 여기에 실시간으로 모입니다")
                         } else {
                             t(lang, "해당하는 노드가 없습니다.")
@@ -616,20 +687,20 @@ impl App {
                 }
                 let view = ui.clip_rect().expand(200.0);
                 let gap = ui.spacing().item_spacing.y;
+                let guess = guess_height(listed.len(), self.result_heights.values());
                 for node in listed {
                     target_listed |= self.scroll_results_to == Some(node.id);
                     // Out of sight with a known height: its space only. The row to scroll to
                     // is always laid out.
                     let top = ui.cursor().min.y;
                     if self.scroll_results_to != Some(node.id)
-                        && let Some(h) = self.result_heights.get(&node.id).copied()
+                        && let Some(h) = self.result_heights.get(&node.id).copied().or(guess)
                         && (top + h < view.min.y || top > view.max.y)
                     {
                         // The height measured includes the gap the space is given after
                         // it: allocated whole, each row skipped was a gap taller and the
                         // list shifted while scrolling.
                         ui.allocate_space(vec2(ui.available_width(), (h - gap).max(0.0)));
-                        heights.push((node.id, h));
                         continue;
                     }
                     let waiting = self.approvals.contains_key(&node.id);
@@ -715,10 +786,11 @@ impl App {
                             if node.output.is_empty() {
                                 ui.label(subtle(t(lang, "(출력 없음)")));
                             } else {
-                                output_frame(&ctx).show(ui, |ui| {
-                                    let (shown, cut) =
-                                        crate::node::head(&node.output, crate::node::PREVIEW_CHARS);
-                                    ui.add(egui::Label::new(shown).wrap().selectable(true));
+                                let words = search.as_ref().map(|(q, _)| q.as_str());
+                                let boxed = output_frame(&ctx).show(ui, |ui| {
+                                    let (shown, cut) = shown_part(&node.output, words);
+                                    let text = marked(ui, shown, words);
+                                    ui.add(egui::Label::new(text).wrap().selectable(true));
                                     if cut {
                                         ui.label(subtle(t(
                                             lang,
@@ -726,6 +798,13 @@ impl App {
                                         )));
                                     }
                                 });
+                                // Twice on the answer: the whole of it in its own window.
+                                let twice = ui.input(|i| {
+                                    i.pointer.button_double_clicked(egui::PointerButton::Primary)
+                                });
+                                if twice && ui.rect_contains_pointer(boxed.response.rect) {
+                                    zoom_to = Some(node.id);
+                                }
                                 crate::gui::suggestion_chips(ui, lang, &node.output);
                             }
                         });
@@ -737,6 +816,9 @@ impl App {
             Some((id, true)) => self.write_on(id),
             Some((id, false)) => self.stop_write_on(id),
             None => {}
+        }
+        if let Some(id) = zoom_to {
+            self.open_output_window(id);
         }
         // Rows the filter hides keep their height: cleared, "all" after "failed" laid out
         // every row in one frame. Only rows of nodes gone are dropped.
@@ -752,6 +834,72 @@ impl App {
         }
         self.result_row_rects.clear();
         self.result_row_rects.extend(row_rects);
+    }
+
+    /// The search field over the results. The words looked for (lower case) and the nodes
+    /// with them in their title or answer; None while it is empty.
+    fn results_search_row(&mut self, ui: &mut egui::Ui) -> Option<(String, Arc<HashSet<usize>>)> {
+        let lang = self.config.lang;
+        ui.horizontal(|ui| {
+            let clear = !self.results_search.is_empty();
+            let room = if clear { 26.0 } else { 0.0 };
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.results_search)
+                    .id_salt("results-search")
+                    .hint_text(t(lang, "결과 검색 (제목·출력)"))
+                    .desired_width((ui.available_width() - room).max(60.0)),
+            );
+            let mut changed = field.changed();
+            if clear
+                && ui
+                    .small_button("×")
+                    .on_hover_text(t(lang, "지우기"))
+                    .clicked()
+            {
+                self.results_search.clear();
+                changed = true;
+            }
+            if changed {
+                // A row shows another part of its answer now.
+                self.result_heights.clear();
+            }
+        });
+        ui.add_space(4.0);
+        let q = self.results_search.trim().to_lowercase();
+        if q.is_empty() {
+            self.results_found = None;
+            return None;
+        }
+        let stamp = crate::node::outputs_signature(&self.nodes);
+        let now = ui.input(|i| i.time);
+        // During a run the answers change every frame: looked through again a few times a
+        // second only on a big canvas (15 MB of answers).
+        const EVERY: f64 = 0.3;
+        if let Some(f) = self.results_found.as_ref().filter(|f| f.words == q) {
+            if f.stamp == stamp {
+                return Some((q, f.ids.clone()));
+            }
+            if self.nodes.len() > 500 && now - f.at < EVERY {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(EVERY));
+                return Some((q, f.ids.clone()));
+            }
+        }
+        let has = |text: &str| crate::node::find_words(text, &q).is_some();
+        let ids: Arc<HashSet<usize>> = Arc::new(
+            self.nodes
+                .iter()
+                .filter(|n| has(&n.title) || has(&n.output))
+                .map(|n| n.id)
+                .collect(),
+        );
+        self.results_found = Some(ResultsFound {
+            words: q.clone(),
+            stamp,
+            at: now,
+            ids: ids.clone(),
+        });
+        Some((q, ids))
     }
 
     /// The selected node's settings and its output; a hint while nothing is selected.

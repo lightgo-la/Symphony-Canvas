@@ -1134,7 +1134,12 @@ impl crate::node::PromptNode {
 /// Extensions treated as recordings (audio, and the video containers CLOVA reads).
 pub const AUDIO_EXTENSIONS: &[&str] = &[
     "wav", "mp3", "m4a", "aac", "ogg", "opus", "flac", "webm", "amr", "mp4", "mpeg", "mpga",
-    "aiff", "aif", "ac3", "wma", "mov", "avi", "mkv", "wmv", "flv",
+    "aiff", "aif", "ac3", "wma", "mov", "avi", "mkv", "wmv", "flv", "m4v", "mpg",
+];
+
+/// Of those, the ones that (also) hold a picture: `filmsound` takes their sound out first.
+pub const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "m4v", "mov", "avi", "mkv", "webm", "wmv", "flv", "mpg", "mpeg",
 ];
 
 pub fn extension(path: &str) -> String {
@@ -1163,7 +1168,8 @@ pub fn mime_of(ext: &str) -> &'static str {
         "amr" => "audio/amr",
         "aiff" | "aif" => "audio/aiff",
         "ac3" => "audio/ac3",
-        "mp4" => "video/mp4",
+        "mp4" | "m4v" => "video/mp4",
+        "mpg" => "video/mpeg",
         "mov" => "video/quicktime",
         "avi" => "video/x-msvideo",
         "mkv" => "video/x-matroska",

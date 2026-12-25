@@ -670,6 +670,8 @@ impl App {
                 self.shortcuts_open = true;
                 close_req = true;
             }
+            ui.add_space(4.0);
+            self.feedback_rows(ui, &pal);
             if crate::gui::footer(ui, &pal, &[(t(lang, "닫기"), crate::gui::Weight::Plain)])
                 .is_some()
             {
@@ -680,6 +682,93 @@ impl App {
             open = false;
         }
         self.show_about = open;
+    }
+
+    /// Words for the developer: written here, sent by the person from their own mail.
+    fn feedback_rows(&mut self, ui: &mut egui::Ui, pal: &crate::theme::Palette) {
+        use crate::share::FEEDBACK_MAIL;
+        let lang = self.config.lang;
+        if crate::gui::action_row(
+            ui,
+            pal,
+            crate::gui::Icon::Mail,
+            t(lang, "개발자에게 의견 보내기"),
+            FEEDBACK_MAIL,
+            self.feedback_open,
+        )
+        .clicked()
+        {
+            self.feedback_open = !self.feedback_open;
+        }
+        if !self.feedback_open {
+            return;
+        }
+        ui.add_space(4.0);
+        // Long words scroll in their box: it grew until the buttons were out of sight.
+        egui::ScrollArea::vertical()
+            .id_salt("feedback-scroll")
+            .max_height(160.0)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.feedback)
+                        .id(egui::Id::unique("feedback-text"))
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(t(lang, "불편한 점이나 바라는 기능을 적어 주세요")),
+                );
+            });
+        let written = !self.feedback.trim().is_empty();
+        let mut send: Option<fn(&str, &str) -> String> = None;
+        ui.horizontal_wrapped(|ui| {
+            let mut button = |name| ui.add_enabled(written, egui::Button::new(name)).clicked();
+            if button(t(lang, "메일 앱으로 보내기")) {
+                send = Some(crate::share::feedback_mailto);
+            }
+            if button(t(lang, "Gmail로 보내기")) {
+                send = Some(crate::share::feedback_gmail);
+            }
+            if ui.button(t(lang, "주소 복사")).clicked() {
+                ui.ctx().copy_text(FEEDBACK_MAIL.to_string());
+                self.status = t(lang, "복사했습니다: {text}").replace("{text}", FEEDBACK_MAIL);
+            }
+        });
+        ui.label(subtle(t(
+            lang,
+            "앱 버전과 운영체제 이름이 함께 적힙니다. 메일에서 확인하고 보내세요.",
+        )));
+        let Some(link) = send else {
+            return;
+        };
+        let text = self.feedback.trim();
+        let about = format!(
+            "[Symphony Canvas {} · {}]",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS
+        );
+        let whole = format!("{about}\n\n{text}");
+        // A mail link holds about 200 Korean letters: longer words go whole to the clipboard,
+        // and the mail says so first.
+        let cut = crate::share::percent_encode(&whole).len() > crate::share::MAIL_BODY_BYTES;
+        let body = if cut {
+            ui.ctx().copy_text(whole.clone());
+            let note = t(
+                lang,
+                "(앞부분만 들어갔습니다. 전체 글은 클립보드에 있으니 여기에 붙여 넣으세요.)",
+            );
+            format!("{note}\n\n{whole}")
+        } else {
+            whole
+        };
+        let url = link(t(lang, "Symphony Canvas 의견"), &body);
+        self.status = match (crate::gui::open_external(&url), cut) {
+            (true, false) => t(lang, "메일 작성 화면을 열었습니다. 확인하고 보내세요."),
+            (true, true) => t(
+                lang,
+                "메일 작성 화면을 열었습니다. 글이 길어 전체는 클립보드에 복사했으니 붙여 넣으세요.",
+            ),
+            (false, _) => t(lang, "메일 앱을 열지 못했습니다."),
+        }
+        .to_string();
     }
 
     /// Embedded third-party open-source crate and font notices viewer.
@@ -835,7 +924,7 @@ impl App {
                 let doc = std::path::PathBuf::from(&self.config.doc_path);
                 if self.save_document_checked(&doc) {
                     self.pending_open = None;
-                    self.open_from_path(&path);
+                    self.open_picked(&path);
                 }
             }
             Some(true) => {
@@ -845,7 +934,7 @@ impl App {
             }
             Some(false) => {
                 self.pending_open = None;
-                self.open_from_path(&path);
+                self.open_picked(&path);
             }
             None if cancelled || !open => self.pending_open = None,
             None => {}

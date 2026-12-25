@@ -45,6 +45,7 @@ fn snapshot_about_and_the_first_start() {
             app.newer = crate::newer::Look::Newer(crate::newer::Release {
                 version: "0.4.0".into(),
                 page: String::new(),
+                package: None,
             });
         }
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1360.0, 840.0));

@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-dca282.svg?logo=rust)](https://www.rust-lang.org/)
 [![GUI](https://img.shields.io/badge/GUI-egui_%2F_eframe_0.37-007ec6.svg)](https://github.com/emilk/egui)
 [![MCP](https://img.shields.io/badge/MCP-2026--07--28_Client_%26_Server-6e56cf.svg)](https://modelcontextprotocol.io/)
-[![Tests](https://img.shields.io/badge/Tests-2%2C070_Passing_%2B_60k_QC-2ea043.svg)](#-8-development--quality-assurance)
+[![Tests](https://img.shields.io/badge/Tests-2%2C108_Passing_%2B_60k_QC-2ea043.svg)](#-8-development--quality-assurance)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 > **A zero-lag, local-first Rust desktop canvas for orchestrating multi-provider LLM pipelines, bidirectional MCP agents, local RAG knowledge bases, dataset evaluation suites, and native Office/HWPX/PDF report generation — engineered to scale smoothly to 5,000+ nodes.**
@@ -18,7 +18,7 @@
 **Symphony Canvas**는 Electron이나 웹 래퍼 없이 순수 **Rust (`egui` / `eframe 0.37`)**로 구현된 로컬 우선(Local-First) 노드형 AI 오케스트레이션 데스크톱 앱입니다.
 
 - **다중 AI 공급자 동시 라우팅:** 노드별로 **Claude, OpenAI, Gemini, DeepSeek, Meta Muse, Gnani.ai, 로컬 Ollama, 오프라인 Mock**을 혼합 배치하고 실행 전 토큰 비용 예측, 예산 상한 차단, 할인 배치(Batch API), 실패/점수 미달 시 상위 모델 계단식 재시도를 지원합니다.
-- **녹음 → 문서 자동화:** 녹음 파일을 창에 놓으면 받아쓰기 엔진(리턴제로·네이버 CLOVA Speech·OpenAI·Gemini·ElevenLabs·Gnani)이 녹취록으로 바꾸고, 이어지는 노드가 회의록을 쓰고 Word 문서로 저장합니다("녹음으로 문서 만들기" 템플릿).
+- **녹음 → 문서 자동화:** 캔버스 우클릭 → "음성·동영상 파일 추가"로 녹음이나 동영상을 분석 프롬프트와 연결해 넣을 수 있습니다(동영상은 말소리만 받아 적습니다). 녹음 파일을 창에 놓으면 받아쓰기 엔진(리턴제로·네이버 CLOVA Speech·OpenAI·Gemini·ElevenLabs·Gnani)이 녹취록으로 바꾸고, 이어지는 노드가 회의록을 쓰고 Word 문서로 저장합니다("녹음으로 문서 만들기" 템플릿).
 - **말로 만드는 AI 어시스트:** 캔버스 위의 둥근 단추(`Ctrl+J`)를 눌러 AI와 대화하면 노드·프롬프트·연결·변수·설정을 만들고 고칩니다. "이 노드를 표로 답하게 해 줘", "실패한 까닭을 찾아 고쳐 줘"처럼 말하면 되고, 바뀐 것은 답 아래에 한 줄씩 보이며 한 번에 되돌릴 수 있습니다. 삭제와 실행은 사람이 눌러야 하고, 별도 창으로 떼어 다른 프로그램 위에 둘 수 있습니다.
 - **49가지 노드 실행 모드 & 블루프린트:** 자연어 한 문단으로 대규모 파이프라인을 자동 설계·배치하며, 조건 분기(`Branch`), 반복(`Map`), 심사(`Judge`), 사람 승인(`Approve`), 하위 캔버스(`SubCanvas`), 파이썬 실행, 데이터 통계 프로파일링을 제공합니다.
 - **양방향 MCP & 에이전트 스킬 (`SKILL.md`):** 로컬(`stdio`) 및 원격(`Streamable HTTP`) MCP 서버 호출뿐 아니라 **캔버스 자체를 로컬 MCP 서버 및 웹훅(`/hook`)으로 노출**해 Claude Code 등 외부 에이전트에서 캔버스를 제어할 수 있습니다. SHA-256 매니페스트 승인 기반 `SKILL.md`, 스킬 A/B 벤치마크, 초안 자동 생성을 지원합니다.
@@ -41,7 +41,7 @@
 - **🦀 Pure Rust Native Performance (5,000-Node Scale):** Multi-threaded OS workers communicate with an immediate-mode `egui` canvas over non-blocking channels. Viewport culling, asynchronous font/image decoding, off-thread autosaves, and O(1) lookup tables keep the UI responsive even on 5,000-node graphs.
 - **💬 An AI Assistant That Builds the Canvas With You:** Press the round button on the canvas (`Ctrl+J`) and say what you want: it adds nodes with their prompts, links them, rewrites a prompt, sets variables and settings, finds out why a node failed and offers a run with its expected cost. Every change is listed under the answer and one press undoes them all; deleting and running wait for you. It works over the canvas or in a window of its own above other programs ([how to use it](#building-with-the-ai-assistant)).
 - **🔀 Multi-Provider Per-Node Routing:** Mix **Anthropic Claude**, **OpenAI (Responses API)**, **Google Gemini**, **DeepSeek**, **Meta Muse API**, **Gnani.ai (Evon)**, **Local Ollama** (zero key, zero cost), and **Offline Mock** within the same canvas. Provider credentials are strictly isolated per endpoint so keys never cross-leak across hosts.
-- **🎙️ Recording → Transcript → Document:** Drop a recording on the window (it goes to the `Transcribe` node that waits for one, or to a new one) and pick a speech-to-text engine (**RTZR**, **NAVER CLOVA Speech**, **OpenAI**, **Gemini**, **ElevenLabs**, or **Gnani**); the nodes after it turn the transcript into minutes and save a Word file. The **"Document from a recording"** template builds that chain in one click.
+- **🎙️ Recording → Transcript → Document:** Right-click the canvas → "Add audio or video file" for a recording with an analysis prompt linked to it (or the file alone, to link into your own prompt). Of a video only the speech is transcribed, not the picture; on Windows its sound is taken out on this PC first, so only the sound is uploaded. Drop a recording on the window (it goes to the `Transcribe` node that waits for one, or to a new one) and pick a speech-to-text engine (**RTZR**, **NAVER CLOVA Speech**, **OpenAI**, **Gemini**, **ElevenLabs**, or **Gnani**); the nodes after it turn the transcript into minutes and save a Word file. The **"Document from a recording"** template builds that chain in one click.
 - **🧩 49 Selectable Node Modes + 3 Batch Engines:** Run graphs in `Parallel`, `Sequential`, or topological `Chain` order across 49 specialized node types — including control flow (`Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`), local data science (`DataProfile`, `DataAnswer`), and deterministic transforms (`Template`, `Merge`, `Regex`, `Extract`).
 - **🔌 Bidirectional MCP (2026-07-28 Stateless & Legacy):**
   - **MCP Client:** Connects to local `stdio` subprocesses and remote `Streamable HTTP` servers with support for stateless `_meta` requests, `initialize` fallback, server-initiated user elicitation (`askui`), and long-running MCP Tasks.
@@ -58,6 +58,7 @@
 - **🖼️ Node Views, Symbols & Free Sizing:** Show a node as the whole card, its prompt only, a picture card, or a bare image without a frame. Every node kind has its own symbol; pick another of 36, use your own image, and write a caption under it. Nodes resize by their edges and corner at any zoom, with no upper limit.
 - **🗒️ Notes, Text Boxes, Tables & Pictures on the Canvas:** Right-click the canvas to place a sticky note, a text box, a table or a picture (paste a screenshot with `Ctrl+V`). Tables edit like a small spreadsheet: drag with the right button to pick a range and get its menu (join, join row by row, split, align), or pick with Shift; copy and paste with Excel, sort and filter rows, colour cells, add a sum or average row, double-click a column edge to fit its words, and save to or open CSV and Excel files (numbers go in as values Excel adds up, shown as they were typed). Drag the dot at the side of a table, text, note or picture onto a node to send what it holds with the prompt; an Excel, CSV, text or picture file dropped on the empty canvas becomes one, ready to link. A table can also become a node's prompt, and the table in an AI answer can be placed on the canvas. Zoomed far out, a click on a note or table lifts it to full size to type in. The canvas itself saves as one PNG picture.
 - **⚡ Keyboard-Driven Canvas:** A searchable command palette, leader-key sequences, letter hints that jump to a card, and a shortcut editor to rebind commands.
+- **🔎 Find a Result:** Search the results page by title or answer, with the words marked, and double-click an answer to open it in its own window. A run that calls a paid model for 200 nodes or more asks first.
 - **📤 Sharing & Image Export:** Share results to X and LinkedIn as well as by email or clipboard, and save the results as one PNG picture.
 - **🌐 34 UI Languages:** Korean, English, Simplified and Traditional Chinese, Japanese, Spanish, French, German, Portuguese, Russian, Italian, Turkish, Vietnamese, Indonesian, Malay, Polish, Ukrainian, Dutch, Filipino, Swahili, Romanian, Czech, Greek, Hungarian, Swedish, Uzbek, Azerbaijani, Danish, Finnish, Norwegian, Slovak, Bulgarian, Croatian and Serbian. The first run follows the system language; each language draws with a system font that has its script (Chinese and Japanese with their own Han shapes). Languages other than Korean and English are machine translations, checked for every key, placeholder and line break; corrections are welcome.
 
@@ -145,7 +146,8 @@ A paid request whose answer was lost is not sent again by itself, since it may h
 - **Pollinations.ai** makes the pictures of `Image` nodes that use the free engine: the first 500 characters of the prompt and its inputs go to it, with a request to keep them out of its public feed. Leave personal or secret information out, and check the service's terms and its models' licenses before using a picture commercially.
 - **DuckDuckGo** gets the searches when no search API is chosen.
 - **The AI assistant** sends your message to the AI picked in its window, with the list of nodes, the texts of the nodes it is about and, unless you switch that off, their latest results. Results made by Ollama on your PC are not sent to another company's AI. The line under the input says what goes where.
-- **GitHub** is asked for the newest version number only when you press **Check for a new version** in **Settings → About**, or once a day if you switch that on there. Nothing about your PC goes with it.
+- **GitHub** is asked for the newest version number only when you press **Check for a new version** in **Settings → About**, or once a day if you switch that on there. Nothing about your PC goes with it. On Windows, **Get and apply new versions automatically** (off at first) also fetches the new version from this project's releases, checks its SHA-256 against the one GitHub gives, and puts it in place as you close the app; on macOS and Linux the download page is opened.
+- **Your own mail** carries what you write under **Settings → About → Send feedback to the developer**: the app only opens a draft with your words, the app version and the name of the operating system.
 - Answers grounded with **Google Search** (Gemini) carry Google's Search suggestions, which must stay with the answer where you show it. Results from the **Brave Search API** are not cached.
 
 ---
@@ -243,7 +245,7 @@ Press **`F1`** anytime in the app to open the complete shortcut reference, where
 | `Ctrl+K` / `Space` / `G` | Command palette / Leader-key panel / Letters on the cards to jump to one |
 | `S` / `I` / `O` | Show the selection as prompt only / picture card / bare image (press again for the whole card) |
 | `Esc ×2` or `Shift+Esc` | Cancel all active worker runs |
-| `Ctrl+N` / `Ctrl+D` / `Delete ×2` | Add new node / Duplicate selection / Two-step safe delete |
+| `Ctrl+N` / `Ctrl+D` / `Delete ×2` | Add new node / Duplicate selection / Two-step safe delete (nodes, or a table, memo, text or picture picked by its top bar; `Esc` steps out of the words or cells to the note) |
 | `L` / `Ctrl+G` | Chain-link selected nodes in order / Group selected nodes |
 | `F2` / `F8` | Rename selected node / Jump to next failed node |
 | `F` / `Ctrl+0` / `Ctrl+Wheel` | Fit selection (or whole canvas) / Reset zoom to 100% / Smooth cursor-anchored zoom |
@@ -253,13 +255,14 @@ Press **`F1`** anytime in the app to open the complete shortcut reference, where
 
 ---
 
-## 📁 7. Project Structure (100 Modules)
+## 📁 7. Project Structure (102 Modules)
 
 ```text
 src/
 ├── main.rs          App entry point, window icon, child-process `--pdf-text` dispatch, crash log
 ├── instance.rs      One running copy per save file (named mutex on Windows, file lock elsewhere)
 ├── newer.rs         Whether a newer version was released (asked only when you want it)
+├── selfupdate.rs   Taking a new version in as the app closes (Windows, off at first)
 ├── app.rs           Frame update loop (background logic + UI pass), shortcuts, save hooks
 ├── frame.rs         One frame's UI pass: the panels, the canvas and the windows over it
 ├── state.rs         Application state, undo/redo stack, modal/overlay management
@@ -295,6 +298,7 @@ src/
 ├── eleven.rs        ElevenLabs: the account's voices, reading aloud & speech to text
 ├── speech.rs        Shared speech settings, request pacing, multipart uploads & WAV handling
 ├── transcribe.rs    Speech-to-text node over RTZR, CLOVA Speech, OpenAI, Gemini, ElevenLabs & Gnani
+├── filmsound.rs    The sound of a video, taken out on this PC for speech to text (Windows)
 ├── voice.rs         Audio nodes read by Gemini or ElevenLabs, in one voice or as a talk of two
 ├── speech_ui.rs     Speech and picture settings and node controls
 ├── pricing.rs       Dated token pricing table (USD / 1M tokens) for transparent estimates
@@ -363,11 +367,11 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **2,070 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **2,108 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (2,070 unit + usability + QC tests)
+cargo t                                  # Full test suite (2,108 unit + usability + QC tests)
 cargo t -- qc_                           # Run 40k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check

@@ -156,7 +156,7 @@ impl Estimate {
     }
 
     /// How many of the canvas's nodes cost something: one may make calls of several kinds.
-    fn paid(&self) -> usize {
+    pub fn paid(&self) -> usize {
         let ids: std::collections::HashSet<usize> = self.nodes.iter().map(|n| n.id).collect();
         ids.len()
     }

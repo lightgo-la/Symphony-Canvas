@@ -43,6 +43,8 @@ const TEXTS_CHARS: usize = 24_000;
 const RESULTS_CHARS: usize = 9_000;
 /// Characters of the list of nodes at most (a big canvas gets shorter lines first).
 const LIST_CHARS: usize = 24_000;
+/// Ids of selected nodes a message names; past them only how many.
+const SELECTED_SAID: usize = 100;
 /// Characters of one node's text, and of one asked for by the model.
 const TEXT_CHARS: usize = 6_000;
 const LOOK_CHARS: usize = 20_000;
@@ -3748,8 +3750,10 @@ impl App {
     /// it is said to be about, selected, named in it, changed in the last turns, failed.
     fn assist_subjects(&self, ask_text: &str, about: &[usize], look: &[usize]) -> Vec<usize> {
         let mut out: Vec<usize> = Vec::new();
+        let here: HashSet<usize> = self.nodes.iter().map(|n| n.id).collect();
+        let mut had: HashSet<usize> = HashSet::new();
         let mut add = |id: usize| {
-            if !out.contains(&id) && self.nodes.iter().any(|n| n.id == id) {
+            if here.contains(&id) && had.insert(id) {
                 out.push(id);
             }
         };
@@ -4069,6 +4073,12 @@ impl App {
         let mut out = format!("{} nodes. Selected: {}.\n", self.nodes.len(), {
             if selected.is_empty() {
                 "none".to_string()
+            } else if selected.len() > SELECTED_SAID {
+                format!(
+                    "{:?} and {} more",
+                    &selected[..SELECTED_SAID],
+                    selected.len() - SELECTED_SAID
+                )
             } else {
                 format!("{selected:?}")
             }
@@ -4126,10 +4136,18 @@ impl App {
         };
         let mut left_out = 0;
         let mut used = 0;
+        // Those it is about come past the limit too, not without an end: with 5,000 selected
+        // the list alone was longer than what some models read.
+        let subjects: HashSet<usize> = subjects.iter().copied().collect();
         for n in &self.nodes {
             let text = line(n);
             let len = text.chars().count();
-            if used + len > LIST_CHARS && !subjects.contains(&n.id) {
+            let most = if subjects.contains(&n.id) {
+                LIST_CHARS * 2
+            } else {
+                LIST_CHARS
+            };
+            if used + len > most {
                 left_out += 1;
                 continue;
             }

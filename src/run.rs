@@ -1107,16 +1107,13 @@ fn run_claude_batch(
                     }
                     Err(e) => return fail_all(&slots, e),
                 };
+                let mut results: HashMap<_, _> = results.into_iter().collect();
                 for s in &slots {
-                    let got = results
-                        .iter()
-                        .find(|(id, _)| *id == custom(s.id))
-                        .map(|(_, r)| r.clone())
-                        .unwrap_or_else(|| {
-                            Err(LlmError::BadResponse(
-                                "일괄 처리 결과에 이 노드가 없습니다".to_string(),
-                            ))
-                        });
+                    let got = results.remove(&custom(s.id)).unwrap_or_else(|| {
+                        Err(LlmError::BadResponse(
+                            "일괄 처리 결과에 이 노드가 없습니다".to_string(),
+                        ))
+                    });
                     let _ = s.tx.send(JobResult::from_llm(got, &s.req.model));
                 }
                 return;
@@ -2074,6 +2071,22 @@ impl App {
             return;
         }
         self.runctl.cleared.remove(&node_id);
+        if let Some(chars) = self.too_long(node) {
+            // The service would refuse it all the same, after the whole of it was sent.
+            let said = t(
+                lang,
+                "[오류] 들어갈 글이 너무 깁니다 ({n}자). 보내지 않았습니다. 입력을 나누거나 줄이세요.",
+            )
+            .replace("{n}", &chars.to_string());
+            if let Some(node) = self.nodes.iter_mut().find(|n| n.id == node_id) {
+                self.status = format!("{}: {said}", node.title);
+                Self::stash_output(node);
+                node.output = said;
+            }
+            self.mark_dirty();
+            self.runctl.failed_on_start = Some(node_id);
+            return;
+        }
         if self.runctl.discount && self.batchable(node) {
             self.queue_for_batch(node_id);
             return;
@@ -4290,25 +4303,17 @@ impl App {
             rec.ended.get_or_insert(crate::state::unix_now());
             if let Ok(json) = serde_json::to_string(&rec) {
                 // Whole or not at all: written in place, a full disk left half a record.
-                crate::runctl::write_file(&path, &json);
+                crate::runctl::write_record(&path, &json);
             }
         }
     }
 
     /// Counts OFF and empty-prompt nodes in the candidate pool. For the start message.
     fn skipped_counts(nodes: &[PromptNode], pool: &[usize]) -> (usize, usize) {
-        let off = pool
-            .iter()
-            .filter(|id| nodes.iter().any(|n| &n.id == *id && !n.enabled))
-            .count();
-        let empty = pool
-            .iter()
-            .filter(|id| {
-                nodes
-                    .iter()
-                    .any(|n| &n.id == *id && n.enabled && n.lacks_prompt())
-            })
-            .count();
+        let pool: HashSet<usize> = pool.iter().copied().collect();
+        let of_it = || nodes.iter().filter(|n| pool.contains(&n.id));
+        let off = of_it().filter(|n| !n.enabled).count();
+        let empty = of_it().filter(|n| n.enabled && n.lacks_prompt()).count();
         (off, empty)
     }
 
@@ -4347,14 +4352,23 @@ impl App {
         // A replay pays only for what changed, so the whole-canvas estimate would overstate it.
         let limited = (self.config.budget_usd > 0.0 || self.config.budget_tokens > 0)
             && self.runctl.replay.is_none();
-        if limited && !std::mem::take(&mut self.runctl.over_ok) {
+        let ask = by_hand && self.worth_asking(&targets);
+        if (limited || ask) && !std::mem::take(&mut self.runctl.over_ok) {
             let est = self.estimate_run(&targets);
-            if let Some(why) = est.over_with(
-                lang,
-                self.config.budget_usd,
-                self.config.budget_tokens,
-                self.runctl.carried_spent,
-            ) {
+            let over = limited
+                .then(|| {
+                    est.over_with(
+                        lang,
+                        self.config.budget_usd,
+                        self.config.budget_tokens,
+                        self.runctl.carried_spent,
+                    )
+                })
+                .flatten();
+            let asked = (over.is_none() && ask)
+                .then(|| self.asks_first(&est))
+                .flatten();
+            if let Some(why) = over.or_else(|| asked.clone()) {
                 self.runctl.blocked = Some(crate::runctl::BlockedStart {
                     targets,
                     scope,
@@ -4366,7 +4380,12 @@ impl App {
                     unknown: self.runctl.unknown.clone(),
                     vars: self.runctl.vars_override.clone(),
                     resumed: None,
+                    why: asked.clone(),
                 });
+                if asked.is_some() {
+                    // Where the question is, with its button.
+                    self.menu_page = Some(crate::menupage::MenuPage::Run);
+                }
                 self.runctl.estimate = Some(est);
                 self.status = why;
                 return false;
@@ -4395,7 +4414,8 @@ impl App {
         };
         self.trace_id = Some(crate::otel::random_hex(16));
         self.trace_root = Some((crate::otel::random_hex(8), crate::otel::now_ns()));
-        for n in self.nodes.iter_mut().filter(|n| ordered.contains(&n.id)) {
+        let its: HashSet<usize> = ordered.iter().copied().collect();
+        for n in self.nodes.iter_mut().filter(|n| its.contains(&n.id)) {
             n.reused = false;
         }
         let scope_key = match scope {
@@ -4418,11 +4438,15 @@ impl App {
         // sequential the first ready one.
         self.launch_ready(None);
         // Counts only jobs that actually launched (and answers reused at once).
+        let reused: HashSet<usize> = self
+            .nodes
+            .iter()
+            .filter(|n| n.reused)
+            .map(|n| n.id)
+            .collect();
         let started = ordered
             .iter()
-            .filter(|id| {
-                self.pending.contains_key(id) || self.nodes.iter().any(|n| n.id == **id && n.reused)
-            })
+            .filter(|id| self.pending.contains_key(id) || reused.contains(id))
             .count();
         // Finishes immediately instead of stalling when nothing launched (e.g. cyclic links).
         self.finish_batch_if_idle();
@@ -5664,6 +5688,67 @@ impl App {
         }
     }
 
+    /// Whether a run of `targets` started by hand is big enough to look at what it takes
+    /// before it starts (the estimate reads the whole canvas).
+    fn worth_asking(&self, targets: &[usize]) -> bool {
+        use crate::runctl::ASK_FROM;
+        if targets.len() < ASK_FROM && !self.nodes.iter().any(|n| n.inputs.len() >= ASK_FROM) {
+            return false;
+        }
+        let its: HashSet<usize> = targets.iter().copied().collect();
+        let mut paid = 0;
+        self.nodes.iter().filter(|n| its.contains(&n.id)).any(|n| {
+            let bills = n.bills_media() || (n.mode.asks_model() && self.node_provider(n).bills());
+            paid += usize::from(bills);
+            paid >= ASK_FROM || (bills && n.inputs.len() >= ASK_FROM)
+        })
+    }
+
+    /// What to ask before a run by hand that takes `est`: a node given more than any model
+    /// reads at once (found only after all before it were paid for), or very many paid nodes.
+    fn asks_first(&self, est: &crate::estimate::Estimate) -> Option<String> {
+        let lang = self.config.lang;
+        let long = est
+            .nodes
+            .iter()
+            .filter(|g| g.from_run.is_none())
+            .find(|g| g.input / g.calls.max(1) > crate::runctl::TOO_LONG_TOKENS);
+        if let Some(g) = long {
+            let title = self.nodes.iter().find(|n| n.id == g.id);
+            return Some(
+                t(
+                    lang,
+                    "노드 '{title}'에 들어갈 글이 너무 깁니다 (약 {tokens}토큰). AI가 한 번에 읽을 수 없으니 입력을 나누거나 줄이세요.",
+                )
+                .replace("{tokens}", &(g.input / g.calls.max(1)).to_string())
+                .replace("{title}", title.map_or("?", |n| n.title.as_str())),
+            );
+        }
+        (est.paid() >= crate::runctl::ASK_FROM).then(|| {
+            t(
+                lang,
+                "유료 노드가 많아 시작 전에 확인합니다. {line} · 동시에 {c}개까지. 메뉴 → 실행에서 '그래도 실행'을 누르세요.",
+            )
+            .replace("{line}", &est.line(lang))
+            .replace("{c}", &self.config.max_concurrent.to_string())
+        })
+    }
+
+    /// The characters `node` would be sent, when no model reads that many at once.
+    fn too_long(&self, node: &PromptNode) -> Option<usize> {
+        let work = node.mode.traits().work;
+        if !node.mode.asks_model() || work == crate::modes::Work::ModelPerItem {
+            return None;
+        }
+        let read: usize = self
+            .ancestor_blocks(node)
+            .iter()
+            .map(|c| c.text.chars().count())
+            .sum();
+        let all = read + node.prompt.chars().count();
+        (all > crate::runctl::TOO_LONG_CHARS).then_some(all)
+    }
+
     /// Starts the batch the estimate held back, as it was asked.
     pub(crate) fn run_anyway(&mut self) {
         let Some(b) = self.runctl.blocked.take() else {
@@ -6100,6 +6185,15 @@ impl App {
         }
         let (endpoint, _, _) = self.config.connection_for(Provider::Claude);
         let key = self.key_for(Provider::Claude);
+        let groups = groups.into_iter().flat_map(|(existing, slots)| {
+            // One picked up is as it was handed in.
+            let parts = if existing.is_some() {
+                vec![slots]
+            } else {
+                crate::runctl::batch_parts(slots, crate::runctl::BATCH_BYTES)
+            };
+            parts.into_iter().map(move |p| (existing.clone(), p))
+        });
         for (existing, slots) in groups {
             let client =
                 crate::llm::ClaudeClient::new(endpoint.clone(), key.clone(), self.timeout())
@@ -6219,7 +6313,7 @@ impl App {
         if recent {
             self.runctl.record_pending = true;
         } else {
-            self.save_run_record();
+            self.save_run_step();
         }
     }
 
@@ -6230,11 +6324,54 @@ impl App {
             .record_written
             .is_none_or(|at| at.elapsed() >= RECORD_EVERY);
         if self.runctl.record_pending && (force || due) {
-            self.save_run_record();
+            self.save_run_step();
         }
     }
 
-    /// Writes the running batch's record (start, every finished node, the end).
+    /// The nodes of the running batch at work now, or waiting to try again.
+    fn record_running(&self, queue: &[usize]) -> Vec<usize> {
+        queue
+            .iter()
+            .copied()
+            .filter(|id| {
+                (self.pending.contains_key(id) && !self.approvals.contains_key(id))
+                    || self.runctl.retry.contains_key(id)
+            })
+            .collect()
+    }
+
+    /// Adds what changed since the last write to the running batch's record; writes it
+    /// whole where that does not say it all.
+    fn save_run_step(&mut self) {
+        let BatchState::Running {
+            queue,
+            done,
+            failed,
+            ..
+        } = &self.batch
+        else {
+            return self.save_run_record();
+        };
+        if self.config.keep_runs == 0 {
+            return self.save_run_record();
+        }
+        let running = self.record_running(queue);
+        let extra = (self.runctl.extra_usd, self.runctl.extra_tokens);
+        let step = self
+            .runctl
+            .record
+            .as_mut()
+            .and_then(|r| Some((r.step(queue, done, failed, running, extra)?, r.id.clone())));
+        let (Some((step, id)), Some(dir)) = (step, crate::runctl::runs_dir()) else {
+            return self.save_run_record();
+        };
+        self.runctl.record_pending = false;
+        self.runctl.record_written = Some(Instant::now());
+        self.runctl
+            .write_step(crate::runctl::record_path(&dir, &id), step);
+    }
+
+    /// Writes the running batch's record whole (its start and its end).
     pub(crate) fn save_run_record(&mut self) {
         self.runctl.record_pending = false;
         self.runctl.record_written = Some(Instant::now());
@@ -6243,6 +6380,11 @@ impl App {
         }
         let Some(dir) = crate::runctl::runs_dir() else {
             return;
+        };
+        let running = match (&self.batch, &self.runctl.record) {
+            (BatchState::Running { queue, .. }, _) => self.record_running(queue),
+            (_, Some(record)) => self.record_running(&record.queue),
+            _ => Vec::new(),
         };
         let Some(record) = self.runctl.record.as_mut() else {
             return;
@@ -6258,15 +6400,9 @@ impl App {
             record.done = done.clone();
             record.failed = failed.clone();
         }
-        record.running = record
-            .queue
-            .iter()
-            .copied()
-            .filter(|id| {
-                (self.pending.contains_key(id) && !self.approvals.contains_key(id))
-                    || self.runctl.retry.contains_key(id)
-            })
-            .collect();
+        record.running = running;
+        record.rev += 1;
+        record.fresh.clear();
         record.extra = (self.runctl.extra_usd, self.runctl.extra_tokens);
         let path = crate::runctl::record_path(&dir, &record.id);
         if let Ok(json) = serde_json::to_string(record) {
@@ -6442,7 +6578,7 @@ impl App {
             let queue = self.batch.queue();
             self.pending
                 .iter()
-                .any(|(id, job)| queue.contains(id) || job.timeout < APPROVAL_WAIT)
+                .any(|(id, job)| job.timeout < APPROVAL_WAIT || queue.contains(id))
         };
         if !busy && self.runctl.retry.is_empty() {
             // Nodes of this batch that neither ran nor failed: they waited on a job outside
@@ -6455,11 +6591,14 @@ impl App {
                     done,
                     failed,
                     ..
-                } => queue
-                    .iter()
-                    .filter(|id| !done.contains(id) && !failed.contains(id))
-                    .copied()
-                    .collect(),
+                } => {
+                    let ended: HashSet<usize> = done.iter().chain(failed).copied().collect();
+                    queue
+                        .iter()
+                        .filter(|id| !ended.contains(id))
+                        .copied()
+                        .collect()
+                }
                 BatchState::Idle => Vec::new(),
             };
             // Resting after a rate limit, they are not stranded: they start when it ends.
@@ -6503,12 +6642,12 @@ impl App {
                 BatchState::Idle => Vec::new(),
             };
             // A person's rejection (and what it stopped) is counted apart from errors.
-            let output_of = |id: &usize| {
-                self.nodes
-                    .iter()
-                    .find(|n| n.id == *id)
-                    .map_or("", |n| n.output.as_str())
-            };
+            let outputs: HashMap<usize, &str> = self
+                .nodes
+                .iter()
+                .map(|n| (n.id, n.output.as_str()))
+                .collect();
+            let output_of = |id: &usize| outputs.get(id).copied().unwrap_or("");
             let by_person = failed_ids
                 .iter()
                 .filter(|id| crate::node::is_stopped_by_person(output_of(id)))
@@ -6612,10 +6751,11 @@ impl App {
             }
             // Batch completion alarm: summary + the head of the combined results.
             // Only this batch's nodes: a "run selected" alarm must not carry unrelated old outputs.
+            let its: HashSet<usize> = queue.iter().copied().collect();
             let ran: Vec<PromptNode> = self
                 .nodes
                 .iter()
-                .filter(|n| queue.contains(&n.id))
+                .filter(|n| its.contains(&n.id))
                 .cloned()
                 .collect();
             // An evaluation tells once, at its end.

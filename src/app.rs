@@ -91,6 +91,7 @@ impl eframe::App for App {
         if self.dirty {
             self.save_now();
         }
+        self.finish_update();
     }
 }
 
@@ -124,6 +125,7 @@ impl App {
     pub(crate) fn frame_logic(&mut self, ctx: &egui::Context) {
         let lang = self.config.lang;
         self.poll_jobs();
+        self.poll_opening(ctx);
         self.serve_canvas(ctx);
         if let Some(wait) = self.job_wake() {
             ctx.request_repaint_after(wait);
@@ -182,6 +184,7 @@ impl App {
         self.tick_file_watch();
         self.poll_kb_job();
         self.poll_newer(ctx);
+        self.poll_update(ctx);
         self.poll_voices(ctx);
         self.poll_asks();
         if !self.asks.queue.is_empty() {
@@ -236,6 +239,7 @@ impl App {
         self.refresh_note_feeds();
         let (press_on_port, file_drop_pos) = self.port_drag(ctx, menu_open_at_start);
         // Cells picked in a table take the clipboard and keys first.
+        self.settle_note_sel(ctx);
         self.table_range_keys(ctx);
         self.canvas_clipboard(ctx);
         self.middle_drag(ctx);
@@ -533,11 +537,14 @@ pub(crate) mod tests {
     mod eleven;
     mod keys;
     mod notelinks;
+    mod notesel;
     mod panels;
     mod repro1223;
     mod repro1224;
     mod resize1225;
+    mod scale1225;
     mod table_editing;
+    mod voicefile;
 
     use super::*;
     use crate::node::{NodeMode, PromptNode, in_port, out_port, rects_overlap};
@@ -2355,7 +2362,7 @@ pub(crate) mod tests {
                 == Some("메모: 찾는 메모"))
             .is_some()
         );
-        for i in 0..10 {
+        for i in 0..52 {
             app.add_node(format!("찾는 노드 {i}"), "p".to_string(), true);
         }
         assert!(
@@ -9906,23 +9913,27 @@ pub(crate) mod tests {
         );
     }
 
-    /// Starting new must restore the first screen (3 samples) and keep undo.
+    /// Starting new empties the canvas: numbers from 1, no results, and one step back.
     #[test]
-    fn reset_workspace_restores_fresh_first_screen() {
+    fn starting_new_counts_from_one_and_shows_no_results() {
         let ctx = egui::Context::default();
-        let (mut app, _frame) = headless_app(&ctx);
+        let (mut app, mut frame) = headless_app(&ctx);
         app.add_node("작업".to_string(), "p".to_string(), true);
         app.add_node("작업2".to_string(), "p".to_string(), true);
         app.nodes[0].output = "out".to_string();
         app.selected.insert(1);
         app.canvas = [100.0, 200.0];
         app.zoom = 2.0;
+        run_frame(&mut app, &mut frame, &ctx, vec![]);
         app.results_open = false;
+        app.results_tab = crate::rightpage::RightPage::Share;
+        app.show_results_window = true;
         app.reset_workspace();
-        assert_eq!(app.nodes.len(), 3);
-        assert_eq!(app.nodes[0].title, "아이디어 1");
-        assert!(!app.nodes[2].enabled);
-        assert_eq!(app.next_id, 4);
+        assert!(app.nodes.is_empty());
+        assert_eq!(app.next_id, 1);
+        assert!(app.results_tab == crate::rightpage::RightPage::Results);
+        assert!(!app.show_results_window);
+        assert!(crate::node::combined_results(&app.nodes).is_empty());
         assert!(app.selected.is_empty());
         assert_eq!(app.canvas, [0.0, 0.0]);
         assert_eq!(app.zoom, 1.0);
@@ -9930,6 +9941,22 @@ pub(crate) mod tests {
         assert_eq!(app.undo.len(), 1, "reset should leave one safety snapshot");
         assert!(app.redo.is_empty());
         assert!(app.dirty);
+        for _ in 0..2 {
+            run_frame(&mut app, &mut frame, &ctx, vec![]);
+        }
+        assert!(app.result_row_rects.is_empty(), "rows left in the results");
+        app.run_command(crate::commands::Cmd::NewNode, false);
+        assert_eq!(app.nodes[0].id, 1);
+        assert!(app.nodes[0].title.ends_with(" 1"), "{}", app.nodes[0].title);
+        // Saved empty, it comes back empty: the samples are for the first run only.
+        app.reset_workspace();
+        assert_ne!(
+            app.snapshot().next_id,
+            0,
+            "0 brings the samples at the next start"
+        );
+        app.undo();
+        assert_eq!(app.nodes.len(), 1, "the canvas before comes back");
     }
 
     /// Saving to a given path must write the file and read back.

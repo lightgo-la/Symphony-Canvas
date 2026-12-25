@@ -32,6 +32,9 @@ pub(crate) enum MenuPage {
     Settings,
 }
 
+/// Height of the list of what the search finds; more of it scrolls.
+const SEARCH_LIST_H: f32 = 240.0;
+
 /// A search hit among notes: the table cell (note id, row, column) to type in, or none;
 /// where the note is; what kind it is; the line found.
 type NoteHit = (Option<(usize, usize, usize)>, [f32; 2], String, String);
@@ -810,7 +813,7 @@ impl App {
         let field = ui.add(
             egui::TextEdit::singleline(&mut self.search)
                 .desired_width(f32::INFINITY)
-                .hint_text(t(lang, "제목·메모·표 검색 (Ctrl+F)")),
+                .hint_text(t(lang, "제목·프롬프트·메모·표 검색 (Ctrl+F)")),
         );
         if std::mem::take(&mut self.focus_search) {
             field.request_focus();
@@ -881,6 +884,17 @@ impl App {
         {
             self.file_dialogs
                 .ask(crate::filedialog::FileFor::CanvasImage(None), lang);
+        }
+        if MenuRow::new(Icon::Mic, t(lang, "음성·동영상 파일 추가"))
+            .tip(t(
+                lang,
+                "녹음 파일(wav·mp3·m4a 등)을 골라 받아 적습니다. 카드에 끌어다 놓아도 됩니다",
+            ))
+            .show(ui, pal)
+            .clicked()
+        {
+            self.file_dialogs
+                .ask(crate::filedialog::FileFor::CanvasVoice(None, true), lang);
         }
         if MenuRow::new(Icon::TextFormat, t(lang, "텍스트 추가"))
             .tip(t(lang, "보이는 곳에 바탕 없는 글 · 캔버스 우클릭으로도"))
@@ -1011,16 +1025,47 @@ impl App {
         }
     }
 
-    /// What the search box finds: cards by title or memo, then notes and table cells.
+    /// The cards with `q` in their title or memo, then those with it in the prompt, each with
+    /// what its row says. Looked for a few times a second at most on a big canvas: the
+    /// prompts of 5,000 cards are a million letters.
+    fn card_hits(&self, ctx: &egui::Context, q: &str) -> std::sync::Arc<Vec<(usize, String)>> {
+        const EVERY: f64 = 0.3;
+        type Kept = (String, usize, f64, std::sync::Arc<Vec<(usize, String)>>);
+        let id = egui::Id::unique("menu-search-hits");
+        let now = ctx.input(|i| i.time);
+        if self.nodes.len() > 500
+            && let Some((of, cards, at, hits)) = ctx.data(|d| d.get_temp::<Kept>(id))
+            && of == q
+            && cards == self.nodes.len()
+            && now - at < EVERY
+        {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(EVERY));
+            return hits;
+        }
+        let has = |text: &str| crate::node::find_words(text, q).is_some();
+        let (mut hits, mut inside) = (Vec::new(), Vec::new());
+        for n in &self.nodes {
+            if has(&n.title) || has(&n.memo) {
+                hits.push((n.id, n.title.clone()));
+            } else if let Some(at) = crate::node::find_words(&n.prompt, q) {
+                let from = n.prompt[..at.start].rfind('\n').map_or(0, |i| i + 1);
+                let line: String = n.prompt[from..].lines().next().unwrap_or("").to_string();
+                let line: String = line.trim().chars().take(200).collect();
+                inside.push((n.id, format!("{}: {line}", n.title)));
+            }
+        }
+        hits.append(&mut inside);
+        let hits = std::sync::Arc::new(hits);
+        let kept: Kept = (q.to_string(), self.nodes.len(), now, hits.clone());
+        ctx.data_mut(|d| d.insert_temp(id, kept));
+        hits
+    }
+
+    /// What the search box finds: cards by title, memo or prompt, then notes and table cells.
     fn search_hits_ui(&mut self, ui: &mut egui::Ui) {
         let lang = self.config.lang;
         let q = self.search.trim().to_lowercase();
-        let hits: Vec<(usize, String)> = self
-            .nodes
-            .iter()
-            .filter(|n| n.title.to_lowercase().contains(&q) || n.memo.to_lowercase().contains(&q))
-            .map(|n| (n.id, n.title.clone()))
-            .collect();
+        let hits = self.card_hits(ui.ctx(), &q);
         // A table's hits are its cells, each taken to; a note's, the line found.
         let mut note_hits: Vec<NoteHit> = Vec::new();
         for n in &self.notes {
@@ -1053,29 +1098,35 @@ impl App {
                 note_hits.push((None, n.pos, t(lang, kind).to_string(), line.to_string()));
             }
         }
-        for (id, title) in hits.iter().take(SEARCH_ROWS) {
-            if ui
-                .add(egui::Button::new(title).truncate())
-                .on_hover_text(title)
-                .clicked()
-            {
-                self.focus_node(*id);
-            }
-        }
         let room = SEARCH_ROWS.saturating_sub(hits.len());
-        for (cell, pos, kind, line) in note_hits.iter().take(room) {
-            let label = format!("{kind} {}", line.trim());
-            if ui
-                .add(egui::Button::new(label).truncate())
-                .on_hover_text(line)
-                .clicked()
-            {
-                match cell {
-                    Some((id, r, c)) => self.reveal_cell(*id, *r, *c),
-                    None => self.reveal(*pos),
+        egui::ScrollArea::vertical()
+            .id_salt("menu-search-hits")
+            .max_height(SEARCH_LIST_H)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (id, title) in hits.iter().take(SEARCH_ROWS) {
+                    if ui
+                        .add(egui::Button::new(title).truncate())
+                        .on_hover_text(title)
+                        .clicked()
+                    {
+                        self.focus_node(*id);
+                    }
                 }
-            }
-        }
+                for (cell, pos, kind, line) in note_hits.iter().take(room) {
+                    let label = format!("{kind} {}", line.trim());
+                    if ui
+                        .add(egui::Button::new(label).truncate())
+                        .on_hover_text(line)
+                        .clicked()
+                    {
+                        match cell {
+                            Some((id, r, c)) => self.reveal_cell(*id, *r, *c),
+                            None => self.reveal(*pos),
+                        }
+                    }
+                }
+            });
         let found = hits.len() + note_hits.len();
         if found == 0 {
             ui.label(subtle(t(lang, "일치하는 항목 없음")));

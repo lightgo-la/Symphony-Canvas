@@ -1206,12 +1206,7 @@ fn kept_cell(cell: &str) -> String {
 
 /// Takes a note out as the canvas's delete does.
 fn delete_note(app: &mut App, id: usize) {
-    app.push_undo();
-    app.notes.retain(|n| n.id != id);
-    app.note_textures.remove(&id);
-    if app.note_cell.is_some_and(|c| c.0 == id) {
-        app.note_cell = None;
-    }
+    app.delete_note(id);
 }
 
 fn random_table_op(rng: &mut Rng) -> crate::state::TableOp {

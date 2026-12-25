@@ -374,11 +374,15 @@ impl App {
                 if self.linking.is_some() {
                     self.linking = None;
                     self.status = t(lang, "연결 모드를 취소했습니다.").to_string();
-                } else if !self.selected.is_empty() || self.band_start.is_some() {
+                } else if !self.selected.is_empty()
+                    || self.band_start.is_some()
+                    || self.note_sel.is_some()
+                {
                     // Deselecting first even when armed: a click on a card between the two
                     // presses meant this Esc for the selection, not for the run.
                     self.esc_armed = None;
                     self.selected.clear();
+                    self.drop_note_sel();
                     self.band_start = None;
                 } else if running && self.esc_armed.is_some_and(|at| at.elapsed() < ESC_AGAIN) {
                     self.esc_armed = None;
@@ -826,6 +830,11 @@ impl App {
         {
             self.confirm_delete = None;
         }
+        if let Some((_, at)) = self.confirm_note_delete
+            && at.elapsed() > Duration::from_secs(4)
+        {
+            self.confirm_note_delete = None;
+        }
         if let Some((_, at)) = &self.confirm_multi_delete
             && at.elapsed() > Duration::from_secs(4)
         {
@@ -844,6 +853,7 @@ impl App {
         // Wake when an armed confirm expires, or its button keeps saying "confirm".
         let armed = [
             self.confirm_delete.map(|(_, at)| at),
+            self.confirm_note_delete.map(|(_, at)| at),
             self.confirm_multi_delete.as_ref().map(|(_, at)| *at),
             self.confirm_clear,
             self.confirm_api_reset,

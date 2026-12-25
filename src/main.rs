@@ -30,6 +30,7 @@ mod evals;
 mod exec;
 mod filedialog;
 mod filegen;
+mod filmsound;
 mod flow;
 mod fonts;
 mod formcheck;
@@ -82,6 +83,7 @@ mod samples;
 mod sched;
 mod schedule;
 mod secret;
+mod selfupdate;
 mod share;
 mod sheetcalc;
 mod skillapp;
@@ -177,6 +179,7 @@ fn main() -> eframe::Result<()> {
     // A release build has no console and aborts on a panic: without this a crash left
     // nothing behind. The hook still runs before the abort.
     install_crash_log();
+    selfupdate::wait_for_the_old_one(&args);
     // One copy per save file (checked after the PDF reader above, which is this exe run as
     // a child while the app is open): a second copy shows the first and leaves.
     let _instance = match store::store_path() {
@@ -216,6 +219,7 @@ fn main() -> eframe::Result<()> {
             let font_name = fonts::install_for(&cc.egui_ctx, app.config.lang);
             app.fonts_lang = Some(app.config.lang);
             app.note_font(&font_name);
+            app.after_update();
             Ok(Box::new(app))
         }),
     );

@@ -840,6 +840,8 @@ fn unlink_mark(painter: &egui::Painter, mid: egui::Pos2, k: f32) {
 pub(crate) const LINK_ADD_SEARCH_FROM: usize = 12;
 /// Matches drawn as buttons in that list; the rest are counted.
 pub(crate) const LINK_ADD_SHOWN: usize = 100;
+/// The inputs a card lists, a row each: 5,000 of them took 30 ms of every frame.
+pub(crate) const LINK_ROWS_SHOWN: usize = 50;
 
 /// Draws one overview tile (zoomed far out): accent-edged block, title, output state.
 #[allow(clippy::too_many_arguments)]
@@ -1551,7 +1553,7 @@ pub(crate) fn run_hint(lang: Lang, enabled: bool, waiting: bool, busy: bool) -> 
 }
 
 /// How many search results the left menu lists.
-pub(crate) const SEARCH_ROWS: usize = 8;
+pub(crate) const SEARCH_ROWS: usize = 50;
 
 /// Marks a section's fold state as the person's layout: kept when a document resets widget
 /// memory. Call from the `ui` the section's header is added to.
@@ -2804,6 +2806,12 @@ impl App {
             self.note_zones.clear();
             self.note_lens = self.find_note_lens(ui.ctx());
         }
+        // A new note may reuse the id of a deleted one: its text history must not come back.
+        for id in std::mem::take(&mut self.note_forget) {
+            ui.ctx().data_mut(|d| {
+                d.remove::<egui::text_edit::TextEditState>(Id::unique(("note-text", id)))
+            });
+        }
         if self.notes.is_empty() {
             return;
         }
@@ -2844,6 +2852,10 @@ impl App {
         // New sizes (canvas units), tracked from where the drag started.
         let mut resizes: Vec<(usize, [f32; 2])> = Vec::new();
         let mut acts: Vec<NoteAct> = Vec::new();
+        // The note picked as a whole this frame. A drag picks it too, but not while words
+        // are typed: those go on.
+        let mut pick: Option<usize> = None;
+        let typing = crate::app::text_focused(ui.ctx());
         let order: Vec<usize> = if lens_only {
             lens_idx.into_iter().collect()
         } else {
@@ -2883,6 +2895,10 @@ impl App {
                 // letters meant for what is on it went into them (12-22, L6).
                 if self.table_sel.is_some_and(|s| s.id == id) {
                     self.table_sel = None;
+                }
+                // So is the note itself: Delete takes out only what is in sight.
+                if self.note_sel == Some(id) {
+                    self.drop_note_sel();
                 }
                 continue;
             }
@@ -2986,6 +3002,13 @@ impl App {
             }
             if head_resp.drag_started() {
                 undo = true;
+            }
+            if self.linking.is_none()
+                && (head_resp.clicked() || head_resp.drag_started() && !typing)
+            {
+                pick = Some(id);
+                // Reached by Tab and picked with Enter: Delete is not for a focused widget.
+                head_resp.surrender_focus();
             }
             if head_resp.dragged() && self.linking.is_none() {
                 moves.push((id, head_resp.drag_delta()));
@@ -3120,6 +3143,9 @@ impl App {
                     acts.push(table_act(id, pick, cell));
                 }
                 undo |= out.drag_started;
+                if out.drag_started && !typing && self.linking.is_none() {
+                    pick = Some(id);
+                }
                 if let Some(d) = out.drag
                     && self.linking.is_none()
                 {
@@ -3212,6 +3238,10 @@ impl App {
                 if edit.has_focus() {
                     self.note_bar = Some(id);
                 }
+                // Esc steps out of the words to the note, as from a table's cells.
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    pick = Some(id);
+                }
             } else {
                 // Zoomed far out: the first line only. A click types in the note, shown in the
                 // lens at a size its words can be read (`note_on_screen`); a drag moves it.
@@ -3241,6 +3271,9 @@ impl App {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
                 }
                 undo |= resp.drag_started();
+                if resp.drag_started() && !typing && self.linking.is_none() {
+                    pick = Some(id);
+                }
                 if resp.dragged() && self.linking.is_none() {
                     moves.push((id, resp.drag_delta()));
                 }
@@ -3290,6 +3323,19 @@ impl App {
                     egui::Stroke::new(1.5_f32, edge),
                 );
             }
+            // Not in a picture of the canvas.
+            if self.note_sel == Some(id) && !self.shooting {
+                ui.painter().rect_stroke(
+                    r,
+                    6.0,
+                    egui::Stroke::new(2.5_f32, palette(self.config.theme).accent),
+                    egui::StrokeKind::Outside,
+                );
+            }
+        }
+        if let Some(id) = pick {
+            self.select_note(id);
+            ui.ctx().request_repaint();
         }
         if undo {
             self.push_undo_gesture();
@@ -3360,36 +3406,7 @@ impl App {
                 NoteAct::Table(id, pick, cell) => {
                     self.apply_table_pick(ui.ctx(), id, pick, cell);
                 }
-                NoteAct::Delete(id) => {
-                    let kind = self
-                        .notes
-                        .iter()
-                        .find(|n| n.id == id)
-                        .map(|n| (n.is_image(), n.is_table(), n.is_text_box()));
-                    self.push_undo();
-                    self.notes.retain(|n| n.id != id);
-                    // Its links go with it: the next note may get its number.
-                    self.refresh_note_feeds();
-                    self.note_textures.remove(&id);
-                    if self.note_cell.is_some_and(|c| c.0 == id) {
-                        self.note_cell = None;
-                    }
-                    // Its text history must not come back in a later note with this id.
-                    ui.ctx().data_mut(|d| {
-                        d.remove::<egui::text_edit::TextEditState>(Id::unique(("note-text", id)))
-                    });
-                    self.status = t(
-                        lang,
-                        match kind {
-                            Some((true, ..)) => "이미지를 삭제했습니다.",
-                            Some((_, true, _)) => "표를 삭제했습니다.",
-                            Some((.., true)) => "텍스트를 삭제했습니다.",
-                            _ => "메모지를 삭제했습니다.",
-                        },
-                    )
-                    .to_string();
-                    self.mark_dirty();
-                }
+                NoteAct::Delete(id) => self.delete_note(id),
             }
         }
     }
@@ -3673,6 +3690,15 @@ impl App {
             self.file_dialogs
                 .ask(crate::filedialog::FileFor::CanvasImage(at), lang);
         }
+        ui.menu_button(t(lang, "음성·동영상 파일 추가"), |ui| {
+            for (label, analyze) in [("분석 프롬프트와 함께…", true), ("파일만…", false)]
+            {
+                if menu_item(ui, true, t(lang, label), "") {
+                    self.file_dialogs
+                        .ask(crate::filedialog::FileFor::CanvasVoice(at, analyze), lang);
+                }
+            }
+        });
         if ui.button(t(lang, "녹음으로 문서 만들기")).clicked() {
             self.add_recording_doc_template(at);
             ui.close();
@@ -4123,6 +4149,7 @@ impl App {
                                 self.selected = hit.into_iter().collect();
                             }
                             self.band_start = None;
+                            self.drop_note_sel();
                         }
                     } else {
                         self.band_start = None;
@@ -4130,6 +4157,7 @@ impl App {
                 }
                 // Click empty space = deselect. Shift+click toggles just that card.
                 if bg.clicked() {
+                    self.drop_note_sel();
                     if shift {
                         if let Some(m) = ctx.pointer_latest_pos() {
                             let mouse_xy = [m.x, m.y];
@@ -5508,19 +5536,21 @@ impl App {
                     .stick_to_bottom(follow)
                     .show(ui, |ui| {
                         let view = ui.clip_rect().expand(200.0);
+                        let guess = crate::rightpage::guess_height(ids.len(), known.values());
                         for id in ids {
                             let Some(node) = at.get(&id).and_then(|&i| self.nodes.get(i)) else {
                                 continue;
                             };
                             let top = ui.cursor().min.y;
-                            if let Some(h) = known.get(&id).copied()
+                            let measured = known.get(&id).copied();
+                            if let Some(h) = measured.or(guess)
                                 && (top + h < view.min.y || top > view.max.y)
                             {
                                 // Measured with the gap after it, which the space gets again.
                                 let gap = ui.spacing().item_spacing.y;
                                 let space = (h - gap).max(0.0);
                                 ui.allocate_space(egui::vec2(ui.available_width(), space));
-                                heights.insert(id, h);
+                                heights.extend(measured.map(|h| (id, h)));
                                 continue;
                             }
                             ui.horizontal(|ui| {
@@ -5934,12 +5964,14 @@ impl App {
                 self.nodes[index]
                     .inputs
                     .iter()
+                    .take(LINK_ROWS_SHOWN)
                     .filter_map(|id| source(id).map(|n| (n.id, n.title.clone())))
                     .collect()
             };
             let peer_preview: HashMap<usize, String> = self.nodes[index]
                 .inputs
                 .iter()
+                .take(LINK_ROWS_SHOWN)
                 .filter_map(|id| source(id).map(|n| (n.id, n.output.chars().take(150).collect())))
                 .collect();
             let has_after = {

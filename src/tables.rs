@@ -825,7 +825,8 @@ impl App {
         {
             self.table_clear(id, range);
         } else if take(&key(egui::Key::Escape, None, false)).is_some() {
-            self.table_sel = None;
+            // From the cells to the table itself: Delete twice then takes it out.
+            self.select_note(id);
         } else if take(&key(egui::Key::A, Some(false), true)).is_some() {
             self.table_sel = Some(crate::state::TableSel {
                 id,

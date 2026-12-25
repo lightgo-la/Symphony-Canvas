@@ -2375,6 +2375,107 @@ const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("만든 그림과 소리", "Made pictures and sounds"),
     ("폴더 열기", "Open folder"),
+    (
+        "복사한 노드가 너무 많습니다: {n}개 (한 번에 {max}개까지)",
+        "Too many copied nodes: {n} (up to {max} at once)",
+    ),
+    (
+        "유료 노드가 많아 시작 전에 확인합니다. {line} · 동시에 {c}개까지. 메뉴 → 실행에서 '그래도 실행'을 누르세요.",
+        "Many paid nodes, so please confirm first. {line} · up to {c} at once. Press 'Run anyway' in Menu → Run.",
+    ),
+    (
+        "시작 전 확인을 기다리는 실행이 있습니다",
+        "A run is waiting for you to confirm it",
+    ),
+    (
+        "노드 '{title}'에 들어갈 글이 너무 깁니다 (약 {tokens}토큰). AI가 한 번에 읽을 수 없으니 입력을 나누거나 줄이세요.",
+        "The text going into node '{title}' is too long (about {tokens} tokens). No AI can read it at once: split or shorten its inputs.",
+    ),
+    (
+        "[오류] 들어갈 글이 너무 깁니다 ({n}자). 보내지 않았습니다. 입력을 나누거나 줄이세요.",
+        "[error] The text to send is too long ({n} characters). Nothing was sent. Split or shorten the inputs.",
+    ),
+    ("외 {n}개", "{n} more"),
+    (
+        "제목·프롬프트·메모·표 검색 (Ctrl+F)",
+        "Search titles, prompts, memos & tables (Ctrl+F)",
+    ),
+    ("기록을 읽는 중…", "Reading the records…"),
+    ("파일을 여는 중…", "Opening the file…"),
+    ("결과 검색 (제목·출력)", "Search results (title, output)"),
+    ("클릭: 노드로 이동", "Click: go to node"),
+    ("개발자에게 의견 보내기", "Send feedback to the developer"),
+    (
+        "불편한 점이나 바라는 기능을 적어 주세요",
+        "What bothers you, or what would you like to have?",
+    ),
+    ("메일 앱으로 보내기", "Send with the mail app"),
+    ("Gmail로 보내기", "Send with Gmail"),
+    ("주소 복사", "Copy address"),
+    (
+        "앱 버전과 운영체제 이름이 함께 적힙니다. 메일에서 확인하고 보내세요.",
+        "The app version and the name of the operating system are added. Check the mail, then send it.",
+    ),
+    (
+        "(앞부분만 들어갔습니다. 전체 글은 클립보드에 있으니 여기에 붙여 넣으세요.)",
+        "(Only the start fits. The whole text is on the clipboard: paste it here.)",
+    ),
+    ("Symphony Canvas 의견", "Symphony Canvas feedback"),
+    (
+        "메일 작성 화면을 열었습니다. 확인하고 보내세요.",
+        "The mail is open. Check it and send it.",
+    ),
+    (
+        "메일 작성 화면을 열었습니다. 글이 길어 전체는 클립보드에 복사했으니 붙여 넣으세요.",
+        "The mail is open. The text is long, so all of it was copied to the clipboard: paste it there.",
+    ),
+    (
+        "새 판을 자동으로 받아 적용",
+        "Get and apply new versions automatically",
+    ),
+    (
+        "하루에 한 번 GitHub에서 새 판을 확인해 받아 두고, 앱을 닫을 때 바꿉니다. 받은 파일이 GitHub에 올라온 것과 같은지 확인합니다. 이 PC의 정보는 보내지 않습니다.",
+        "Once a day a new version is looked for on GitHub and fetched, and it takes its place as the app closes. The file is checked against the one on GitHub. Nothing about this PC is sent.",
+    ),
+    ("새 판 {v} 받아 적용", "Get and apply version {v}"),
+    (
+        "받아서 확인한 뒤 앱을 닫을 때 바꿉니다. 저장한 캔버스와 설정은 그대로 남습니다.",
+        "It is fetched and checked, then takes its place as the app closes. Your saved canvases and settings stay.",
+    ),
+    ("새 판 {v} 받는 중…", "Getting version {v}…"),
+    (
+        "지금 다시 시작해 새 판 {v} 쓰기",
+        "Restart now with version {v}",
+    ),
+    (
+        "앱을 닫으면 적용됩니다. 저장한 캔버스와 설정은 그대로 남습니다.",
+        "It takes its place as the app closes. Your saved canvases and settings stay.",
+    ),
+    (
+        "새 판 {v}을 받았습니다. 앱을 닫으면 적용됩니다.",
+        "Version {v} is here. It takes its place as the app closes.",
+    ),
+    (
+        "실행이 끝난 뒤에 다시 시작하세요.",
+        "Restart once the run has ended.",
+    ),
+    ("새 판 {v}(으)로 바꿨습니다.", "Now on version {v}."),
+    (
+        "새 판을 적용하지 못했습니다: {e}. 누르면 받는 곳을 브라우저로 엽니다.",
+        "The new version could not be applied: {e}. Press to open the download page in the browser.",
+    ),
+    (
+        "새 판을 내려받지 못했습니다",
+        "The new version could not be downloaded",
+    ),
+    (
+        "받은 파일이 GitHub에 올라온 것과 다릅니다",
+        "The file received differs from the one on GitHub",
+    ),
+    (
+        "앱이 있는 폴더에 쓸 수 없습니다",
+        "The app's folder cannot be written to",
+    ),
     ("쓰지 않는 파일 찾기", "Find unused files"),
     (
         "실행할 때마다 새 파일을 만들어 이 PC에 둡니다. 저장한 캔버스, 판 이력, 실행 기록 어디에도 나오지 않는 파일만 찾습니다.",
@@ -2778,10 +2879,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("자동 (숫자는 오른쪽)", "Auto (numbers to the right)"),
     ("작은 값부터 정렬", "Sort smallest first"),
     ("정렬·거르기", "Sort & filter"),
-    (
-        "제목·메모·표 검색 (Ctrl+F)",
-        "Search titles, notes and tables (Ctrl+F)",
-    ),
     ("첫 행은 머리글", "First row is a header"),
     (
         "출력의 표를 캔버스에 놓기",
@@ -2961,6 +3058,16 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("표 {c}열 × {r}행", "Table: {c} columns × {r} rows"),
     ("크기를 고르세요", "Pick a size"),
     ("여기에 이미지 추가", "Add a picture here"),
+    ("음성·동영상 파일 추가", "Add audio or video file"),
+    ("파일만…", "File only…"),
+    ("분석 프롬프트와 함께…", "With an analysis prompt…"),
+    ("내용 분석", "Content analysis"),
+    (
+        "분석 프롬프트를 연결했습니다. 실행하면 받아 적은 글을 분석합니다.",
+        "Linked an analysis prompt. Run it to analyze the transcript.",
+    ),
+    ("음성·동영상 파일", "Audio and video files"),
+    ("소리 꺼내는 중", "taking the sound out"),
     ("이미지 추가", "Add picture"),
     (
         "파일에서 고르기 · 캡처한 화면은 캔버스에서 Ctrl+V",
@@ -4490,7 +4597,6 @@ const EN_TABLE: &[(&str, &str)] = &[
         "클릭: 연결 끊기 · 우클릭: 메뉴",
         "Click: unlink · right-click: menu",
     ),
-    ("클릭: 노드로 이동", "Click: go to node"),
     // 12-19 i18n-core: the second meanings of keys that had two English values (the first
     // entry won, so these never showed).
     ("연결선 끊기", "Unlink"),

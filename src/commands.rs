@@ -57,6 +57,7 @@ pub(crate) enum Cmd {
     Text,
     Table,
     Image,
+    Voice,
     Duplicate,
     Rename,
     EditPrompt,
@@ -408,6 +409,7 @@ pub(crate) static TABLE: LazyLock<Vec<Spec>> = LazyLock::new(|| {
     add(g, Cmd::Text, "text", "", Canvas, "W");
     add(g, Cmd::Table, "table", "", Canvas, "C");
     add(g, Cmd::Image, "image", "", Canvas, "F");
+    add(g, Cmd::Voice, "voice", "", Canvas, "");
     add(g, Cmd::Duplicate, "duplicate", "Ctrl+D", Canvas, "D");
     add(g, Cmd::Rename, "rename", "F2", Plain, "T");
     add(g, Cmd::EditPrompt, "edit-prompt", "Enter", Plain, "P");
@@ -588,6 +590,7 @@ impl Cmd {
             Cmd::Text => t(lang, "텍스트 추가"),
             Cmd::Table => t(lang, "표 추가"),
             Cmd::Image => t(lang, "이미지 추가"),
+            Cmd::Voice => t(lang, "음성·동영상 파일 추가"),
             Cmd::Duplicate => t(lang, "선택 복제"),
             Cmd::Rename => t(lang, "선택한 노드 제목 편집"),
             Cmd::EditPrompt => t(lang, "선택한 노드 프롬프트 편집"),
@@ -832,9 +835,9 @@ impl App {
             | Cmd::Simple
             | Cmd::Picture
             | Cmd::ImageOnly
-            | Cmd::Delete
             | Cmd::Group
             | Cmd::SlotSave(_) => none(),
+            Cmd::Delete => none().filter(|_| self.note_sel.is_none()),
             Cmd::Rename
             | Cmd::EditPrompt
             | Cmd::RunFrom
@@ -960,6 +963,9 @@ impl App {
             Cmd::Image => self
                 .file_dialogs
                 .ask(crate::filedialog::FileFor::CanvasImage(None), lang),
+            Cmd::Voice => self
+                .file_dialogs
+                .ask(crate::filedialog::FileFor::CanvasVoice(None, true), lang),
             Cmd::Duplicate => {
                 let ids = self.selected_in_order();
                 self.clone_nodes(&ids);

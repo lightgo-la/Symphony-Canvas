@@ -46,7 +46,7 @@ pub struct Ctx<'a> {
 
 impl Ctx<'_> {
     /// A progress word in the UI's language.
-    fn word(&self, key: &'static str) -> &'static str {
+    pub(crate) fn word(&self, key: &'static str) -> &'static str {
         crate::i18n::t(self.lang, key)
     }
 
@@ -1279,6 +1279,7 @@ impl SttJob {
         };
         let mut texts = Vec::new();
         let mut bill = Bill::default();
+        let mut last_model = String::new();
         for (i, file) in files.iter().enumerate() {
             let path = PathBuf::from(file);
             let name = speech::file_label(&path);
@@ -1287,7 +1288,14 @@ impl SttJob {
             }
             // One recording that fails fails the node: minutes from part of a meeting would
             // read as the whole of it. What the recordings before it cost stays billed.
-            let heard = match self.one(&ctx, &path) {
+            // A video goes as its sound alone (`filmsound`).
+            let sound = match crate::filmsound::of(&ctx, &path) {
+                Ok(s) => s,
+                Err(e) => return JobResult::Error(self.spent(e, bill)),
+            };
+            let path = sound.as_ref().map_or(path.as_path(), |s| s.path());
+            last_model = self.gemini_for(path).to_string();
+            let heard = match self.one(&ctx, path) {
                 Ok(h) => h,
                 Err(e) => return JobResult::Error(self.spent(e, bill)),
             };
@@ -1311,12 +1319,7 @@ impl SttJob {
         let (usage, cost) = self.charge(&bill);
         let model = match self.engine {
             // The one that heard the last recording, when two shared them.
-            SttEngine::Gemini => files
-                .last()
-                .map_or(self.gemini_model.as_str(), |f| {
-                    self.gemini_for(Path::new(f))
-                })
-                .to_string(),
+            SttEngine::Gemini => last_model,
             SttEngine::OpenAi => self.speech.openai_model.clone(),
             SttEngine::ElevenLabs => self.speech.eleven.stt_model.trim().to_string(),
             engine => engine.label().to_string(),
@@ -1430,6 +1433,15 @@ pub(crate) fn minutes_prompt(lang: crate::i18n::Lang) -> String {
     lang.instruction(
         MINUTES_PROMPT,
         "Write meeting minutes from the previous node's transcript. Do not make up anything the transcript does not hold; where it cannot tell, write 'to be confirmed'.\n\n# (a title that fits the meeting)\n## Attendees\n## Summary\n## Decisions\n## Action items\n## Next meeting\n## Open questions\n\n- List only the attendees the transcript shows.\n- Keep the summary to 3-5 lines.\n- Give each action item its owner and due date.\n- Where the transcript shows who '화자 N' (speaker N) is, use the name; otherwise keep '화자 N'.",
+        true,
+    )
+}
+/// The prompt written beside a recording added to the canvas, for the screen's language
+/// (`minutes_prompt`): a start to be edited.
+pub(crate) fn analysis_prompt(lang: crate::i18n::Lang) -> String {
+    lang.instruction(
+        "앞 노드의 녹취록을 분석하세요. 녹취록에 없는 내용은 지어내지 말고, 알 수 없으면 '확인 필요'라고 쓰세요.\n\n## 핵심 요약\n## 주요 주제\n## 화자별 의견\n## 결정 사항과 할 일\n## 더 확인할 점\n\n- 핵심 요약은 3~5줄로 쓰세요.\n- 중요한 내용은 녹취록의 말을 짧게 인용해 근거를 보여 주세요.",
+        "Analyze the previous node's transcript. Do not make up anything the transcript does not hold; where it cannot tell, write 'to be confirmed'.\n\n## Summary\n## Main topics\n## What each speaker thinks\n## Decisions and action items\n## To check further\n\n- Keep the summary to 3-5 lines.\n- Support the important points with short quotes from the transcript.",
         true,
     )
 }
@@ -1797,6 +1809,69 @@ impl crate::state::App {
         self.status = crate::i18n::t(lang, "노드 '{title}' {kind} 생성 중…")
             .replace("{title}", &node.title)
             .replace("{kind}", crate::i18n::t(lang, "오디오"));
+    }
+
+    /// Recordings picked for the canvas: one speech-to-text node with them, at `at` (else a
+    /// free spot), and with `analyze` a prompt linked after it. One undo step.
+    pub(crate) fn add_voice_files(
+        &mut self,
+        paths: Vec<String>,
+        at: Option<[f32; 2]>,
+        analyze: bool,
+    ) {
+        use crate::i18n::t;
+        use crate::node::{NodeMode, PromptNode};
+        let lang = self.config.lang;
+        // A name typed in the dialog can be any file.
+        if !paths.iter().any(|p| speech::is_audio(p)) {
+            self.status = t(lang, "음성 → 텍스트 노드는 녹음 파일만 받습니다").to_string();
+            return;
+        }
+        let asked = paths.len();
+        let id = self.next_id;
+        let title = match paths.as_slice() {
+            [one] => crate::attach::file_name(one),
+            _ => t(lang, "음성 → 텍스트").to_string(),
+        };
+        // add_node takes the undo snapshot itself.
+        self.add_node(title, String::new(), true);
+        let mut pos = [0.0, 0.0];
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+            node.mode = NodeMode::Transcribe;
+            node.pos = at.unwrap_or(node.pos);
+            pos = node.pos;
+        }
+        self.attach_files(id, paths);
+        self.selected = [id].into_iter().collect();
+        if analyze {
+            let mut ask = PromptNode::new(
+                id + 1,
+                t(lang, "내용 분석").to_string(),
+                analysis_prompt(lang),
+                true,
+                [pos[0] + 380.0, pos[1]],
+            );
+            ask.add_input(id);
+            ask.input_scope = crate::node::InputScope::Direct;
+            self.nodes.push(ask);
+            self.next_id = id + 2;
+            self.selected.insert(id + 1);
+        }
+        // A file left out keeps its reason on the status line.
+        let took = self.nodes.iter().find(|n| n.id == id);
+        if took.is_some_and(|n| n.attachments.len() == asked) {
+            self.status = t(
+                lang,
+                if analyze {
+                    "분석 프롬프트를 연결했습니다. 실행하면 받아 적은 글을 분석합니다."
+                } else {
+                    "음성 → 텍스트 노드를 만들었습니다. 실행하면 녹음을 받아 적습니다."
+                },
+            )
+            .to_string();
+        }
+        self.reveal(pos);
+        self.mark_dirty();
     }
 
     /// "녹음으로 문서 만들기": speech to text → meeting minutes → a Word file in Documents,
@@ -2886,6 +2961,107 @@ mod tests {
             fake.requests().is_empty(),
             "uploaded before a person looked"
         );
+    }
+
+    /// A video added with its prompt: the engine is sent its sound alone, as a 16 kHz WAV,
+    /// and the prompt gets what was heard. Nothing is left in the temp folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_video_is_heard_and_analyzed() {
+        for engine in [SttEngine::OpenAi, SttEngine::Rtzr] {
+            let fake = services(engine);
+            let dir = TempDir::new(&format!("film_{engine:?}"));
+            let film = dir.file("발표 영상.mp4", include_bytes!("testdata/clip.mp4"));
+            let mut app = new_app();
+            set_engine(&mut app, engine, &fake.base);
+            app.add_voice_files(vec![film], None, true);
+            let ask = app.nodes.last_mut().unwrap();
+            ask.provider = Some(Provider::Gnani);
+            let (ask, voice) = (ask.id, ask.inputs[0]);
+            app.spawn_generate(voice);
+            until_done(&mut app, voice);
+            let heard = &app.nodes.iter().find(|n| n.id == voice).unwrap().output;
+            assert!(heard.contains("예산은 천만 원"), "{engine:?}: {heard}");
+            let sent = fake
+                .requests()
+                .into_iter()
+                .find_map(|r| r.part_bytes("file"))
+                .unwrap();
+            let info = speech::wav_info_bytes(&sent).expect("not a WAV");
+            assert_eq!((info.rate, info.channels, info.bits), (16_000, 1, 16));
+            assert!((info.seconds() - 2.0).abs() < 0.2, "{}", info.seconds());
+            assert!(
+                sent[info.data_start as usize..].iter().any(|b| *b != 0),
+                "silence was sent"
+            );
+            app.spawn_generate(ask);
+            until_done(&mut app, ask);
+            let answer = &app.nodes.iter().find(|n| n.id == ask).unwrap().output;
+            assert!(answer.contains("예산은 천만 원"), "{engine:?}: {answer}");
+        }
+    }
+
+    /// What this PC takes the sound out of, and how fast: every file in `FILM_DIR`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads the videos in FILM_DIR"]
+    fn live_videos_give_their_sound() {
+        let ctx = Ctx {
+            deadline: Instant::now() + Duration::from_secs(120),
+            stop: &|| false,
+            progress: &|_| {},
+            pace: Pace::for_app(),
+            diarize: false,
+            language: String::new(),
+            keywords: Vec::new(),
+            secrets: Vec::new(),
+            lang: crate::i18n::Lang::Ko,
+        };
+        for file in std::fs::read_dir(std::env::var("FILM_DIR").unwrap()).unwrap() {
+            let path = file.unwrap().path();
+            let start = Instant::now();
+            let got = crate::filmsound::of(&ctx, &path)
+                .map(|s| s.map(|s| speech::wav_info_file(s.path()).unwrap().seconds()));
+            println!("{}: {got:?} in {:?}", path.display(), start.elapsed());
+        }
+    }
+
+    /// Alone with its engine: `filmsound` in each way it can end.
+    #[cfg(windows)]
+    #[test]
+    fn a_video_without_sound_is_told_and_an_unreadable_one_goes_as_it_is() {
+        let dir = TempDir::new("film_ends");
+        let silent = dir.file("무음.mp4", include_bytes!("testdata/silent.mp4"));
+        let broken = dir.file("깨짐.mp4", b"not a video");
+        let clip = dir.file("clip.mp4", include_bytes!("testdata/clip.mp4"));
+        let ctx = |stop: &'static dyn Fn() -> bool| Ctx {
+            deadline: Instant::now() + Duration::from_secs(60),
+            stop,
+            progress: &|_| {},
+            pace: Pace::for_app(),
+            diarize: false,
+            language: String::new(),
+            keywords: Vec::new(),
+            secrets: Vec::new(),
+            lang: crate::i18n::Lang::Ko,
+        };
+        let go = ctx(&|| false);
+        let take = |ctx: &Ctx<'_>, p: &str| crate::filmsound::of(ctx, Path::new(p));
+        match take(&go, &silent) {
+            Err(JobError::Other(m)) => assert_eq!(m, "무음.mp4: 녹음에 소리가 없습니다"),
+            Err(e) => panic!("{e:?}"),
+            Ok(s) => panic!("taken: {}", s.is_some()),
+        }
+        assert!(take(&go, &broken).unwrap().is_none());
+        assert!(matches!(
+            take(&ctx(&|| true), &clip),
+            Err(JobError::Cancelled)
+        ));
+        let sound = take(&go, &clip).unwrap().unwrap();
+        let wav = sound.path().to_path_buf();
+        assert!(wav.is_file());
+        drop(sound);
+        assert!(!wav.parent().unwrap().exists(), "left behind");
     }
 
     /// A recording given to a model node is refused with where it belongs (it used to be

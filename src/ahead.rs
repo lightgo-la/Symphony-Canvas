@@ -274,7 +274,8 @@ impl App {
     /// or files has its text from there.
     fn blanks_in(&self, targets: &[usize]) -> Vec<(usize, String)> {
         let mut out: Vec<(usize, String)> = Vec::new();
-        for n in self.nodes.iter().filter(|n| targets.contains(&n.id)) {
+        let its: std::collections::HashSet<usize> = targets.iter().copied().collect();
+        for n in self.nodes.iter().filter(|n| its.contains(&n.id)) {
             if !(n.inputs.is_empty() && n.attachments.is_empty() && n.context.is_empty()) {
                 continue;
             }

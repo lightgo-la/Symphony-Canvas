@@ -3394,7 +3394,53 @@ pub fn find_free_spot(want: [f32; 2], size: [f32; 2], taken: &[[f32; 4]], margin
             }
         }
     }
-    want
+    // Cards all around, as in the middle of a big tiled board: beside all of them, on the
+    // side nearest to `want` (it was laid over four of them).
+    let bounds = taken
+        .iter()
+        .fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, t| {
+            [
+                b[0].min(t[0]),
+                b[1].min(t[1]),
+                b[2].max(t[2]),
+                b[3].max(t[3]),
+            ]
+        });
+    let gap = margin + 1.0;
+    let sides = [
+        [bounds[2] + gap, want[1]],
+        [want[0], bounds[3] + gap],
+        [bounds[0] - gap - size[0], want[1]],
+        [want[0], bounds[1] - gap - size[1]],
+    ];
+    let far = |p: &[f32; 2]| (p[0] - want[0]).abs() + (p[1] - want[1]).abs();
+    sides
+        .into_iter()
+        .filter(|p| p[0].is_finite() && p[1].is_finite())
+        .min_by(|a, b| far(a).total_cmp(&far(b)))
+        .unwrap_or(want)
+}
+
+/// Where `query` (lower case) is in `text`, whatever the case of the letters there.
+pub fn find_words(text: &str, query: &str) -> Option<std::ops::Range<usize>> {
+    let first = query.chars().next()?;
+    // Letters without case (Korean, digits): as they are.
+    if query.chars().all(|c| c.to_lowercase().eq(c.to_uppercase())) {
+        return text.find(query).map(|at| at..at + query.len());
+    }
+    let same = |c: char, q: char| c == q || (c != q && c.to_lowercase().next() == Some(q));
+    text.char_indices().find_map(|(at, c)| {
+        if !same(c, first) {
+            return None;
+        }
+        let mut here = text[at..].char_indices();
+        let mut end = at;
+        for q in query.chars() {
+            let (i, c) = here.next().filter(|(_, c)| same(*c, q))?;
+            end = at + i + c.len_utf8();
+        }
+        Some(at..end)
+    })
 }
 
 /// Snaps the dragged card to neighbor card edges like a magnet.

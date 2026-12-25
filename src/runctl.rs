@@ -77,6 +77,34 @@ pub(crate) struct BatchSlot {
     pub(crate) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Bytes of text handed in as one batch: the API takes 256 MB at most, and past it refused
+/// all of them (5,000 nodes with 48 KB of earlier answers each).
+pub(crate) const BATCH_BYTES: usize = 150 << 20;
+
+/// `slots` in batches of `most` bytes; one longer than that goes alone.
+pub(crate) fn batch_parts(slots: Vec<BatchSlot>, most: usize) -> Vec<Vec<BatchSlot>> {
+    let mut parts: Vec<Vec<BatchSlot>> = Vec::new();
+    let mut used = 0;
+    for slot in slots {
+        let req = &slot.req;
+        let size = req.prompt.len()
+            + req.system.len()
+            + req.context.iter().map(|c| c.text.len()).sum::<usize>()
+            + req.images.iter().map(|i| i.data.len()).sum::<usize>();
+        match parts.last_mut() {
+            Some(part) if used + size <= most => {
+                used += size;
+                part.push(slot);
+            }
+            _ => {
+                used = size;
+                parts.push(vec![slot]);
+            }
+        }
+    }
+    parts
+}
+
 /// A batch that answers from a recorded run where nothing changed.
 #[derive(Clone, Debug)]
 pub(crate) struct Replay {
@@ -84,6 +112,16 @@ pub(crate) struct Replay {
     /// A node the record has no answer for fails instead of running for real.
     pub(crate) offline: bool,
 }
+
+/// The record opened in the history window with every node's output, and the one before it:
+/// read aside, and no other (30 runs of 5,000 answers were gigabytes read at once).
+pub(crate) struct WholeRun {
+    pub(crate) id: String,
+    pub(crate) rx: Option<std::sync::mpsc::Receiver<WholePair>>,
+    pub(crate) got: WholePair,
+}
+
+type WholePair = (Option<RunRecord>, Option<RunRecord>);
 
 /// A batch the cost estimate held back, kept so "run anyway" can start it as asked.
 #[derive(Clone, Debug, PartialEq)]
@@ -105,7 +143,17 @@ pub(crate) struct BlockedStart {
     pub(crate) vars: Option<Vec<RunVar>>,
     /// The record of the resumed run, closed once the run starts.
     pub(crate) resumed: Option<String>,
+    /// What it was held for, when that is not the limit on its cost.
+    pub(crate) why: Option<String>,
 }
+
+/// Paid nodes in one run started by hand from which it is asked about first: with no limit
+/// set, one press started 5,000 paid calls (12-25).
+pub(crate) const ASK_FROM: usize = 200;
+/// Tokens no model reads at once.
+pub(crate) const TOO_LONG_TOKENS: u64 = 1_000_000;
+/// Characters no model reads at once, whatever the language.
+pub(crate) const TOO_LONG_CHARS: usize = 4_000_000;
 
 /// A stopped job that may still say what it cost: the provider bills what was sent.
 pub(crate) struct LateBill {
@@ -211,6 +259,9 @@ pub(crate) struct RunCtl {
     /// History window: the records listed and the one opened.
     pub(crate) history: Option<Vec<std::sync::Arc<RunRecord>>>,
     pub(crate) history_pick: Option<String>,
+    /// The list being read, and the opened record with its outputs.
+    pub(crate) history_job: Option<std::sync::mpsc::Receiver<Vec<std::sync::Arc<RunRecord>>>>,
+    pub(crate) history_whole: Option<WholeRun>,
     pub(crate) history_open: bool,
     /// Run variable editor window.
     pub(crate) vars_open: bool,
@@ -301,9 +352,9 @@ pub(crate) struct RunCtl {
     writer: Option<RecordWriter>,
 }
 
-/// The record writer thread and the way to hand it (path, text) pairs.
+/// The record writer thread and the way to hand it writes.
 type RecordWriter = (
-    std::sync::mpsc::Sender<(PathBuf, String)>,
+    std::sync::mpsc::Sender<RecordWrite>,
     std::thread::JoinHandle<()>,
 );
 
@@ -410,32 +461,41 @@ impl RunCtl {
     /// Writes a record without holding up the frame: one writer thread keeps the order.
     /// Tests write at once so they can read it back.
     pub(crate) fn write(&mut self, path: PathBuf, json: String) {
+        self.hand(RecordWrite::Whole(path, json));
+    }
+
+    /// Adds a step to the record at `path`.
+    pub(crate) fn write_step(&mut self, path: PathBuf, step: RunStep) {
+        self.hand(RecordWrite::Step(path, step));
+    }
+
+    fn hand(&mut self, write: RecordWrite) {
         if cfg!(test) {
-            write_file(&path, &json);
+            write.run();
             return;
         }
-        // Sent, not copied: a failed send hands the text back.
-        let (path, json) = match &self.writer {
-            Some((tx, _)) => match tx.send((path, json)) {
+        // Sent, not copied: a failed send hands it back.
+        let write = match &self.writer {
+            Some((tx, _)) => match tx.send(write) {
                 Ok(()) => return,
                 Err(std::sync::mpsc::SendError(back)) => back,
             },
-            None => (path, json),
+            None => write,
         };
-        let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, String)>();
+        let (tx, rx) = std::sync::mpsc::channel::<RecordWrite>();
         let spawned = std::thread::Builder::new()
             .name("run-records".to_string())
             .spawn(move || {
-                while let Ok((path, json)) = rx.recv() {
-                    write_file(&path, &json);
+                while let Ok(write) = rx.recv() {
+                    write.run();
                 }
             });
         match spawned {
-            Ok(handle) => match tx.send((path, json)) {
+            Ok(handle) => match tx.send(write) {
                 Ok(()) => self.writer = Some((tx, handle)),
-                Err(std::sync::mpsc::SendError((path, json))) => write_file(&path, &json),
+                Err(std::sync::mpsc::SendError(write)) => write.run(),
             },
-            Err(_) => write_file(&path, &json),
+            Err(_) => write.run(),
         }
     }
 
@@ -448,16 +508,51 @@ impl RunCtl {
     }
 }
 
+/// One write for the record thread.
+enum RecordWrite {
+    Whole(PathBuf, String),
+    Step(PathBuf, RunStep),
+}
+
+impl RecordWrite {
+    fn run(self) {
+        match self {
+            Self::Whole(path, json) => write_record(&path, &json),
+            Self::Step(path, step) => {
+                use std::io::Write;
+                let Ok(line) = serde_json::to_string(&step) else {
+                    return;
+                };
+                // A line of its own whatever the one before it was cut to.
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(steps_path(&path))
+                    .and_then(|mut f| f.write_all(format!("\n{line}\n").as_bytes()));
+            }
+        }
+    }
+}
+
+/// Writes a record whole; the steps after the one before it are in it.
+pub(crate) fn write_record(path: &Path, json: &str) {
+    if write_file(path, json) {
+        let _ = std::fs::remove_file(steps_path(path));
+    }
+}
+
 /// Writes a file of the app's own folder, whole or not at all.
-pub(crate) fn write_file(path: &Path, json: &str) {
+pub(crate) fn write_file(path: &Path, json: &str) -> bool {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     // Whole or nothing: a reader (resume on the next start) never sees half a file.
     let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, path).is_err() {
+    let done = std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, path).is_ok();
+    if !done {
         let _ = std::fs::remove_file(&tmp);
     }
+    done
 }
 
 // ── Retries ─────────────────────────────────────────────────────
@@ -763,9 +858,29 @@ pub struct RunRecord {
     /// offered it and ran every node again, paid twice.
     #[serde(default)]
     pub pid: u32,
+    /// Counts the whole writes: the steps beside the file (see `RunStep`) go with the
+    /// write they came after, and with no other.
+    #[serde(default)]
+    pub rev: u64,
     /// Where each node's entry is in `nodes` (memory only, see `put`).
     #[serde(skip)]
     pub at: HashMap<usize, usize>,
+    /// Nodes whose entry changed since the last write (memory only).
+    #[serde(skip)]
+    pub fresh: Vec<usize>,
+}
+
+/// What changed in a running record since its last write: a line in the file beside it.
+/// Written whole each second, the record of 5,000 long answers was 97 MB a second, 70 ms of
+/// it on the window's thread, and hundreds of gigabytes over the run (12-25).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct RunStep {
+    rev: u64,
+    nodes: Vec<RunNode>,
+    done: Vec<usize>,
+    failed: Vec<usize>,
+    running: Vec<usize>,
+    extra: (f64, u64),
 }
 
 /// One Message Batch of a run and the nodes it answers.
@@ -861,8 +976,62 @@ impl RunRecord {
         }
     }
 
+    /// The changes since the last write, taking the batch's lists as they are now. None when
+    /// they are not the written ones with more at the end (a judge sent work back, a card
+    /// was deleted): the whole record is written then.
+    pub fn step(
+        &mut self,
+        queue: &[usize],
+        done: &[usize],
+        failed: &[usize],
+        running: Vec<usize>,
+        extra: (f64, u64),
+    ) -> Option<RunStep> {
+        if self.rev == 0
+            || self.queue != queue
+            || !done.starts_with(&self.done)
+            || !failed.starts_with(&self.failed)
+        {
+            return None;
+        }
+        let changed: HashSet<usize> = self.fresh.drain(..).collect();
+        let step = RunStep {
+            rev: self.rev,
+            nodes: self
+                .nodes
+                .iter()
+                .filter(|n| changed.contains(&n.id))
+                .cloned()
+                .collect(),
+            done: done[self.done.len()..].to_vec(),
+            failed: failed[self.failed.len()..].to_vec(),
+            running,
+            extra,
+        };
+        self.done.extend(&step.done);
+        self.failed.extend(&step.failed);
+        self.running.clone_from(&step.running);
+        self.extra = extra;
+        Some(step)
+    }
+
+    /// Puts a step written after this record into it.
+    fn take_step(&mut self, step: RunStep) {
+        if step.rev != self.rev {
+            return;
+        }
+        for n in step.nodes {
+            self.put(n);
+        }
+        self.done.extend(step.done);
+        self.failed.extend(step.failed);
+        self.running = step.running;
+        self.extra = step.extra;
+    }
+
     /// Records (or replaces) one node's result.
     pub fn put(&mut self, node: RunNode) {
+        self.fresh.push(node.id);
         // Found by id: a scan of every entry for each finished node was nodes² over a run.
         if self.at.len() != self.nodes.len() {
             self.at = self
@@ -899,6 +1068,7 @@ impl RunRecord {
                 if let Some(c) = cost {
                     *entry.cost.get_or_insert(0.0) += c;
                 }
+                self.fresh.push(card.id);
             }
             None => self.put(card),
         }
@@ -920,17 +1090,13 @@ impl RunRecord {
     /// The nodes it ran are still on this canvas under the same titles, so resuming it
     /// lands on the right cards.
     pub fn matches(&self, nodes: &[PromptNode]) -> bool {
+        let titles: HashMap<usize, &str> = nodes.iter().map(|n| (n.id, n.title.as_str())).collect();
         !self.queue.is_empty()
+            && self.queue.iter().all(|id| titles.contains_key(id))
             && self
-                .queue
+                .nodes
                 .iter()
-                .all(|id| nodes.iter().any(|n| n.id == *id))
-            && self.nodes.iter().all(|r| {
-                nodes
-                    .iter()
-                    .find(|n| n.id == r.id)
-                    .is_some_and(|n| n.title == r.title)
-            })
+                .all(|r| titles.get(&r.id).is_some_and(|title| *title == r.title))
     }
 
     /// It stopped without ending: offer to go on.
@@ -1010,9 +1176,39 @@ fn record_files(dir: &Path) -> Vec<PathBuf> {
     keyed.into_iter().map(|(_, p)| p).collect()
 }
 
+/// The file of a running record's steps, beside it.
+pub fn steps_path(path: &Path) -> PathBuf {
+    path.with_extension("steps")
+}
+
+/// A record with the steps written after it.
 pub fn load_record(path: &Path) -> Option<RunRecord> {
     let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
+    let mut rec: RunRecord = serde_json::from_str(&text).ok()?;
+    if let Ok(bytes) = std::fs::read(steps_path(path)) {
+        // Line by line: the last one may be half a line (the power went), and the node it
+        // was of runs again.
+        for line in bytes.split(|b| *b == b'\n') {
+            if let Ok(step) = serde_json::from_slice::<RunStep>(line) {
+                rec.take_step(step);
+            }
+        }
+        rec.fresh.clear();
+    }
+    Some(rec)
+}
+
+/// When a record was last written and how long it is, its steps included.
+fn record_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let of = |p: &Path| {
+        let m = std::fs::metadata(p).ok()?;
+        Some((m.modified().ok()?, m.len()))
+    };
+    let (at, len) = of(path)?;
+    Some(match of(&steps_path(path)) {
+        Some((later, more)) => (at.max(later), len + more),
+        None => (at, len),
+    })
 }
 
 /// Up to `max` records, newest first. Unreadable files are skipped.
@@ -1028,9 +1224,7 @@ pub fn list_records(dir: &Path, max: usize) -> Vec<RunRecord> {
 /// Records already read, by file, with the file's (modified, length) when read.
 type KeptRecords = std::sync::Mutex<HashMap<PathBuf, (SystemTime, u64, std::sync::Arc<RunRecord>)>>;
 
-/// Whole records, for the history window (forgotten when it closes).
-static KEPT_WHOLE: std::sync::LazyLock<KeptRecords> = std::sync::LazyLock::new(Default::default);
-/// Records without their outputs, for estimates (small, so kept).
+/// Records without their outputs, for estimates and the history's list (small, so kept).
 static KEPT_HEADS: std::sync::LazyLock<KeptRecords> = std::sync::LazyLock::new(Default::default);
 
 /// `list_records` through `kept`: a file not written since it was read is not read again.
@@ -1050,10 +1244,7 @@ fn kept_records(
         if out.len() >= max {
             break;
         }
-        let Some(stamp) = std::fs::metadata(&p)
-            .ok()
-            .and_then(|m| Some((m.modified().ok()?, m.len())))
-        else {
+        let Some(stamp) = record_stamp(&p) else {
             continue;
         };
         listed.insert(p.clone());
@@ -1081,25 +1272,29 @@ fn kept_records(
     out
 }
 
-/// Up to `max` records, newest first, read again only when written since.
-pub fn list_records_kept(dir: &Path, max: usize) -> Vec<std::sync::Arc<RunRecord>> {
-    kept_records(&KEPT_WHOLE, dir, max, false)
-}
-
-/// `list_records_kept` with each node's output left out (what estimates read).
+/// Up to `max` records, newest first, each node's output left out, read again only when
+/// written since.
 pub fn list_record_heads(dir: &Path, max: usize) -> Vec<std::sync::Arc<RunRecord>> {
     kept_records(&KEPT_HEADS, dir, max, true)
 }
 
-/// Lets the whole records go (the history window closed).
-pub fn forget_kept_records() {
-    KEPT_WHOLE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+/// Most the records may take on the disk together, as a document's versions: 30 runs of
+/// 5,000 long answers were 3 GB.
+pub const RECORDS_BYTES: u64 = 1 << 30;
+
+/// Keeps the newest `keep` record files, within `RECORDS_BYTES` (the newest always).
+pub fn prune(dir: &Path, keep: usize) {
+    prune_to(dir, keep, RECORDS_BYTES);
 }
 
-/// Keeps the newest `keep` record files.
-pub fn prune(dir: &Path, keep: usize) {
-    for old in record_files(dir).into_iter().skip(keep) {
-        let _ = std::fs::remove_file(old);
+fn prune_to(dir: &Path, keep: usize, bytes: u64) {
+    let mut used = 0u64;
+    for (i, file) in record_files(dir).into_iter().enumerate() {
+        used = used.saturating_add(record_stamp(&file).map_or(0, |s| s.1));
+        if i >= keep || (i > 0 && used > bytes) {
+            let _ = std::fs::remove_file(steps_path(&file));
+            let _ = std::fs::remove_file(file);
+        }
     }
 }
 
@@ -1246,15 +1441,14 @@ mod tests {
         };
         write("20260101-000000-aa", "첫 답");
         write("20260102-000000-aa", "둘째 답");
+        let cache = KeptRecords::default();
+        let list_records_kept = |dir: &Path, max| kept_records(&cache, dir, max, false);
         let first = list_records_kept(&dir, 10);
         assert_eq!(first.len(), 2);
         let again = list_records_kept(&dir, 10);
-        // Another test that lists its own folder lets these go: one look that kept them does.
         let kept = |i: usize| {
-            (0..50).any(|_| {
-                let (a, b) = (list_records_kept(&dir, 10), list_records_kept(&dir, 10));
-                std::sync::Arc::ptr_eq(&a[i], &b[i])
-            })
+            let (a, b) = (list_records_kept(&dir, 10), list_records_kept(&dir, 10));
+            std::sync::Arc::ptr_eq(&a[i], &b[i])
         };
         assert!(kept(0), "not read again");
         assert_eq!(again[0].nodes[0].output, "둘째 답");
@@ -1271,13 +1465,60 @@ mod tests {
         let left = list_records_kept(&dir, 10);
         assert_eq!(left.len(), 1);
         assert!(
-            !KEPT_WHOLE
+            !cache
                 .lock()
                 .unwrap()
                 .contains_key(&record_path(&dir, "20260101-000000-aa")),
             "a pruned file is let go"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Together they take no more than their share of the disk; the newest always stays.
+    #[test]
+    fn records_are_pruned_by_size_too() {
+        let dir = std::env::temp_dir().join(format!("symphony-size-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for i in 0..4 {
+            let path = record_path(&dir, &format!("2026010{i}-000000-aa"));
+            write_file(&path, &"x".repeat(100));
+            std::fs::write(steps_path(&path), "y".repeat(50)).unwrap();
+        }
+        prune_to(&dir, 10, 320);
+        assert_eq!(record_files(&dir).len(), 2);
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            4,
+            "steps left behind"
+        );
+        prune_to(&dir, 10, 10);
+        assert_eq!(record_files(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A discount batch is handed in by parts the service takes.
+    #[test]
+    fn a_batch_is_split_by_size() {
+        let slot = |id: usize, len: usize| BatchSlot {
+            id,
+            req: crate::llm::LlmRequest::new("x".repeat(len), Vec::new(), "m".into()),
+            tx: std::sync::mpsc::channel().0,
+            progress: std::sync::mpsc::channel().0,
+            cancel: Default::default(),
+        };
+        let slots = vec![
+            slot(1, 40),
+            slot(2, 40),
+            slot(3, 40),
+            slot(4, 500),
+            slot(5, 10),
+        ];
+        let parts: Vec<Vec<usize>> = batch_parts(slots, 100)
+            .iter()
+            .map(|p| p.iter().map(|s| s.id).collect())
+            .collect();
+        assert_eq!(parts, [vec![1, 2], vec![3], vec![4], vec![5]]);
+        assert!(batch_parts(Vec::new(), 100).is_empty());
     }
 
     #[test]

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32};
 
 use crate::cards::{
-    LINK_ADD_SEARCH_FROM, LINK_ADD_SHOWN, LateBit, NodeAction, Outcome, clock_text, outcome,
-    provider_color, usage_detail,
+    LINK_ADD_SEARCH_FROM, LINK_ADD_SHOWN, LINK_ROWS_SHOWN, LateBit, NodeAction, Outcome,
+    clock_text, outcome, provider_color, usage_detail,
 };
 use crate::i18n::{Lang, t};
 use crate::node::{NodeMode, PromptNode, is_error_output, short_title};
@@ -310,7 +310,7 @@ pub(crate) fn input_rows(
     });
     // Per source: unlink, its title, the start of its answer. Each on one line: long text
     // never stretches the card sideways.
-    for src in &node.inputs {
+    for src in node.inputs.iter().take(LINK_ROWS_SHOWN) {
         let title = peers
             .iter()
             .find(|(pid, _)| pid == src)
@@ -336,6 +336,7 @@ pub(crate) fn input_rows(
             }
         });
     }
+    more_rows(ui, lang, node.inputs.len());
     for note in node.note_feed.iter() {
         ui.horizontal(|ui| {
             if ui
@@ -353,6 +354,14 @@ pub(crate) fn input_rows(
     }
     if open.contains(&id) {
         add_list(ui, look, node, peers, queries.entry(id).or_default(), wants);
+    }
+}
+
+/// Says how many of `all` inputs have no row of their own.
+pub(crate) fn more_rows(ui: &mut egui::Ui, lang: crate::i18n::Lang, all: usize) {
+    if all > LINK_ROWS_SHOWN {
+        let more = (all - LINK_ROWS_SHOWN).to_string();
+        ui.label(subtle(t(lang, "외 {n}개").replace("{n}", &more)));
     }
 }
 
@@ -375,9 +384,10 @@ fn add_list(
         );
     }
     let wanted = query.trim().to_lowercase();
+    let linked: HashSet<usize> = node.inputs.iter().copied().collect();
     let free: Vec<&(usize, String)> = peers
         .iter()
-        .filter(|(pid, _)| *pid != node.id && !node.inputs.contains(pid))
+        .filter(|(pid, _)| *pid != node.id && !linked.contains(pid))
         .collect();
     let found: Vec<&(usize, String)> = free
         .iter()

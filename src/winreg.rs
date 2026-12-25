@@ -147,7 +147,7 @@ impl Win {
                 // Its records hold every node's output: let them go, as its ✕ does.
                 app.runctl.history_open = false;
                 app.runctl.history = None;
-                crate::runctl::forget_kept_records();
+                app.runctl.history_whole = None;
             }
             Win::Vars => app.runctl.vars_open = false,
             Win::Suites => app.suites_open = false,

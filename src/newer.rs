@@ -20,6 +20,8 @@ const LIMIT: Duration = Duration::from_secs(15);
 pub(crate) struct Release {
     pub(crate) version: String,
     pub(crate) page: String,
+    /// What this PC can take in by itself (see `selfupdate`).
+    pub(crate) package: Option<crate::selfupdate::Package>,
 }
 
 /// What is known of the newest release.
@@ -47,7 +49,7 @@ fn numbers(tag: &str) -> Option<[u64; 3]> {
 }
 
 /// Asks `url` (GitHub's "latest release", which is never a draft or a trial version).
-fn ask(url: &str, limit: Duration) -> Result<Release, String> {
+pub(crate) fn ask(url: &str, limit: Duration) -> Result<Release, String> {
     let response = crate::http::api_client(limit)?
         .get(url)
         // GitHub refuses a request without one. It names the app, not the person.
@@ -80,6 +82,7 @@ fn ask(url: &str, limit: Duration) -> Result<Release, String> {
     Ok(Release {
         version: version.trim_start_matches(['v', 'V']).to_string(),
         page,
+        package: told.as_ref().and_then(crate::selfupdate::package),
     })
 }
 
@@ -141,6 +144,10 @@ impl App {
             self.config.looked_for_new = crate::state::unix_now().saturating_sub(EVERY - AGAIN);
             self.dirty = true;
         }
+        // What an earlier look failed to take in is tried again.
+        if matches!(self.update, crate::selfupdate::Update::Failed(_)) {
+            self.update = Default::default();
+        }
         self.newer = match answer {
             Ok(Ok(found)) => {
                 if numbers(&found.version) > numbers(env!("CARGO_PKG_VERSION")) {
@@ -191,13 +198,19 @@ impl App {
             ),
             Look::Failed(why) => (look, crate::i18n::translated(lang, why).to_string(), false),
         };
+        // Where the app can change itself, the row does that instead.
+        let own_way = self.update_words();
+        let by_itself = own_way.is_some();
+        let (title, detail, new) = own_way.unwrap_or((title, detail, new));
         let icon = if new {
             crate::gui::Icon::Sparkle
         } else {
             crate::gui::Icon::Bell
         };
         if crate::gui::action_row(ui, pal, icon, &title, &detail, new).clicked() {
-            if let Look::Newer(r) = &self.newer {
+            if by_itself {
+                self.press_update(ui.ctx());
+            } else if let Look::Newer(r) = &self.newer {
                 if !crate::gui::open_external(&r.page) {
                     self.status = t(lang, "브라우저를 열지 못했습니다.").to_string();
                 }
@@ -216,8 +229,10 @@ impl App {
             ))
             .changed()
         {
+            self.config.auto_update &= self.config.look_for_new;
             self.mark_dirty();
         }
+        self.auto_update_row(ui);
     }
 }
 
@@ -272,6 +287,7 @@ mod tests {
         let want = Release {
             version: "9.1.0".into(),
             page: ours,
+            package: None,
         };
         assert_eq!(got, Ok(want));
         // A page that is not this project's is not opened.

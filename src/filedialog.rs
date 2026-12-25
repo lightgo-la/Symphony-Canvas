@@ -38,6 +38,9 @@ pub(crate) enum FileFor {
     CardImage(usize),
     /// A picture for the canvas: its top left at this canvas point, else the view's center.
     CanvasImage(Option<[f32; 2]>),
+    /// Recordings for the canvas, as a speech-to-text node at this canvas point (else a free
+    /// spot), and (true) a prompt that analyzes what it hears.
+    CanvasVoice(Option<[f32; 2]>, bool),
     /// A new picture for this picture note.
     NoteImage(usize),
     /// This table note as a CSV or Excel file. Holds the suggested file name.
@@ -172,6 +175,12 @@ impl FileFor {
                     &["png", "jpg", "jpeg", "webp", "bmp", "gif"],
                 )
                 .pick_file(),
+            Self::CanvasVoice(..) => {
+                return new()
+                    .add_filter(t(lang, "음성·동영상 파일"), crate::speech::AUDIO_EXTENSIONS)
+                    .pick_files()
+                    .unwrap_or_default();
+            }
             Self::AttachFiles(_) => {
                 return new()
                     .add_filter(
@@ -374,7 +383,7 @@ impl App {
                 // Only the file still waiting to open (not cancelled meanwhile).
                 if self.pending_open.as_ref() == Some(&open) && self.save_document_to(path) {
                     self.pending_open = None;
-                    self.open_from_path(&open);
+                    self.open_picked(&open);
                 }
             }
             FileFor::SaveResults => {
@@ -407,6 +416,10 @@ impl App {
             FileFor::CardImage(id) => self.set_card_image(id, path),
             FileFor::CanvasImage(at) => {
                 self.add_image_note(path, at);
+            }
+            FileFor::CanvasVoice(at, analyze) => {
+                let paths = paths.iter().map(|p| p.display().to_string()).collect();
+                self.add_voice_files(paths, at, analyze);
             }
             FileFor::NoteImage(id) => self.set_note_image(id, path),
             FileFor::SaveTable(id, kind, _) => self.save_table_file(id, kind, path),

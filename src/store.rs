@@ -621,6 +621,9 @@ pub struct AppConfig {
     /// person presses for it.
     #[serde(default)]
     pub look_for_new: bool,
+    /// A newer version found is taken in as the app closes (see `selfupdate`).
+    #[serde(default)]
+    pub auto_update: bool,
     /// When it was asked last that way (Unix seconds).
     #[serde(default)]
     pub looked_for_new: u64,
@@ -815,6 +818,7 @@ impl Default for AppConfig {
             gradient_noted: true,
             design_note: false,
             look_for_new: false,
+            auto_update: false,
             looked_for_new: 0,
             image_h: default_image_h(),
             text_size: default_text_size(),
@@ -1431,6 +1435,7 @@ impl StoredDoc {
         doc.config.gradient_noted = true;
         doc.config.design_note = false;
         doc.config.look_for_new = false;
+        doc.config.auto_update = false;
         doc.config.looked_for_new = 0;
         doc.config.brave_key.clear();
         doc.config.tavily_key.clear();
@@ -3316,6 +3321,7 @@ mod tests {
             gradient_noted: false,
             design_note: true,
             look_for_new: true,
+            auto_update: true,
             looked_for_new: 9,
             ..AppConfig::default()
         };
@@ -3459,6 +3465,7 @@ mod tests {
             "gradient_noted",
             "design_note",
             "look_for_new",
+            "auto_update",
             "looked_for_new",
         ];
         let cfg = every_setting();

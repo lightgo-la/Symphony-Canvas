@@ -54,6 +54,24 @@ pub fn mailto_url(subject: &str, body: &str) -> String {
     )
 }
 
+/// Where words for the developer go (Settings → About).
+pub const FEEDBACK_MAIL: &str = "lightgo1230@gmail.com";
+
+/// `mailto_url` to the developer.
+pub fn feedback_mailto(subject: &str, body: &str) -> String {
+    mailto_url(subject, body).replacen("mailto:", &format!("mailto:{FEEDBACK_MAIL}"), 1)
+}
+
+/// The same mail in Gmail's own page, for a PC with no mail program.
+pub fn feedback_gmail(subject: &str, body: &str) -> String {
+    format!(
+        "https://mail.google.com/mail/?view=cm&fs=1&to={}&su={}&body={}",
+        percent_encode(FEEDBACK_MAIL),
+        truncate_encoded(subject, 100),
+        truncate_encoded(body, MAIL_BODY_BYTES)
+    )
+}
+
 /// Encoded bytes of a mail body a mail link keeps.
 pub const MAIL_BODY_BYTES: usize = 1800;
 

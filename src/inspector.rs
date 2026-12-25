@@ -552,10 +552,19 @@ impl App {
                 .find(|n| n.id == sel)
                 .map(|n| n.inputs.iter().copied().collect())
                 .unwrap_or_default();
+            let shown: std::collections::HashSet<usize> = self
+                .nodes
+                .iter()
+                .find(|n| n.id == sel)
+                .map(|n| {
+                    let rows = crate::cards::LINK_ROWS_SHOWN;
+                    n.inputs.iter().copied().take(rows).collect()
+                })
+                .unwrap_or_default();
             let names: Vec<(usize, String)> = self
                 .nodes
                 .iter()
-                .filter(|n| inputs.contains(&n.id))
+                .filter(|n| shown.contains(&n.id))
                 .map(|n| (n.id, n.title.clone()))
                 .collect();
             let delete_armed = matches!(self.confirm_delete,
@@ -804,7 +813,8 @@ impl App {
                     if node.link_count() == 0 {
                         ui.label(subtle(t(lang, "연결된 입력이 없습니다")));
                     }
-                    for src in node.inputs.clone() {
+                    let rows = crate::cards::LINK_ROWS_SHOWN;
+                    for src in node.inputs.iter().copied().take(rows).collect::<Vec<_>>() {
                         let name = names
                             .iter()
                             .find(|(id, _)| *id == src)
@@ -825,6 +835,7 @@ impl App {
                             ui.add(egui::Label::new(tag).truncate());
                         });
                     }
+                    crate::cardparts::more_rows(ui, lang, node.inputs.len());
                     for note in node.note_feed.iter() {
                         ui.horizontal(|ui| {
                             if ui
