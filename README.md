@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-dca282.svg?logo=rust)](https://www.rust-lang.org/)
 [![GUI](https://img.shields.io/badge/GUI-egui_%2F_eframe_0.37-007ec6.svg)](https://github.com/emilk/egui)
 [![MCP](https://img.shields.io/badge/MCP-2026--07--28_Client_%26_Server-6e56cf.svg)](https://modelcontextprotocol.io/)
-[![Tests](https://img.shields.io/badge/Tests-2%2C049_Passing_%2B_60k_QC-2ea043.svg)](#-8-development--quality-assurance)
+[![Tests](https://img.shields.io/badge/Tests-2%2C070_Passing_%2B_60k_QC-2ea043.svg)](#-8-development--quality-assurance)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 > **A zero-lag, local-first Rust desktop canvas for orchestrating multi-provider LLM pipelines, bidirectional MCP agents, local RAG knowledge bases, dataset evaluation suites, and native Office/HWPX/PDF report generation — engineered to scale smoothly to 5,000+ nodes.**
@@ -163,12 +163,12 @@ cargo run --release
 ```
 
 ### Option B — Prebuilt Release for Windows
-Download `SymphonyCanvas-v0.4.0-windows-x64.zip` (Intel/AMD) or `SymphonyCanvas-v0.4.0-windows-arm64.zip` (Arm, such as Snapdragon) from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), unzip it and run `SymphonyCanvas.exe` (Windows 10/11, 64-bit; nothing to install). The exe is not code-signed, so Windows SmartScreen may warn about an unknown publisher on first start; compare the zip's SHA-256 with the one in the release notes before running it.
+Download `SymphonyCanvas-v0.5.0-windows-x64.zip` (Intel/AMD) or `SymphonyCanvas-v0.5.0-windows-arm64.zip` (Arm, such as Snapdragon) from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), unzip it and run `SymphonyCanvas.exe` (Windows 10/11, 64-bit; nothing to install). The exe is not code-signed, so Windows SmartScreen may warn about an unknown publisher on first start; compare the zip's SHA-256 with the one in the release notes before running it.
 
 Releases after v0.3.0 also have a setup program (`SymphonyCanvas-v<version>-windows-x64-setup.exe` or `-arm64-setup.exe`). It installs for your account only (no administrator rights), adds a Start menu entry and can be removed from **Settings → Apps**. Your canvases, settings and saved keys in `%APPDATA%\PromptCanvas` stay where they are when you install, update or remove it. It is not code-signed either.
 
 ### Option C — Prebuilt Release for macOS
-Download `SymphonyCanvas-v0.4.0-macos-universal.dmg` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), open it and drag **Symphony Canvas** to **Applications** (macOS 11 or later, Apple silicon and Intel).
+Download `SymphonyCanvas-v0.5.0-macos-universal.dmg` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), open it and drag **Symphony Canvas** to **Applications** (macOS 11 or later, Apple silicon and Intel).
 
 The app is **not notarized by Apple**, so macOS blocks its first start. Compare the SHA-256 with the one in the release notes (`shasum -a 256 <file>`), then try to open the app once and choose **System Settings → Privacy & Security → Open Anyway**. On macOS 14 and earlier, Control-click the app and choose **Open**.
 
@@ -182,11 +182,11 @@ For 64-bit Intel/AMD PCs. Download the package for your system from [**GitHub Re
 
 | System | File | Install | Remove |
 |---|---|---|---|
-| Ubuntu 22.04 or later | `SymphonyCanvas-v0.4.0-ubuntu-amd64.deb` | `sudo apt install ./SymphonyCanvas-v0.4.0-ubuntu-amd64.deb` | `sudo apt remove symphony-canvas` |
-| RHEL 9 or later (Rocky Linux, AlmaLinux) | `SymphonyCanvas-v0.4.0-rhel-x86_64.rpm` | `sudo dnf install ./SymphonyCanvas-v0.4.0-rhel-x86_64.rpm` | `sudo dnf remove symphony-canvas` |
-| Fedora 44 or later | `SymphonyCanvas-v0.4.0-fedora-x86_64.rpm` | `sudo dnf install ./SymphonyCanvas-v0.4.0-fedora-x86_64.rpm` | `sudo dnf remove symphony-canvas` |
-| Alpine Linux 3.22 or later | `SymphonyCanvas-v0.4.0-alpine-x86_64.apk` | `sudo apk add --allow-untrusted ./SymphonyCanvas-v0.4.0-alpine-x86_64.apk` | `sudo apk del symphony-canvas` |
-| Arch Linux | `SymphonyCanvas-v0.4.0-arch-x86_64.pkg.tar.zst` | `sudo pacman -U ./SymphonyCanvas-v0.4.0-arch-x86_64.pkg.tar.zst` | `sudo pacman -R symphony-canvas` |
+| Ubuntu 22.04 or later | `SymphonyCanvas-v0.5.0-ubuntu-amd64.deb` | `sudo apt install ./SymphonyCanvas-v0.5.0-ubuntu-amd64.deb` | `sudo apt remove symphony-canvas` |
+| RHEL 9 or later (Rocky Linux, AlmaLinux) | `SymphonyCanvas-v0.5.0-rhel-x86_64.rpm` | `sudo dnf install ./SymphonyCanvas-v0.5.0-rhel-x86_64.rpm` | `sudo dnf remove symphony-canvas` |
+| Fedora 44 or later | `SymphonyCanvas-v0.5.0-fedora-x86_64.rpm` | `sudo dnf install ./SymphonyCanvas-v0.5.0-fedora-x86_64.rpm` | `sudo dnf remove symphony-canvas` |
+| Alpine Linux 3.22 or later | `SymphonyCanvas-v0.5.0-alpine-x86_64.apk` | `sudo apk add --allow-untrusted ./SymphonyCanvas-v0.5.0-alpine-x86_64.apk` | `sudo apk del symphony-canvas` |
+| Arch Linux | `SymphonyCanvas-v0.5.0-arch-x86_64.pkg.tar.zst` | `sudo pacman -U ./SymphonyCanvas-v0.5.0-arch-x86_64.pkg.tar.zst` | `sudo pacman -R symphony-canvas` |
 
 Start **Symphony Canvas** from the app menu or with `symphony-canvas`.
 
