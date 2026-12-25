@@ -410,10 +410,13 @@ fn app_fails(tag: &str, app: &App) -> Vec<String> {
         if !(n.pos[0].is_finite() && n.pos[1].is_finite()) {
             out.push(format!("{tag}: node {} position {:?}", n.id, n.pos));
         }
-        if !(n.width_scale >= crate::node::MIN_SCALE && n.height_scale >= crate::node::MIN_SCALE) {
+        if !(n.width_scale >= crate::node::MIN_SCALE
+            && n.height_scale >= crate::node::MIN_HEIGHT_SCALE
+            && n.fold_scale >= crate::node::MIN_SCALE)
+        {
             out.push(format!(
-                "{tag}: node {} scale {} x {}",
-                n.id, n.width_scale, n.height_scale
+                "{tag}: node {} scale {} x {} (folded {})",
+                n.id, n.width_scale, n.height_scale, n.fold_scale
             ));
         }
     }
@@ -1106,6 +1109,11 @@ fn item_fails(tag: &str, app: &App) -> Vec<String> {
             if r1 >= rows || c1 >= cols || m.rows * m.cols < 2 || overlaps {
                 out.push(format!("{tag}: table {} joins {:?}", n.id, m.range()));
             }
+        }
+        if t.sides.iter().any(|s| s.r >= rows || s.c >= cols)
+            || !t.sides.is_sorted_by_key(|s| (s.r, s.c))
+        {
+            out.push(format!("{tag}: table {} aligns {:?}", n.id, t.sides));
         }
         if t.fills.iter().any(|f| f.r >= rows || f.c >= cols) {
             out.push(format!("{tag}: table {} colours a cell outside it", n.id));

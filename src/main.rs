@@ -61,6 +61,7 @@ mod newer;
 mod node;
 mod nodeimage;
 mod nodeopts;
+mod notelink;
 mod officeread;
 mod otel;
 mod panels;

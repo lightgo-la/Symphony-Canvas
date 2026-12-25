@@ -362,6 +362,38 @@ pub(crate) enum TileInput {
     Drag(egui::Vec2),
 }
 
+/// A card's scales in words, the folded card's height when it is folded.
+fn size_label(lang: Lang, node: &crate::node::PromptNode) -> String {
+    let high = if node.title_only {
+        node.fold_scale
+    } else {
+        node.height_scale
+    };
+    // A card shrunk past its boxes is not "0%" high.
+    let percent = |scale: f32| format!("{:.0}", (scale * 100.0).max(1.0));
+    t(lang, "너비 {w}% · 높이 {h}%")
+        .replace("{w}", &percent(node.width_scale))
+        .replace("{h}", &percent(high))
+}
+
+/// One step of a card's lower edge towards the pointer.
+#[derive(Clone, Copy)]
+struct HeightStep {
+    /// The pointer's height on the screen.
+    at: f32,
+    /// How far the edge still was from it.
+    off: f32,
+    /// The least that was while the pointer stayed there, and the scales it was with.
+    nearest: (f32, (f32, f32)),
+    /// How often the edge went past the pointer.
+    crossed: u8,
+}
+
+impl HeightStep {
+    /// The edge going past the pointer this often is as near as it gets.
+    const MOST: u8 = 4;
+}
+
 /// What a tile's resize edges did this frame.
 #[derive(Default)]
 struct TileResize {
@@ -371,17 +403,35 @@ struct TileResize {
 }
 
 /// A tile narrower (or shorter) than this has no resize edge that way: its thinnest edge
-/// (3 px) and corner (6 px) would leave it next to no middle. Zooming in resizes it.
+/// (3 px) and corner (6 px) would leave it next to no middle. It has a knob then, once it
+/// is the one card selected (`tile_knob`).
 const TILE_EDGES_FROM: f32 = 12.0;
+/// The side of that knob, and how much of it lies over the tile's corner.
+const TILE_KNOB: f32 = 12.0;
+const TILE_KNOB_IN: f32 = 2.0;
+
+/// Where a tile too small for edges is resized from: a knob outside its lower right corner.
+/// At 3% zoom a card just added could not be resized at all, only moved (12-25).
+pub(crate) fn tile_knob(r: [f32; 4]) -> Option<egui::Rect> {
+    let small = r[2] - r[0] < TILE_EDGES_FROM || r[3] - r[1] < TILE_EDGES_FROM;
+    small.then(|| {
+        egui::Rect::from_min_size(
+            egui::pos2(r[2] - TILE_KNOB_IN, r[3] - TILE_KNOB_IN),
+            egui::Vec2::splat(TILE_KNOB),
+        )
+    })
+}
 
 /// A tile's right edge, bottom edge and corner resize its card, as on a full card. Inside
-/// the tile: outside it the output port is grabbed.
+/// the tile: outside it the output port is grabbed. `picked`: the one card selected, which
+/// has a knob outside it when it is too small for them.
 fn tile_resize(
     ui: &mut egui::Ui,
     node: &mut crate::node::PromptNode,
     r: egui::Rect,
     zoom: f32,
     view: Option<[f32; 4]>,
+    picked: bool,
     lang: Lang,
 ) -> TileResize {
     let mut out = TileResize::default();
@@ -394,17 +444,29 @@ fn tile_resize(
     // moved, picked or opened, and a double click reset its size instead of opening it.
     let wide = r.width() >= TILE_EDGES_FROM;
     let tall = r.height() >= TILE_EDGES_FROM;
-    // A card folded to its title has no height of its own.
-    let handles = if node.title_only {
-        vec![(area(x - band, r.top(), x, y), true, false, wide)]
+    // An edge with no corner beside it goes all the way.
+    let (right_end, bottom_end) = if wide && tall {
+        (y - corner, x - corner)
     } else {
-        vec![
-            (area(x - band, r.top(), x, y - corner), true, false, wide),
-            (area(r.left(), y - band, x - corner, y), false, true, tall),
-            (area(x - corner, y - corner, x, y), true, true, wide && tall),
-        ]
+        (y, x)
     };
+    let knob = tile_knob([r.left(), r.top(), x, y]).filter(|_| picked);
+    let corner_at = knob.unwrap_or(area(x - corner, y - corner, x, y));
+    let handles = [
+        (area(x - band, r.top(), x, right_end), true, false, wide),
+        (area(r.left(), y - band, bottom_end, y), false, true, tall),
+        (corner_at, true, true, wide && tall || knob.is_some()),
+    ];
     let hit = view.map_or(egui::Rect::EVERYTHING, |c| area(c[0], c[1], c[2], c[3]));
+    if let Some(k) = knob {
+        let (ar, ag, ab) = node.accent.rgb();
+        let painter = ui.painter().with_clip_rect(hit.intersect(ui.clip_rect()));
+        let dot = egui::Rect::from_min_max(k.min + egui::Vec2::splat(TILE_KNOB_IN + 1.0), k.max)
+            .shrink(1.0);
+        painter.rect_filled(dot, 2.0, Color32::from_rgb(ar, ag, ab));
+        let edge = egui::Stroke::new(1.0_f32, ui.visuals().window_fill);
+        painter.rect_stroke(dot, 2.0, edge, egui::StrokeKind::Outside);
+    }
     let start_key = Id::unique(("tile-resize-start", node.id));
     type Start = ([f32; 4], egui::Pos2);
     for (k, (rect, grow_w, grow_h, room)) in handles.into_iter().enumerate() {
@@ -757,6 +819,20 @@ impl LinkGeom {
             a = b;
         }
         best
+    }
+}
+
+/// The mark on the link under the pointer: a click cuts it.
+fn unlink_mark(painter: &egui::Painter, mid: egui::Pos2, k: f32) {
+    let red = crate::theme::err_ink();
+    let r = (9.0 * k).max(6.0);
+    painter.circle_filled(mid, r, Color32::WHITE);
+    painter.circle_stroke(mid, r, egui::Stroke::new(1.5_f32, red));
+    let x = r * 0.55;
+    let stroke = egui::Stroke::new(2.0_f32, red);
+    for flip in [1.0, -1.0] {
+        let d = egui::vec2(x, x * flip);
+        painter.line_segment([mid - d, mid + d], stroke);
     }
 }
 
@@ -1269,7 +1345,7 @@ impl NodeMenuInfo {
             title_only: node.title_only,
             view: node.view(),
             has_symbol: !node.symbol.is_empty(),
-            has_inputs: !node.inputs.is_empty(),
+            has_inputs: node.link_count() > 0,
             has_output: !node.output.trim().is_empty(),
             has_table: node.output.contains('|') && node.output.contains("---"),
             has_bg: node.card_bg.is_some(),
@@ -3292,6 +3368,8 @@ impl App {
                         .map(|n| (n.is_image(), n.is_table(), n.is_text_box()));
                     self.push_undo();
                     self.notes.retain(|n| n.id != id);
+                    // Its links go with it: the next note may get its number.
+                    self.refresh_note_feeds();
                     self.note_textures.remove(&id);
                     if self.note_cell.is_some_and(|c| c.0 == id) {
                         self.note_cell = None;
@@ -4100,7 +4178,7 @@ impl App {
                     let Some(dst) = node.last_rect else {
                         continue;
                     };
-                    let count = node.inputs.len();
+                    let count = node.link_count();
                     for (k_idx, src_id) in node.inputs.iter().copied().enumerate() {
                         let Some(src) = by_id.get(&src_id).copied() else {
                             continue;
@@ -4189,6 +4267,50 @@ impl App {
                             });
                         }
                         link_resp.on_hover_text(t(lang, "클릭: 연결 끊기 · 우클릭: 메뉴"));
+                    }
+                    // The links from notes: a click on one cuts it.
+                    for (i, note_id) in node.note_inputs.iter().enumerate() {
+                        let Some(note) = self.notes.iter().find(|n| n.id == *note_id) else {
+                            continue;
+                        };
+                        let k_idx = node.inputs.len() + i;
+                        let geom = link_geom(self.note_box(note), dst, k_idx, count, k);
+                        let side = (UNLINK_HIT * k).max(12.0);
+                        let area =
+                            egui::Rect::from_center_size(geom.mid, egui::vec2(side, side));
+                        let on_line = !note_rects.iter().any(|n| n.intersects(area))
+                            && ctx
+                                .pointer_latest_pos()
+                                .is_some_and(|p| area.contains(p) && geom.distance(p) <= 6.0);
+                        let src_id = crate::notelink::link_id(*note_id);
+                        let resp = ui.interact(
+                            if on_line && !popup_open {
+                                area.intersect(link_hit)
+                            } else {
+                                egui::Rect::NOTHING
+                            },
+                            Id::unique(("canvas-unlink", src_id, node.id, k_idx)),
+                            Sense::click(),
+                        );
+                        resp.widget_info(|| {
+                            let from = node.note_feed.get(i).map_or("", |f| f.title.as_str());
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                format!("{from} → {}", node.title),
+                            )
+                        });
+                        if resp.hovered() {
+                            hot_link = Some((src_id, node.id, k_idx));
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            link_actions.push(LinkMenuAction::Unlink {
+                                src: src_id,
+                                dst: node.id,
+                            });
+                        }
+                        resp.on_hover_text(t(lang, "연결 끊기"));
                     }
                 }
                 self.hot_link = hot_link;
@@ -4361,7 +4483,45 @@ impl App {
             let Some(dst) = node.last_rect else {
                 continue;
             };
-            let count = node.inputs.len();
+            let count = node.link_count();
+            for (i, note_id) in node.note_inputs.iter().enumerate() {
+                let Some(note) = self.notes.iter().find(|n| n.id == *note_id) else {
+                    continue;
+                };
+                let k_idx = node.inputs.len() + i;
+                let g = link_geom(self.note_box(note), dst, k_idx, count, k);
+                let hull = egui::Rect::from_points(&[g.p0, g.c1, g.c2, g.p1]).expand(24.0);
+                if !painter.clip_rect().intersects(hull) {
+                    continue;
+                }
+                let (color, width) = if focus.is_empty() {
+                    (base, (2.0 * k).max(1.0))
+                } else if focus.contains(&node.id) {
+                    (lines.accent, (2.5 * k).max(1.5))
+                } else {
+                    (base.gamma_multiply(0.3), (1.5 * k).max(1.0))
+                };
+                painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                    [g.p0, g.c1, g.c2, g.p1],
+                    false,
+                    Color32::TRANSPARENT,
+                    egui::Stroke::new(width, color),
+                ));
+                let (al, aw) = (10.0 * k, 5.0 * k);
+                painter.add(egui::epaint::PathShape::convex_polygon(
+                    vec![
+                        g.p1,
+                        egui::pos2(g.p1.x - al, g.p1.y - aw),
+                        egui::pos2(g.p1.x - al, g.p1.y + aw),
+                    ],
+                    color,
+                    egui::Stroke::NONE,
+                ));
+                let src_id = crate::notelink::link_id(*note_id);
+                if self.hot_link == Some((src_id, node.id, k_idx)) {
+                    unlink_mark(&painter, g.mid, k);
+                }
+            }
             for (k_idx, src_id) in node.inputs.iter().copied().enumerate() {
                 let Some(src) = by_id.get(&src_id).copied() else {
                     continue;
@@ -4471,20 +4631,7 @@ impl App {
                 }
                 // The unlink mark, on the link under the pointer.
                 if self.hot_link == Some((src_id, node.id, k_idx)) {
-                    let red = crate::theme::err_ink();
-                    let r = (9.0 * k).max(6.0);
-                    painter.circle_filled(g.mid, r, Color32::WHITE);
-                    painter.circle_stroke(g.mid, r, egui::Stroke::new(1.5_f32, red));
-                    let x = r * 0.55;
-                    let x_stroke = egui::Stroke::new(2.0_f32, red);
-                    painter.line_segment(
-                        [g.mid + egui::vec2(-x, -x), g.mid + egui::vec2(x, x)],
-                        x_stroke,
-                    );
-                    painter.line_segment(
-                        [g.mid + egui::vec2(-x, x), g.mid + egui::vec2(x, -x)],
-                        x_stroke,
-                    );
+                    unlink_mark(&painter, g.mid, k);
                 }
             }
         }
@@ -4496,7 +4643,11 @@ impl App {
         let loops = self
             .linking
             .map(|src| crate::node::LinkFrom::new(&self.nodes, src));
+        let from_note = self.linking_note().cloned();
         let linkable = |dst: &crate::node::PromptNode, src_id: usize| {
+            if let Some(note) = &from_note {
+                return crate::notelink::takes_note(dst, note);
+            }
             dst.id != src_id
                 && !dst.inputs.contains(&src_id)
                 && !match &loops {
@@ -4556,6 +4707,11 @@ impl App {
                     egui::StrokeKind::Middle,
                 );
             }
+        }
+        if let (Some(note), Some(mouse)) = (&from_note, ctx.pointer_latest_pos()) {
+            let op = out_port(self.note_box(note));
+            let p0 = egui::pos2(op[0], op[1]);
+            painter.line_segment([p0, mouse], egui::Stroke::new(2.0_f32, lines.accent));
         }
         // Link-mode temp line: from the source port to the cursor
         if let Some(src_id) = self.linking
@@ -4629,7 +4785,7 @@ impl App {
             let tiny = overview && r[3] - r[1] < 28.0;
             let wanted = this_card || in_target || near_out || self.linking == Some(node.id);
             let show_in = on_screen
-                && (!overview || (!node.inputs.is_empty() && !tiny) || in_target || this_card);
+                && (!overview || (node.link_count() > 0 && !tiny) || in_target || this_card);
             let show_out =
                 on_screen && (!overview || (feeds.contains(&node.id) && !tiny) || wanted);
             if show_in {
@@ -4663,6 +4819,30 @@ impl App {
                     stroke: egui::Stroke::new(2.0_f32 * ps, Color32::WHITE),
                 });
             }
+        }
+        // The notes' ports: each can be linked into a node. Zoomed out, only of the note
+        // under the pointer, and not in a picture of the canvas unless linked.
+        for note in &self.notes {
+            let r = self.note_box(note);
+            let boxed = egui::Rect::from_min_max(egui::pos2(r[0], r[1]), egui::pos2(r[2], r[3]));
+            if !port_clip.intersects(boxed) {
+                continue;
+            }
+            let [x, y] = out_port(r);
+            let at = egui::pos2(x, y);
+            let near = mouse.is_some_and(|m| m.distance(at) < PORT_HIT);
+            let over = mouse.is_some_and(|m| boxed.contains(m));
+            let linked = self.nodes.iter().any(|n| n.note_inputs.contains(&note.id));
+            port_hot |= near;
+            if !(near || over || linked || !overview && !self.shooting) {
+                continue;
+            }
+            painter.add(egui::epaint::CircleShape {
+                center: at,
+                radius: if near { 8.0 } else { 6.5 } * ps,
+                fill: pal.accent,
+                stroke: egui::Stroke::new(2.0_f32 * ps, Color32::WHITE),
+            });
         }
         if port_hot {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -5677,14 +5857,16 @@ impl App {
                         }
                         // Its edges, for the tile at hand only: three more spots on each of
                         // 5,000 tiles would cost more than the tiles do.
+                        let picked = selected && self.selected.len() == 1;
                         let at_hand = tile.contains_pointer()
-                            || (selected && self.selected.len() == 1)
+                            || picked
                             || ctx.dragged_id().is_some_and(|d| {
                                 (0..3).any(|k| d == Id::unique(("tile-resize", node_id, k)))
                             });
                         if at_hand && cards_interactable && self.linking.is_none() {
                             let node = &mut self.nodes[index];
-                            let did = tile_resize(tiles, node, est, zoom, self.central_rect, lang);
+                            let view = self.central_rect;
+                            let did = tile_resize(tiles, node, est, zoom, view, picked, lang);
                             if did.started {
                                 wants.undo = true;
                                 // On drop, only push neighbors newly overlapped by the growth.
@@ -5693,9 +5875,7 @@ impl App {
                             }
                             if did.changed {
                                 self.dirty = true;
-                                self.status = t(lang, "너비 {w}% · 높이 {h}%")
-                                    .replace("{w}", &format!("{:.0}", node.width_scale * 100.0))
-                                    .replace("{h}", &format!("{:.0}", node.height_scale * 100.0));
+                                self.status = size_label(lang, node);
                             }
                             if did.stopped {
                                 released.push(node_id);
@@ -5850,14 +6030,31 @@ impl App {
                         .data(|d| d.get_temp::<f32>(need_key))
                         .filter(|_| !compact)
                         .unwrap_or(crate::node::FIT_W);
-                    let fit = if bare {
+                    let wide_fit = if bare {
                         1.0
                     } else {
                         (card_w / (need * zoom)).clamp(crate::node::MIN_SCALE, 1.0)
                     };
+                    // Made lower than its rows, it shrinks too.
+                    let fit = if bare {
+                        1.0
+                    } else {
+                        let high = if node.title_only {
+                            node.fold_scale.clamp(crate::node::MIN_SCALE, 1.0)
+                        } else {
+                            crate::node::squeeze(node.height_scale)
+                        };
+                        wide_fit * high
+                    };
                     let z_ui = zoom.clamp(crate::node::LAYOUT_ZOOM_FLOOR, 2.5) * fit;
-                    let margin = if bare { 0.0 } else { (10.0 * fit).round() };
-                    frame = frame.inner_margin(margin);
+                    // The margins beside it go by the width alone: a card made lower keeps its
+                    // width.
+                    let margin = if bare { 0.0 } else { (10.0 * wide_fit).round() };
+                    let margin_y = if bare { 0.0 } else { (10.0 * fit).round() };
+                    frame = frame.inner_margin(egui::Margin::symmetric(
+                        margin as i8,
+                        margin_y as i8,
+                    ));
                     let pad = margin * 2.0;
                     // Height on screen that one unit of the height scale is worth.
                     let mut height_per = if as_picture {
@@ -5923,8 +6120,25 @@ impl App {
                             );
                             (under, pic)
                         } else {
+                            // A folded card made higher is a higher bar. One shrunk by its
+                            // height has no least height of its own.
+                            let least = 20.0
+                                * if node.title_only {
+                                    node.fold_scale.min(1.0)
+                                } else {
+                                    crate::node::squeeze(node.height_scale)
+                                };
+                            // With the card's margins, as many times as high.
+                            let grown = if node.title_only {
+                                (node.fold_scale - 1.0).max(0.0) * 52.0 * z_ui
+                            } else {
+                                0.0
+                            };
                             ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), (32.0 * z_ui).max(20.0)),
+                                egui::vec2(
+                                    ui.available_width(),
+                                    (32.0 * z_ui).max(least) + grown,
+                                ),
                                 Sense::click_and_drag(),
                             )
                         };
@@ -5942,7 +6156,7 @@ impl App {
                         let bar_grad = grad.filter(|_| !bare && card_bg.is_none());
                         if let Some(g) = bar_grad {
                             let top = egui::Rect::from_min_max(
-                                bar_rect.min - egui::Vec2::splat(margin),
+                                bar_rect.min - egui::vec2(margin, margin_y),
                                 bar_rect.max + egui::vec2(margin, 0.0),
                             );
                             let g = if node.enabled { *g } else { g.faded() };
@@ -5974,7 +6188,13 @@ impl App {
                         let title_ink = bar_grad.map(|_| Color32::WHITE).or(title_ink);
                         let white = bar_grad.map(|_| crate::theme::WhiteSubtle::on());
                         if !bare || editing {
-                            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
+                            // The words in the middle of a bar made higher.
+                            let line = (32.0 * z_ui).max(20.0).min(bar_rect.height());
+                            let row_rect = egui::Rect::from_center_size(
+                                bar_rect.center(),
+                                egui::vec2(bar_rect.width(), line),
+                            );
+                            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(row_rect));
                             row.horizontal(|ui| {
                                 ui.add_space(20.0);
                                 let dot = if waiting {
@@ -7053,14 +7273,7 @@ impl App {
                             // Resize handle (bottom): horizontal=width, vertical=height, double-click reset.
                             // Without click_and_drag, double-clicks never register.
                             ui.horizontal(|ui| {
-                                ui.label(subtle(
-                                    t(lang, "너비 {w}% · 높이 {h}%")
-                                        .replace("{w}", &format!("{:.0}", node.width_scale * 100.0))
-                                        .replace(
-                                            "{h}",
-                                            &format!("{:.0}", node.height_scale * 100.0),
-                                        ),
-                                ));
+                                ui.label(subtle(size_label(lang, node)));
                                 // Confine the handle inside the card so it never outgrows the card at low zoom.
                                 // Never narrower than the corner itself: at low zoom or a narrow card the
                                 // handle shrank to 0 px and width could only come back through undo.
@@ -7134,8 +7347,11 @@ impl App {
                                     let least = crate::node::MIN_SCALE;
                                     node.width_scale =
                                         (node.width_scale + d.x / (300.0 * z)).max(least);
-                                    node.height_scale =
-                                        (node.height_scale + d.y / height_per).max(least);
+                                    if d.y != 0.0 {
+                                        let high =
+                                            node.last_rect.map_or(100.0, |r| r[3] - r[1]);
+                                        node.resize_height(high, d.y, height_per);
+                                    }
                                     self.dirty = true;
                                 }
                                 if corner.double_clicked() {
@@ -7183,10 +7399,10 @@ impl App {
                     // runs past it, inside the card: the port is only grabbed from outside.
                     if folded {
                         handles.push((
- spot("folded"),
+                            spot("folded"),
                             egui::Rect::from_min_max(
                                 egui::pos2(cr.right() - band, cr.top() + 4.0),
-                                egui::pos2(cr.right(), cr.bottom() - 4.0),
+                                egui::pos2(cr.right(), right_end),
                             ),
                             true,
                             false,
@@ -7213,7 +7429,7 @@ impl App {
                             ));
                         }
                     }
-                    if !folded {
+                    {
                         // Outside the card a press within the output port's reach starts a
                         // link: on a short card the strips outside its bottom edge and corner
                         // lay within it, and one press linked and resized at once. Those stay
@@ -7304,31 +7520,55 @@ impl App {
                                     // what else is on the card changes height on the way (an
                                     // answer stops filling its box, text shrinks to fit).
                                     let off = s[3] + (p.y - s[2]) - cr.bottom();
-                                    let before = node.height_scale;
-                                    if off.abs() > 0.5 {
-                                        node.height_scale = (before + off / height_per.max(0.1))
-                                            .max(crate::node::MIN_SCALE);
+                                    let before = (node.height_scale, node.fold_scale);
+                                    // Rows wrap and text sizes step as the card shrinks: past
+                                    // the pointer on one side, then the other, it went to and
+                                    // fro for as long as it was held. It stops at the nearer.
+                                    let key = Id::unique(("edge-resize-last", node_id));
+                                    let last = ctx
+                                        .data(|m| m.get_temp::<HeightStep>(key))
+                                        .filter(|l| l.at == p.y);
+                                    let here = (off, before);
+                                    let step = HeightStep {
+                                        at: p.y,
+                                        off,
+                                        nearest: last
+                                            .map(|l| l.nearest)
+                                            .filter(|n| n.0.abs() <= off.abs())
+                                            .unwrap_or(here),
+                                        crossed: last.map_or(0, |l| {
+                                            l.crossed.saturating_add(u8::from(l.off * off < 0.0))
+                                        }),
+                                    };
+                                    ctx.data_mut(|m| m.insert_temp(key, step));
+                                    if step.crossed >= HeightStep::MOST {
+                                        (node.height_scale, node.fold_scale) = step.nearest.1;
+                                    } else if off.abs() > 0.5 {
+                                        node.resize_height(cr.height(), off, height_per);
                                     }
-                                    if node.height_scale != before {
+                                    if (node.height_scale, node.fold_scale) != before {
                                         ctx.request_repaint();
                                     }
                                 }
                                 self.dirty = true;
-                                self.status = t(lang, "너비 {w}% · 높이 {h}%")
-                                    .replace("{w}", &format!("{:.0}", node.width_scale * 100.0))
-                                    .replace("{h}", &format!("{:.0}", node.height_scale * 100.0));
+                                self.status = size_label(lang, node);
                             }
                         }
                         if resp.drag_stopped() {
                             released.push(node_id);
                             resized.push(node_id);
-                            ctx.data_mut(|m| m.remove::<[f32; 4]>(start_key));
+                            ctx.data_mut(|m| {
+                                m.remove::<[f32; 4]>(start_key);
+                                m.remove::<HeightStep>(Id::unique(("edge-resize-last", node_id)));
+                            });
                         }
                         if resp.double_clicked() {
                             if grow_w || bare {
                                 node.width_scale = 1.0;
                             }
-                            if grow_h && !bare {
+                            if grow_h && folded {
+                                node.fold_scale = 1.0;
+                            } else if grow_h && !bare {
                                 node.height_scale = 1.0;
                             }
                             self.dirty = true;
@@ -7608,6 +7848,9 @@ impl App {
                     self.linking = None;
                     self.status = t(lang, "연결 모드를 취소했습니다.").to_string();
                 }
+                NodeAction::LinkFrom(src) if crate::notelink::note_of(src).is_some() => {
+                    self.complete_link(src, id, lang);
+                }
                 NodeAction::LinkFrom(src) => {
                     let ok = src != id
                         && self.nodes.iter().any(|n| n.id == src)
@@ -7648,10 +7891,7 @@ impl App {
                     self.status = t(lang, "연결을 끊었습니다.").to_string();
                 }
                 NodeAction::UnlinkAll => {
-                    let had = self
-                        .nodes
-                        .iter()
-                        .any(|n| n.id == id && !n.inputs.is_empty());
+                    let had = self.nodes.iter().any(|n| n.id == id && n.link_count() > 0);
                     if had {
                         self.push_undo();
                         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {

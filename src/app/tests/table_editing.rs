@@ -1051,7 +1051,7 @@ fn joined_cells_are_typed_in_as_one() {
     assert_eq!(app.note_cell, Some((id, 0, 2)));
     app.table_fill(id, [2, 0, 2, 1], Some([214, 242, 222]));
     assert_eq!(table(&app, id).fill_of(2, 1), Some([214, 242, 222]));
-    app.table_unmerge(id, [1, 0]);
+    app.table_unmerge(id, [1, 0, 1, 0]);
     assert!(table(&app, id).merges.is_empty());
 }
 
@@ -1206,4 +1206,298 @@ fn snapshot_the_table_editing() {
         app.update(ctx, &mut frame)
     });
     img.save(dir.join("tables.png")).unwrap();
+}
+
+// ── 12-25: picking a range and the right button ──
+
+const LETTERS: &[&[&str]] = &[
+    &["a", "b", "c"],
+    &["d", "e", "f"],
+    &["g", "h", "i"],
+    &["j", "k", "l"],
+];
+
+/// A drag with `button` from `from` to `to`.
+fn drag_with(
+    app: &mut App,
+    frame: &mut eframe::Frame,
+    ctx: &egui::Context,
+    button: egui::PointerButton,
+    [from, to]: [egui::Pos2; 2],
+) {
+    let press = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    run_frame(app, frame, ctx, vec![egui::Event::PointerMoved(from)]);
+    run_frame(app, frame, ctx, vec![egui::Event::PointerMoved(from)]);
+    run_frame(app, frame, ctx, vec![press(from, true)]);
+    for i in 1..=6 {
+        let p = from + (to - from) * (i as f32 / 6.0);
+        run_frame(app, frame, ctx, vec![egui::Event::PointerMoved(p)]);
+    }
+    run_frame(app, frame, ctx, vec![press(to, false)]);
+    settle(app, frame, ctx);
+}
+
+fn picked(app: &App, id: usize) -> Option<[usize; 4]> {
+    let s = app.table_sel.filter(|s| s.id == id)?;
+    Some(table(app, id).span(s.a, s.b))
+}
+
+fn has(app: &mut App, frame: &mut eframe::Frame, ctx: &egui::Context, name: &str) -> bool {
+    any_widget(app, frame, ctx, |n| n.label() == Some(name)).is_some()
+}
+
+/// The right button dragged over cells picks them and opens the menu there: each row joined,
+/// then the same cells centred, with no new pick.
+#[test]
+fn a_right_drag_picks_cells_and_opens_their_menu() {
+    let ctx = egui::Context::default();
+    let (mut app, mut frame) = headless_app(&ctx);
+    let id = new_table(&mut app, &mut frame, &ctx, LETTERS);
+    let pos = note(&app, id).pos;
+    let ends = [cell_px(&app, id, 1, 1), cell_px(&app, id, 2, 2)];
+    let right = egui::PointerButton::Secondary;
+    drag_with(&mut app, &mut frame, &ctx, right, ends);
+    assert_eq!(note(&app, id).pos, pos, "the table moved");
+    assert_eq!(picked(&app, id), Some([1, 1, 2, 2]));
+    click_named(&mut app, &mut frame, &ctx, "줄마다 합치기");
+    let ranges: Vec<_> = table(&app, id).merges.iter().map(|m| m.range()).collect();
+    assert_eq!(ranges, [[1, 1, 1, 2], [2, 1, 2, 2]]);
+    assert_eq!(table(&app, id).rows[1][1], "e f");
+    assert_eq!(table(&app, id).rows[2][1], "h i");
+    assert_eq!(picked(&app, id), Some([1, 1, 2, 2]), "still picked");
+    let at = cell_px(&app, id, 1, 1);
+    right_click(&mut app, &mut frame, &ctx, at);
+    click_named(&mut app, &mut frame, &ctx, "칸 맞춤: 가운데");
+    let t = table(&app, id);
+    assert_eq!(t.side_of(1, 1), CellAlign::Center);
+    assert_eq!(t.side_of(2, 1), CellAlign::Center);
+    assert_eq!(t.side_of(3, 1), CellAlign::Auto, "a row not picked");
+    assert_eq!(t.side_of(1, 0), CellAlign::Auto, "a column not picked");
+    // Split again: both rows at once.
+    right_click(&mut app, &mut frame, &ctx, at);
+    click_named(&mut app, &mut frame, &ctx, "칸 나누기");
+    assert!(table(&app, id).merges.is_empty());
+    for _ in 0..3 {
+        app.undo();
+    }
+    let t = table(&app, id);
+    assert!(t.merges.is_empty() && t.sides.is_empty());
+    assert_eq!(t.rows[1][2], "f");
+}
+
+/// While a cell is typed in: the right button opens the table's menu on that cell, and a
+/// drag from its words, or from another cell, picks cells and does not move the table.
+#[test]
+fn a_range_is_picked_while_typing() {
+    let ctx = egui::Context::default();
+    let (mut app, mut frame) = headless_app(&ctx);
+    let id = new_table(&mut app, &mut frame, &ctx, LETTERS);
+    let pos = note(&app, id).pos;
+    let first = cell_px(&app, id, 1, 0);
+    click(&mut app, &mut frame, &ctx, first);
+    assert_eq!(app.note_cell, Some((id, 1, 0)));
+    right_click(&mut app, &mut frame, &ctx, first);
+    run_frame(&mut app, &mut frame, &ctx, vec![]);
+    click_named(&mut app, &mut frame, &ctx, "칸 맞춤: 오른쪽");
+    assert_eq!(table(&app, id).side_of(1, 0), CellAlign::Right);
+    assert_eq!(table(&app, id).sides.len(), 1);
+    for (from, to, button) in [
+        ([1, 0], [2, 2], egui::PointerButton::Primary),
+        ([3, 1], [2, 2], egui::PointerButton::Primary),
+        ([1, 0], [3, 1], egui::PointerButton::Secondary),
+    ] {
+        app.table_sel = None;
+        egui::Popup::close_all(&ctx);
+        app.note_cell = None;
+        settle(&mut app, &mut frame, &ctx);
+        click(&mut app, &mut frame, &ctx, first);
+        assert_eq!(app.note_cell, Some((id, 1, 0)), "setup");
+        let ends = [from, to].map(|[r, c]| cell_px(&app, id, r, c));
+        drag_with(&mut app, &mut frame, &ctx, button, ends);
+        let want = table(&app, id).span(from, to);
+        assert_eq!(picked(&app, id), Some(want), "{button:?} {from:?}");
+        assert_eq!(app.note_cell, None);
+        assert_eq!(note(&app, id).pos, pos, "the table moved");
+        let menu = has(&mut app, &mut frame, &ctx, "칸 합치기");
+        assert_eq!(menu, button == egui::PointerButton::Secondary, "{from:?}");
+    }
+    click_named(&mut app, &mut frame, &ctx, "칸 합치기");
+    assert_eq!(table(&app, id).merges[0].range(), [1, 0, 3, 1]);
+}
+
+/// With nothing picked the menu joins the whole row, and picks the row, column or table.
+#[test]
+fn the_menu_joins_and_picks_a_whole_row() {
+    let ctx = egui::Context::default();
+    let (mut app, mut frame) = headless_app(&ctx);
+    let id = new_table(&mut app, &mut frame, &ctx, LETTERS);
+    let at = cell_px(&app, id, 2, 1);
+    for (item, want) in [
+        ("이 행 고르기", [2, 0, 2, 2]),
+        ("이 열 고르기", [0, 1, 3, 1]),
+        ("표 전체 고르기", [0, 0, 3, 2]),
+    ] {
+        app.table_sel = None;
+        right_click(&mut app, &mut frame, &ctx, at);
+        submenu_click(&mut app, &mut frame, &ctx, "범위 고르기", item);
+        assert_eq!(picked(&app, id), Some(want), "{item}");
+    }
+    app.table_sel = None;
+    right_click(&mut app, &mut frame, &ctx, at);
+    click_named(&mut app, &mut frame, &ctx, "이 행 전체 합치기");
+    assert_eq!(table(&app, id).merges[0].range(), [2, 0, 2, 2]);
+    assert_eq!(table(&app, id).rows[2][0], "g h i");
+}
+
+/// A cell's own alignment is drawn, goes with its row and column, and is saved;
+/// a whole column's is the column's.
+#[test]
+fn a_cells_alignment_is_drawn_moved_and_saved() {
+    let ctx = egui::Context::default();
+    let (mut app, mut frame) = headless_app(&ctx);
+    let id = new_table(&mut app, &mut frame, &ctx, LETTERS);
+    let x_of = |app: &mut App, frame: &mut eframe::Frame, word: &str| {
+        let texts = painted_texts(app, frame, &ctx);
+        let (p, g) = texts.iter().find(|(_, g)| g.text() == word).unwrap();
+        p.x + g.rect.center().x
+    };
+    app.table_side(id, [1, 1, 1, 1], CellAlign::Right);
+    app.table_side(id, [2, 1, 2, 1], CellAlign::Center);
+    settle(&mut app, &mut frame, &ctx);
+    let cell = cell_rect(&app, id, 1, 1);
+    let (e, h, k) = (
+        x_of(&mut app, &mut frame, "e"),
+        x_of(&mut app, &mut frame, "h"),
+        x_of(&mut app, &mut frame, "k"),
+    );
+    assert!(e > cell.max.x - 14.0, "{e} in {cell:?}");
+    assert!((h - cell.center().x).abs() < 2.0, "{h} in {cell:?}");
+    assert!(k < cell.min.x + 14.0, "{k} in {cell:?}");
+    let t = table_mut(&mut app, id);
+    t.insert_row(0);
+    t.insert_col(0);
+    assert_eq!(t.side_of(2, 2), CellAlign::Right);
+    t.remove_row(0);
+    t.remove_col(0);
+    assert!(t.move_row(1, true));
+    assert_eq!(
+        [t.side_of(1, 1), t.side_of(2, 1)],
+        [CellAlign::Center, CellAlign::Right]
+    );
+    assert!(t.move_col(1, false));
+    assert_eq!(t.side_of(2, 0), CellAlign::Right);
+    assert!(t.sort(0, true));
+    assert_eq!(t.rows[1][0], "k");
+    assert_eq!(
+        [t.side_of(2, 0), t.side_of(3, 0)],
+        [CellAlign::Center, CellAlign::Right],
+        "sorted with their rows"
+    );
+    let kept = t.clone();
+    let text = app.snapshot().to_json().unwrap();
+    let back = crate::store::StoredDoc::from_json(&text).unwrap();
+    assert_eq!(back.notes[0].table.as_ref(), Some(&kept));
+    app.table_side(id, [0, 0, 3, 0], CellAlign::Left);
+    let t = table(&app, id);
+    assert_eq!(t.col_align(0), CellAlign::Left);
+    assert!(t.sides.is_empty(), "{:?}", t.sides);
+}
+
+/// The menu over cells picked, and cells set to their sides, painted to PNG files (run on
+/// demand with SYMPHONY_SNAP_DIR set).
+#[test]
+#[ignore]
+fn snapshot_the_cell_menu_and_small_cards() {
+    let dir = std::path::PathBuf::from(std::env::var("SYMPHONY_SNAP_DIR").unwrap());
+    let ctx = egui::Context::default();
+    let (mut app, mut frame) = headless_app(&ctx);
+    let id = new_table(&mut app, &mut frame, &ctx, LETTERS);
+    app.table_side(id, [1, 0, 1, 0], CellAlign::Right);
+    app.table_merge_rows(id, [1, 1, 2, 2]);
+    app.table_side(id, [1, 1, 2, 2], CellAlign::Center);
+    settle(&mut app, &mut frame, &ctx);
+    let ends = [cell_px(&app, id, 1, 1), cell_px(&app, id, 3, 2)];
+    let right = egui::PointerButton::Secondary;
+    drag_with(&mut app, &mut frame, &ctx, right, ends);
+    let mut shot = |app: &mut App, name: &str| {
+        // The whole font texture again for each picture.
+        ctx.set_fonts(egui::FontDefinitions::default());
+        run_frame(app, &mut frame, &ctx, vec![]);
+        crate::fonts::install(&ctx);
+        let img = snap_shot(&ctx, screen_rect(), 1.25, 8, |ctx| {
+            app.update(ctx, &mut frame)
+        });
+        img.save(dir.join(name)).unwrap();
+    };
+    shot(&mut app, "menu.png");
+    egui::Popup::close_all(&ctx);
+    app.table_sel = None;
+    app.notes.clear();
+    for i in 0..4 {
+        app.add_node(format!("카드 {i}"), "프롬프트".into(), true);
+        app.nodes[i].pos = [
+            300.0 + (i % 2) as f32 * 350.0,
+            60.0 + (i / 2) as f32 * 330.0,
+        ];
+    }
+    app.nodes[0].title_only = true;
+    app.nodes[0].fold_scale = 3.0;
+    app.nodes[1].height_scale = 0.03;
+    app.nodes[2].title_only = true;
+    app.nodes[2].fold_scale = 0.6;
+    app.nodes[3].prompt_only = true;
+    app.nodes[3].height_scale = 0.02;
+    shot(&mut app, "cards.png");
+    app.zoom = 0.02;
+    app.canvas = [500.0, 300.0];
+    app.selected = [1].into();
+    shot(&mut app, "speck.png");
+}
+
+/// In the least window the table's menu is higher than the screen: it scrolls to its end.
+#[test]
+fn the_menu_scrolls_in_a_low_window() {
+    SCREEN_H.with(|h| h.set(crate::rightpage::MIN_WINDOW.y));
+    let ctx = egui::Context::default();
+    let (mut app, mut frame) = headless_app(&ctx);
+    let id = new_table(&mut app, &mut frame, &ctx, LETTERS);
+    let at = cell_px(&app, id, 1, 1);
+    right_click(&mut app, &mut frame, &ctx, at);
+    let last = |app: &mut App, frame: &mut eframe::Frame| {
+        any_widget(app, frame, &ctx, |n| n.label() == Some("표 삭제"))
+    };
+    let top = any_widget(&mut app, &mut frame, &ctx, |n| {
+        n.label() == Some("칸 합치기")
+    })
+    .or_else(|| {
+        any_widget(&mut app, &mut frame, &ctx, |n| {
+            n.label() == Some("이 행 전체 합치기")
+        })
+    })
+    .unwrap();
+    assert!(screen_rect().contains(top), "{top:?}");
+    let zoom = app.zoom;
+    let over = egui::Event::PointerMoved(top);
+    run_frame(&mut app, &mut frame, &ctx, vec![over]);
+    for _ in 0..6 {
+        let wheel = egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -120.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run_frame(&mut app, &mut frame, &ctx, vec![wheel]);
+        settle(&mut app, &mut frame, &ctx);
+    }
+    assert_eq!(app.zoom, zoom, "the canvas zoomed under the menu");
+    let r = last(&mut app, &mut frame).expect("the last row");
+    assert!(screen_rect().contains(r), "{r:?}");
+    click(&mut app, &mut frame, &ctx, r);
+    assert!(app.notes.is_empty(), "the table is taken out");
 }

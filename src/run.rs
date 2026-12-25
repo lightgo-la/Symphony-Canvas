@@ -431,18 +431,30 @@ pub(crate) fn node_images(
 
 /// The files `node_images` reads.
 pub(crate) fn image_paths(node: &PromptNode, nodes: &[PromptNode]) -> Result<Vec<String>, String> {
-    if !node.see_images || !node.mode.traits().pictures {
+    // A picture note was linked to be seen: it goes whether or not "send images" is on.
+    let notes = node.note_pictures();
+    if !node.mode.traits().pictures || (!node.see_images && notes.is_empty()) {
         return Ok(Vec::new());
     }
-    let mut paths: Vec<&str> = node.image_path.as_deref().into_iter().collect();
+    if notes.iter().any(|p| p.is_empty()) {
+        return Err("이미지를 찾을 수 없습니다".to_string());
+    }
+    let own = node.image_path.as_deref().filter(|_| node.see_images);
+    let mut paths: Vec<&str> = own.into_iter().collect();
     for src in node
         .inputs
         .iter()
+        .filter(|_| node.see_images)
         .filter_map(|id| nodes.iter().find(|n| n.id == *id))
     {
         if let Some(p) = src.image_path.as_deref()
             && !paths.contains(&p)
         {
+            paths.push(p);
+        }
+    }
+    for p in notes {
+        if !paths.contains(&p) {
             paths.push(p);
         }
     }
@@ -2035,6 +2047,8 @@ impl App {
         if self.pending.contains_key(&node_id) {
             return;
         }
+        // Its notes as they are now, typed in or not since the last frame.
+        self.refresh_note_feeds();
         let Some(node) = self.nodes.iter().find(|n| n.id == node_id) else {
             return;
         };
@@ -5551,6 +5565,10 @@ impl App {
             "deepseek_thinking": self.config.deepseek_thinking,
             "gemini_thinking": self.config.gemini_thinking,
         });
+        // Only when there are some: answers kept from before are not asked again.
+        if !node.note_pictures().is_empty() {
+            value["note_images"] = serde_json::json!(node.note_pictures());
+        }
         // The instructions a mode adds follow the screen's language, and so does the answer
         // (12-22, R13). Korean has none here: answers kept from before are not asked again.
         if self.config.lang != Lang::Ko {
@@ -5565,6 +5583,7 @@ impl App {
         if !self.config.reuse_unchanged || self.batch.scope() == BatchScope::Compare {
             return false;
         }
+        self.refresh_note_feeds();
         let Some(fp) = self.node_fingerprint(id) else {
             return false;
         };
@@ -5826,6 +5845,9 @@ impl App {
                 .collect();
             more["pictures"] = json!(shown);
         }
+        if t.pictures && !node.note_pictures().is_empty() {
+            more["note_pictures"] = json!(node.note_pictures());
+        }
         match node.mode {
             NodeMode::Judge => more["pass"] = json!(node.pass_score),
             NodeMode::WebSearch | NodeMode::WebAnswer => {
@@ -6004,6 +6026,7 @@ impl App {
             && node.skills.is_empty()
             && node.attachments.is_empty()
             && !node.see_images
+            && node.note_pictures().is_empty()
     }
 
     /// Queues a node for the discount batch handed in at the end of this pass. It waits like

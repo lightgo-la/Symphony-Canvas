@@ -533,6 +533,13 @@ pub fn eval_table(seed: u64) -> Vec<String> {
                     rgb: [200, 220, 255],
                 })
                 .collect(),
+            sides: (0..rng.below(4))
+                .map(|_| crate::node::CellSide {
+                    r: rng.below(14),
+                    c: rng.below(10),
+                    align: crate::node::CellAlign::Center,
+                })
+                .collect(),
             ..NoteTable::default()
         };
         t.clean();

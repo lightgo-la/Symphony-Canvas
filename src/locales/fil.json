@@ -2939,5 +2939,17 @@
 "[여기에 내용을 넣으세요]": "[ilagay dito ang iyong teksto]",
 "이미 있는 카드를 새로 만들지 않고 그대로 썼습니다: {titles}": "Ginamit ang mga card na naroon na sa halip na gawin muli: {titles}",
 "실행하기 전에 {place} 자리를 채우세요: {titles}": "Punan ang {place} bago patakbuhin: {titles}",
-"그래도 실행하려면 한 번 더 누르세요.": "Pindutin ulit para patakbuhin pa rin."
+"그래도 실행하려면 한 번 더 누르세요.": "Pindutin ulit para patakbuhin pa rin.",
+"칸 맞춤": "Pagkakahanay ng cell",
+"줄마다 합치기": "Pagsamahin ang bawat row",
+"이 행 전체 합치기": "Pagsamahin ang buong row na ito",
+"범위 고르기": "Pumili ng mga cell",
+"이 행 고르기": "Piliin ang row na ito",
+"이 열 고르기": "Piliin ang column na ito",
+"표 전체 고르기": "Piliin ang buong talahanayan",
+"오른쪽 버튼으로 칸을 끌어도 고릅니다": "Maaari ring i-drag ang kanang button sa mga cell",
+"메모지": "Tala",
+"텍스트": "Teksto",
+"이 노드의 모드는 그림을 받지 않습니다. 일반 노드에 연결하세요.": "Hindi tumatanggap ng larawan ang mode ng node na ito. Ikonekta sa karaniwang node.",
+"글 파일을 메모지로 가져왔습니다: {name}": "Na-import ang text file bilang tala: {name}"
 }

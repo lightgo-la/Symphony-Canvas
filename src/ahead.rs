@@ -556,7 +556,8 @@ impl App {
                 .unwrap_or_else(|| rough_tokens(&src.output))
         };
         let sources = node.inputs.iter().filter_map(|src| by_id.get(src).copied());
-        let direct: u64 = sources.map(holds).sum();
+        let notes: u64 = node.note_docs().map(|d| rough_tokens(&d.text)).sum();
+        let direct: u64 = sources.map(holds).sum::<u64>() + notes;
         // A sub-canvas's first nodes read what the canvas is given.
         let given = match &canvas.inside {
             Some(inside) if node.inputs.is_empty() => inside.given,
@@ -575,9 +576,9 @@ impl App {
                 crate::node::context_sources_in(node, &|id| by_id.get(&id).copied(), &|n| {
                     hands_on.get(&n.id).is_some_and(|t| *t > 0) || !n.output.trim().is_empty()
                 });
-            let all: u64 = before.iter().map(|n| holds(n)).sum();
+            let all: u64 = before.iter().map(|n| holds(n)).sum::<u64>() + notes;
             sent.all = all.max(direct) + given;
-            sent.there = before.iter().map(|n| rough_tokens(&n.output)).sum();
+            sent.there = before.iter().map(|n| rough_tokens(&n.output)).sum::<u64>() + notes;
         }
         sent
     }

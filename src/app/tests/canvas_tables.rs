@@ -537,6 +537,9 @@ fn the_table_is_moved_by_its_cells_and_a_click_picks_a_cell() {
     assert!(cell_focused(&ctx, id, 1, 2));
     type_in(&mut app, &mut frame, &ctx, "끝");
     assert_eq!(table(&app, id).rows[1][2], "끝");
+    // While it is typed in, a drag picks cells (12-25): it is let go first.
+    app.note_cell = None;
+    settle(&mut app, &mut frame, &ctx);
     let undo = app.undo.len();
     let from = cell_at(&app, id, 1, 0);
     drag(

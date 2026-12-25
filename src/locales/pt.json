@@ -2939,5 +2939,17 @@
 "[여기에 내용을 넣으세요]": "[coloque seu texto aqui]",
 "이미 있는 카드를 새로 만들지 않고 그대로 썼습니다: {titles}": "Os cartões que já existem foram usados em vez de criados de novo: {titles}",
 "실행하기 전에 {place} 자리를 채우세요: {titles}": "Preencha {place} antes de executar: {titles}",
-"그래도 실행하려면 한 번 더 누르세요.": "Pressione de novo para executar mesmo assim."
+"그래도 실행하려면 한 번 더 누르세요.": "Pressione de novo para executar mesmo assim.",
+"칸 맞춤": "Alinhamento das células",
+"줄마다 합치기": "Mesclar cada linha",
+"이 행 전체 합치기": "Mesclar toda esta linha",
+"범위 고르기": "Selecionar células",
+"이 행 고르기": "Selecionar esta linha",
+"이 열 고르기": "Selecionar esta coluna",
+"표 전체 고르기": "Selecionar a tabela inteira",
+"오른쪽 버튼으로 칸을 끌어도 고릅니다": "Você também pode arrastar sobre as células com o botão direito",
+"메모지": "Nota",
+"텍스트": "Texto",
+"이 노드의 모드는 그림을 받지 않습니다. 일반 노드에 연결하세요.": "O modo deste nó não aceita imagens. Conecte a um nó normal.",
+"글 파일을 메모지로 가져왔습니다: {name}": "Arquivo de texto importado como nota: {name}"
 }

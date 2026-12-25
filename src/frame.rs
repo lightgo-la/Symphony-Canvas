@@ -133,7 +133,9 @@ impl App {
                             .nodes
                             .iter()
                             .any(|n| n.id == dst && n.inputs.contains(&src_id));
-                        if blocked_cycle(&self.nodes, dst, src_id) {
+                        if let Some(note) = crate::notelink::note_of(src_id) {
+                            self.link_note(note, dst);
+                        } else if blocked_cycle(&self.nodes, dst, src_id) {
                             self.status = t(lang, "순환 연결은 만들 수 없습니다.").to_string();
                         } else if dup {
                             self.status = t(lang, "이미 연결되어 있습니다.").to_string();
@@ -495,6 +497,7 @@ impl App {
         }
         // Tables, then recordings: each kind has a card of its own.
         let kinds: [fn(&str) -> bool; 2] = [crate::dataprof::is_data_file, crate::speech::is_audio];
+        let mut step = 0.0_f32;
         for kind in kinds {
             let files: Vec<String> = dropped
                 .iter()
@@ -521,7 +524,27 @@ impl App {
                     })
                     .map(|n| n.id)
             });
-            self.drop_data_files(files, hit, at);
+            // A spreadsheet that fits a table is one, ready to be linked into a node.
+            let onto = hit.filter(|id| {
+                self.nodes
+                    .iter()
+                    .any(|n| n.id == *id && n.mode.takes_files())
+            });
+            let mut left = Vec::new();
+            for file in files {
+                let at = at.map(|[x, y]| [x + step, y + step]);
+                if onto.is_none()
+                    && !(at.is_none() && self.data_node_waits())
+                    && self.drop_as_table(&file, at)
+                {
+                    step += 36.0;
+                } else {
+                    left.push(file);
+                }
+            }
+            if !left.is_empty() {
+                self.drop_data_files(left, hit, at);
+            }
         }
         // winit on Windows doesn't report where a file was dropped, and no pointer moves arrive
         // during an OS drag, so the position is often unknown. Then never guess a card (the one
@@ -534,7 +557,16 @@ impl App {
                 let is_img = ["png", "jpg", "jpeg", "webp", "bmp", "gif"]
                     .iter()
                     .any(|e| lower.ends_with(&format!(".{e}")));
-                if !is_img {
+                // A text or document: the picker's kinds only (a program dropped by mistake
+                // is no text).
+                let is_text = !is_img
+                    && Some(path) != canvas_file.as_deref()
+                    && !crate::dataprof::is_data_file(path)
+                    && !lower.ends_with(".pdf")
+                    && crate::attach::PICKER_EXTENSIONS
+                        .iter()
+                        .any(|e| lower.ends_with(&format!(".{e}")));
+                if !is_img && !is_text {
                     continue;
                 }
                 // Topmost card first, like every other hit test.
@@ -545,7 +577,18 @@ impl App {
                         })
                     })
                 });
-                if let Some(target) = hit.map(|n| n.id) {
+                let hit = hit.map(|n| n.id);
+                // Several files fan out instead of stacking exactly on each other.
+                let at = drop_at.map(|pos| {
+                    [
+                        (pos.x - self.canvas[0]) / self.zoom + made * 36.0,
+                        (pos.y - self.canvas[1]) / self.zoom + made * 36.0,
+                    ]
+                });
+                if is_text {
+                    self.drop_text_file(path, hit, at);
+                    made += 1.0;
+                } else if let Some(target) = hit {
                     self.push_undo();
                     if let Some(node) = self.nodes.iter_mut().find(|n| n.id == target) {
                         node.image_path = Some(path.to_string());
@@ -554,27 +597,9 @@ impl App {
                     self.status = t(lang, "대표 이미지를 설정했습니다.").to_string();
                     self.mark_dirty();
                 } else {
-                    // add_node takes the undo snapshot itself (one step per drop).
-                    let id = self.next_id;
-                    self.add_node(
-                        t(lang, "프롬프트 {}").replace("{}", &id.to_string()),
-                        String::new(),
-                        true,
-                    );
-                    // Move the just-created node to the drop point (several files fan out
-                    // instead of stacking exactly on each other); unknown point: keep the free spot.
-                    if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
-                        if let Some(pos) = drop_at {
-                            node.pos = [
-                                (pos.x - self.canvas[0]) / self.zoom + made * 36.0,
-                                (pos.y - self.canvas[1]) / self.zoom + made * 36.0,
-                            ];
-                        }
-                        node.image_path = Some(path.to_string());
-                    }
+                    // A picture of its own, to be linked into any node (one undo step).
+                    self.add_image_note(std::path::Path::new(path), at);
                     made += 1.0;
-                    self.status = t(lang, "이미지 노드를 만들었습니다.").to_string();
-                    self.mark_dirty();
                 }
             }
         }

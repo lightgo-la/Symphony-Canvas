@@ -280,7 +280,7 @@ pub(crate) fn input_rows(
     ui.horizontal(|ui| {
         ui.label(t(lang, "입력 ←"));
         ui.label(subtle(
-            t(lang, "연결 {n}개").replace("{n}", &node.inputs.len().to_string()),
+            t(lang, "연결 {n}개").replace("{n}", &node.link_count().to_string()),
         ));
         let adding = open.contains(&id);
         let label = if adding {
@@ -299,7 +299,7 @@ pub(crate) fn input_rows(
                 open.insert(id);
             }
         }
-        if !node.inputs.is_empty()
+        if node.link_count() > 0
             && ui
                 .small_button(t(lang, "전체 끊기"))
                 .on_hover_text(t(lang, "입력 연결을 모두 끊습니다"))
@@ -334,6 +334,21 @@ pub(crate) fn input_rows(
                 let answer = subtle(format!("→ {}", short_title(first)));
                 ui.add(egui::Label::new(answer).truncate());
             }
+        });
+    }
+    for note in node.note_feed.iter() {
+        ui.horizontal(|ui| {
+            if ui
+                .small_button(t(lang, "× 끊기"))
+                .on_hover_text(
+                    t(lang, "'{title}' 연결을 끊습니다.").replace("{title}", &note.title),
+                )
+                .clicked()
+            {
+                let src = crate::notelink::link_id(note.id);
+                wants.actions.push((id, NodeAction::Unlink(src)));
+            }
+            ui.add(egui::Label::new(subtle(format!("← {}", note.title))).truncate());
         });
     }
     if open.contains(&id) {

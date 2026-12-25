@@ -2939,5 +2939,17 @@
 "[여기에 내용을 넣으세요]": "[sem vložte svůj text]",
 "이미 있는 카드를 새로 만들지 않고 그대로 썼습니다: {titles}": "Místo vytváření nových byly použity karty, které už existují: {titles}",
 "실행하기 전에 {place} 자리를 채우세요: {titles}": "Před spuštěním vyplňte {place}: {titles}",
-"그래도 실행하려면 한 번 더 누르세요.": "Chcete-li přesto spustit, stiskněte znovu."
+"그래도 실행하려면 한 번 더 누르세요.": "Chcete-li přesto spustit, stiskněte znovu.",
+"칸 맞춤": "Zarovnání buněk",
+"줄마다 합치기": "Sloučit každý řádek",
+"이 행 전체 합치기": "Sloučit celý tento řádek",
+"범위 고르기": "Vybrat buňky",
+"이 행 고르기": "Vybrat tento řádek",
+"이 열 고르기": "Vybrat tento sloupec",
+"표 전체 고르기": "Vybrat celou tabulku",
+"오른쪽 버튼으로 칸을 끌어도 고릅니다": "Buňky lze vybrat i tažením pravým tlačítkem",
+"메모지": "Poznámka",
+"텍스트": "Text",
+"이 노드의 모드는 그림을 받지 않습니다. 일반 노드에 연결하세요.": "Režim tohoto uzlu nepřijímá obrázky. Připojte jej k běžnému uzlu.",
+"글 파일을 메모지로 가져왔습니다: {name}": "Textový soubor vložen jako poznámka: {name}"
 }

@@ -24,7 +24,7 @@
 - **양방향 MCP & 에이전트 스킬 (`SKILL.md`):** 로컬(`stdio`) 및 원격(`Streamable HTTP`) MCP 서버 호출뿐 아니라 **캔버스 자체를 로컬 MCP 서버 및 웹훅(`/hook`)으로 노출**해 Claude Code 등 외부 에이전트에서 캔버스를 제어할 수 있습니다. SHA-256 매니페스트 승인 기반 `SKILL.md`, 스킬 A/B 벤치마크, 초안 자동 생성을 지원합니다.
 - **로컬 하이브리드 RAG·기억·실시간 팩트체크:** 내 문서 폴더(`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, 코드/텍스트)를 로컬 색인해 의미+키워드 결합 검색으로 답변하고, 결과물에 대해 웹 근거 기반 주장별 팩트체크·교차 검증·오류 진단을 수행합니다.
 - **네이티브 문서 생성 & 보안 신뢰 경계:** 마크다운/표 출력을 실제 **Word(`.docx`), Excel(`.xlsx`), PowerPoint(`.pptx`), 한글(`.hwpx`), PDF, HTML, RTF**로 바로 내보내며, 외부 입력 오염 추적(Taint Tracking) 승인 게이트와 OS 사용자별 키 암호화(Windows DPAPI · macOS 키체인 · Linux 키링)·프로세스 트리 격리를 기본 탑재했습니다.
-- **캔버스 메모·텍스트·표·그림:** 캔버스를 우클릭해 메모지·텍스트 상자·표·그림을 놓습니다(캡처는 `Ctrl+V`로 붙여넣기). 표는 작은 스프레드시트처럼 고칩니다: Shift로 범위 고르기, 엑셀과 복사·붙여넣기, 정렬·거르기, 칸 합치기·칸 색, 합계·평균 줄, 경계 두 번 클릭으로 열 너비 맞추기, CSV·엑셀 파일 저장·가져오기(숫자는 엑셀이 더할 수 있는 값으로). 표를 노드의 프롬프트로 보내거나 AI 답의 표를 캔버스에 놓을 수 있고, 크게 축소한 채로 눌러도 그 항목만 원래 크기로 떠서 바로 입력합니다. 캔버스 전체는 PNG 그림으로 저장합니다.
+- **캔버스 메모·텍스트·표·그림:** 캔버스를 우클릭해 메모지·텍스트 상자·표·그림을 놓습니다(캡처는 `Ctrl+V`로 붙여넣기). 표는 작은 스프레드시트처럼 고칩니다: 오른쪽 버튼으로 칸을 끌면 범위가 골라지면서 메뉴가 열려 바로 칸 합치기·줄마다 합치기·칸 나누기·칸별 맞춤(왼쪽/가운데/오른쪽)을 할 수 있고(칸에 입력 중이면 왼쪽 버튼으로 끌어도, 또는 Shift로도 범위를 고릅니다. 표를 옮길 때는 위쪽 띠를 끕니다), 엑셀과 복사·붙여넣기, 정렬·거르기, 칸 색, 합계·평균 줄, 경계 두 번 클릭으로 열 너비 맞추기, CSV·엑셀 파일 저장·가져오기(숫자는 엑셀이 더할 수 있는 값으로). 표를 노드의 프롬프트로 보내거나 AI 답의 표를 캔버스에 놓을 수 있고, 크게 축소한 채로 눌러도 그 항목만 원래 크기로 떠서 바로 입력합니다. 표·텍스트·메모지·그림은 저마다 하나의 노드처럼 오른쪽 가장자리의 동그라미를 끌어 프롬프트 노드에 연결합니다: 실행하면 표는 표로, 글은 글로, 그림은 이미지로 함께 전달되고, 내용을 고치면 다음 실행에 반영됩니다. 엑셀·CSV·글·그림 파일을 빈 캔버스에 놓으면 바로 연결할 수 있는 표·메모지·그림이 됩니다(한 표에 다 들어가지 않는 큰 파일은 데이터 분석 노드). 캔버스 전체는 PNG 그림으로 저장합니다.
 - **회사 양식 채우기:** 저장 노드에 회사의 Word·Excel 양식(`.docx`·`.dotx`·`.xlsx`·`.xltx`)을 붙이면 `{{이름}}` 자리에 답의 값을 넣은 새 파일을 만듭니다(양식 파일은 바뀌지 않습니다). `{{input}}`은 글 전체, `{{본문}}`은 JSON을 뺀 글, `{{고객.이름}}`은 JSON의 값, `{{표}}`는 답의 표이고, 행에 `{{#항목}}…{{/항목}}`을 쓰면 항목 수만큼 행을 넣습니다. 엑셀 수식은 옮겨 맞추고 결과를 다시 계산해 파일에 넣습니다. 노드 설정에서 양식의 자리와 채워지는지를 미리 보고, 자리에 맞는 JSON 추출 노드를 한 번에 넣을 수 있습니다.
 - **답 고치기:** 카드의 답을 큰 창에서 고칩니다. 표는 칸 단위로 고치고, 저장한 파일을 Word·Excel에서 고쳤으면 다시 읽어 오고, 고칠 내용을 AI에 시킬 수 있습니다. 적용하면 뒤 노드만 다시 돌릴 수 있고, AI의 답은 '이전 출력'에 남습니다. 출력 한도에서 잘린 답은 표시되고, 끊긴 곳부터 이어서 받을 수 있습니다.
 - **샘플 계획:** API 키 없이도 바로 돌아가는 예시 계획 11개(분기·승인·반복·기억)가 들어 있습니다.
@@ -56,7 +56,7 @@
 - **🛡️ Taint-Tracked Security & Accessibility:** **Windows DPAPI**, the **macOS Keychain** or the **Linux keyring** encrypts saved secrets per OS user (or keep keys strictly in volatile RAM); untrusted canvases and external web/file inputs are **taint-tracked** and pause for explicit human approval before any side-effect node (`Http`, `Notify`, `FileWrite`, `SystemWrite`, `Python`); child processes end with their whole tree (**Windows Job Objects**, process groups on macOS and Linux); **54 themes** (20 of them **gradient designs** with white icons), a **UI in 34 languages**, and **AccessKit** screen-reader support come built in.
 - **🧭 Icon Rails & Feature Pages:** A left rail (Run, File, Node, View, Settings) and a right rail (Results, Selected node, AI analysis, Share) open each function as a page of cards and tiles beside the canvas; pressing the open icon again folds the page away. Every feature window shares one frame (painted icon header, weighted footer buttons, one Esc/close registry), and narrow windows give room to the canvas first.
 - **🖼️ Node Views, Symbols & Free Sizing:** Show a node as the whole card, its prompt only, a picture card, or a bare image without a frame. Every node kind has its own symbol; pick another of 36, use your own image, and write a caption under it. Nodes resize by their edges and corner at any zoom, with no upper limit.
-- **🗒️ Notes, Text Boxes, Tables & Pictures on the Canvas:** Right-click the canvas to place a sticky note, a text box, a table or a picture (paste a screenshot with `Ctrl+V`). Tables edit like a small spreadsheet: pick a range with Shift, copy and paste with Excel, sort and filter rows, join and colour cells, add a sum or average row, double-click a column edge to fit its words, and save to or open CSV and Excel files (numbers go in as values Excel adds up, shown as they were typed). A table can become a node's prompt, and the table in an AI answer can be placed on the canvas. Zoomed far out, a click on a note or table lifts it to full size to type in. The canvas itself saves as one PNG picture.
+- **🗒️ Notes, Text Boxes, Tables & Pictures on the Canvas:** Right-click the canvas to place a sticky note, a text box, a table or a picture (paste a screenshot with `Ctrl+V`). Tables edit like a small spreadsheet: drag with the right button to pick a range and get its menu (join, join row by row, split, align), or pick with Shift; copy and paste with Excel, sort and filter rows, colour cells, add a sum or average row, double-click a column edge to fit its words, and save to or open CSV and Excel files (numbers go in as values Excel adds up, shown as they were typed). Drag the dot at the side of a table, text, note or picture onto a node to send what it holds with the prompt; an Excel, CSV, text or picture file dropped on the empty canvas becomes one, ready to link. A table can also become a node's prompt, and the table in an AI answer can be placed on the canvas. Zoomed far out, a click on a note or table lifts it to full size to type in. The canvas itself saves as one PNG picture.
 - **⚡ Keyboard-Driven Canvas:** A searchable command palette, leader-key sequences, letter hints that jump to a card, and a shortcut editor to rebind commands.
 - **📤 Sharing & Image Export:** Share results to X and LinkedIn as well as by email or clipboard, and save the results as one PNG picture.
 - **🌐 34 UI Languages:** Korean, English, Simplified and Traditional Chinese, Japanese, Spanish, French, German, Portuguese, Russian, Italian, Turkish, Vietnamese, Indonesian, Malay, Polish, Ukrainian, Dutch, Filipino, Swahili, Romanian, Czech, Greek, Hungarian, Swedish, Uzbek, Azerbaijani, Danish, Finnish, Norwegian, Slovak, Bulgarian, Croatian and Serbian. The first run follows the system language; each language draws with a system font that has its script (Chinese and Japanese with their own Han shapes). Languages other than Korean and English are machine translations, checked for every key, placeholder and line break; corrections are welcome.
@@ -253,7 +253,7 @@ Press **`F1`** anytime in the app to open the complete shortcut reference, where
 
 ---
 
-## 📁 7. Project Structure (99 Modules)
+## 📁 7. Project Structure (100 Modules)
 
 ```text
 src/
@@ -272,6 +272,7 @@ src/
 ├── assistui.rs      The assistant's button, conversation widget and window
 ├── tables.rs        Table notes: rows & columns, picked cells, joins, sort & filter, totals, files
 ├── tableview.rs     A table note on the canvas: its cells drawn, picked & typed in, edges, menu
+├── notelink.rs      Notes linked into nodes: tables, texts & pictures sent with the prompt
 ├── canvasimage.rs   Pictures on the canvas, kept as the app's own copies named by content
 ├── canvasshot.rs    The canvas saved as one picture, drawn without its overlays
 ├── menupage.rs      Left icon rail & feature pages (run, file, node, view, settings)
@@ -362,11 +363,11 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **2,049 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **2,070 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (2,049 unit + usability + QC tests)
+cargo t                                  # Full test suite (2,070 unit + usability + QC tests)
 cargo t -- qc_                           # Run 40k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check

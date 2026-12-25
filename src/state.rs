@@ -2251,7 +2251,13 @@ impl App {
     /// "Add node" from the UI: adds and brings the new card into view.
     pub(crate) fn add_node_in_view(&mut self, title: String, prompt: String) {
         self.add_node(title, prompt, true);
-        if let Some(pos) = self.nodes.last().map(|n| n.pos) {
+        if let Some((id, pos)) = self.nodes.last().map(|n| (n.id, n.pos)) {
+            // Zoomed out a new card is a speck among specks: picked, it is found, and it has
+            // its resize knob.
+            if self.zoom < crate::node::LAYOUT_ZOOM_FLOOR {
+                self.selected.clear();
+                self.selected.insert(id);
+            }
             self.reveal(pos);
         }
     }
@@ -2708,6 +2714,15 @@ impl App {
             .iter()
             .filter_map(|n| n.last_rect)
             .any(|r| point_in_rect(at, r))
+            // A speck of a card has its resize knob outside it, by the port.
+            || (z < crate::node::LAYOUT_ZOOM_FLOOR
+                && self.selected.len() == 1
+                && self
+                    .nodes
+                    .iter()
+                    .filter(|n| self.selected.contains(&n.id))
+                    .filter_map(|n| crate::cards::tile_knob(n.last_rect?))
+                    .any(|k| k.contains(p)))
             || self.notes.iter().any(|n| {
                 let x = self.canvas[0] + n.pos[0] * z;
                 let y = self.canvas[1] + n.pos[1] * z;
@@ -2716,10 +2731,14 @@ impl App {
         if covered {
             return None;
         }
-        self.nodes.iter().rev().find_map(|n| {
-            let port = out_port(n.last_rect?);
-            (p.distance(egui::pos2(port[0], port[1])) < PORT_HIT).then_some(n.id)
-        })
+        self.nodes
+            .iter()
+            .rev()
+            .find_map(|n| {
+                let port = out_port(n.last_rect?);
+                (p.distance(egui::pos2(port[0], port[1])) < PORT_HIT).then_some(n.id)
+            })
+            .or_else(|| self.note_port_at(p))
     }
 
     /// Stops all running jobs.
@@ -2828,6 +2847,7 @@ impl App {
         }
         if let Some(id) = self.linking
             && !live.contains(&id)
+            && self.linking_note().is_none()
         {
             self.linking = None;
         }
@@ -3503,6 +3523,8 @@ impl App {
                 // Error-only links too: left out, they came back as normal links.
                 copy.error_inputs = n.error_inputs.iter().filter_map(remap).collect();
                 copy.prune_branches();
+                // As its links to cards not copied with it.
+                copy.note_inputs.clear();
                 // Clipboard text is outside data, like an imported file.
                 copy.attachments.clear();
                 copy.form_file = None;
@@ -4153,6 +4175,10 @@ impl App {
     /// Completes a link in one place. Blocks cyclic/duplicate links, connects otherwise.
     /// Duplicate links change nothing, so no snapshot is taken.
     pub(crate) fn complete_link(&mut self, src_id: usize, dst: usize, lang: Lang) {
+        if let Some(note) = crate::notelink::note_of(src_id) {
+            self.link_note(note, dst);
+            return;
+        }
         let dup = self
             .nodes
             .iter()

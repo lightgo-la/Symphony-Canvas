@@ -2939,5 +2939,17 @@
 "[여기에 내용을 넣으세요]": "[masukkan teks Anda di sini]",
 "이미 있는 카드를 새로 만들지 않고 그대로 썼습니다: {titles}": "Kartu yang sudah ada dipakai, tidak dibuat ulang: {titles}",
 "실행하기 전에 {place} 자리를 채우세요: {titles}": "Isi {place} sebelum menjalankan: {titles}",
-"그래도 실행하려면 한 번 더 누르세요.": "Tekan lagi untuk tetap menjalankan."
+"그래도 실행하려면 한 번 더 누르세요.": "Tekan lagi untuk tetap menjalankan.",
+"칸 맞춤": "Perataan sel",
+"줄마다 합치기": "Gabungkan tiap baris",
+"이 행 전체 합치기": "Gabungkan seluruh baris ini",
+"범위 고르기": "Pilih sel",
+"이 행 고르기": "Pilih baris ini",
+"이 열 고르기": "Pilih kolom ini",
+"표 전체 고르기": "Pilih seluruh tabel",
+"오른쪽 버튼으로 칸을 끌어도 고릅니다": "Anda juga dapat menyeret sel dengan tombol kanan",
+"메모지": "Catatan",
+"텍스트": "Teks",
+"이 노드의 모드는 그림을 받지 않습니다. 일반 노드에 연결하세요.": "Mode node ini tidak menerima gambar. Hubungkan ke node biasa.",
+"글 파일을 메모지로 가져왔습니다: {name}": "File teks dimasukkan sebagai catatan: {name}"
 }

@@ -2939,5 +2939,17 @@
 "[여기에 내용을 넣으세요]": "[matningizni shu yerga qoʻying]",
 "이미 있는 카드를 새로 만들지 않고 그대로 썼습니다: {titles}": "Mavjud kartalar qayta yaratilmadi, borligicha ishlatildi: {titles}",
 "실행하기 전에 {place} 자리를 채우세요: {titles}": "Ishga tushirishdan oldin {place} joyini toʻldiring: {titles}",
-"그래도 실행하려면 한 번 더 누르세요.": "Baribir ishga tushirish uchun yana bosing."
+"그래도 실행하려면 한 번 더 누르세요.": "Baribir ishga tushirish uchun yana bosing.",
+"칸 맞춤": "Kataklarni tekislash",
+"줄마다 합치기": "Har bir qatorni birlashtirish",
+"이 행 전체 합치기": "Butun shu qatorni birlashtirish",
+"범위 고르기": "Kataklarni tanlash",
+"이 행 고르기": "Shu qatorni tanlash",
+"이 열 고르기": "Shu ustunni tanlash",
+"표 전체 고르기": "Butun jadvalni tanlash",
+"오른쪽 버튼으로 칸을 끌어도 고릅니다": "Kataklar ustidan o‘ng tugma bilan ham surish mumkin",
+"메모지": "Eslatma",
+"텍스트": "Matn",
+"이 노드의 모드는 그림을 받지 않습니다. 일반 노드에 연결하세요.": "Bu tugun rejimi rasm qabul qilmaydi. Oddiy tugunga ulang.",
+"글 파일을 메모지로 가져왔습니다: {name}": "Matn fayli eslatma sifatida olindi: {name}"
 }

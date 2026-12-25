@@ -390,36 +390,67 @@ impl App {
         self.edit_table(id, |t| *t = joined);
         let n = (range[2] - range[0] + 1) * (range[3] - range[1] + 1);
         self.status = t(lang, "칸 {n}개를 합쳤습니다.").replace("{n}", &n.to_string());
-        self.table_sel = None;
-        if self.note_cell.is_some_and(|(cid, ..)| cid == id) {
-            self.note_cell = None;
+        self.after_joining(id, range);
+    }
+
+    /// Joins the cells of `range` row by row, one joined cell in each.
+    pub(crate) fn table_merge_rows(&mut self, id: usize, range: [usize; 4]) {
+        let lang = self.config.lang;
+        let Some(mut joined) = self.table_of(id) else {
+            return;
+        };
+        if joined.filter.is_some() {
+            self.status = t(lang, "거르기를 해제한 뒤 칸을 합칠 수 있습니다.").to_string();
+            return;
         }
+        if !joined.merge_rows(range) {
+            self.status = t(lang, "다른 합친 칸과 겹쳐 합칠 수 없습니다.").to_string();
+            return;
+        }
+        self.edit_table(id, |t| *t = joined);
+        let n = (range[2] - range[0] + 1) * (range[3] - range[1] + 1);
+        self.status = t(lang, "칸 {n}개를 합쳤습니다.").replace("{n}", &n.to_string());
+        self.after_joining(id, range);
+    }
+
+    /// The cells joined stay picked: what is done to them next (their alignment, a colour)
+    /// needs no new pick.
+    fn after_joining(&mut self, id: usize, range: [usize; 4]) {
+        self.pick_range(id, range);
         self.table_fit.push(id);
     }
 
-    /// Splits the joined cells cell `at` is in.
-    pub(crate) fn table_unmerge(&mut self, id: usize, at: [usize; 2]) {
-        if self
-            .table_of(id)
-            .is_some_and(|t| t.merge_at(at[0], at[1]).is_some())
-        {
-            self.edit_table(id, |t| t.unmerge(at[0], at[1]));
+    /// Picks the cells of `range`, nothing typed in.
+    pub(crate) fn pick_range(&mut self, id: usize, range: [usize; 4]) {
+        self.table_sel = Some(TableSel {
+            id,
+            a: [range[0], range[1]],
+            b: [range[2], range[3]],
+        });
+        if self.note_cell.is_some_and(|(cid, ..)| cid == id) {
+            self.note_cell = None;
+        }
+    }
+
+    /// Splits the joined cells in `range`.
+    pub(crate) fn table_unmerge(&mut self, id: usize, range: [usize; 4]) {
+        if self.table_of(id).is_some_and(|mut t| t.unmerge(range) > 0) {
+            self.edit_table(id, |t| t.unmerge(range));
         }
     }
 
     /// Sets the alignment of columns `c0..=c1`.
     pub(crate) fn table_align(&mut self, id: usize, cols: [usize; 2], align: CellAlign) {
         self.edit_table(id, |t| {
-            let n = t.cols();
-            t.aligns.resize(n, CellAlign::Auto);
-            let end = cols[1].min(n.saturating_sub(1));
-            if let Some(span) = t.aligns.get_mut(cols[0]..=end) {
-                span.fill(align);
-            }
-            if t.aligns.iter().all(|a| *a == CellAlign::Auto) {
-                t.aligns.clear();
+            for c in cols[0]..=cols[1] {
+                t.set_col_align(c, align);
             }
         });
+    }
+
+    /// Sets where the words of the cells of `range` sit.
+    pub(crate) fn table_side(&mut self, id: usize, range: [usize; 4], align: CellAlign) {
+        self.edit_table(id, |t| t.set_side(range, align));
     }
 
     /// A column's name for a message: its header cell, or its letter.

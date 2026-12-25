@@ -2939,5 +2939,17 @@
 "[여기에 내용을 넣으세요]": "[mətninizi bura yazın]",
 "이미 있는 카드를 새로 만들지 않고 그대로 썼습니다: {titles}": "Artıq mövcud olan kartlar yenidən yaradılmadı, olduğu kimi istifadə edildi: {titles}",
 "실행하기 전에 {place} 자리를 채우세요: {titles}": "İşə salmazdan əvvəl {place} yerini doldurun: {titles}",
-"그래도 실행하려면 한 번 더 누르세요.": "Yenə də işə salmaq üçün yenidən basın."
+"그래도 실행하려면 한 번 더 누르세요.": "Yenə də işə salmaq üçün yenidən basın.",
+"칸 맞춤": "Xana düzləndirməsi",
+"줄마다 합치기": "Hər sətri birləşdir",
+"이 행 전체 합치기": "Bütün bu sətri birləşdir",
+"범위 고르기": "Xanaları seç",
+"이 행 고르기": "Bu sətri seç",
+"이 열 고르기": "Bu sütunu seç",
+"표 전체 고르기": "Bütün cədvəli seç",
+"오른쪽 버튼으로 칸을 끌어도 고릅니다": "Xanaların üzərində sağ düymə ilə də sürüşdürə bilərsiniz",
+"메모지": "Qeyd",
+"텍스트": "Mətn",
+"이 노드의 모드는 그림을 받지 않습니다. 일반 노드에 연결하세요.": "Bu düyünün rejimi şəkil qəbul etmir. Adi düyünə bağlayın.",
+"글 파일을 메모지로 가져왔습니다: {name}": "Mətn faylı qeyd kimi gətirildi: {name}"
 }

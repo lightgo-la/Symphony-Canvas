@@ -58,6 +58,7 @@ const LOOK: &[&str] = &[
     "symbol_text",
     "width_scale",
     "height_scale",
+    "fold_scale",
     "sched",
     "watch_files",
     "trust_inputs",

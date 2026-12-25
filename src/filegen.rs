@@ -525,6 +525,8 @@ struct Sheet {
     aligns: Vec<CellAlign>,
     /// Cells with a colour of their own.
     fills: Vec<(usize, usize, [u8; 3])>,
+    /// Cells whose words sit elsewhere than their column's.
+    sides: Vec<crate::node::CellSide>,
     /// The answer's words beside its tables: a data node does not read it as a table.
     words: bool,
 }
@@ -911,7 +913,13 @@ fn sheet_xml(sheet: &Sheet, styles: &mut Styles, stripes: bool) -> String {
                 (false, true) => WRAP_STYLE,
                 (false, false) => 0,
             };
-            let align = match sheet.aligns.get(c).copied().unwrap_or_default() {
+            let own = sheet
+                .sides
+                .binary_search_by_key(&(r, c), |s| (s.r, s.c))
+                .ok()
+                .map(|i| sheet.sides[i].align);
+            let of_column = sheet.aligns.get(c).copied().unwrap_or_default();
+            let align = match own.unwrap_or(of_column) {
                 // Excel sets values to the right: their header goes with them.
                 CellAlign::Auto if head && valued.get(c) == Some(&true) => CellAlign::Right,
                 align => align,
@@ -1377,6 +1385,7 @@ pub(crate) fn xlsx_of_table(
             merges: table.merges.iter().map(|m| m.range()).collect(),
             aligns: table.aligns.clone(),
             fills: table.fills.iter().map(|f| (f.r, f.c, f.rgb)).collect(),
+            sides: table.sides.clone(),
             words: false,
         }],
         design,
@@ -3840,6 +3849,27 @@ mod tests {
         // A file of words only is read as before.
         let only = crate::attach::text_of("b.xlsx", &made("b.xlsx", "한 줄\n\n둘째 줄")).unwrap();
         assert!(only.starts_with("[시트 "), "{only}");
+    }
+
+    /// 12-25: one cell's own alignment goes to Excel, apart from its column's.
+    #[test]
+    fn a_cells_own_alignment_goes_to_excel() {
+        let (mut table, _) = crate::node::NoteTable::from_rows(vec![
+            vec!["a".into(), "b".into()],
+            vec!["x".into(), "y".into()],
+            vec!["z".into(), "w".into()],
+        ]);
+        table.set_side([1, 0, 1, 1], CellAlign::Center);
+        assert!(table.merge([1, 0, 1, 1]));
+        let bytes = xlsx_of_table(Lang::Ko, &table, &look()).unwrap();
+        let styles = entry(&bytes, "xl/styles.xml");
+        assert_eq!(styles.matches("horizontal=\"center\"").count(), 1);
+        let sheet = entry(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains(&format!("<c r=\"A2\" s=\"{BASE_STYLES}\"")),
+            "{sheet}"
+        );
+        assert!(sheet.contains("<c r=\"A3\" t="), "{sheet}");
     }
 
     /// A cell coloured on the canvas keeps its colour, and no stripe covers it.

@@ -2939,5 +2939,17 @@
 "[여기에 내용을 넣으세요]": "[lägg in din text här]",
 "이미 있는 카드를 새로 만들지 않고 그대로 썼습니다: {titles}": "Kort som redan finns användes i stället för att skapas på nytt: {titles}",
 "실행하기 전에 {place} 자리를 채우세요: {titles}": "Fyll i {place} innan du kör: {titles}",
-"그래도 실행하려면 한 번 더 누르세요.": "Tryck igen för att köra ändå."
+"그래도 실행하려면 한 번 더 누르세요.": "Tryck igen för att köra ändå.",
+"칸 맞춤": "Celljustering",
+"줄마다 합치기": "Slå samman varje rad",
+"이 행 전체 합치기": "Slå samman hela den här raden",
+"범위 고르기": "Markera celler",
+"이 행 고르기": "Markera den här raden",
+"이 열 고르기": "Markera den här kolumnen",
+"표 전체 고르기": "Markera hela tabellen",
+"오른쪽 버튼으로 칸을 끌어도 고릅니다": "Du kan också dra över celler med höger knapp",
+"메모지": "Anteckning",
+"텍스트": "Text",
+"이 노드의 모드는 그림을 받지 않습니다. 일반 노드에 연결하세요.": "Den här nodens läge tar inte emot bilder. Anslut till en vanlig nod.",
+"글 파일을 메모지로 가져왔습니다: {name}": "Textfil infogad som anteckning: {name}"
 }

@@ -19,9 +19,17 @@ pub(crate) enum TablePick {
     MoveRow(bool),
     MoveCol(bool),
     Merge,
+    /// One joined cell in each row picked (of one cell, its whole row).
+    MergeRows,
     Unmerge,
     Clear,
+    /// The columns' alignment, and that of the cells picked alone.
     Align(crate::node::CellAlign),
+    Side(crate::node::CellAlign),
+    /// Picks the row, the column or all of the table.
+    PickRow,
+    PickCol,
+    PickAll,
     Fill(Option<[u8; 3]>),
     /// Largest first (true) or smallest first.
     Sort(bool),
@@ -71,6 +79,8 @@ pub(crate) struct TableMenuInfo {
     joins_rows: bool,
     has_merges: bool,
     align: crate::node::CellAlign,
+    /// The alignment the cells picked share, if they do.
+    side: Option<crate::node::CellAlign>,
     /// The words of the cell it was opened on (the filter's value).
     value: String,
     /// The one card selected: the table can go into its prompt.
@@ -98,10 +108,22 @@ impl TableMenuInfo {
             wrap: t.wrap,
             total: t.total,
             filtered: t.filter.is_some(),
-            joined_here: t.merge_at(cell[0], cell[1]).is_some(),
+            joined_here: {
+                let [r0, c0, r1, c1] = picked.unwrap_or_else(|| t.span(cell, cell));
+                t.merges
+                    .iter()
+                    .any(|m| m.r >= r0 && m.r <= r1 && m.c >= c0 && m.c <= c1)
+            },
             joins_rows: t.joins_rows(),
             has_merges: !t.merges.is_empty(),
-            align: t.aligns.get(cell[1]).copied().unwrap_or_default(),
+            align: t.col_align(cell[1]),
+            side: {
+                let side = t.side_of(cell[0], cell[1]);
+                let [r0, c0, r1, c1] = picked.unwrap_or([cell[0], cell[1], cell[0], cell[1]]);
+                let one = (r0..=r1)
+                    .all(|r| (c0..=c1).all(|c| t.covered(r, c) || t.side_of(r, c) == side));
+                one.then_some(side)
+            },
             value: t
                 .rows
                 .get(cell[0])
@@ -134,6 +156,61 @@ pub(crate) fn table_menu(ui: &mut egui::Ui, lang: Lang, info: &TableMenuInfo) ->
             t(lang, one).to_string()
         }
     };
+    // First what is done to the cells picked: where their words sit, and joining them.
+    ui.horizontal(|ui| {
+        ui.label(subtle(t(lang, "칸 맞춤")));
+        for (name, a) in [
+            ("왼쪽", CellAlign::Left),
+            ("가운데", CellAlign::Center),
+            ("오른쪽", CellAlign::Right),
+            ("자동 (숫자는 오른쪽)", CellAlign::Auto),
+        ] {
+            let name = format!("{}: {}", t(lang, "칸 맞춤"), t(lang, name));
+            if side_button(ui, &name, a, info.side == Some(a)).clicked() {
+                pick = Some(TablePick::Side(a));
+                ui.close();
+            }
+        }
+    });
+    let several = n_rows * n_cols > 1;
+    if menu_item(ui, several && !info.filtered, t(lang, "칸 합치기"), "") {
+        pick = Some(TablePick::Merge);
+    }
+    let by_row = if info.picked.is_some() && several {
+        menu_item(
+            ui,
+            n_cols > 1 && n_rows > 1 && !info.filtered,
+            t(lang, "줄마다 합치기"),
+            "",
+        )
+    } else {
+        menu_item(
+            ui,
+            cols > 1 && !info.filtered,
+            t(lang, "이 행 전체 합치기"),
+            "",
+        )
+    };
+    if by_row {
+        pick = Some(TablePick::MergeRows);
+    }
+    if menu_item(ui, info.joined_here, t(lang, "칸 나누기"), "") {
+        pick = Some(TablePick::Unmerge);
+    }
+    ui.menu_button(t(lang, "범위 고르기"), |ui| {
+        for (key, p) in [
+            ("이 행 고르기", TablePick::PickRow),
+            ("이 열 고르기", TablePick::PickCol),
+            ("표 전체 고르기", TablePick::PickAll),
+        ] {
+            if menu_item(ui, true, t(lang, key), "") {
+                pick = Some(p);
+            }
+        }
+        ui.separator();
+        ui.label(subtle(t(lang, "오른쪽 버튼으로 칸을 끌어도 고릅니다")));
+    });
+    ui.separator();
     for (enabled, one, several, n, op) in [
         (
             more_rows,
@@ -207,13 +284,6 @@ pub(crate) fn table_menu(ui: &mut egui::Ui, lang: Lang, info: &TableMenuInfo) ->
     ui.menu_button(t(lang, "칸"), |ui| {
         if menu_item(ui, true, t(lang, "칸 비우기"), "Delete") {
             pick = Some(TablePick::Clear);
-        }
-        let several = n_rows * n_cols > 1;
-        if menu_item(ui, several && !info.filtered, t(lang, "칸 합치기"), "") {
-            pick = Some(TablePick::Merge);
-        }
-        if menu_item(ui, info.joined_here, t(lang, "칸 나누기"), "") {
-            pick = Some(TablePick::Unmerge);
         }
         ui.separator();
         ui.label(subtle(t(lang, "칸 색")));
@@ -353,6 +423,43 @@ pub(crate) fn table_menu(ui: &mut egui::Ui, lang: Lang, info: &TableMenuInfo) ->
         pick = Some(TablePick::Delete);
     }
     pick
+}
+
+/// A button with the lines of a paragraph set to that side (`Auto`: an "A" for automatic).
+fn side_button(ui: &mut egui::Ui, name: &str, align: CellAlign, on: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(26.0, 22.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
+    let look = ui.style().interact_selectable(&resp, on);
+    ui.painter().rect(
+        r,
+        4.0,
+        look.weak_bg_fill,
+        look.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let ink = look.text_color();
+    let inner = r.shrink2(egui::vec2(6.0, 5.5));
+    if align == CellAlign::Auto {
+        let font = egui::FontId::proportional(13.0);
+        let at = r.center();
+        ui.painter()
+            .text(at, egui::Align2::CENTER_CENTER, "A", font, ink);
+    } else {
+        for (i, part) in [1.0_f32, 0.55, 0.8].into_iter().enumerate() {
+            let y = inner.min.y + inner.height() * i as f32 / 2.0;
+            let w = inner.width() * part;
+            let x = match align {
+                CellAlign::Right => inner.max.x - w,
+                CellAlign::Center => inner.center().x - w / 2.0,
+                _ => inner.min.x,
+            };
+            ui.painter().line_segment(
+                [egui::pos2(x, y), egui::pos2(x + w, y)],
+                egui::Stroke::new(1.6_f32, ink),
+            );
+        }
+    }
+    resp.on_hover_text(name)
 }
 
 /// Takes a press of `key` with exactly `mods` (Shift, Ctrl, Alt as given): egui's own
@@ -638,6 +745,16 @@ impl<'a> Grid<'a> {
         Some(self.table.anchor(r, c))
     }
 
+    /// The cell at `p`, or the nearest one to it outside the cells.
+    fn cell_near(&self, p: egui::Pos2) -> Option<[usize; 2]> {
+        let (x0, x1) = (self.body.min.x, self.body.max.x);
+        let (y0, y1) = (self.body.min.y, self.rows_end.min(self.body.max.y));
+        self.cell_at(egui::pos2(
+            p.x.max(x0).min(x1 - 0.1),
+            p.y.max(y0).min(y1 - 0.1),
+        ))
+    }
+
     /// The column whose right edge `p` is on: where a double click fits it to its words. The
     /// inner edges have grips that take the click; the table's own outer edges do not,
     /// so a click there does not open the cell either (its editor, taller than a short
@@ -658,6 +775,11 @@ impl<'a> Grid<'a> {
             })
         })
     }
+}
+
+/// Where it is kept that a drag is picking cells of table `id` (true: by the right button).
+fn pick_drag_id(id: usize) -> Id {
+    Id::unique(("note-table-pick", id))
 }
 
 /// How near an edge a double click is on it.
@@ -881,7 +1003,7 @@ fn paint_words(
                 text,
                 &f,
                 inner,
-                table.align(c, text),
+                table.align(r, c, text),
                 table.wrap,
                 head || words.style.bold,
                 words.font.size,
@@ -1055,8 +1177,9 @@ fn cell_keys(ctx: &egui::Context, g: &Grid<'_>, [r, c]: [usize; 2], cell_id: Id)
 impl App {
     /// A table note's cells in `body`, drawn at zoom `z`: the cell being typed in as a text
     /// box. A click on another cell types in it (zoomed far out, in the lens), Shift+click
-    /// or Shift+drag picks cells, a right click opens the table menu for that cell, a drag
-    /// moves the table, a column's or row's edge is dragged to change its size and
+    /// or a drag with the right button, with Shift or while a cell is typed in picks cells, a
+    /// right click opens the table menu for that cell, any other drag moves the table, a
+    /// column's or row's edge is dragged to change its size and
     /// double-clicked to fit it to its words.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn note_table(
@@ -1210,39 +1333,48 @@ impl App {
                 body_resp.on_hover_text_at_pointer(text.chars().take(600).collect::<String>());
         }
         let shift = ui.input(|i| i.modifiers.shift);
-        // Shift+drag picks cells; any other drag moves the table.
-        let pick_drag = Id::unique(("note-table-pick", id));
-        if body_resp.drag_started()
-            && shift
+        // A drag picks cells with the right button (its menu opens where it ends), with
+        // Shift, or while the table is being worked in: a cell typed in, or cells picked. Any
+        // other drag moves the table, and so does its header strip always.
+        let pick_drag = pick_drag_id(id);
+        let right = egui::PointerButton::Secondary;
+        let by_right = body_resp.drag_started_by(right) && !self.right_click_spent;
+        let working = editing.is_some() || picked_cells.is_some();
+        if (by_right
+            || body_resp.drag_started_by(egui::PointerButton::Primary) && (shift || working))
+            && self.linking.is_none()
             && let Some(cell) = ui
                 .input(|i| i.pointer.press_origin())
                 .and_then(|p| g.cell_at(p))
         {
-            ui.ctx().data_mut(|d| d.insert_temp(pick_drag, true));
-            self.table_sel = Some(TableSel {
-                id,
-                a: cell,
-                b: cell,
-            });
-            if editing.is_some() {
-                self.note_cell = None;
-            }
+            ui.ctx().data_mut(|d| d.insert_temp(pick_drag, by_right));
+            self.pick_range(id, [cell[0], cell[1], cell[0], cell[1]]);
         }
-        let picking = ui
-            .ctx()
-            .data(|d| d.get_temp::<bool>(pick_drag))
-            .unwrap_or(false);
-        if picking {
-            if body_resp.dragged()
-                && let Some(cell) = body_resp.interact_pointer_pos().and_then(|p| g.cell_at(p))
+        // Held by the button, not by the cells' response: a drag that began in the box of the
+        // cell typed in goes on after the box is gone.
+        let picking = ui.ctx().data(|d| d.get_temp::<bool>(pick_drag));
+        let mut menu_at = None;
+        if let Some(by_right) = picking {
+            let button = if by_right {
+                right
+            } else {
+                egui::PointerButton::Primary
+            };
+            let (down, p) = ui.input(|i| (i.pointer.button_down(button), i.pointer.latest_pos()));
+            if let Some(cell) = p.and_then(|p| g.cell_near(p))
                 && let Some(s) = self.table_sel.as_mut().filter(|s| s.id == id)
             {
                 s.b = cell;
+                if !down && by_right {
+                    menu_at = Some(cell);
+                }
             }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Cell);
-            if !body_resp.dragged() {
+            if !down {
                 ui.ctx().data_mut(|d| d.remove::<bool>(pick_drag));
             }
+        } else if body_resp.dragged_by(right) {
+            // Not a move: a right press that only ended link mode.
         } else {
             if body_resp.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -1286,7 +1418,8 @@ impl App {
             }
         }
         // A press elsewhere lets the cells picked go (not one in this table's menu).
-        if self.table_sel.is_some_and(|s| s.id == id)
+        if picking.is_none()
+            && self.table_sel.is_some_and(|s| s.id == id)
             && ui.input(|i| i.pointer.primary_pressed())
             && !body_resp.contains_pointer()
             && !egui::Popup::is_any_open(ui.ctx())
@@ -1305,7 +1438,13 @@ impl App {
         }
         // The menu is about the cell it was opened on.
         let menu_key = Id::unique(("note-table-menu", id));
-        if body_resp.secondary_clicked()
+        // The box of the cell being typed in took the right click: the menu is the table's.
+        let on_box = Id::unique(("note-table-box-menu", id));
+        let box_cell = ui.ctx().data_mut(|d| d.remove_temp::<[usize; 2]>(on_box));
+        menu_at = menu_at.or(box_cell);
+        if let Some(cell) = menu_at {
+            ui.ctx().data_mut(|d| d.insert_temp(menu_key, cell));
+        } else if body_resp.secondary_clicked()
             && let Some(cell) = body_resp.interact_pointer_pos().and_then(|p| g.cell_at(p))
         {
             ui.ctx().data_mut(|d| d.insert_temp(menu_key, cell));
@@ -1322,13 +1461,25 @@ impl App {
                 .filter(|s| s.id == id)
                 .map(|s| g.table.span(s.a, s.b));
             let card = self.one_selected_title();
-            body_resp.context_menu(|ui| {
+            let mut menu = egui::Popup::context_menu(&body_resp);
+            if menu_at.is_some() {
+                menu = menu.open_memory(egui::SetOpenCommand::Bool(true));
+            }
+            menu.show(|ui| {
                 let cell = ui
                     .ctx()
                     .data(|d| d.get_temp::<[usize; 2]>(menu_key))
                     .unwrap_or([0, 0]);
                 let info = TableMenuInfo::of(g.table, cell, picked_now, card.clone());
-                if let Some(pick) = table_menu(ui, lang, &info) {
+                // Longer than a low window, it scrolls: its last rows were out of reach.
+                let high = (ui.ctx().content_rect().height() - 24.0).max(80.0);
+                let pick = egui::ScrollArea::vertical()
+                    .max_height(high)
+                    // Not only the room under the pointer: the menu moves up to fit.
+                    .min_scrolled_height(high)
+                    .show(ui, |ui| table_menu(ui, lang, &info))
+                    .inner;
+                if let Some(pick) = pick {
                     out.picks.push((pick, Some(cell)));
                 }
             });
@@ -1486,7 +1637,7 @@ impl App {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell));
         child.set_clip_rect(cell.intersect(at.clip).intersect(at.hit));
         child.visuals_mut().text_cursor.stroke.color = ink;
-        let align = match g.table.align(c, &now) {
+        let align = match g.table.align(r, c, &now) {
             CellAlign::Right => egui::Align2::RIGHT_CENTER,
             CellAlign::Center => egui::Align2::CENTER_CENTER,
             _ => egui::Align2::LEFT_CENTER,
@@ -1538,6 +1689,31 @@ impl App {
             egui::Stroke::new(2.0_f32, BLUE),
             egui::StrokeKind::Inside,
         );
+        if resp.secondary_clicked() {
+            let key = Id::unique(("note-table-box-menu", at.id));
+            ui.ctx().data_mut(|d| d.insert_temp(key, [r, c]));
+            ui.ctx().request_repaint();
+        }
+        // A drag from the words on to another cell picks the cells, as in a spreadsheet.
+        let button = [egui::PointerButton::Primary, egui::PointerButton::Secondary]
+            .into_iter()
+            .find(|b| resp.dragged_by(*b));
+        if let Some(button) = button
+            && let Some(to) = resp.interact_pointer_pos().and_then(|p| g.cell_near(p))
+            && to != [r, c]
+        {
+            let by_right = button == egui::PointerButton::Secondary;
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(pick_drag_id(at.id), by_right));
+            self.table_sel = Some(TableSel {
+                id: at.id,
+                a: [r, c],
+                b: to,
+            });
+            self.note_cell = None;
+            ui.ctx().memory_mut(|m| m.surrender_focus(cell_id));
+            return;
+        }
         if std::mem::take(&mut self.note_cell_focus) {
             resp.request_focus();
         }
@@ -1723,7 +1899,21 @@ impl App {
             TablePick::MoveRow(down) => self.table_move(id, at, true, down),
             TablePick::MoveCol(right) => self.table_move(id, at, false, right),
             TablePick::Merge => self.table_merge(id, range),
-            TablePick::Unmerge => self.table_unmerge(id, at),
+            TablePick::MergeRows => {
+                let several = range[2] > range[0] || range[3] > range[1];
+                let whole = [at[0], 0, at[0], cols - 1];
+                let range = if picked.is_some() && several {
+                    range
+                } else {
+                    whole
+                };
+                self.table_merge_rows(id, range);
+            }
+            TablePick::Unmerge => self.table_unmerge(id, range),
+            TablePick::PickRow => self.pick_range(id, [range[0], 0, range[2], cols - 1]),
+            TablePick::PickCol => self.pick_range(id, [0, range[1], rows - 1, range[3]]),
+            TablePick::PickAll => self.pick_range(id, [0, 0, rows - 1, cols - 1]),
+            TablePick::Side(a) => self.table_side(id, range, a),
             TablePick::Clear => self.table_clear(id, range),
             TablePick::Align(a) => self.table_align(id, [range[1], range[3]], a),
             TablePick::Fill(rgb) => self.table_fill(id, range, rgb),

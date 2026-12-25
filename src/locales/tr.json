@@ -2939,5 +2939,17 @@
 "[여기에 내용을 넣으세요]": "[metninizi buraya koyun]",
 "이미 있는 카드를 새로 만들지 않고 그대로 썼습니다: {titles}": "Zaten var olan kartlar yeniden oluşturulmadı, olduğu gibi kullanıldı: {titles}",
 "실행하기 전에 {place} 자리를 채우세요: {titles}": "Çalıştırmadan önce {place} yerini doldurun: {titles}",
-"그래도 실행하려면 한 번 더 누르세요.": "Yine de çalıştırmak için tekrar basın."
+"그래도 실행하려면 한 번 더 누르세요.": "Yine de çalıştırmak için tekrar basın.",
+"칸 맞춤": "Hücre hizalama",
+"줄마다 합치기": "Her satırı birleştir",
+"이 행 전체 합치기": "Bu satırın tamamını birleştir",
+"범위 고르기": "Hücreleri seç",
+"이 행 고르기": "Bu satırı seç",
+"이 열 고르기": "Bu sütunu seç",
+"표 전체 고르기": "Tüm tabloyu seç",
+"오른쪽 버튼으로 칸을 끌어도 고릅니다": "Hücrelerin üzerinde sağ düğmeyle de sürükleyebilirsiniz",
+"메모지": "Not",
+"텍스트": "Metin",
+"이 노드의 모드는 그림을 받지 않습니다. 일반 노드에 연결하세요.": "Bu düğümün modu resim almaz. Normal bir düğüme bağlayın.",
+"글 파일을 메모지로 가져왔습니다: {name}": "Metin dosyası not olarak alındı: {name}"
 }

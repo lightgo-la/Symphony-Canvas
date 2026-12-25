@@ -801,7 +801,7 @@ impl App {
 
                 // ── What goes in ──
                 section(ui, lang, "입력", false, jump, |ui| {
-                    if node.inputs.is_empty() {
+                    if node.link_count() == 0 {
                         ui.label(subtle(t(lang, "연결된 입력이 없습니다")));
                     }
                     for src in node.inputs.clone() {
@@ -823,6 +823,18 @@ impl App {
                                 format!("← {name}")
                             };
                             ui.add(egui::Label::new(tag).truncate());
+                        });
+                    }
+                    for note in node.note_feed.iter() {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text(t(lang, "연결 끊기"))
+                                .clicked()
+                            {
+                                bits.push(Edit::Unlink(crate::notelink::link_id(note.id)));
+                            }
+                            ui.add(egui::Label::new(format!("← {}", note.title)).truncate());
                         });
                     }
                     place.inputs(ui, node, &mut did);

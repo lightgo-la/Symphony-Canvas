@@ -233,6 +233,7 @@ impl App {
         let menu_open_at_start = egui::Popup::is_any_open(ctx) || self.text_menu.is_some();
         self.right_click_spent = linking_at_start && ctx.input(|i| i.pointer.secondary_clicked());
 
+        self.refresh_note_feeds();
         let (press_on_port, file_drop_pos) = self.port_drag(ctx, menu_open_at_start);
         // Cells picked in a table take the clipboard and keys first.
         self.table_range_keys(ctx);
@@ -531,9 +532,11 @@ pub(crate) mod tests {
     mod canvas_tables;
     mod eleven;
     mod keys;
+    mod notelinks;
     mod panels;
     mod repro1223;
     mod repro1224;
+    mod resize1225;
     mod table_editing;
 
     use super::*;
@@ -5835,6 +5838,8 @@ pub(crate) mod tests {
         // the autosave of the app this test made before may have been written by now.
         app.untrusted = false;
         app.nodes.clear();
+        app.notes.clear();
+        app.groups.clear();
         app.next_id = 1;
         app.selected.clear();
         app.scroll_zones.clear();

@@ -2939,5 +2939,17 @@
 "[여기에 내용을 넣으세요]": "[zet hier uw tekst]",
 "이미 있는 카드를 새로 만들지 않고 그대로 썼습니다: {titles}": "Kaarten die er al zijn, zijn gebruikt in plaats van opnieuw gemaakt: {titles}",
 "실행하기 전에 {place} 자리를 채우세요: {titles}": "Vul {place} in voordat u het uitvoert: {titles}",
-"그래도 실행하려면 한 번 더 누르세요.": "Druk nogmaals om toch uit te voeren."
+"그래도 실행하려면 한 번 더 누르세요.": "Druk nogmaals om toch uit te voeren.",
+"칸 맞춤": "Celuitlijning",
+"줄마다 합치기": "Elke rij samenvoegen",
+"이 행 전체 합치기": "Deze hele rij samenvoegen",
+"범위 고르기": "Cellen selecteren",
+"이 행 고르기": "Deze rij selecteren",
+"이 열 고르기": "Deze kolom selecteren",
+"표 전체 고르기": "Hele tabel selecteren",
+"오른쪽 버튼으로 칸을 끌어도 고릅니다": "U kunt ook met de rechterknop over cellen slepen",
+"메모지": "Notitie",
+"텍스트": "Tekst",
+"이 노드의 모드는 그림을 받지 않습니다. 일반 노드에 연결하세요.": "De modus van dit knooppunt neemt geen afbeeldingen aan. Verbind met een normaal knooppunt.",
+"글 파일을 메모지로 가져왔습니다: {name}": "Tekstbestand ingevoegd als notitie: {name}"
 }

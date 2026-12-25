@@ -997,6 +997,8 @@ impl StoredDoc {
             }
         }
         sanitize_doc(&mut doc);
+        let lang = doc.config.lang;
+        crate::notelink::feed_notes(&mut doc.nodes, &doc.notes, lang);
         Ok(doc)
     }
 }
@@ -1055,7 +1057,10 @@ fn bring_far_ids_near(doc: &mut StoredDoc) {
         }
     }
     renumber(doc.groups.iter_mut().map(|g| &mut g.id).collect());
-    renumber(doc.notes.iter_mut().map(|n| &mut n.id).collect());
+    let map = renumber(doc.notes.iter_mut().map(|n| &mut n.id).collect());
+    for i in doc.nodes.iter_mut().flat_map(|n| &mut n.note_inputs) {
+        *i = map.get(i).copied().unwrap_or(*i);
+    }
     if doc.next_id >= FAR_ID {
         doc.next_id = 0;
     }
@@ -1087,6 +1092,8 @@ pub(crate) fn sanitize_node_floats(n: &mut PromptNode) {
     }
     positive_or(&mut n.width_scale, 1.0);
     positive_or(&mut n.height_scale, 1.0);
+    positive_or(&mut n.fold_scale, 1.0);
+    n.fold_scale = n.fold_scale.min(MAX_CARD_SCALE);
     n.width_scale = n.width_scale.min(MAX_CARD_SCALE);
     n.height_scale = n.height_scale.min(MAX_CARD_SCALE);
     finite_or(&mut n.pass_score, 0.0);
@@ -1111,6 +1118,9 @@ fn node_floats_ok(n: &PromptNode) -> bool {
         && n.height_scale.is_finite()
         && n.height_scale > 0.0
         && n.height_scale <= MAX_CARD_SCALE
+        && n.fold_scale.is_finite()
+        && n.fold_scale > 0.0
+        && n.fold_scale <= MAX_CARD_SCALE
         && n.symbol_text
             .chars()
             .nth(crate::node::SYMBOL_TEXT_MAX)
@@ -3127,7 +3137,12 @@ mod tests {
                         let mut floats = vec![back.zoom, back.canvas[0], back.canvas[1]];
                         for n in &back.nodes {
                             floats.extend(n.pos);
-                            floats.extend([n.width_scale, n.height_scale, n.pass_score]);
+                            floats.extend([
+                                n.width_scale,
+                                n.height_scale,
+                                n.fold_scale,
+                                n.pass_score,
+                            ]);
                         }
                         for g in &back.groups {
                             floats.extend(g.rect);

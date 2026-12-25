@@ -37,6 +37,12 @@ pub struct PromptNode {
     /// Sends the card's image and the input nodes' images with the prompt (vision).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub see_images: bool,
+    /// Notes on the canvas linked into it (a table, a text, a picture), by their own numbers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_inputs: Vec<usize>,
+    /// What those notes hold now (`notelink::feed_notes`). Memory-only.
+    #[serde(skip)]
+    pub note_feed: std::sync::Arc<Vec<crate::notelink::NoteFeed>>,
     /// Files on this PC sent with the prompt for the model to analyze.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
@@ -268,9 +274,13 @@ pub struct PromptNode {
     /// Card width scale (bottom-handle resize, min 0.05, no max).
     #[serde(default = "default_width_scale")]
     pub width_scale: f32,
-    /// Card height scale (bottom-handle vertical drag, min 0.3, no max).
+    /// Card height scale (bottom-handle vertical drag, min `MIN_HEIGHT_SCALE`, no max).
+    /// Under `MIN_SCALE` the boxes are at their least and all of the card shrinks (`squeeze`).
     #[serde(default = "default_height_scale")]
     pub height_scale: f32,
+    /// Height scale of the card folded to its title: apart from the opened card's.
+    #[serde(default = "default_height_scale", skip_serializing_if = "is_one")]
+    pub fold_scale: f32,
     /// Per-node scheduled runs. Does nothing when disabled. One a newer build wrote that
     /// this one cannot read comes back off.
     #[serde(default, deserialize_with = "crate::store::lenient")]
@@ -304,6 +314,16 @@ fn default_height_scale() -> f32 {
     1.0
 }
 
+fn is_one(scale: &f32) -> bool {
+    *scale == 1.0
+}
+
+/// How much of its size a card's content keeps at height scale `hs`: all of it down to
+/// `MIN_SCALE`, where its boxes are at their least, and less under that.
+pub fn squeeze(hs: f32) -> f32 {
+    (hs / MIN_SCALE).clamp(MIN_SCALE, 1.0)
+}
+
 impl PromptNode {
     pub fn new(id: usize, title: String, prompt: String, enabled: bool, pos: [f32; 2]) -> Self {
         Self {
@@ -322,6 +342,8 @@ impl PromptNode {
             hosted_skills: Vec::new(),
             last_skills: Vec::new(),
             see_images: false,
+            note_inputs: Vec::new(),
+            note_feed: Default::default(),
             attachments: Vec::new(),
             effort: None,
             provider: None,
@@ -386,6 +408,7 @@ impl PromptNode {
             last_done: None,
             width_scale: default_width_scale(),
             height_scale: default_height_scale(),
+            fold_scale: default_height_scale(),
             sched: NodeSched::default(),
             last_rect: None,
             size: None,
@@ -411,6 +434,8 @@ impl PromptNode {
             hosted_skills: self.hosted_skills.clone(),
             last_skills: Vec::new(),
             see_images: self.see_images,
+            note_inputs: self.note_inputs.clone(),
+            note_feed: self.note_feed.clone(),
             attachments: self.attachments.clone(),
             effort: self.effort,
             provider: self.provider,
@@ -476,7 +501,8 @@ impl PromptNode {
             form_file: self.form_file.clone(),
             last_done: None,
             width_scale: self.width_scale.max(MIN_SCALE),
-            height_scale: self.height_scale.max(MIN_SCALE),
+            height_scale: self.height_scale.max(MIN_HEIGHT_SCALE),
+            fold_scale: self.fold_scale.max(MIN_SCALE),
             // Start with the schedule off so the copy does not fire on the original's schedule.
             sched: NodeSched::default(),
             last_rect: None,
@@ -508,7 +534,8 @@ impl PromptNode {
             // its tile kept the simple card's height: until the next layout it is estimated
             // as a whole card never laid out.
             let extra = (self.height_scale.max(MIN_SCALE) - 1.0) * PROMPT_BOX_H;
-            self.size = Some([w, (WHOLE_CARD_H + extra) * fit_of(w)]);
+            let fit = fit_of(w) * squeeze(self.height_scale);
+            self.size = Some([w, (WHOLE_CARD_H + extra) * fit]);
         }
         self.title_only = false;
         self.prompt_only = view == CardView::Prompt;
@@ -574,11 +601,15 @@ impl PromptNode {
         [
             w,
             if self.title_only {
-                h.min(FOLDED_CARD_H * fit_of(w))
-            } else if self.picture_only {
-                (SIMPLE_CARD_H + PICTURE_H * self.height_scale.max(MIN_SCALE)) * fit_of(w)
-            } else if self.prompt_only {
-                (SIMPLE_CARD_H + SIMPLE_PROMPT_H * self.height_scale.max(MIN_SCALE)) * fit_of(w)
+                let folded = FOLDED_CARD_H * fit_of(w) * self.fold_scale.max(MIN_SCALE);
+                if self.fold_scale == 1.0 {
+                    h.min(folded)
+                } else {
+                    folded
+                }
+            } else if self.picture_only || self.prompt_only {
+                let box_h = self.height_per_scale() * self.height_scale.max(MIN_SCALE);
+                (SIMPLE_CARD_H + box_h) * fit_of(w) * squeeze(self.height_scale)
             } else {
                 h
             },
@@ -619,20 +650,47 @@ impl PromptNode {
         self.width_scale = width_scale.max(MIN_SCALE);
         let width = (w + (self.width_scale - ws) * CARD_W).max(1.0);
         if self.title_only {
-            // No height of its own; that of the opened card is kept for when it opens.
+            // The height of the opened card is kept for when it opens.
+            self.fold_scale = height_scale.max(MIN_SCALE);
             self.size = Some([width, self.size.map_or(h, |s| s[1])]);
             return;
         }
         let per = self.height_per_scale();
-        self.height_scale = height_scale.max(MIN_SCALE);
-        let tall = h / fit_of(w) + (self.height_scale - hs) * per;
-        self.size = Some([width, (tall * fit_of(width)).max(1.0)]);
+        self.height_scale = height_scale.max(MIN_HEIGHT_SCALE);
+        let least = least_height(h / fit_of(w), hs, per);
+        let tall = least + (self.height_scale.max(MIN_SCALE) - MIN_SCALE) * per;
+        let fit = fit_of(width) * squeeze(self.height_scale);
+        self.size = Some([width, (tall * fit).max(1.0)]);
     }
 
     /// What a resize of a tile starts from (see `resize_tile`).
     pub fn tile_start(&self) -> [f32; 4] {
         let [w, h] = self.estimated_size();
-        [self.width_scale, self.height_scale, w, h]
+        let high = if self.title_only {
+            self.fold_scale
+        } else {
+            self.height_scale
+        };
+        [self.width_scale, high, w, h]
+    }
+
+    /// Moves the lower edge of a card laid out `high` tall on screen by `off`; `per` is what
+    /// one unit of the height scale is worth there. Past the least height of its boxes the
+    /// whole card shrinks. A step of the way: the next layout says how far is left.
+    pub fn resize_height(&mut self, high: f32, off: f32, per: f32) {
+        let ratio = ((high + off) / high.max(1.0)).max(MIN_SCALE);
+        if self.title_only {
+            self.fold_scale = (self.fold_scale * ratio).max(MIN_SCALE);
+            return;
+        }
+        let now = self.height_scale;
+        let shrunk = now < MIN_SCALE || (now <= MIN_SCALE && off < 0.0);
+        self.height_scale = if shrunk {
+            // Back at its full size, the next step gives the boxes room again.
+            MIN_SCALE * squeeze(now * ratio)
+        } else {
+            (now + off / per.max(0.1)).max(MIN_SCALE)
+        };
     }
 
     /// Resizes a card drawn as a tile by canvas units from how it was at the press.
@@ -647,8 +705,18 @@ impl PromptNode {
             hs
         } else {
             let width = (w + (width_scale - ws) * CARD_W).max(1.0);
-            let more = (h + by[1]) / fit_of(width) - h / fit_of(w);
-            hs + more / self.height_per_scale()
+            let want = (h + by[1]) / fit_of(width);
+            if self.title_only {
+                want / FOLDED_CARD_H
+            } else {
+                let per = self.height_per_scale();
+                let least = least_height(h / fit_of(w), hs, per);
+                if want >= least {
+                    MIN_SCALE + (want - least) / per
+                } else {
+                    MIN_SCALE * squeeze(MIN_SCALE * want / least)
+                }
+            }
         };
         self.scale_tile(from, width_scale, height_scale);
     }
@@ -678,6 +746,11 @@ impl PromptNode {
 
     /// Unlinks an input source. Returns true if it existed.
     pub fn remove_input(&mut self, src: usize) -> bool {
+        if let Some(note) = crate::notelink::note_of(src) {
+            let before = self.note_inputs.len();
+            self.note_inputs.retain(|n| *n != note);
+            return self.note_inputs.len() != before;
+        }
         let before = self.inputs.len();
         self.inputs.retain(|c| *c != src);
         self.input_branch.remove(&src);
@@ -687,9 +760,10 @@ impl PromptNode {
 
     /// Unlinks all input sources. Returns true if any were removed.
     pub fn clear_inputs(&mut self) -> bool {
-        if self.inputs.is_empty() {
+        if self.link_count() == 0 {
             return false;
         }
+        self.note_inputs.clear();
         self.inputs.clear();
         self.input_branch.clear();
         self.error_inputs.clear();
@@ -896,7 +970,7 @@ pub struct NodeFields {
     /// Picture and speech engines (image, audio and speech-to-text nodes).
     engines: Engines,
     /// Bits, as the pass score.
-    scale: (u32, u32),
+    scale: (u32, u32, u32),
 }
 
 /// Who makes a node's sound, transcript or picture, and how.
@@ -967,7 +1041,11 @@ impl NodeFields {
             fallback_cloud: n.fallback_cloud,
             watch_files: n.watch_files,
             engines: n.engines(),
-            scale: (n.width_scale.to_bits(), n.height_scale.to_bits()),
+            scale: (
+                n.width_scale.to_bits(),
+                n.height_scale.to_bits(),
+                n.fold_scale.to_bits(),
+            ),
         }
     }
 
@@ -1019,6 +1097,7 @@ impl NodeFields {
         (n.tts_engine, n.stt_engine, n.voice, n.eleven, n.image) = self.engines.clone();
         n.width_scale = f32::from_bits(self.scale.0);
         n.height_scale = f32::from_bits(self.scale.1);
+        n.fold_scale = f32::from_bits(self.scale.2);
     }
 }
 
@@ -1044,6 +1123,9 @@ const CARD_W: f32 = 300.0;
 /// The least scale of a card, either way: still large enough to see and to take hold of.
 /// There is no largest one to drag to (a file keeps `store::MAX_CARD_SCALE` at most).
 pub const MIN_SCALE: f32 = 0.05;
+/// The least height scale: the boxes at their least, and the card shrunk as far as a narrow
+/// one is.
+pub const MIN_HEIGHT_SCALE: f32 = MIN_SCALE * MIN_SCALE;
 /// Longest symbol words: what the symbol text box takes (`char_limit` in cards.rs). A file
 /// keeps no more.
 pub const SYMBOL_TEXT_MAX: usize = 80;
@@ -1055,6 +1137,13 @@ pub const FIT_W: f32 = 150.0;
 fn fit_of(width: f32) -> f32 {
     (width / FIT_W).clamp(MIN_SCALE, 1.0)
 }
+
+/// The height a card `tall` high at height scale `hs` has with its boxes at their least,
+/// before it is shrunk any further.
+fn least_height(tall: f32, hs: f32, per: f32) -> f32 {
+    (tall / squeeze(hs) - (hs.max(MIN_SCALE) - MIN_SCALE) * per).max(1.0)
+}
+
 /// The simple card's prompt box at a height scale of 1, and all the rest of that card.
 pub const SIMPLE_PROMPT_H: f32 = 110.0;
 const SIMPLE_CARD_H: f32 = 56.0;
@@ -1699,10 +1788,13 @@ pub fn direct_inputs(node: &PromptNode, nodes: &[PromptNode]) -> Vec<crate::exec
             title: src.title.clone(),
             text: src.output.clone(),
         })
+        // The notes linked in come after the nodes.
+        .chain(node.note_docs())
         .collect()
 }
 
-/// Ids behind `direct_inputs`, same order: a judge's candidate N is the N-th of these.
+/// Ids behind `direct_inputs`, same order: a judge's candidate N is the N-th of these (the
+/// notes after them have none).
 pub fn direct_input_ids(node: &PromptNode, nodes: &[PromptNode]) -> Vec<usize> {
     node.inputs
         .iter()
@@ -1913,6 +2005,13 @@ pub struct NoteTable {
     /// Cells with a colour of their own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fills: Vec<CellFill>,
+    /// Cells whose words sit elsewhere than their column's, in reading order.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::store::lenient_each"
+    )]
+    pub sides: Vec<CellSide>,
     /// Only the rows whose cell in one column holds one value are shown. Not saved: a filter
     /// left on in a file hid rows from the next person to open it, who could not tell.
     #[serde(skip)]
@@ -1935,6 +2034,7 @@ impl Default for NoteTable {
             total: None,
             merges: Vec::new(),
             fills: Vec::new(),
+            sides: Vec::new(),
             filter: None,
         }
     }
@@ -1990,6 +2090,14 @@ pub struct CellFill {
     pub r: usize,
     pub c: usize,
     pub rgb: [u8; 3],
+}
+
+/// Where one cell's words sit, when not where its column's do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CellSide {
+    pub r: usize,
+    pub c: usize,
+    pub align: CellAlign,
 }
 
 /// The rows a filtered table shows: those whose cell in column `col` is `value`.
@@ -2129,6 +2237,16 @@ impl NoteTable {
             }
         }
         self.fills = fills;
+        let mut sides: Vec<CellSide> = Vec::new();
+        for s in std::mem::take(&mut self.sides) {
+            if s.r < rows && s.c < cols && !self.covered(s.r, s.c) && s.align != self.col_align(s.c)
+            {
+                sides.push(s);
+            }
+        }
+        sides.sort_by_key(|s| (s.r, s.c));
+        sides.dedup_by_key(|s| (s.r, s.c));
+        self.sides = sides;
         if self.filter.as_ref().is_some_and(|f| f.col >= cols) {
             self.filter = None;
         }
@@ -2161,10 +2279,29 @@ impl NoteTable {
         self.header && r == 0
     }
 
-    /// Where `text` in column `c` sits: the column's alignment, or for `Auto` the right
-    /// for a number and the left for words.
-    pub fn align(&self, c: usize, text: &str) -> CellAlign {
-        match self.aligns.get(c).copied().unwrap_or_default() {
+    /// Column `c`'s alignment as set.
+    pub fn col_align(&self, c: usize) -> CellAlign {
+        self.aligns.get(c).copied().unwrap_or_default()
+    }
+
+    /// Cell (`r`, `c`)'s alignment as set: its own, or its column's.
+    pub fn side_of(&self, r: usize, c: usize) -> CellAlign {
+        self.sides
+            .binary_search_by_key(&(r, c), |s| (s.r, s.c))
+            .map_or_else(|_| self.col_align(c), |i| self.sides[i].align)
+    }
+
+    /// Changes where every cell's own colour and alignment are kept (`false`: gone).
+    fn move_marks(&mut self, mut to: impl FnMut(&mut usize, &mut usize) -> bool) {
+        self.fills.retain_mut(|f| to(&mut f.r, &mut f.c));
+        self.sides.retain_mut(|s| to(&mut s.r, &mut s.c));
+        self.sides.sort_by_key(|s| (s.r, s.c));
+    }
+
+    /// Where `text` in cell (`r`, `c`) sits: as set, or for `Auto` the right for a number
+    /// and the left for words.
+    pub fn align(&self, r: usize, c: usize, text: &str) -> CellAlign {
+        match self.side_of(r, c) {
             CellAlign::Auto if crate::dataprof::number(text).is_some() => CellAlign::Right,
             CellAlign::Auto => CellAlign::Left,
             set => set,
@@ -2269,11 +2406,10 @@ impl NoteTable {
                 m.rows += 1;
             }
         }
-        for f in &mut self.fills {
-            if f.r >= at {
-                f.r += 1;
-            }
-        }
+        self.move_marks(|r, _| {
+            *r += usize::from(*r >= at);
+            true
+        });
         true
     }
 
@@ -2309,11 +2445,10 @@ impl NoteTable {
                 m.cols += 1;
             }
         }
-        for f in &mut self.fills {
-            if f.c >= at {
-                f.c += 1;
-            }
-        }
+        self.move_marks(|_, c| {
+            *c += usize::from(*c >= at);
+            true
+        });
         true
     }
 
@@ -2334,12 +2469,11 @@ impl NoteTable {
             }
         }
         self.merges.retain(|m| m.rows >= 1 && m.rows * m.cols > 1);
-        self.fills.retain(|f| f.r != at);
-        for f in &mut self.fills {
-            if f.r > at {
-                f.r -= 1;
-            }
-        }
+        self.move_marks(|r, _| {
+            let kept = *r != at;
+            *r -= usize::from(*r > at);
+            kept
+        });
         true
     }
 
@@ -2371,12 +2505,11 @@ impl NoteTable {
             }
         }
         self.merges.retain(|m| m.cols >= 1 && m.rows * m.cols > 1);
-        self.fills.retain(|f| f.c != at);
-        for f in &mut self.fills {
-            if f.c > at {
-                f.c -= 1;
-            }
-        }
+        self.move_marks(|_, c| {
+            let kept = *c != at;
+            *c -= usize::from(*c > at);
+            kept
+        });
         true
     }
 
@@ -2408,9 +2541,10 @@ impl NoteTable {
         for m in &mut self.merges {
             swap(&mut m.r);
         }
-        for f in &mut self.fills {
-            swap(&mut f.r);
-        }
+        self.move_marks(|r, _| {
+            swap(r);
+            true
+        });
         true
     }
 
@@ -2452,9 +2586,10 @@ impl NoteTable {
         for m in &mut self.merges {
             swap(&mut m.c);
         }
-        for f in &mut self.fills {
-            swap(&mut f.c);
-        }
+        self.move_marks(|_, c| {
+            swap(c);
+            true
+        });
         if let Some(f) = &mut self.filter {
             swap(&mut f.col);
         }
@@ -2503,9 +2638,10 @@ impl NoteTable {
             }
             self.heights = heights;
         }
-        for f in &mut self.fills {
-            f.r = new_at[f.r];
-        }
+        self.move_marks(|r, _| {
+            *r = new_at[*r];
+            true
+        });
         true
     }
 
@@ -2530,8 +2666,7 @@ impl NoteTable {
             .filter(|w| !w.is_empty())
             .collect();
         self.rows[r0][c0] = clean_cell(&words.join(" "));
-        self.fills
-            .retain(|f| (f.r, f.c) == (r0, c0) || !range_holds(range, [f.r, f.c, f.r, f.c]));
+        self.move_marks(|r, c| (*r, *c) == (r0, c0) || !range_holds(range, [*r, *c, *r, *c]));
         self.merges.push(CellMerge {
             r: r0,
             c: c0,
@@ -2541,11 +2676,58 @@ impl NoteTable {
         true
     }
 
-    /// Splits the joined cells cell (`r`, `c`) is part of. False when it is not joined.
-    pub fn unmerge(&mut self, r: usize, c: usize) -> bool {
+    /// Joins the cells of `range` row by row: one joined cell in each row. False (and
+    /// nothing changed) when it is one column, or joined cells reach over several rows.
+    pub fn merge_rows(&mut self, range: [usize; 4]) -> bool {
+        let [r0, c0, r1, c1] = range;
+        let mut joined = self.clone();
+        let done = (r0..=r1).all(|r| joined.merge([r, c0, r, c1]));
+        if done {
+            *self = joined;
+        }
+        done
+    }
+
+    /// Splits every joined cell that reaches into `range`; how many there were.
+    pub fn unmerge(&mut self, range: [usize; 4]) -> usize {
         let before = self.merges.len();
-        self.merges.retain(|m| !m.contains(r, c));
-        self.merges.len() != before
+        self.merges.retain(|m| !ranges_meet(m.range(), range));
+        before - self.merges.len()
+    }
+
+    /// Sets where the words of the cells of `range` that are shown sit. A whole column's is
+    /// the column's own, which Markdown can tell too.
+    pub fn set_side(&mut self, range: [usize; 4], align: CellAlign) {
+        let shown = self.shown_in(range);
+        for c in range[1]..=range[3].min(self.cols().saturating_sub(1)) {
+            if shown.len() == self.rows.len() {
+                self.set_col_align(c, align);
+                continue;
+            }
+            self.sides.retain(|s| s.c != c || !shown.contains(&s.r));
+            if align == self.col_align(c) {
+                continue;
+            }
+            for &r in &shown {
+                if !self.covered(r, c) {
+                    self.sides.push(CellSide { r, c, align });
+                }
+            }
+        }
+        self.sides.sort_by_key(|s| (s.r, s.c));
+    }
+
+    /// Sets column `c`'s alignment, its cells' own with it.
+    pub fn set_col_align(&mut self, c: usize, align: CellAlign) {
+        if c >= self.cols() {
+            return;
+        }
+        self.sides.retain(|s| s.c != c);
+        self.aligns.resize(self.cols(), CellAlign::Auto);
+        self.aligns[c] = align;
+        if self.aligns.iter().all(|a| *a == CellAlign::Auto) {
+            self.aligns.clear();
+        }
     }
 
     /// Gives the cells of `range` a colour of their own, or takes it away (`None`).
@@ -3728,15 +3910,14 @@ pub fn runnable_subset(nodes: &[PromptNode], wanted: &[usize], busy: &[usize]) -
 /// direct inputs with [`InputScope::Direct`].
 /// Walks multi-inputs in depth-first post-order; cuts cycles and missing sources.
 pub fn ancestor_context(node: &PromptNode, nodes: &[PromptNode]) -> Vec<ContextBlock> {
-    context_sources(node, nodes, &|n: &PromptNode| !n.output.trim().is_empty())
-        .into_iter()
-        .map(|src| ContextBlock::new(format!("chain:{}", src.title), src.output.clone()))
-        .collect()
+    let by_id = index_by_id(nodes);
+    ancestor_context_in(node, &|id| by_id.get(&id).copied())
 }
 
 /// The nodes whose text `node` is sent, oldest first, as [`ancestor_context`] picks them.
 /// `has_text`: whether a node will have text to send (the estimate counts the answers a run
 /// is about to give, not only what is there now).
+#[cfg(test)]
 pub fn context_sources<'a>(
     node: &PromptNode,
     nodes: &'a [PromptNode],
@@ -3754,6 +3935,10 @@ pub fn ancestor_context_in(node: &PromptNode, by_id: &Lookup<'_, '_>) -> Vec<Con
     context_sources_in(node, by_id, &|n: &PromptNode| !n.output.trim().is_empty())
         .into_iter()
         .map(|src| ContextBlock::new(format!("chain:{}", src.title), src.output.clone()))
+        .chain(
+            node.note_docs()
+                .map(|d| ContextBlock::new(format!("chain:{}", d.title), d.text)),
+        )
         .collect()
 }
 
@@ -5070,7 +5255,7 @@ mod tests {
         assert_eq!(NodeFields::of(&n), NodeFields::of(&n));
         // The run settings are click edits too: each one is a change, and comes back.
         let start = NodeFields::of(&n);
-        let edits: [fn(&mut PromptNode); 21] = [
+        let edits: [fn(&mut PromptNode); 22] = [
             |n| n.frameless = !n.frameless,
             |n| n.symbol = "gear".into(),
             |n| n.symbol_text = "words".into(),
@@ -5088,6 +5273,7 @@ mod tests {
             |n| n.watch_files = !n.watch_files,
             |n| n.width_scale = 1.7,
             |n| n.height_scale = 0.6,
+            |n| n.fold_scale = 2.5,
             |n| n.trust_inputs = !n.trust_inputs,
             |n| n.on_input_failed = FailPolicy::Always,
             |n| n.auto_retries = Some(4),
@@ -5779,11 +5965,11 @@ mod tests {
     #[test]
     fn numbers_stand_right_unless_a_column_is_set() {
         let mut t = grid(&[&["품목", "수량"], &["사과", "1,234"], &["배", "₩3,000"]]);
-        assert_eq!(t.align(1, "1,234"), CellAlign::Right);
-        assert_eq!(t.align(1, "₩3,000"), CellAlign::Right);
-        assert_eq!(t.align(0, "사과"), CellAlign::Left);
+        assert_eq!(t.align(1, 1, "1,234"), CellAlign::Right);
+        assert_eq!(t.align(1, 1, "₩3,000"), CellAlign::Right);
+        assert_eq!(t.align(1, 0, "사과"), CellAlign::Left);
         t.aligns = vec![CellAlign::Auto, CellAlign::Center];
-        assert_eq!(t.align(1, "1,234"), CellAlign::Center);
+        assert_eq!(t.align(1, 1, "1,234"), CellAlign::Center);
         t.clean();
         assert_eq!(t.aligns.len(), 2);
     }
@@ -5860,7 +6046,7 @@ mod tests {
         assert_eq!(t.merges[0].range(), [0, 0, 2, 1]);
         assert!(t.remove_col(0));
         assert_eq!(t.merges[0].range(), [0, 0, 2, 0]);
-        assert!(t.unmerge(2, 0));
+        assert_eq!(t.unmerge([2, 0, 2, 0]), 1);
         assert!(t.merges.is_empty());
         // One cell is nothing to join.
         assert!(!t.merge([0, 0, 0, 0]));
