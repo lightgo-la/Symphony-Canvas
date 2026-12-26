@@ -390,7 +390,8 @@ pub fn send(endpoint: &str, headers: &str, body: serde_json::Value) {
             .name("otel-export".to_string())
             .spawn(move || {
                 for (endpoint, headers, body) in rx {
-                    if let Ok(client) = crate::http::shared_client(Duration::from_secs(5)) {
+                    // The headers can carry a key: not taken along to another host.
+                    if let Ok(client) = crate::http::api_client(Duration::from_secs(5)) {
                         let mut req = client.post(&endpoint).json(&body);
                         for (name, value) in &headers {
                             req = req.header(name.as_str(), value.as_str());

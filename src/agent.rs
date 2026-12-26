@@ -105,7 +105,24 @@ impl ToolBackend for McpBackend {
         };
         client
             .call_tool_while(tool, args, timeout, going)
-            .map_err(|e| e.to_string())
+            .map(|text| for_model(&text))
+            .map_err(|e| for_model(&e.to_string()))
+    }
+}
+
+/// The most characters of one tool's answer a model is given.
+const ANSWER_MOST: usize = 100_000;
+
+/// A tool's answer as the model gets it: every later step sends it again, so a page of a
+/// million characters was paid for at each of them, or did not fit at all.
+fn for_model(text: &str) -> String {
+    match text.char_indices().nth(ANSWER_MOST) {
+        None => text.to_string(),
+        Some((at, _)) => format!(
+            "{}\n[cut: the first {ANSWER_MOST} of {} characters]",
+            &text[..at],
+            text.chars().count()
+        ),
     }
 }
 
@@ -592,6 +609,29 @@ impl std::fmt::Display for AgentFailure {
     }
 }
 
+/// Tries one call to the model gets on top of its first.
+const CALL_TRIES: u32 = 2;
+
+/// One call to the model, made again after a failure that may pass. One 503 in the seventh of
+/// ten steps threw away what the six before it had cost; here only that call is made again,
+/// and no tool runs twice. What a failed try was billed joins `usage`.
+fn ask_model<T>(
+    progress: &Progress,
+    usage: &mut Option<crate::llm::Usage>,
+    call: impl FnMut() -> Result<T, crate::llm::LlmError>,
+) -> Result<T, crate::llm::LlmError> {
+    crate::retry::again(
+        CALL_TRIES,
+        &|| progress.wanted(),
+        call,
+        |e: &crate::llm::LlmError| {
+            if let (Some(sum), Some(u)) = (usage.as_mut(), e.billed()) {
+                sum.add(&u);
+            }
+        },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_agent_text(
     client: &dyn LlmClient,
@@ -636,6 +676,7 @@ fn run_agent_text(
             lang: req.lang,
             keep_system: req.keep_system,
             documents: Vec::new(),
+            video: None,
             temperature: req.temperature,
             max_tokens: req.max_tokens,
             system: req.system.clone(),
@@ -644,7 +685,7 @@ fn run_agent_text(
             images: req.images.clone(),
             web_search: false,
         };
-        let out = client.generate_full(&call_req).map_err(|e| {
+        let out = ask_model(progress, usage, || client.generate_full(&call_req)).map_err(|e| {
             let message = format!("llm: {e}");
             *llm = Some(e);
             message
@@ -790,7 +831,10 @@ fn run_agent_native(
                 _ => step_req.system.push_str(&format!("\n\n{LAST}")),
             }
         }
-        let turn = client.chat_tools(&step_req, &sent, &specs).map_err(|e| {
+        let turn = ask_model(progress, usage, || {
+            client.chat_tools(&step_req, &sent, &specs)
+        })
+        .map_err(|e| {
             let message = format!("llm: {e}");
             *llm = Some(e);
             message
@@ -1262,6 +1306,64 @@ mod tests {
                 ))
             }
         }
+    }
+
+    /// A7: a passing error in the middle of a run is tried again there: the steps paid for
+    /// stay, and the tool does not run twice.
+    #[test]
+    fn a_busy_service_in_the_middle_does_not_end_the_run() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        struct BusyOnStepTwo(AtomicU32);
+        impl LlmClient for BusyOnStepTwo {
+            fn name(&self) -> &str {
+                "busy"
+            }
+            fn generate_full(
+                &self,
+                _req: &LlmRequest,
+            ) -> Result<crate::llm::LlmOutput, crate::llm::LlmError> {
+                let text = match self.0.fetch_add(1, Ordering::Relaxed) {
+                    0 => r#"{"action":"tool","server":"s","tool":"echo","arguments":{"x":1}}"#,
+                    1 | 2 => {
+                        return Err(crate::llm::LlmError::Api(503, "overloaded".to_string()));
+                    }
+                    _ => r#"{"action":"done","answer":"끝"}"#,
+                };
+                Ok(crate::llm::LlmOutput {
+                    text: text.to_string(),
+                    usage: Some(crate::llm::Usage {
+                        input: 1000,
+                        output: 200,
+                        calls: 1,
+                        ..Default::default()
+                    }),
+                })
+            }
+        }
+        struct Counted(AtomicU32);
+        impl ToolBackend for Counted {
+            fn catalog(&self) -> Vec<AgentTool> {
+                FakeBackend.catalog()
+            }
+            fn call(
+                &self,
+                server: &str,
+                tool: &str,
+                args: serde_json::Value,
+                timeout: Duration,
+            ) -> Result<String, String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                FakeBackend.call(server, tool, args, timeout)
+            }
+        }
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let req = LlmRequest::new("go".to_string(), vec![], "m".to_string());
+        let (model, tools) = (BusyOnStepTwo(0.into()), Counted(0.into()));
+        let limit = Duration::from_secs(1);
+        let out = run_agent(&model, &tools, &req, 5, limit, &tx);
+        assert!(out.is_ok(), "{}", out.err().unwrap());
+        assert_eq!(model.0.into_inner(), 4);
+        assert_eq!(tools.0.into_inner(), 1, "the tool ran twice");
     }
 
     /// L2, E4 (2026-11-25): a failed run keeps what its billed steps used, and a model

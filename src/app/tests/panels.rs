@@ -1031,6 +1031,9 @@ fn paid_engine_rows_fit_and_show_a_price() {
                     "{lang:?} {mode:?}: {shown:?} past {rail}"
                 );
             }
+            let free = t(lang, crate::speech_ui::ELEVEN_FREE);
+            let said = labels_containing(&ctx, free, |ctx| App::update(&mut app, ctx, &mut frame));
+            assert_eq!(!said.is_empty(), engine == "ElevenLabs", "{lang:?}");
         }
     }
 }

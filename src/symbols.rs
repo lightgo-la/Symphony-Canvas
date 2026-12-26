@@ -119,6 +119,7 @@ pub(crate) fn of_mode(mode: NodeMode) -> Symbol {
         M::WebAnswer => sym(Icon::Globe, 5, 122, 85).mark("A"),
         M::WebCrawl => sym(Icon::Globe, 146, 64, 14).mark("URL"),
         M::AiSearch => sym(Icon::Globe, 126, 34, 206).mark("AI"),
+        M::WebVideo => sym(Icon::Play, 190, 18, 60),
         M::Knowledge => sym(Icon::Book, 146, 64, 14),
         M::KnowledgeAnswer => sym(Icon::Book, 5, 122, 85).mark("A"),
         M::MemoryRead => sym(Icon::Bookmark, 37, 99, 235),

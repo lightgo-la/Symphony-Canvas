@@ -7,7 +7,7 @@
 //! with the same parser egui uses before it gets there.
 
 use crate::i18n::{Lang, t};
-use crate::node::{MEMO_SIZE_MAX, MEMO_SIZE_MIN, MemoStyle, NOTE_TEXT_SIZE};
+use crate::node::{MEMO_SIZE_MAX, MEMO_SIZE_MIN, MemoStyle, NOTE_TEXT_SIZE, TextAlign};
 use crate::state::App;
 use crate::theme::INK;
 use eframe::egui::{
@@ -169,10 +169,11 @@ impl MemoFonts {
         if self.catalog.is_some() || self.scanning {
             return;
         }
-        self.scanning = true;
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(FontMsg::Catalog(scan(&font_dirs())));
+        self.scanning = crate::aside::spawn("memo-fonts", move || {
+            // A font it cannot read must not leave the list waiting for good.
+            let list = std::panic::catch_unwind(|| scan(&font_dirs())).unwrap_or_default();
+            let _ = tx.send(FontMsg::Catalog(list));
         });
     }
 
@@ -189,15 +190,17 @@ impl MemoFonts {
             self.missing.insert(name);
             return;
         };
-        self.loading.insert(name);
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        let started = crate::aside::spawn("memo-font", move || {
             let msg = match load_face(&entry.path, entry.index) {
                 Some(data) => FontMsg::Loaded(entry.name, data),
                 None => FontMsg::Failed(entry.name),
             };
             let _ = tx.send(msg);
         });
+        if started {
+            self.loading.insert(name);
+        }
     }
 
     /// Once a frame: takes finished work, starts what memos asked for, and hands new fonts to
@@ -239,7 +242,15 @@ impl MemoFonts {
         }
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui, lang: Lang, style: &mut MemoStyle, default: f32) {
+    /// `lines`: the memo has lines to put on a side (a table's cells have their own).
+    fn controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: Lang,
+        style: &mut MemoStyle,
+        default: f32,
+        lines: bool,
+    ) {
         ui.horizontal(|ui| {
             let mut toggle = |on: &mut bool, label: egui::RichText, tip: &str| {
                 if ui.selectable_label(*on, label).on_hover_text(tip).clicked() {
@@ -266,6 +277,10 @@ impl MemoFonts {
                 egui::RichText::new("S").strikethrough(),
                 t(lang, "취소선"),
             );
+            if lines {
+                ui.separator();
+                align_buttons(ui, lang, &mut style.align);
+            }
         });
         ui.horizontal(|ui| {
             ui.label(t(lang, "크기"));
@@ -476,6 +491,23 @@ impl MemoFonts {
     }
 }
 
+/// Left, center, right: where the memo's lines sit. True when one was clicked.
+pub(crate) fn align_buttons(ui: &mut egui::Ui, lang: Lang, align: &mut TextAlign) -> bool {
+    let mut used = false;
+    for (name, side) in [
+        ("왼쪽", TextAlign::Left),
+        ("가운데", TextAlign::Center),
+        ("오른쪽", TextAlign::Right),
+    ] {
+        let name = format!("{}: {}", t(lang, "정렬"), t(lang, name));
+        if crate::tableview::side_button(ui, &name, side.into(), *align == side).clicked() {
+            *align = side;
+            used = true;
+        }
+    }
+    used
+}
+
 /// The format of a memo's text. `default_color` is used when the memo has no color.
 pub fn memo_format(style: &MemoStyle, font: FontId, default_color: Color32) -> TextFormat {
     let color = style
@@ -519,6 +551,45 @@ pub fn memo_job(text: &str, format: TextFormat, wrap_width: f32) -> LayoutJob {
     let mut job = LayoutJob::single_section(text.to_owned(), format);
     job.wrap.max_width = wrap_width;
     job
+}
+
+/// The top of a text's place on its side.
+pub fn side(align: TextAlign) -> egui::Align2 {
+    match align {
+        TextAlign::Left => egui::Align2::LEFT_TOP,
+        TextAlign::Center => egui::Align2::CENTER_TOP,
+        TextAlign::Right => egui::Align2::RIGHT_TOP,
+    }
+}
+
+/// `memo_job` with its lines on their side. Spaces at a line's end count only while it is
+/// typed in: without them a space just typed would show nowhere (the cursor stayed at the
+/// last letter), but a wrapped line, which ends in one, stops short of the edge.
+pub fn aligned_job(
+    text: &str,
+    format: TextFormat,
+    wrap_width: f32,
+    align: TextAlign,
+    typing: bool,
+) -> LayoutJob {
+    let mut job = memo_job(text, format, wrap_width);
+    if !align.is_left() {
+        job.halign = side(align).x();
+        job.keep_trailing_whitespace = typing;
+    }
+    job
+}
+
+/// Where a text box painted its words. `galley_pos` is their left edge, while a galley on
+/// another side counts from its middle or its right.
+pub fn painted_at(output: &egui::text_edit::TextEditOutput) -> egui::Pos2 {
+    output.galley_pos - egui::vec2(output.galley.rect.left(), 0.0)
+}
+
+/// egui draws the line under letters still being composed (macOS, Linux) as if the words
+/// were on the left; the older look, a highlight, follows them.
+pub fn compose_on_side(visuals: &mut egui::Visuals, align: TextAlign) {
+    visuals.ime_composition.legacy_visuals |= !align.is_left();
 }
 
 /// egui has no font weights and many Korean fonts have no bold face, so bold is the text drawn
@@ -863,6 +934,7 @@ impl App {
                     ui.horizontal(|ui| {
                         used |= fonts.font_combo(ui, lang, &mut style);
                         used |= MemoFonts::size_row(ui, lang, &mut style);
+                        used |= align_buttons(ui, lang, &mut style.align);
                         full = ui
                             .small_button("Aa")
                             .on_hover_text(t(lang, "글자 서식"))
@@ -895,6 +967,10 @@ impl App {
                 MemoTarget::Note(_) => NOTE_TEXT_SIZE,
                 MemoTarget::Card(_) => ctx.global_style().text_styles[&egui::TextStyle::Body].size,
             };
+            let lines = match target {
+                MemoTarget::Note(id) => !self.notes.iter().any(|n| n.id == id && n.is_table()),
+                MemoTarget::Card(_) => true,
+            };
             let mut style = before;
             let mut open = true;
             let at = ctx.pointer_latest_pos().unwrap_or(egui::pos2(200.0, 120.0))
@@ -912,7 +988,7 @@ impl App {
             .fixed()
             .at(at)
             .show(ctx, &mut open, |ui| {
-                fonts.controls(ui, lang, &mut style, default_size)
+                fonts.controls(ui, lang, &mut style, default_size, lines)
             });
             self.apply_memo_style(ctx, target, style);
             if !open {
@@ -1067,6 +1143,7 @@ mod tests {
             italic: true,
             underline: true,
             strike: true,
+            align: TextAlign::Center,
         };
         let back: CanvasNote =
             serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();

@@ -418,6 +418,14 @@ impl App {
         crate::commands::chords_shown(self.keys.map.keys_of(cmd))
     }
 
+    /// A hint that names the first key of `cmd`, with its others after it.
+    fn with_other_keys(&self, hint: &str, cmd: Cmd) -> String {
+        let others = self.keys.map.keys_of(cmd).get(1..).unwrap_or_default();
+        others
+            .iter()
+            .fold(hint.to_string(), |s, c| format!("{s} · {}", c.shown()))
+    }
+
     fn page_file(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let lang = self.config.lang;
         // The document being worked on.
@@ -625,7 +633,12 @@ impl App {
             }
         } else {
             if hud_button(ui, t(lang, "▶ ON 전체 실행"), pal.accent)
-                .on_hover_text(t(lang, "켜진 노드를 모두 실행 · Ctrl+Enter"))
+                .on_hover_text(
+                    self.with_other_keys(
+                        t(lang, "켜진 노드를 모두 실행 · Ctrl+Enter"),
+                        Cmd::RunAll,
+                    ),
+                )
                 .clicked()
             {
                 self.run_batch();
@@ -802,6 +815,20 @@ impl App {
                 }
             })
         });
+        menu_section(ui, t(lang, "패널"));
+        let widget = self.keys_of(Cmd::Widget);
+        if MenuRow::new(Icon::Popout, t(lang, "바탕화면 위젯"))
+            .value(&widget)
+            .tip(t(
+                lang,
+                "다른 프로그램 위에 떠 있는 작은 창에서 바로 묻거나 노드를 실행하고 결과를 봅니다",
+            ))
+            .open(self.config.widget.open)
+            .show(ui, pal)
+            .clicked()
+        {
+            self.toggle_widget();
+        }
     }
 
     /// Making, finding, arranging and undoing: the make and edit pages held three actions
@@ -854,6 +881,11 @@ impl App {
                 }
             }
         });
+        let label = format!("{}: {}", t(lang, "새 노드"), t(lang, "심플"));
+        let tip = t(lang, "프롬프트만 보기 (심플)");
+        if switch_row(ui, pal, &mut self.config.new_simple, &label, tip).changed() {
+            self.mark_dirty();
+        }
         if self.selected.len() >= 2 {
             ui.label(subtle(t(lang, "선택 정렬:")));
             self.align_buttons(ui);
@@ -871,10 +903,7 @@ impl App {
             .show(ui, pal)
             .clicked()
         {
-            self.add_node_in_view(
-                t(lang, "프롬프트 {}").replace("{}", &self.next_id.to_string()),
-                String::new(),
-            );
+            self.add_node_in_view(self.next_prompt_title(), String::new());
             self.status = t(lang, "새 노드를 추가했습니다. 타이틀바로 이동하세요.").to_string();
         }
         if MenuRow::new(Icon::Picture, t(lang, "이미지 추가"))
@@ -895,6 +924,16 @@ impl App {
         {
             self.file_dialogs
                 .ask(crate::filedialog::FileFor::CanvasVoice(None, true), lang);
+        }
+        if MenuRow::new(Icon::Play, t(lang, "웹 영상 추가"))
+            .tip(t(
+                lang,
+                "유튜브 같은 영상 링크를 넣어 앱에서 보고, 프롬프트로 내용을 분석합니다",
+            ))
+            .show(ui, pal)
+            .clicked()
+        {
+            self.add_video_node("", None);
         }
         if MenuRow::new(Icon::TextFormat, t(lang, "텍스트 추가"))
             .tip(t(lang, "보이는 곳에 바탕 없는 글 · 캔버스 우클릭으로도"))

@@ -53,6 +53,8 @@ pub struct SubRunner {
     pub cfg: AppConfig,
     /// Addresses and keys of the paid picture and voice engines.
     pub media: crate::picture::MediaAccess,
+    /// Who helps with a video an AI cannot watch.
+    pub film: crate::videowatch::Help,
     /// Run variable values (`{{var.name}}`).
     pub vars: Vec<RunVar>,
     /// Canvas files being run, outermost first.
@@ -307,7 +309,7 @@ fn sleep_unless(cancel: &AtomicBool, wait: Duration) -> bool {
 fn own_limit(node: &PromptNode, usual: Duration) -> Duration {
     node.timeout_secs
         .map(|s| Duration::from_secs(u64::from(s).clamp(10, crate::run::NODE_TIMEOUT_MAX)))
-        .unwrap_or(usual)
+        .unwrap_or_else(|| node.usual_time(usual))
 }
 
 /// `own` doubled for each of the `times` tries before that ran out of time, as on the canvas:
@@ -784,7 +786,8 @@ impl<'env> Run<'env> {
         self.at_work.insert(id, stands_apart(&node));
         let step = self.steps.get(&id).copied().unwrap_or(0);
         let tx = tx.clone();
-        s.spawn(move || {
+        let refused = tx.clone();
+        let started = crate::aside::spawn_in(s, move || {
             let work = std::panic::AssertUnwindSafe(|| {
                 run_through(runner, &node, &given, step, &mut place, cancel)
             });
@@ -805,6 +808,10 @@ impl<'env> Run<'env> {
             drop(place);
             let _ = tx.send((id, got, bill));
         });
+        if started.is_none() {
+            let why = JobError::Other("노드 실행이 멈췄습니다".to_string());
+            let _ = refused.send((id, Err(why), None));
+        }
         true
     }
 
@@ -1205,7 +1212,7 @@ fn failure_bill(runner: &SubRunner, node: &PromptNode, e: &JobError) -> Option<B
 }
 
 /// The bills of two runs together. A price nobody knows leaves the other's.
-fn both_bills(a: Bill, b: Bill) -> Bill {
+pub(crate) fn both_bills(a: Bill, b: Bill) -> Bill {
     let mut used = a.0;
     used.add(&b.0);
     // Only the last answer can leave it cut off.
@@ -1347,7 +1354,7 @@ fn run_with_retries(
         };
         // A rate limit is no fault of the request: two more tries than for other errors,
         // but not for a node that acts (an agent's comes before any tool ran).
-        let throttled = e.retry_after().is_some();
+        let throttled = e.throttled();
         let extra = throttled && (!node.has_side_effects() || node.mode == NodeMode::Agent);
         let limit = node.retry_limit()
             + if extra {
@@ -1778,6 +1785,11 @@ fn ask_model(
                 req = req
                     .with_schema(crate::exec::field_schema(&node.prompt).map_err(JobError::Other)?);
             }
+            let ai = (provider, req.model.as_str());
+            let video = crate::webvideo::job(node, ai, || runner.film.clone(), cfg);
+            if let Some(video) = video {
+                return watched(&video, req, call, cancel);
+            }
             let mut answer = call(&req)?;
             if extract {
                 answer.text = crate::exec::json_answer(&answer.text)
@@ -1786,6 +1798,36 @@ fn ask_model(
             Ok(answer)
         }
     }
+}
+
+/// The answer of a video node, with what was paid on the way to it.
+fn watched(
+    video: &crate::webvideo::Job,
+    mut req: LlmRequest,
+    call: impl FnOnce(&LlmRequest) -> Result<Answer, JobError>,
+    cancel: &AtomicBool,
+) -> Result<Answer, JobError> {
+    let wanted = || !cancel.load(Ordering::Relaxed);
+    let mut given = video.add_to(&mut req, &wanted, &|_| {})?;
+    let mut answer = match given.done() {
+        Some((text, model)) => Answer {
+            text,
+            usage: None,
+            model,
+            cost: None,
+            acted: false,
+        },
+        None => call(&req).map_err(|e| given.paid.before(e, &req.model))?,
+    };
+    answer.text = given.told(answer.text);
+    let mut paid = given.paid;
+    if paid.0.is_some() {
+        paid.add(bill_of(&answer));
+        if let Some((used, cost)) = paid.0 {
+            (answer.usage, answer.cost) = (Some(used), cost);
+        }
+    }
+    Ok(answer)
 }
 
 /// An agent, with everything it has on the canvas but a place to remember things: the
@@ -1949,6 +1991,7 @@ pub(crate) mod tests {
             default_provider: Provider::Mock,
             cfg: AppConfig::default(),
             media: Default::default(),
+            film: Default::default(),
             vars: Vec::new(),
             stack: Vec::new(),
             outside: false,
@@ -2410,6 +2453,84 @@ pub(crate) mod tests {
             reqs[0].prompt
         );
         assert!(!has_korean(&reqs[0].prompt), "{}", reqs[0].prompt);
+    }
+
+    /// A video node in a sub-canvas: Gemini gets the video and its part. Another AI gets the
+    /// record Gemini writes of it, both on the bill; with nobody to watch it nothing is asked.
+    #[test]
+    fn a_sub_canvas_has_its_videos_watched() {
+        use crate::llm::{VideoFrom, VideoInput};
+        let seen = Arc::new(Seen(Default::default()));
+        let mut r = runner();
+        for p in [Provider::Gemini, Provider::Claude] {
+            let c: Arc<dyn LlmClient> = seen.clone();
+            r.clients.insert(p, c);
+        }
+        let mut film = node(1, NodeMode::WebVideo, "누가 나오나요?", &[]);
+        film.video.url = "https://youtu.be/aqz-KE-bpKQ".into();
+        (film.video.start, film.video.end) = (Some(30), Some(90));
+        film.provider = Some(Provider::Gemini);
+        let run = |r: &SubRunner, n: &PromptNode| {
+            run_sub(r, vec![n.clone()], "", &AtomicBool::new(false), &|_, _| {})
+        };
+        assert!(run(&r, &film).is_ok());
+        let sent = std::mem::take(&mut *seen.0.lock().unwrap());
+        assert_eq!(sent.len(), 1);
+        let link = "https://www.youtube.com/watch?v=aqz-KE-bpKQ".to_string();
+        let part = VideoInput {
+            from: VideoFrom::Link(link),
+            start: Some(30),
+            end: Some(90),
+        };
+        assert_eq!(sent[0].video, Some(part));
+        film.provider = Some(Provider::Claude);
+        let e = run(&r, &film).expect_err("nobody can watch it");
+        let said = e.into_job_error().display(crate::i18n::Lang::Ko);
+        assert!(said.contains("대본을 붙여 넣으세요"), "{said}");
+        assert!(seen.0.lock().unwrap().is_empty());
+
+        /// Watches, for so many tokens.
+        struct Watches;
+        impl LlmClient for Watches {
+            fn name(&self) -> &str {
+                "watches"
+            }
+            fn generate_full(
+                &self,
+                req: &LlmRequest,
+            ) -> Result<crate::llm::LlmOutput, crate::llm::LlmError> {
+                assert!(req.video.is_some());
+                let mut out = crate::llm::LlmOutput::text_only("[0:30] 토끼".to_string());
+                out.usage = Some(Usage {
+                    calls: 1,
+                    input: 100_000,
+                    output: 1_000,
+                    ..Usage::default()
+                });
+                Ok(out)
+            }
+        }
+        r.film.gemini_at.endpoint = "a sub-canvas's own".into();
+        r.film.gemini = Some(crate::videowatch::Helper {
+            client: Arc::new(Watches),
+            model: "gemini-3.8-flash".into(),
+        });
+        let paid = run(&r, &film).unwrap();
+        assert_eq!(paid.text, "답");
+        assert_eq!(paid.usage.unwrap().input, 100_000);
+        assert!(paid.cost.is_some_and(|c| c > 0.0), "{:?}", paid.cost);
+        let sent = std::mem::take(&mut *seen.0.lock().unwrap());
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0]
+                .context
+                .iter()
+                .any(|b| b.text.contains("[0:30] 토끼"))
+        );
+        // The record is what was asked for: no other AI is.
+        film.prompt.clear();
+        assert_eq!(run(&r, &film).unwrap().text, "[0:30] 토끼");
+        assert!(seen.0.lock().unwrap().is_empty());
     }
 
     /// X10: a memory read gives the file's memory, marked as outside, so a sending node

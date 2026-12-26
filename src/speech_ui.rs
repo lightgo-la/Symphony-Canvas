@@ -3,6 +3,7 @@
 //! picture engines.
 
 use crate::eleven::{self, ElevenConfig, Voice};
+use crate::gui::OwnUndo as _;
 use crate::i18n::t;
 use crate::node::{NodeMode, PromptNode};
 use crate::picture::{self, Aspect, ImageEngine, ImageQuality, ImageSize};
@@ -27,6 +28,9 @@ pub(crate) const SENT_OUT: &str = "프롬프트와 입력 글의 앞 500자가 �
 pub(crate) const PICTURE_PAID: &str =
     "프롬프트, 입력 글, 함께 보내는 그림이 {engine}로 나갑니다. 한 장에 약 {usd}입니다.";
 
+/// Said where an AI makes a file (`aimark`).
+pub(crate) const MARKED: &str = "AI가 만든 파일의 속성에는 'AI-generated' 표시를 넣습니다.";
+
 /// Said on an audio node read by Gemini.
 pub(crate) const VOICE_PAID: &str = "글이 Google Gemini로 나갑니다. 소리 10분에 약 {usd}입니다. 듣는 사람에게 AI 목소리라고 알려 주세요.";
 
@@ -35,6 +39,10 @@ const TALK: &str = "둘째 목소리를 고르면 두 사람의 대화로 읽습
 
 /// Said on an audio node read by ElevenLabs.
 pub(crate) const ELEVEN_PAID: &str = "글이 ElevenLabs로 나갑니다. 1,000자에 약 {usd}입니다. 듣는 사람에게 AI 목소리라고 알려 주세요.";
+
+/// ElevenLabs' terms, section 1(c): said where its voices are picked and at its key.
+pub(crate) const ELEVEN_FREE: &str =
+    "ElevenLabs 무료 요금제로 만든 목소리는 상업적으로 쓸 수 없습니다.";
 
 /// The ElevenLabs account's voices, as the settings ask for them.
 #[derive(Default)]
@@ -102,6 +110,7 @@ fn secret_field(ui: &mut egui::Ui, value: &mut String, hint: &str) -> egui::Resp
             .desired_width(320.0)
             .hint_text(hint),
     )
+    .own_undo()
 }
 
 impl App {
@@ -200,6 +209,7 @@ impl App {
             .replace("{read}", &dollars(eleven::usd_per_1000(&cfg.model)))
             .replace("{hear}", &dollars(Some(hour))),
         ));
+        ui.label(subtle(t(lang, ELEVEN_FREE)));
         let mut look = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("{}:", t(lang, "API 키")));
@@ -673,6 +683,7 @@ fn picture_fields(
     if o.engine == ImageEngine::Pollinations {
         ui.label(subtle(t(lang, "무료 · 45초에 한 장 · 768픽셀까지")));
         ui.label(subtle(t(lang, SENT_OUT)));
+        ui.label(subtle(t(lang, MARKED)));
         return;
     }
     ui.horizontal_wrapped(|ui| {
@@ -713,6 +724,7 @@ fn picture_fields(
             .replace("{engine}", o.engine.label())
             .replace("{usd}", &usd),
     ));
+    ui.label(subtle(t(lang, MARKED)));
 }
 
 /// The voice, style and second speaker of an audio node read by Gemini.
@@ -767,6 +779,7 @@ fn voice_fields(
     ui.label(subtle(
         t(lang, VOICE_PAID).replace("{usd}", &crate::pricing::format_cost(usd)),
     ));
+    ui.label(subtle(t(lang, MARKED)));
 }
 
 /// The voices of an audio node read by ElevenLabs.
@@ -819,6 +832,8 @@ fn eleven_voice_fields(
     }
     let usd = dollars(eleven::usd_per_1000(model));
     ui.label(subtle(t(lang, ELEVEN_PAID).replace("{usd}", &usd)));
+    ui.label(subtle(t(lang, ELEVEN_FREE)));
+    ui.label(subtle(t(lang, MARKED)));
 }
 
 /// The engine rows of an image, audio or speech-to-text node. True when they changed.

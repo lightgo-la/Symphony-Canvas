@@ -146,6 +146,64 @@ pub fn parse_tools(server: &str, resp: &serde_json::Value) -> Result<Vec<McpTool
     Ok(out)
 }
 
+/// "3.2 MB" of a base64 text's bytes.
+fn size_of_base64(data: &str) -> String {
+    let bytes = data.len() / 4 * 3;
+    match bytes {
+        0..1024 => format!("{bytes} bytes"),
+        1024..1_048_576 => format!("{} KB", bytes / 1024),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}
+
+/// One block of a tool's answer as the words a model or a card gets. What is not text is named
+/// with its kind and size: a screenshot went on as three million characters of base64.
+fn block_text(item: &serde_json::Value) -> String {
+    let word = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let data = |v: &serde_json::Value| size_of_base64(v.as_str().unwrap_or(""));
+    match item["type"].as_str().unwrap_or("") {
+        "text" => word(&item["text"]),
+        kind @ ("image" | "audio") => {
+            format!(
+                "[{kind}: {}, {}]",
+                word(&item["mimeType"]),
+                data(&item["data"])
+            )
+        }
+        "resource" => {
+            let r = &item["resource"];
+            match r["text"].as_str() {
+                Some(text) => text.to_string(),
+                None => format!(
+                    "[file: {} {}, {}]",
+                    word(&r["uri"]),
+                    word(&r["mimeType"]),
+                    data(&r["blob"])
+                ),
+            }
+        }
+        "resource_link" => format!("[link: {} {}]", word(&item["name"]), word(&item["uri"])),
+        _ => without_long_words(item).to_string(),
+    }
+}
+
+/// `v` with its very long texts without a space (encoded data) named by their size.
+fn without_long_words(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value as J;
+    match v {
+        J::String(s) if s.len() > 4000 && !s.contains(char::is_whitespace) => {
+            J::String(format!("[data: {}]", size_of_base64(s)))
+        }
+        J::Array(a) => J::Array(a.iter().map(without_long_words).collect()),
+        J::Object(o) => J::Object(
+            o.iter()
+                .map(|(k, v)| (k.clone(), without_long_words(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// Joins the text from a `tools/call` response. Returns Err when `isError` is set.
 pub fn parse_tool_result(resp: &serde_json::Value) -> Result<String, McpError> {
     let result = resp
@@ -154,19 +212,18 @@ pub fn parse_tool_result(resp: &serde_json::Value) -> Result<String, McpError> {
     let mut text = String::new();
     if let Some(contents) = result.get("content").and_then(|c| c.as_array()) {
         for item in contents {
-            if item.get("type").and_then(|t| t.as_str()) == Some("text")
-                && let Some(s) = item.get("text").and_then(|t| t.as_str())
-            {
+            let s = block_text(item);
+            if !s.is_empty() {
                 if !text.is_empty() {
                     text.push('\n');
                 }
-                text.push_str(s);
+                text.push_str(&s);
             }
         }
     }
     if text.is_empty() {
-        // Without text blocks, the raw JSON is returned as-is.
-        text = result.to_string();
+        // Without blocks, the answer's own JSON.
+        text = without_long_words(result).to_string();
     }
     if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
         return Err(McpError::Server(-1, text));
@@ -223,6 +280,14 @@ pub fn split_args(line: &str) -> Vec<String> {
 const INBOX_MAX: usize = 1024;
 /// Longest line read from a stdio server; a longer one is skipped.
 const LINE_MAX: usize = 16 * 1024 * 1024;
+/// The most of one answer read from a remote server.
+const BODY_MAX: usize = 64 * 1024 * 1024;
+/// A remote server's answer longer than that.
+fn too_long() -> McpError {
+    McpError::Protocol("서버 응답이 너무 큽니다".to_string())
+}
+/// How long a tool call waits for its turn at a server that takes one at a time.
+const TURN_WAIT: Duration = Duration::from_secs(3600);
 
 /// One line of at most `max` bytes. `Ok(None)`: a longer line, skipped to its end.
 /// `Err` at the end of the stream.
@@ -373,8 +438,10 @@ pub struct McpClient {
     /// Its URL or command line: a name can be reused for another server.
     place: String,
     transport: Transport,
-    /// Sends only one request at a time.
+    /// Sends only one request at a time (a program; a remote server takes several calls).
     call_lock: Mutex<()>,
+    /// One new session at a time (see `start_session_again`).
+    session_lock: Mutex<()>,
     next_id: AtomicU64,
     /// Protocol version agreed at initialize, or the stateless one.
     protocol: Mutex<String>,
@@ -464,6 +531,7 @@ impl McpClient {
             place: place_of(config),
             transport,
             call_lock: Mutex::new(()),
+            session_lock: Mutex::new(()),
             next_id: AtomicU64::new(1),
             protocol: Mutex::new(MCP_VERSIONS[0].to_string()),
             modern: AtomicBool::new(false),
@@ -639,6 +707,13 @@ impl McpClient {
     /// one, as the spec asks — initialize without the old id, then `initialized`. Sent
     /// directly, under the call lock its caller holds.
     fn start_session_again(&self, timeout: Duration) -> Result<(), McpError> {
+        let _one = self.session_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Another call lost the same session and has a new one already.
+        if let Transport::Http { session, .. } = &self.transport
+            && session.lock().is_ok_and(|s| s.is_some())
+        {
+            return Ok(());
+        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let resp = self
             .http_post(
@@ -710,6 +785,7 @@ impl McpClient {
             req = req.bearer_auth(auth);
         }
         let method = body.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let mut sent_session = None;
         if self.is_modern() {
             // Stateless: the version, method and name ride along as headers too (the
             // server checks they match the body), and so do arguments the tool marks.
@@ -735,6 +811,7 @@ impl McpClient {
             }
         } else {
             if let Some(sid) = session.lock().ok().and_then(|s| s.clone()) {
+                sent_session = Some(sid.clone());
                 req = req.header("Mcp-Session-Id", sid);
             }
             if method != "initialize" {
@@ -747,7 +824,7 @@ impl McpClient {
             } else {
                 // Not `e.to_string()`: it names the URL, and a hosted server's key often
                 // rides in its query. It went to the agent, the model and the records.
-                McpError::Io(e.without_url().to_string())
+                McpError::Io(crate::http::why(&e))
             }
         })?;
         if let Some(sid) = resp
@@ -761,7 +838,10 @@ impl McpClient {
         }
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().unwrap_or_default();
+            use std::io::Read as _;
+            let mut raw = Vec::new();
+            let _ = resp.take(1024 * 1024).read_to_end(&mut raw);
+            let text = String::from_utf8_lossy(&raw).into_owned();
             // A stateless server answers a refused request (wrong version, a header that
             // does not match) with 400 and the JSON-RPC error in the body.
             if expect
@@ -772,12 +852,14 @@ impl McpClient {
                 return Ok(Some(v));
             }
             let text: String = text.chars().take(300).collect();
-            if status.as_u16() == 404
-                && let Ok(mut s) = session.lock()
-                && s.is_some()
-            {
-                // The session is gone: its id must not go on the new one's initialize.
-                *s = None;
+            if status.as_u16() == 404 && sent_session.is_some() {
+                // The session is gone: its id must not go on the new one's initialize. One
+                // that another call has started meanwhile stays.
+                if let Ok(mut s) = session.lock()
+                    && *s == sent_session
+                {
+                    *s = None;
+                }
                 return Err(McpError::Protocol(SESSION_GONE.to_string()));
             }
             return Err(McpError::Server(i64::from(status.as_u16()), text));
@@ -792,21 +874,30 @@ impl McpClient {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream"));
         if !is_stream {
-            let v: serde_json::Value = resp
-                .json()
-                .map_err(|e| McpError::Protocol(format!("응답 JSON 오류: {}", e.without_url())))?;
+            use std::io::Read as _;
+            let mut raw = Vec::new();
+            resp.take(BODY_MAX as u64 + 1)
+                .read_to_end(&mut raw)
+                .map_err(|e| McpError::Io(crate::http::why_read(&e)))?;
+            if raw.len() > BODY_MAX {
+                return Err(too_long());
+            }
+            let v: serde_json::Value = serde_json::from_slice(&raw)
+                .map_err(|e| McpError::Protocol(format!("응답 JSON 오류: {e}")))?;
             return Ok(Some(v));
         }
         // The stream may carry server requests and notifications before our response.
-        let reader = BufReader::new(resp);
+        let mut reader = BufReader::new(resp);
         let mut data = String::new();
+        let mut buf = Vec::new();
+        let mut ended = false;
         // The whole answer within the limit: reqwest's limit covers each read alone, so a
         // server sending progress every few seconds held the call (and the server's lock)
         // for ever. On the limit the server is told to stop, as over stdio.
         let deadline = Instant::now() + timeout;
         // A server may close right after its answer, without the empty line that ends an
         // event: one more is read after the last (12-22, N10).
-        for line in reader.lines().chain(std::iter::once(Ok(String::new()))) {
+        while !ended {
             if Instant::now() >= deadline {
                 if let Some(id) = want.as_ref() {
                     let note = serde_json::json!({"jsonrpc": "2.0",
@@ -816,10 +907,20 @@ impl McpClient {
                 }
                 return Err(McpError::Timeout);
             }
-            let line = line
-                .map_err(|e| McpError::Io(crate::llm::without_urls(&e.to_string()).into_owned()))?;
-            let line = line.trim_end_matches('\r');
+            let line = match read_capped_line(&mut reader, &mut buf, LINE_MAX) {
+                Ok(Some(line)) => line,
+                Ok(None) => return Err(too_long()),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    ended = true;
+                    String::new()
+                }
+                Err(e) => return Err(McpError::Io(crate::http::why_read(&e))),
+            };
+            let line = line.trim_end_matches(['\r', '\n']);
             if let Some(rest) = line.strip_prefix("data:") {
+                if data.len() + rest.len() > BODY_MAX {
+                    return Err(too_long());
+                }
                 data.push_str(rest.trim_start());
                 continue;
             }
@@ -1107,12 +1208,22 @@ impl McpClient {
         };
         // The deadline covers waiting for another in-flight call too: this can run on the
         // UI thread (connect, tool list), which must not wait forever behind an agent's call.
-        let deadline = Instant::now() + timeout.min(Duration::from_secs(3600));
+        let timeout = timeout.min(Duration::from_secs(3600));
+        let mut deadline = Instant::now() + timeout;
+        // A tool call is made off the window's thread, and its turn is not its own work: with
+        // both in one limit, the fifth of five agents on one server failed without a try.
+        let a_tool = method == "tools/call";
+        let turn = Instant::now() + if a_tool { TURN_WAIT } else { timeout };
+        // Each request to a remote server is one of its own: several go at once.
+        let alone = !(a_tool && matches!(self.transport, Transport::Http { .. }));
         let _guard = loop {
+            if !alone {
+                break None;
+            }
             match self.call_lock.try_lock() {
-                Ok(guard) => break guard,
+                Ok(guard) => break Some(guard),
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    if Instant::now() >= deadline {
+                    if Instant::now() >= turn {
                         return Err(McpError::Timeout);
                     }
                     if !going() {
@@ -1120,11 +1231,13 @@ impl McpClient {
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                Err(std::sync::TryLockError::Poisoned(_)) => {
-                    return Err(McpError::Protocol("호출 잠금 실패".to_string()));
-                }
+                // A call before it ended in a panic: this one is no part of that.
+                Err(std::sync::TryLockError::Poisoned(p)) => break Some(p.into_inner()),
             }
         };
+        if a_tool {
+            deadline = Instant::now() + timeout;
+        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         if let Transport::Http { .. } = &self.transport {
             let req = build_request(id, method, params.clone());
@@ -2142,11 +2255,41 @@ mod tests {
         assert!(!tasklog::has("T-7"));
     }
 
+    /// A program that answers every call after `secs` (none: no Python on this PC).
+    fn slow_program(name: &str, secs: f32) -> Option<McpClient> {
+        let code = format!(
+            r#"import sys, json, time
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    if m["method"] == "initialize":
+        r = {{"protocolVersion": m["params"]["protocolVersion"], "capabilities": {{}}}}
+    else:
+        time.sleep({secs})
+        r = {{"content": [{{"type": "text", "text": "ok"}}]}}
+    print(json.dumps({{"jsonrpc": "2.0", "id": m["id"], "result": r}}), flush=True)
+"#
+        );
+        let cfg = McpServerConfig {
+            name: name.to_string(),
+            command: "python".to_string(),
+            args: vec!["-u".to_string(), "-c".to_string(), code],
+            auth: String::new(),
+        };
+        match McpClient::connect(&cfg, Duration::from_secs(20)) {
+            Ok(c) => Some(c),
+            Err(McpError::Spawn(_)) => None,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
     /// 12-24: a call that waits for another one's end stops waiting once its node is.
     #[test]
     fn a_call_in_line_is_given_up_at_once() {
-        let (url, _rx) = scripted(1, |_, _| (200, DISCOVER.to_string()));
-        let client = McpClient::connect(&remote(url), Duration::from_secs(10)).unwrap();
+        let Some(client) = slow_program("line", 0.0) else {
+            return;
+        };
         let _other = client.call_lock.lock().unwrap();
         let started = Instant::now();
         let going = || started.elapsed() < Duration::from_millis(100);
@@ -2154,6 +2297,106 @@ mod tests {
         let got = client.call_tool_while("t", serde_json::json!({}), long, &going);
         assert!(matches!(got, Err(McpError::Protocol(_))), "{got:?}");
         assert!(started.elapsed() < Duration::from_secs(5), "waited on");
+    }
+
+    /// B9: the time limit is the call's own. In line behind others at a program that takes one
+    /// at a time, the last of five failed without a try.
+    #[test]
+    fn a_call_in_line_has_its_whole_time() {
+        let Some(client) = slow_program("queue", 0.7) else {
+            return;
+        };
+        let limit = Duration::from_millis(1800);
+        let got: Vec<_> = std::thread::scope(|s| {
+            let calls: Vec<_> = (0..4)
+                .map(|_| s.spawn(|| client.call_tool("t", serde_json::json!({}), limit)))
+                .collect();
+            calls.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        for g in &got {
+            assert_eq!(g.as_deref(), Ok("ok"), "{got:?}");
+        }
+    }
+
+    /// B9: a remote server answers several calls at once.
+    #[test]
+    fn calls_to_a_remote_server_go_side_by_side() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let (now, most) = (
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let seen = Arc::clone(&most);
+        std::thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let (now, most) = (Arc::clone(&now), Arc::clone(&most));
+                std::thread::spawn(move || {
+                    let mut conn = conn;
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let body = loop {
+                        let n = conn.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw).into_owned();
+                        if let Some((_, body)) = text.split_once("\r\n\r\n")
+                            && serde_json::from_str::<serde_json::Value>(body).is_ok()
+                        {
+                            break body.to_string();
+                        }
+                    };
+                    let m: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let answer = if m["method"] == "tools/call" {
+                        let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(n, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(400));
+                        now.fetch_sub(1, Ordering::SeqCst);
+                        serde_json::json!({"jsonrpc": "2.0", "id": m["id"],
+                            "result": {"content": [{"type": "text", "text": "ok"}]}})
+                    } else {
+                        let mut d: serde_json::Value = serde_json::from_str(DISCOVER).unwrap();
+                        d["id"] = m["id"].clone();
+                        d
+                    };
+                    let text = answer.to_string();
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                });
+            }
+        });
+        let client = McpClient::connect(&remote(url), Duration::from_secs(10)).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    let got = client.call_tool("t", serde_json::json!({}), Duration::from_secs(10));
+                    assert_eq!(got.as_deref(), Ok("ok"));
+                });
+            }
+        });
+        assert!(seen.load(Ordering::SeqCst) > 1, "one after another");
+    }
+
+    /// A9: a picture in a tool's answer is named, not handed on as millions of characters.
+    #[test]
+    fn a_picture_in_an_answer_is_told_by_its_size() {
+        let shot = "A".repeat(4_000_000);
+        let got = parse_tool_result(&serde_json::json!({"result": {"content": [
+            {"type": "text", "text": "찍었습니다"},
+            {"type": "image", "mimeType": "image/png", "data": shot},
+            {"type": "resource", "resource": {"uri": "file:///a.txt", "text": "본문"}},
+        ]}}))
+        .unwrap();
+        assert_eq!(got, "찍었습니다\n[image: image/png, 2.9 MB]\n본문");
+        let odd = serde_json::json!({"content": [], "structuredContent": {"n": 3, "raw": shot}});
+        let got = parse_tool_result(&serde_json::json!({ "result": odd })).unwrap();
+        assert!(got.len() < 200 && got.contains("\"n\":3"), "{got}");
     }
 
     /// n4: a task the server says is over is not cancelled as well.

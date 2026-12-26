@@ -1085,6 +1085,7 @@ fn a_node_shows_the_options_its_mode_reads_in_both_places() {
         Agent,
         WebAnswer,
         KnowledgeAnswer,
+        WebVideo,
     ];
     let any = |lists: &[&[NodeMode]], m: NodeMode| lists.iter().any(|l| l.contains(&m));
     type Reads<'a> = &'a dyn Fn(NodeMode) -> bool;
@@ -1098,14 +1099,17 @@ fn a_node_shows_the_options_its_mode_reads_in_both_places() {
         ("스킬:", &|m| asks(m) && m != Judge),
         ("샌드박스", &|m| whole_call.contains(&m)),
         ("이미지도 보내기 (비전)", &|m| {
-            any(&[&whole_call, &[Extract, AiSearch]], m)
+            any(&[&whole_call, &[Extract, AiSearch, WebVideo]], m)
         }),
         ("입력 범위", &|m| {
             (asks(m) && !matches!(m, Judge | Map)) || matches!(m, Image | Audio | Python)
         }),
         ("파일 추가", &|m| {
             any(
-                &[&whole_call, &[Extract, AiSearch, Transcribe, DataProfile]],
+                &[
+                    &whole_call,
+                    &[Extract, AiSearch, Transcribe, DataProfile, WebVideo],
+                ],
                 m,
             )
         }),
@@ -1124,6 +1128,7 @@ fn a_node_shows_the_options_its_mode_reads_in_both_places() {
                     | WebAnswer
                     | WebSearch
                     | WebCrawl
+                    | WebVideo
                     | Http
                     | Image
                     | Notify
@@ -1643,8 +1648,11 @@ fn a_sandbox_node_waits_for_a_busy_service() {
         ..Default::default()
     };
     for (e, again) in [
-        (busy(), 2),
+        // A busy service gets two more tries, whether or not it said how long to wait.
+        (busy(), 4),
         (JobError::Throttled(429, "slow down".into(), 1), 4),
+        (JobError::ApiStatus(429, "insufficient_quota".into()), 0),
+        (JobError::ApiStatus(500, "oops".into()), 2),
         (busy().after(Some(billed)), 0),
         (JobError::Timeout, 0),
         (JobError::ApiStatus(400, "bad".into()), 0),
@@ -1660,7 +1668,7 @@ fn a_sandbox_node_waits_for_a_busy_service() {
         // Asked to: as often as the person said.
         a.runctl.attempts.clear();
         a.nodes[0].auto_retries = Some(0);
-        let extra = matches!(e, JobError::Throttled(..));
+        let extra = again == 4;
         assert_eq!(a.schedule_retry(1, &e), extra, "{e:?}");
     }
 }

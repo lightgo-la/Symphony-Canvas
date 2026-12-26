@@ -1094,8 +1094,12 @@ impl App {
                     .to_string();
                 }
                 // (name, what it does, copies the text too, its page, the status line)
+                const PICK_CHAT: &str =
+                    "{name}에서 받을 대화를 고릅니다. 긴 글은 앞부분만 담기고 전체는 복사됩니다";
+                const CHAT_OPENED: &str =
+                    "{name} 창을 열었습니다. 글이 잘렸으면 붙여넣으세요 (전체 글은 복사됨).";
                 type Site = (&'static str, &'static str, bool, fn(&str) -> String, &'static str);
-                let sites: [Site; 5] = [
+                let sites: [Site; 8] = [
                     (
                         "X",
                         t(lang, "X 작성 창에 앞부분을 담아 엽니다 (한글 약 140자)"),
@@ -1135,15 +1139,37 @@ impl App {
                         |_| share::instagram_url().to_string(),
                         t(lang, "캡션을 복사했습니다. 인스타그램에 붙여넣으세요."),
                     ),
+                    // Messengers: a link takes the start of the text, so all of it is copied.
+                    (
+                        t(lang, "텔레그램"),
+                        t(lang, PICK_CHAT),
+                        true,
+                        share::telegram_url,
+                        t(lang, CHAT_OPENED),
+                    ),
+                    (
+                        t(lang, "왓츠앱"),
+                        t(lang, PICK_CHAT),
+                        true,
+                        share::whatsapp_url,
+                        t(lang, CHAT_OPENED),
+                    ),
+                    (
+                        t(lang, "디스코드"),
+                        t(lang, "글을 복사하고 {name} 창을 엽니다"),
+                        true,
+                        |_| share::discord_url().to_string(),
+                        t(lang, "글을 복사했습니다. {name} 대화에 붙여넣으세요."),
+                    ),
                 ];
-                // One row for them all: five with the same picture filled the page.
+                // One row for them all: each with the same picture filled the page.
                 let names = sites.map(|s| s.0).join(" · ");
                 let row = MenuRow::new(Icon::Share, t(lang, "SNS에 올리기"))
                     .tip(&names)
                     .show(ui, pal);
                 egui::Popup::menu(&row).show(|ui| {
                     for (name, hint, copies, url, done) in sites {
-                        if !ui.button(name).on_hover_text(hint).clicked() {
+                        if !ui.button(name).on_hover_text(hint.replace("{name}", name)).clicked() {
                             continue;
                         }
                         let text = combined_results(&self.nodes);
@@ -1152,7 +1178,7 @@ impl App {
                         } else {
                             t(lang, "브라우저를 열지 못했습니다.")
                         }
-                        .to_string();
+                        .replace("{name}", name);
                         if copies {
                             ctx.copy_text(text);
                         }

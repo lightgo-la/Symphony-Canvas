@@ -93,6 +93,20 @@ fn account() -> Fake {
     })
 }
 
+/// What the free plan does not allow is said at the key too, before any node reads.
+#[test]
+fn the_key_says_what_the_free_plan_does_not_allow() {
+    let mut b = Bench::new();
+    b.app.voice_list.wanted = true;
+    b.app.show_settings = true;
+    b.app.settings_tab = SettingsTab::Model;
+    for _ in 0..20 {
+        b.settle();
+    }
+    assert!(b.shows("ElevenLabs · 키 없음"));
+    assert!(b.shows("ElevenLabs 무료 요금제로 만든 목소리는"));
+}
+
 /// Asked for a key, the person types it and leaves the box: the voices are there, the first
 /// one reads, and nothing was pressed.
 #[test]
@@ -111,6 +125,7 @@ fn a_key_brings_the_accounts_voices() {
         b.settle();
     }
     assert!(b.shows("ElevenLabs · 키 없음"));
+    assert!(b.shows("ElevenLabs 무료 요금제로 만든 목소리는"));
     b.typed("K-1");
     assert_eq!(
         b.app.config.speech.eleven.api_key, "K-1",
@@ -490,7 +505,15 @@ fn live_minutes_with_elevenlabs() {
     let word = out.join("회의록.docx");
     let design = b.app.file_design();
     let ko = crate::i18n::Lang::Ko;
-    crate::sysout::save_all_form(ko, &[word], &text(minutes), "회의록", &design, None).unwrap();
+    crate::sysout::save_all_form(
+        ko,
+        &[word],
+        &text(minutes),
+        "회의록",
+        &design,
+        (None, false),
+    )
+    .unwrap();
 }
 
 /// A recording's price before it is sent: by its length, more with words to expect.

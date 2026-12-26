@@ -384,7 +384,7 @@ impl App {
             return;
         }
         if !joined.merge(range) {
-            self.status = t(lang, "다른 합친 칸과 겹쳐 합칠 수 없습니다.").to_string();
+            self.status = not_joined(lang, joined.too_long_joined(range));
             return;
         }
         self.edit_table(id, |t| *t = joined);
@@ -404,7 +404,9 @@ impl App {
             return;
         }
         if !joined.merge_rows(range) {
-            self.status = t(lang, "다른 합친 칸과 겹쳐 합칠 수 없습니다.").to_string();
+            let long =
+                (range[0]..=range[2]).any(|r| joined.too_long_joined([r, range[1], r, range[3]]));
+            self.status = not_joined(lang, long);
             return;
         }
         self.edit_table(id, |t| *t = joined);
@@ -612,7 +614,7 @@ impl App {
             t(lang, "다음 표를 바탕으로 답하세요."),
             tb.to_markdown()
         );
-        self.add_node(title, prompt, true);
+        self.add_prompt_node(title, prompt);
         let Some(card) = self.nodes.last_mut() else {
             return;
         };
@@ -774,6 +776,23 @@ impl App {
         }
         let lang = self.config.lang;
         let id = sel.id;
+        // The input method stays on while cells are picked: with it off, the first key of a
+        // Korean word came as a Latin letter and took the cell's words with it.
+        if let Some(n) = self.table_note(id) {
+            let at = egui::pos2(
+                n.pos[0] * self.zoom + self.canvas[0],
+                n.pos[1] * self.zoom + self.canvas[1],
+            );
+            let rect = egui::Rect::from_min_size(at, egui::vec2(1.0, 20.0));
+            ctx.output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Normal,
+                    rect,
+                    cursor_rect: rect,
+                    should_interrupt_composition: false,
+                });
+            });
+        }
         let (rows, cols) = (tb.rows.len(), tb.cols());
         if rows == 0 || cols == 0 {
             self.table_sel = None;
@@ -806,6 +825,21 @@ impl App {
         // also send as a letter: it replaced the first cell's words (12-22, L7). AltGr
         // (Ctrl+Alt) types signs such as `@` and `€`.
         let shortcut = ctx.input(|i| i.modifiers.alt && !i.modifiers.ctrl);
+        // A word begun with the input method: its first part is given again, whole, with the
+        // next key or as it ends, to the cell's box, which is open by then.
+        let begun = take(&|e| {
+            matches!(e, egui::Event::Ime(egui::ImeEvent::Preedit { text, .. })
+                if !text.is_empty() && !matches!(text.as_str(), "\n" | "\r"))
+        });
+        let ended = take(&|e| {
+            matches!(e, egui::Event::Ime(egui::ImeEvent::Commit(text))
+                if !text.is_empty() && !matches!(text.as_str(), "\n" | "\r"))
+        });
+        let composed = match (begun, ended) {
+            (_, Some(egui::Event::Ime(egui::ImeEvent::Commit(text)))) => Some(text),
+            (Some(_), _) => Some(String::new()),
+            _ => None,
+        };
         if take(&|e| matches!(e, egui::Event::Copy)).is_some() {
             ctx.copy_text(tb.range_tsv(range));
             let n = picked.len() * (range[3] - range[1] + 1);
@@ -839,12 +873,15 @@ impl App {
             self.table_sel = None;
             let at = tb.anchor(first, range[1]);
             self.pick_cell(ctx, id, at);
-        } else if let Some(egui::Event::Text(typed)) = (!shortcut)
-            .then(|| {
+        } else if let Some(typed) = composed.or_else(|| {
+            let typed = (!shortcut).then(|| {
                 take(&|e| matches!(e, egui::Event::Text(s) if !s.chars().any(char::is_control)))
-            })
-            .flatten()
-        {
+            });
+            match typed.flatten() {
+                Some(egui::Event::Text(typed)) => Some(typed),
+                _ => None,
+            }
+        }) {
             // As in a spreadsheet: the first cell's words become what is typed.
             let [r, c] = tb.anchor(first, range[1]);
             self.push_undo();
@@ -920,7 +957,9 @@ pub(crate) fn read_table_file(path: &std::path::Path) -> Result<(Vec<Vec<String>
     let bytes = crate::attach::read_capped(path, limit)?;
     if lower.ends_with(".xlsx") {
         // The first sheet, its numbers as Excel shows them and its cells' line breaks kept.
-        return crate::attach::excel_table(&bytes).map(|rows| (rows, 1));
+        let (rows, others) = crate::attach::excel_table(&bytes)?;
+        let (rows, tables) = first_of(rows);
+        return Ok((rows, tables + others));
     }
     let text = crate::attach::decode(&bytes)?;
     let text = text.trim_start_matches('\u{feff}');
@@ -939,6 +978,24 @@ pub(crate) fn read_table_file(path: &std::path::Path) -> Result<(Vec<Vec<String>
     {
         rows.pop();
     }
+    Ok(first_of(rows))
+}
+
+/// Why cells were not joined.
+fn not_joined(lang: crate::i18n::Lang, too_long: bool) -> String {
+    if too_long {
+        t(
+            lang,
+            "합친 글이 한 칸에 들어가는 {n}자를 넘어 합칠 수 없습니다.",
+        )
+        .replace("{n}", &crate::node::TABLE_CELL_MAX.to_string())
+    } else {
+        t(lang, "다른 합친 칸과 겹쳐 합칠 수 없습니다.").to_string()
+    }
+}
+
+/// The first table of a sheet's rows, and how many there are.
+fn first_of(rows: Vec<Vec<String>>) -> (Vec<Vec<String>>, usize) {
     let mut tables = crate::dataprof::tables_of(&rows);
     // A line by itself is a title or a note, no table: beside one table the file comes as it
     // is. Taken for the first table, a title was all that came (12-24).
@@ -953,9 +1010,9 @@ pub(crate) fn read_table_file(path: &std::path::Path) -> Result<(Vec<Vec<String>
             .iter()
             .map(|&r| rows[r].iter().take(wide).cloned().collect())
             .collect();
-        return Ok((picked, tables.len()));
+        return (picked, tables.len());
     }
-    Ok((rows, 1))
+    (rows, 1)
 }
 
 #[cfg(test)]

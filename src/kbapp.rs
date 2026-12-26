@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::gui::OwnUndo as _;
 use crate::i18n::t;
 use crate::knowledge::{self, HttpEmbedder, KbConfig, Plan};
 use crate::llm::{ContextBlock, LlmRequest};
@@ -118,6 +119,7 @@ impl App {
             key: self.key_for(kb.provider),
             model: kb.model(),
             timeout: self.timeout(),
+            stop: None,
         }
     }
 
@@ -185,9 +187,10 @@ impl App {
         let Some(cfg) = self.kb_named(name).cloned() else {
             return;
         };
-        let embedder = self.embedder_for(&cfg);
+        let mut embedder = self.embedder_for(&cfg);
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
+        embedder.stop = Some(cancel.clone());
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("kb-build".to_string())
@@ -210,6 +213,20 @@ impl App {
             building: true,
         });
         self.kb_plan_shown = None;
+    }
+
+    /// The app closes: a build stops where it is and keeps what it has (paid for). A request
+    /// on its way is waited for a few seconds only; what was finished before it is on the disk.
+    pub(crate) fn end_kb_job(&mut self) {
+        let Some(job) = self.kb_job.take().filter(|j| j.building) else {
+            return;
+        };
+        job.cancel.store(true, Ordering::Relaxed);
+        let until = Instant::now() + Duration::from_secs(10);
+        while let Ok(KbMsg::Progress(..)) = job
+            .rx
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+        {}
     }
 
     /// Takes what the knowledge job reported. A free plan goes straight on to building; a
@@ -399,14 +416,7 @@ impl App {
             .seen
             .kb_counts
             .get(&names.join("\u{1f}"), Duration::from_secs(3), || {
-                names
-                    .iter()
-                    .map(|n| {
-                        knowledge::load(n)
-                            .ok()
-                            .map(|i| (i.files.len(), i.chunks.len(), i.model))
-                    })
-                    .collect()
+                names.iter().map(|n| knowledge::counts(n)).collect()
             });
         let confirm = self.confirm_remove;
         let mut name_event: Option<(usize, bool, String)> = None;
@@ -436,6 +446,7 @@ impl App {
                         ui.horizontal(|ui| {
                             changed |= ui
                                 .add(egui::TextEdit::singleline(f).desired_width(280.0))
+                                .own_undo()
                                 .changed();
                             if ui
                                 .small_button("×")
@@ -461,6 +472,7 @@ impl App {
                                     .desired_width(120.0)
                                     .hint_text(t(lang, "비우면 읽을 수 있는 전부")),
                             )
+                            .own_undo()
                             .changed();
                     });
                     ui.horizontal(|ui| {
@@ -480,6 +492,7 @@ impl App {
                                     .desired_width(160.0)
                                     .hint_text(knowledge::default_model(kb.provider)),
                             )
+                            .own_undo()
                             .changed();
                         ui.label(t(lang, "조각"));
                         changed |= ui
@@ -614,7 +627,9 @@ impl App {
             self.confirm_remove = Some(("kb", i));
         }
         if let Some(i) = remove {
-            self.config.knowledge.remove(i);
+            let gone = self.config.knowledge.remove(i);
+            knowledge::remove_index(&gone.name);
+            self.seen.kb_counts.clear();
             self.confirm_remove = None;
             self.name_edit = None;
             self.dirty = true;

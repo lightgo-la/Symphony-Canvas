@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::gui::OwnUndo as _;
 use crate::i18n::{Lang, t};
 use crate::mcp::McpServerConfig;
 use crate::state::{App, SettingsTab};
@@ -88,6 +89,22 @@ fn pick_row(
         resp
     }
 }
+
+/// Said before anything is made (Korea's AI Basic Act, article 31): on the first canvas and
+/// in the About window.
+pub(crate) const MADE_BY_AI: &str = "생성형 AI로 글, 그림, 목소리를 만드는 앱입니다. AI의 답은 틀릴 수 있으니 중요한 내용은 확인하세요.";
+
+/// What the terms of a search API ask of the person using it.
+pub(crate) const BRAVE_TERMS: &str = "Brave 약관은 검색 결과를 저장하거나 AI 모델을 학습시키는 데 쓰는 것을 금지합니다. '{mode}' 노드의 결과는 캔버스에 저장되니, 남겨 둘 결과에는 다른 검색을 쓰세요.";
+pub(crate) const SERPER_TERMS: &str = "Serper는 Google과 관계없는 회사이며 Google 검색 결과를 모아 보내 줍니다. 찾은 글과 그림의 권리는 그 사이트에 있습니다.";
+
+/// What to know about copyright, AI results and personal data, in Korean and English.
+pub(crate) const USE_NOTES: [&str; 2] = [include_str!("legal/ko.md"), include_str!("legal/en.md")];
+/// Its row in the About window, and its window's title.
+const USE_ROW: (&str, &str) = (
+    "이용 안내와 개인정보",
+    "저작권, 영상 사이트의 약관, AI 표시, 데이터가 가는 곳",
+);
 
 impl App {
     /// Settings → skills: folders, the skills found, approval and the skill tools.
@@ -266,6 +283,9 @@ impl App {
         });
         if !self.skill_report.is_empty() {
             ui.label(&self.skill_report);
+        }
+        if self.trigger_check(false) && ui.button(t(lang, "취소")).clicked() {
+            self.trigger_check(true);
         }
         for action in todo {
             match action {
@@ -614,6 +634,7 @@ impl App {
                 lang,
                 "노드형 멀티 프롬프트 캔버스 (Claude·OpenAI·Gemini·DeepSeek·Meta·Ollama + MCP)",
             ));
+            ui.label(subtle(t(lang, MADE_BY_AI)));
             let license = format!("{} · {LICENSOR}", t(lang, "라이선스: Apache-2.0"));
             // Selectable: the address is there to be copied.
             ui.add(egui::Label::new(subtle(&license)).selectable(true));
@@ -653,7 +674,16 @@ impl App {
             )
             .clicked()
             {
-                self.notices_open = true;
+                (self.notices_open, self.notices_use) = (true, false);
+                close_req = true;
+            }
+            ui.add_space(4.0);
+            let (title, about) = USE_ROW;
+            let icon = crate::gui::Icon::Doc;
+            if crate::gui::action_row(ui, &pal, icon, t(lang, title), t(lang, about), false)
+                .clicked()
+            {
+                (self.notices_open, self.notices_use) = (true, true);
                 close_req = true;
             }
             ui.add_space(4.0);
@@ -776,6 +806,9 @@ impl App {
         pub(crate) const THIRD_PARTY_NOTICES: &str = include_str!("../THIRD_PARTY_NOTICES.txt");
         static LINES: std::sync::LazyLock<Vec<&'static str>> =
             std::sync::LazyLock::new(|| THIRD_PARTY_NOTICES.lines().collect());
+        type Blocks = std::sync::LazyLock<Vec<crate::filegen::Block>>;
+        static USE_KO: Blocks = std::sync::LazyLock::new(|| crate::filegen::blocks(USE_NOTES[0]));
+        static USE_EN: Blocks = std::sync::LazyLock::new(|| crate::filegen::blocks(USE_NOTES[1]));
 
         if !self.notices_open {
             return;
@@ -783,17 +816,41 @@ impl App {
         self.stage_modal_rect(ctx, "notices-window");
         let lang = self.config.lang;
         let mut open = true;
+        let (title, subtitle) = match self.notices_use {
+            true => USE_ROW,
+            false => (
+                "오픈소스 라이선스 고지",
+                "함께 쓰는 크레이트·글꼴의 라이선스 전문",
+            ),
+        };
         crate::gui::Shell::new(
             "notices-window",
             crate::gui::Icon::Doc,
-            t(lang, "오픈소스 라이선스 고지"),
+            t(lang, title),
             lang,
             self.config.theme,
         )
-        .subtitle(t(lang, "함께 쓰는 크레이트·글꼴의 라이선스 전문"))
+        .subtitle(t(lang, subtitle))
         .size(640.0, 520.0)
         .min_size(420.0, 280.0)
         .show(ctx, &mut open, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.notices_use, true, t(lang, USE_ROW.0));
+                let licenses = t(lang, "오픈소스 라이선스 고지");
+                ui.selectable_value(&mut self.notices_use, false, licenses);
+            });
+            ui.add_space(4.0);
+            if self.notices_use {
+                let blocks = if lang == Lang::Ko { &USE_KO } else { &USE_EN };
+                egui::ScrollArea::vertical()
+                    .id_salt("use-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let pal = palette(self.config.theme);
+                        crate::reportview::words(ui, &pal, 13.5, blocks);
+                    });
+                return;
+            }
             ui.horizontal(|ui| {
                 if ui.button(t(lang, "전체 복사")).clicked() {
                     ctx.copy_text(THIRD_PARTY_NOTICES.to_string());
@@ -988,7 +1045,7 @@ impl App {
             });
         if overwrite {
             self.overwrite_confirm = None;
-            self.save_document_to(&path);
+            self.save_document_aside(&path);
         } else if save_as {
             self.overwrite_confirm = None;
             self.ask_save_as();
@@ -1085,7 +1142,8 @@ impl App {
                     egui::TextEdit::singleline(&mut self.config.endpoint)
                         .desired_width(380.0)
                         .hint_text(provider.default_endpoint()),
-                );
+                )
+                .own_undo();
             });
             ui.horizontal(|ui| {
                 ui.label(t(lang, "모델:"));
@@ -1093,7 +1151,8 @@ impl App {
                     egui::TextEdit::singleline(&mut self.config.model)
                         .desired_width(220.0)
                         .hint_text(provider.default_model()),
-                );
+                )
+                .own_undo();
                 egui::ComboBox::from_id_salt("provider-models")
                     .selected_text(t(lang, "최신 모델"))
                     .show_ui(ui, |ui| {
@@ -1184,12 +1243,14 @@ impl App {
             if provider.bills() {
                 ui.separator();
                 ui.label(section_title(t(lang, "API 키")));
-                let key_field = ui.add(
-                    egui::TextEdit::singleline(&mut self.session_key)
-                        .password(true)
-                        .desired_width(420.0)
-                        .hint_text(t(lang, "세션 키 입력 — 메모리에만 보관")),
-                );
+                let key_field = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.session_key)
+                            .password(true)
+                            .desired_width(420.0)
+                            .hint_text(t(lang, "세션 키 입력 — 메모리에만 보관")),
+                    )
+                    .own_undo();
                 // Opened from "no key": the cursor waits in the key box (when it is this
                 // provider that has none; another's box is below).
                 if (self.key_missing.is_empty() || self.key_missing.contains(&provider))
@@ -1216,6 +1277,12 @@ impl App {
                                 .retain(|p| still.iter().any(|n| n.provider() == Some(*p)));
                         }
                     });
+                }
+                if provider == Provider::Gemini {
+                    ui.label(subtle(t(
+                        lang,
+                        "무료 등급 키로 보낸 내용은 Google이 제품 개선에 쓰고 사람이 볼 수 있습니다. 개인정보나 비밀은 넣지 마세요.",
+                    )));
                 }
                 ui.checkbox(&mut self.config.remember_key, t(lang, "이 PC에 키 저장"));
                 ui.label(subtle(
@@ -1322,12 +1389,14 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(p.label(lang));
                     let key = self.session_keys.entry(p).or_default();
-                    let field = ui.add(
-                        egui::TextEdit::singleline(key)
-                            .password(true)
-                            .desired_width(320.0)
-                            .hint_text(t(lang, "세션 키 입력 — 메모리에만 보관")),
-                    );
+                    let field = ui
+                        .add(
+                            egui::TextEdit::singleline(key)
+                                .password(true)
+                                .desired_width(320.0)
+                                .hint_text(t(lang, "세션 키 입력 — 메모리에만 보관")),
+                        )
+                        .own_undo();
                     if std::mem::take(&mut focus) {
                         field.request_focus();
                     }
@@ -1405,6 +1474,7 @@ impl App {
                                 .replace("{env}", provider.key_env()),
                         ),
                 )
+                .own_undo()
                 .changed();
             if changed {
                 self.mark_dirty();
@@ -1413,6 +1483,16 @@ impl App {
                 lang,
                 "검색 API 키는 이 PC의 사용자 계정으로 암호화(DPAPI)해 설정 파일에 보관하고, 내보내기 파일에서는 빠집니다.",
             )));
+            let mode = t(lang, "웹 검색");
+            match provider {
+                crate::web::SearchProvider::Brave => {
+                    ui.label(subtle(t(lang, BRAVE_TERMS).replace("{mode}", mode)));
+                }
+                crate::web::SearchProvider::Serper => {
+                    ui.label(subtle(t(lang, SERPER_TERMS)));
+                }
+                _ => {}
+            }
         } else if provider == crate::web::SearchProvider::DeepSeek {
             ui.label(subtle(t(
                 lang,
@@ -1421,7 +1501,7 @@ impl App {
         } else {
             ui.label(subtle(t(
                 lang,
-                "DuckDuckGo는 키 없이 씁니다 (결과 페이지를 읽음).",
+                "DuckDuckGo는 키 없이 씁니다. 공식 API가 아니라 결과 페이지를 읽으므로 개인이 가볍게 쓸 때만 고르세요. 업무나 많은 검색에는 키가 있는 검색 API를 쓰세요.",
             )));
         }
         ui.horizontal(|ui| {
@@ -1737,6 +1817,8 @@ impl App {
                 if connected {
                     if ui.button(t(lang, "해제")).clicked() {
                         self.mcp.disconnect(&srv.name);
+                        self.config.mcp_auto.retain(|n| *n != srv.name);
+                        self.dirty = true;
                         disconnected = true;
                     }
                 } else if ui
@@ -1772,6 +1854,7 @@ impl App {
         if let Some(name) = remove_req {
             self.mcp.disconnect(&name);
             self.servers.retain(|s| s.name != name);
+            self.config.mcp_auto.retain(|n| *n != name);
             // A connect still in flight is dropped too; its server dies with the client.
             self.mcp_connecting.remove(&name);
             self.prune_tools();
@@ -2309,7 +2392,11 @@ impl App {
         let mut revise = false;
         let mut kept = 0;
         if let Some(crate::state::BlueprintPreview {
-            plan, keep, env, ..
+            serial,
+            plan,
+            keep,
+            env,
+            ..
         }) = self.blueprint_preview.as_mut()
         {
             kept = keep.iter().filter(|k| **k).count();
@@ -2326,9 +2413,11 @@ impl App {
                 ui.label(t(lang, "이름:"));
                 ui.add(
                     egui::TextEdit::singleline(&mut plan.title)
+                        .id_salt(("plan-title", *serial))
                         .desired_width(240.0)
                         .hint_text(t(lang, "그룹 제목이 됩니다")),
-                );
+                )
+                .own_undo();
             });
             if !plan.warnings.is_empty() {
                 egui::CollapsingHeader::new(
@@ -2390,7 +2479,12 @@ impl App {
                             .on_hover_text(t(lang, "끄면 이 노드를 빼고 앞뒤를 이어 줍니다"));
                     }
                     ui.label(egui::RichText::new(format!("{}.", i + 1)).strong());
-                    ui.add(egui::TextEdit::singleline(&mut node.title).desired_width(150.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut node.title)
+                            .id_salt(("plan-node", *serial, i))
+                            .desired_width(150.0),
+                    )
+                    .own_undo();
                     ui.label(subtle(t(lang, node.mode.label())));
                     if !node.inputs.is_empty() {
                         let from: Vec<String> =
@@ -2410,14 +2504,18 @@ impl App {
                     .show(ui, |ui| {
                         ui.add(
                             egui::TextEdit::multiline(&mut node.prompt)
+                                .id_salt(("plan-prompt", *serial, i))
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY),
-                        );
+                        )
+                        .own_undo();
                         ui.add(
                             egui::TextEdit::singleline(&mut node.memo)
+                                .id_salt(("plan-memo", *serial, i))
                                 .desired_width(f32::INFINITY)
                                 .hint_text(t(lang, "메모:")),
-                        );
+                        )
+                        .own_undo();
                     });
                 heights.insert(i, ui.cursor().min.y - top);
             }
@@ -2791,6 +2889,9 @@ mod tests {
             "wayland-client v0.31.15",
             "windows_aarch64_msvc v0.52.6",
             "windows_x86_64_msvc v0.52.6",
+            "Microsoft Edge WebView2 SDK v1.0.3650.58",
+            "webview2-com-sys v0.39.1",
+            "wry v0.58.2",
         ] {
             assert!(
                 notices.contains(required),

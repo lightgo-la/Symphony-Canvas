@@ -60,6 +60,8 @@ pub(crate) enum Icon {
     Send,
     Stop,
     Popout,
+    Pin,
+    PinOff,
 }
 
 /// Points of an arc around `c` (radius `r`, angles in radians, y down).
@@ -584,6 +586,27 @@ fn icon_shapes(rect: Rect, icon: Icon, color: Color32) -> Vec<egui::Shape> {
             ]),
             line(vec![at(-0.12, 0.12), at(0.85, -0.85)]),
             line(vec![at(0.3, -0.85), at(0.85, -0.85), at(0.85, -0.3)]),
+        ],
+        // A drawing pin, stuck in and lying loose.
+        Icon::Pin => vec![
+            filled(vec![
+                at(-0.42, -0.82),
+                at(0.42, -0.82),
+                at(0.3, 0.0),
+                at(-0.3, 0.0),
+            ]),
+            line(vec![at(-0.62, 0.12), at(0.62, 0.12)]),
+            line(vec![at(0.0, 0.12), at(0.0, 0.88)]),
+        ],
+        Icon::PinOff => vec![
+            closed(vec![
+                at(-0.42, -0.82),
+                at(0.42, -0.82),
+                at(0.3, 0.0),
+                at(-0.3, 0.0),
+            ]),
+            line(vec![at(-0.62, 0.12), at(0.62, 0.12)]),
+            line(vec![at(0.0, 0.12), at(0.0, 0.88)]),
         ],
         Icon::Mail => vec![
             egui::Shape::rect_stroke(
@@ -2044,6 +2067,33 @@ impl<'a> Shell<'a> {
             *open = false;
         }
         shown.and_then(|r| r.inner)
+    }
+}
+
+/// Undo in a text box that can come to show something else. egui keeps the earlier texts by
+/// the box's place on the screen: with another provider, row or document under it, Ctrl+Z
+/// brought the other's words in (an API key too).
+pub(crate) trait OwnUndo {
+    /// Forgets the earlier texts while the keyboard is elsewhere, so that the box is entered
+    /// with none. (Only looking for `gained_focus` missed a box the app itself puts the
+    /// keyboard in: that shows on the next frame, when it is no news any more.)
+    fn own_undo(self) -> Self;
+}
+
+impl OwnUndo for egui::Response {
+    fn own_undo(self) -> Self {
+        if !self.has_focus() || self.gained_focus() {
+            forget_undo(&self.ctx, self.id);
+        }
+        self
+    }
+}
+
+/// Forgets the earlier texts of the text box `id`.
+pub(crate) fn forget_undo(ctx: &egui::Context, id: egui::Id) {
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
+        state.clear_undoer();
+        state.store(ctx, id);
     }
 }
 

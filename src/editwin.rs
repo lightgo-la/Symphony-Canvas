@@ -12,6 +12,7 @@ use std::sync::{Arc, LazyLock};
 use eframe::egui;
 
 use crate::filegen::Block;
+use crate::gui::OwnUndo as _;
 use crate::i18n::{Lang, t};
 use crate::node::CellAlign;
 use crate::run::JobResult;
@@ -82,6 +83,8 @@ pub(crate) struct EditWin {
     /// Asking whether to throw the changes away.
     pub(crate) discard: bool,
     pub(crate) raise: bool,
+    /// Not drawn yet: the text box still has the undo of the window before.
+    fresh: bool,
 }
 
 /// A correction asked of the AI. Dropped (cancelled, the window closed), it stops reading
@@ -121,6 +124,7 @@ impl EditWin {
             parsed: None,
             discard: false,
             raise: false,
+            fresh: true,
         }
     }
 
@@ -1481,7 +1485,7 @@ impl Grid {
                         if header && r == 0 {
                             edit = edit.font(egui::TextStyle::Button);
                         }
-                        let resp = ui.add(edit);
+                        let resp = ui.add(edit).own_undo();
                         if resp.gained_focus() {
                             self.begin_typing(r, c);
                         }
@@ -1795,21 +1799,42 @@ impl App {
     /// open: it stays with its node as the text "put back my correction" offers. It was
     /// gone without a word (12-22, L8).
     pub(crate) fn keep_open_edit(&mut self) {
+        if self.keep_edit_words() {
+            self.mark_dirty();
+        }
+    }
+
+    /// Keeps the open correction's text with its node, and what the node kept before it for
+    /// when the window closes (`tend_draft`). Whether that changed the node.
+    pub(crate) fn keep_edit_words(&mut self) -> bool {
         let Some(w) = self.edit_win.as_mut() else {
-            return;
+            return false;
         };
         if !w.changed() {
-            return;
+            return false;
         }
         w.sync();
         let (id, text) = (w.target.node(), w.text.clone());
-        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id)
-            && node.output != text
+        let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) else {
+            return false;
+        };
+        let before = match self.draft.take() {
+            Some(d) if d.node == id => d.before,
+            _ => node.kept_edit.clone(),
+        };
+        let keep = node.output != text
             && !text.trim().is_empty()
-        {
-            node.kept_edit = Some(text);
-            self.mark_dirty();
+            && node.kept_edit.as_ref() != Some(&text);
+        if keep {
+            node.kept_edit = Some(text.clone());
         }
+        self.draft = Some(crate::closing::Draft {
+            node: id,
+            text,
+            before,
+            at: std::time::Instant::now(),
+        });
+        keep
     }
 
     /// R3: asks the node's AI to change the whole text as told. The demo model cannot (it
@@ -2229,6 +2254,9 @@ fn text_tab(
     title: &str,
 ) {
     let id = egui::Id::unique("edit-window-text");
+    if std::mem::take(&mut w.fresh) {
+        crate::gui::forget_undo(ui.ctx(), id);
+    }
     let mut mark = None;
     ui.horizontal_wrapped(|ui| {
         for (label, m) in [

@@ -221,7 +221,7 @@ mod keyring {
         // On a thread of its own: a password window nobody answers must not hold the app.
         let (tx, rx) = std::sync::mpsc::channel();
         let service = service.to_string();
-        std::thread::spawn(move || {
+        crate::aside::spawn("keyring", move || {
             let _ = tx.send(Keyring::open().and_then(|k| k.key(&service)));
         });
         match rx.recv_timeout(ANSWER) {

@@ -2732,6 +2732,8 @@ pub(crate) struct Job {
     cancel: Arc<AtomicBool>,
     pub(crate) started: Instant,
     timeout: Duration,
+    /// When its answer last said anything.
+    heard: Arc<crate::retry::Heard>,
     pub(crate) sent: Sent,
     /// Nodes read whole at the model's wish, and how often it wished.
     looked: Vec<usize>,
@@ -3360,7 +3362,7 @@ fn state_word(app: &App, n: &PromptNode) -> &'static str {
 }
 
 /// `text` on one line, cut to `max` characters.
-fn one_line(text: &str, max: usize) -> String {
+pub(crate) fn one_line(text: &str, max: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let (head, more) = crate::node::head(&flat, max);
     if more { format!("{head}…") } else { flat }
@@ -3383,6 +3385,30 @@ impl App {
                 .map(|v| v.value.clone()),
         );
         out
+    }
+
+    /// Why a request is not sent: with an answer of `answer` tokens it would take more than
+    /// one run may.
+    pub(crate) fn past_budget(&self, req: &LlmRequest, answer: u64) -> Option<String> {
+        let rough = crate::estimate::rough_tokens;
+        let expected = Usage {
+            input: rough(&req.system)
+                + rough(&req.prompt)
+                + req.context.iter().map(|b| rough(&b.text)).sum::<u64>(),
+            output: answer,
+            calls: 1,
+            ..Usage::default()
+        };
+        let cost = crate::pricing::cost(&req.model, &expected, chrono::Utc::now())?;
+        let budget = self.config.budget_usd;
+        crate::liveai::over_budget(cost, budget).then(|| {
+            t(
+                self.config.lang,
+                "예상 비용 ${cost}이(가) 실행 예산 ${budget}을(를) 넘어 시작하지 않았습니다.",
+            )
+            .replace("{cost}", &format!("{cost:.3}"))
+            .replace("{budget}", &format!("{budget:.2}"))
+        })
     }
 
     /// Why a message cannot be answered now, if so: there is no AI to ask.
@@ -3690,24 +3716,8 @@ impl App {
             // Most of a message is these instructions, and the next one follows soon.
             .with_kept_system();
         // The budget of a run holds for a message too.
-        let rough = crate::estimate::rough_tokens;
-        let expected = Usage {
-            input: rough(&req.system)
-                + rough(&req.prompt)
-                + req.context.iter().map(|b| rough(&b.text)).sum::<u64>(),
-            output: 1_500,
-            calls: 1,
-            ..Usage::default()
-        };
-        if let Some(cost) = crate::pricing::cost(&model, &expected, chrono::Utc::now())
-            && crate::liveai::over_budget(cost, self.config.budget_usd)
-        {
-            self.status = t(
-                lang,
-                "예상 비용 ${cost}이(가) 실행 예산 ${budget}을(를) 넘어 시작하지 않았습니다.",
-            )
-            .replace("{cost}", &format!("{cost:.3}"))
-            .replace("{budget}", &format!("{:.2}", self.config.budget_usd));
+        if let Some(why) = self.past_budget(&req, 1_500) {
+            self.status = why;
             return false;
         }
         // A second call is free there, and small models are the ones that need it.
@@ -3718,9 +3728,12 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (w_partial, w_cancel) = (partial.clone(), cancel.clone());
+        let heard = crate::retry::Heard::new();
+        let news = Arc::clone(&heard);
         let spawned = std::thread::Builder::new()
             .name("job-assist".to_string())
             .spawn(move || {
+                crate::retry::listen(&news);
                 let known = known.as_ref();
                 let _ = tx.send(ask(client.as_ref(), &req, known, &w_partial, &w_cancel));
             });
@@ -3738,6 +3751,7 @@ impl App {
             started: Instant::now(),
             // Two calls at most, each asked again when it was lost to thinking.
             timeout: limit.saturating_mul(3) + Duration::from_secs(30),
+            heard,
             sent,
             looked: look,
             looks,
@@ -4281,7 +4295,9 @@ impl App {
         let lang = self.config.lang;
         let asked = match job.rx.try_recv() {
             Ok(asked) => asked,
-            Err(mpsc::TryRecvError::Empty) if job.started.elapsed() <= job.timeout => {
+            Err(mpsc::TryRecvError::Empty)
+                if !crate::retry::out_of_time(job.started, job.timeout, Some(&job.heard)) =>
+            {
                 self.assist.job = Some(job);
                 return;
             }
@@ -5840,9 +5856,11 @@ impl App {
                     ),
                 ..Did::default()
             });
+            // The settings the answer changed stay in it.
+            let settings = turn.back.take().map(|b| b.settings).unwrap_or_default();
             turn.back = Some(Back {
                 serial: Some(serial),
-                settings: Vec::new(),
+                settings,
             });
         }
         self.save_talk();

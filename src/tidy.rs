@@ -351,7 +351,7 @@ fn aside<T: Send + 'static>(
 ) -> mpsc::Receiver<T> {
     let (tx, rx) = mpsc::channel();
     let ctx = ctx.clone();
-    std::thread::spawn(move || {
+    crate::aside::spawn("tidy", move || {
         let _ = tx.send(job());
         ctx.request_repaint();
     });

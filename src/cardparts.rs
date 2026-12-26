@@ -150,11 +150,17 @@ pub(crate) fn run_row(
         }
         // The rest in one menu: nine buttons of one weight under the run button, all of
         // them also in the right-click menu.
-        ui.menu_button("…", |ui| {
-            more_menu(ui, lang, node, linking, confirm_delete, wants);
-        })
-        .response
-        .on_hover_text(t(lang, "복제·비교·연결·삭제"));
+        // It stays open on a press: "delete" asks for a second one, and its other lines close
+        // it themselves.
+        let stays = egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        egui::containers::menu::MenuButton::new("…")
+            .config(stays)
+            .ui(ui, |ui| {
+                more_menu(ui, lang, node, linking, confirm_delete, wants);
+            })
+            .0
+            .on_hover_text(t(lang, "복제·비교·연결·삭제"));
     });
     changed
 }

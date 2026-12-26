@@ -48,6 +48,8 @@ impl App {
         // A new or opened document starts with fresh widget memory: ids are per node id, and
         // node ids restart at 1, so old text-edit undo history and open sections carried over.
         if std::mem::take(&mut self.reset_ui_memory) {
+            // The videos asked about and playing were the other document's.
+            self.videos = Default::default();
             // Panels are the user's layout, not the document's (and the widths chosen).
             let salts = [crate::cards::MENU_PANEL_ID, crate::cards::RESULTS_PANEL_ID];
             let keep: Vec<_> = salts
@@ -302,7 +304,7 @@ impl App {
             if over_canvas && mine && d != egui::Vec2::ZERO {
                 self.canvas[0] += d.x;
                 self.canvas[1] += d.y;
-                self.mark_dirty();
+                self.mark_view_moved();
             }
         }
     }
@@ -427,7 +429,7 @@ impl App {
                     moved = true;
                 }
                 if moved {
-                    self.mark_dirty();
+                    self.mark_view_moved();
                 }
             }
         }
@@ -458,7 +460,7 @@ impl App {
                     let new_zoom = clamp_zoom(self.zoom * zf).max(floor);
                     self.canvas = anchored_canvas(self.canvas, anchor, self.zoom, new_zoom);
                     self.zoom = new_zoom;
-                    self.mark_dirty();
+                    self.mark_view_moved();
                 }
                 // Request repaint so residual smoothing applies on the next frame too.
                 ctx.request_repaint();

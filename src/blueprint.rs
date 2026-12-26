@@ -72,6 +72,7 @@ const MODE_KEYS: &[(&str, NodeMode)] = &[
     ("web_answer", NodeMode::WebAnswer),
     ("web_crawl", NodeMode::WebCrawl),
     ("ai_search", NodeMode::AiSearch),
+    ("web_video", NodeMode::WebVideo),
     ("knowledge", NodeMode::Knowledge),
     ("knowledge_answer", NodeMode::KnowledgeAnswer),
     ("memory_read", NodeMode::MemoryRead),
@@ -87,6 +88,7 @@ const MODE_ALIASES: &[(&str, NodeMode)] = &[
     ("proscons", NodeMode::ProsCons),
     ("dataprofile", NodeMode::DataProfile),
     ("dataanswer", NodeMode::DataAnswer),
+    ("webvideo", NodeMode::WebVideo),
 ];
 
 /// What each mode does and what it needs, for the planner. Instruction presets are
@@ -184,6 +186,10 @@ const MODE_GUIDE: &[(&str, &str)] = &[
     (
         "ai_search",
         "answers the prompt with the AI provider's built-in web search",
+    ),
+    (
+        "web_video",
+        "watches one video of the web (YouTube or another public link, only when the user names one) and answers about it; prompt: the link alone on the first line, then what to find out",
     ),
     (
         "knowledge",
@@ -1404,7 +1410,7 @@ pub(crate) fn save_library(lib: &[SavedBlueprint]) -> Result<(), String> {
     }
     let json = serde_json::to_string_pretty(lib).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("blueprints.json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    crate::runctl::write_through(&tmp, &json).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 

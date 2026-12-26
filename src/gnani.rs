@@ -550,14 +550,16 @@ pub fn speak(
             secrets: &secrets,
             final_codes: &[],
         };
-        let held = speech::send(&t, &mut || {
+        // Not a try the run repeats once a piece is there: it bought them all again.
+        let bytes = speech::send(&t, &mut || {
             Ok(client.post(&url).header("X-API-Key-ID", key).json(&body))
-        })?;
-        let bytes = held
-            .resp
-            .bytes()
-            .map_err(|e| speech::send_failed(e, &secrets))?
-            .to_vec();
+        })
+        .and_then(|held| {
+            let read = held.resp.bytes();
+            read.map_err(|e| speech::send_failed(e, &secrets))
+        })
+        .map_err(|e| crate::voice::late(e, i > 0))?
+        .to_vec();
         let info = speech::wav_info_bytes(&bytes)
             .map_err(|e| JobError::Parse(format!("{}번째 조각이 WAV가 아닙니다: {e}", i + 1)))?;
         if info.rate != TTS_RATE || info.channels != 1 || info.bits != 16 {
@@ -1052,6 +1054,7 @@ mod tests {
             chat_body(
                 &req("x").with_images(vec![crate::llm::ImageInput {
                     media_type: "image/png".into(),
+                    label: String::new(),
                     data: "AA==".into()
                 }]),
                 false
@@ -1281,6 +1284,38 @@ mod tests {
             &|_, _| {},
         );
         assert_eq!(stopped.err(), Some(JobError::Cancelled));
+    }
+
+    #[test]
+    fn r26_14_bought_pieces_are_not_bought_again() {
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let fake = Fake::start(move |_| {
+            if n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Reply::bytes(200, "audio/wav", crate::speech::fake::wav(24_000, 0.1))
+            } else {
+                Reply::json(503, json!({"error":"busy"}))
+            }
+        });
+        let gate = Gate::new(Duration::from_millis(5));
+        let text = format!("{} {}", "word ".repeat(400), "tail.".repeat(10));
+        let e = speak(
+            &fake.base,
+            "K",
+            &GnaniSpeech::default(),
+            &text,
+            Duration::from_secs(20),
+            &|| false,
+            &gate,
+            Pace::FAST,
+            &|_, _| {},
+        )
+        .unwrap_err();
+        // The busy piece is asked for again a few times, the first one is not.
+        assert_eq!(fake.requests().len(), 2 + Pace::FAST.max_retries as usize);
+        assert!(
+            !e.is_retryable(),
+            "the node is run again from piece 1: {e:?}"
+        );
     }
 
     #[test]

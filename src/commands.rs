@@ -49,6 +49,8 @@ pub(crate) enum Cmd {
     NewNode,
     /// The assistant's widget.
     Assist,
+    /// The small window on the desktop.
+    Widget,
     Blueprint,
     /// Loads built-in plan n (`samples::BUILTIN`) into the blueprint preview.
     Sample(u8),
@@ -58,6 +60,7 @@ pub(crate) enum Cmd {
     Table,
     Image,
     Voice,
+    Video,
     Duplicate,
     Rename,
     EditPrompt,
@@ -276,7 +279,7 @@ impl Chord {
         })
     }
 
-    fn is_function_key(self) -> bool {
+    pub(crate) fn is_function_key(self) -> bool {
         let name = self.key.name();
         name.len() > 1 && name.starts_with('F') && name[1..].bytes().all(|b| b.is_ascii_digit())
     }
@@ -367,12 +370,12 @@ pub(crate) static TABLE: LazyLock<Vec<Spec>> = LazyLock::new(|| {
     );
 
     let g = Group::Run;
-    add(g, Cmd::RunAll, "run-all", "Ctrl+Enter", Canvas, "R");
+    add(g, Cmd::RunAll, "run-all", "Ctrl+Enter F5", Canvas, "R");
     add(
         g,
         Cmd::RunSelected,
         "run-selected",
-        "Shift+Enter",
+        "Shift+Enter F6",
         Plain,
         "S",
     );
@@ -393,6 +396,7 @@ pub(crate) static TABLE: LazyLock<Vec<Spec>> = LazyLock::new(|| {
     let g = Group::Node;
     add(g, Cmd::NewNode, "new-node", "Ctrl+N", Canvas, "N");
     add(g, Cmd::Assist, "assist", "Ctrl+J", Anywhere, "J");
+    add(g, Cmd::Widget, "widget", "F9", Anywhere, "");
     add(g, Cmd::Blueprint, "blueprint", "", Canvas, "B");
     for n in 0..crate::samples::BUILTIN.len() as u8 {
         add(
@@ -410,11 +414,12 @@ pub(crate) static TABLE: LazyLock<Vec<Spec>> = LazyLock::new(|| {
     add(g, Cmd::Table, "table", "", Canvas, "C");
     add(g, Cmd::Image, "image", "", Canvas, "F");
     add(g, Cmd::Voice, "voice", "", Canvas, "");
+    add(g, Cmd::Video, "video", "", Canvas, "");
     add(g, Cmd::Duplicate, "duplicate", "Ctrl+D", Canvas, "D");
     add(g, Cmd::Rename, "rename", "F2", Plain, "T");
     add(g, Cmd::EditPrompt, "edit-prompt", "Enter", Plain, "P");
     add(g, Cmd::Toggle, "toggle", "E", Plain, "E");
-    add(g, Cmd::Simple, "simple", "S", Plain, "S");
+    add(g, Cmd::Simple, "simple", "S F7", Plain, "S");
     add(g, Cmd::Picture, "picture", "I", Plain, "I");
     add(g, Cmd::ImageOnly, "image-only", "O", Plain, "O");
     add(g, Cmd::Delete, "delete", "Delete", Plain, "X");
@@ -578,6 +583,7 @@ impl Cmd {
             Cmd::Mode(mode) => return of("실행 모드", mode.label(lang)),
             Cmd::NewNode => t(lang, "새 노드"),
             Cmd::Assist => t(lang, "AI 어시스트"),
+            Cmd::Widget => t(lang, "바탕화면 위젯"),
             Cmd::Blueprint => t(lang, "블루프린트"),
             Cmd::Sample(n) => {
                 let name = crate::samples::BUILTIN
@@ -591,6 +597,7 @@ impl Cmd {
             Cmd::Table => t(lang, "표 추가"),
             Cmd::Image => t(lang, "이미지 추가"),
             Cmd::Voice => t(lang, "음성·동영상 파일 추가"),
+            Cmd::Video => t(lang, "웹 영상 추가"),
             Cmd::Duplicate => t(lang, "선택 복제"),
             Cmd::Rename => t(lang, "선택한 노드 제목 편집"),
             Cmd::EditPrompt => t(lang, "선택한 노드 프롬프트 편집"),
@@ -821,6 +828,14 @@ fn swap_keys(text: &str, swaps: &[(String, String)]) -> Option<String> {
     changed.then_some(out)
 }
 
+impl Cmd {
+    /// Pressed with a function key these work while typing too: a prompt just written is run
+    /// or shown simple without leaving its box.
+    pub(crate) fn while_typing(self) -> bool {
+        matches!(self, Cmd::RunAll | Cmd::RunSelected | Cmd::Simple)
+    }
+}
+
 impl App {
     /// Why a command cannot do anything now, if so.
     pub(crate) fn why_not(&self, cmd: Cmd) -> Option<&'static str> {
@@ -931,15 +946,11 @@ impl App {
                 self.status = t(lang, "실행 모드: {}").replace("{}", mode.label(lang));
                 self.mark_dirty();
             }
-            Cmd::NewNode => {
-                let id = self.next_id;
-                self.add_node_in_view(
-                    t(lang, "프롬프트 {}").replace("{}", &id.to_string()),
-                    String::new(),
-                );
-            }
+            Cmd::NewNode => self.add_node_in_view(self.next_prompt_title(), String::new()),
             Cmd::Assist if toggles => self.toggle_assist(),
             Cmd::Assist => self.open_assist(),
+            Cmd::Widget if toggles => self.toggle_widget(),
+            Cmd::Widget => self.open_widget(),
             Cmd::Blueprint => {
                 self.blueprint_open = true;
                 self.blueprint_status.clear();
@@ -966,6 +977,9 @@ impl App {
             Cmd::Voice => self
                 .file_dialogs
                 .ask(crate::filedialog::FileFor::CanvasVoice(None, true), lang),
+            Cmd::Video => {
+                self.add_video_node("", None);
+            }
             Cmd::Duplicate => {
                 let ids = self.selected_in_order();
                 self.clone_nodes(&ids);
@@ -1081,7 +1095,7 @@ impl App {
             }
             Cmd::Shortcuts => self.shortcuts_open = !self.shortcuts_open,
             Cmd::About => self.show_about = true,
-            Cmd::Notices => self.notices_open = true,
+            Cmd::Notices => (self.notices_open, self.notices_use) = (true, false),
         }
     }
 
@@ -1507,7 +1521,7 @@ mod tests {
     fn the_table_has_the_keys_it_names() {
         let total: usize = TABLE.iter().map(|s| s.keys.len()).sum();
         // 9 + 9 slots, 5 + 4 pages, 4 directions, and the single commands' keys.
-        assert_eq!(total, 18 + 9 + 4 + 41);
+        assert_eq!(total, 18 + 9 + 4 + 45);
         let shown = |cmd: Cmd| chords_shown(&cmd.spec().keys);
         assert_eq!(shown(Cmd::ZoomIn), "Ctrl+＋");
         assert_eq!(shown(Cmd::ZoomOut), "Ctrl+−");
@@ -1601,6 +1615,17 @@ mod tests {
         assert_eq!(of("F5"), Some(Cmd::RunAll));
         assert_eq!(of("Ctrl+Enter"), None, "the old key still works");
         assert_eq!(of("F"), None);
+        // One given to another command stays with it when the app comes to use it (12-26: F9).
+        let keys = map(&[("undo", "F9")]);
+        let undo = keys.command_of(Chord::parse("F9").unwrap());
+        assert_eq!(undo.map(|s| s.cmd), Some(Cmd::Undo));
+        let keys = map(&[
+            ("save", "Ctrl+Shift+S"),
+            ("save-as", "Ctrl+S"),
+            ("run-all", "F5"),
+            ("show-selection", ""),
+        ]);
+        assert!(keys.command_of(Chord::parse("F9").unwrap()).is_some());
         // Traded keys are traded once, and only whole keys are.
         assert_eq!(
             current_keys_in("다른 파일로 저장 · Ctrl+Shift+S"),

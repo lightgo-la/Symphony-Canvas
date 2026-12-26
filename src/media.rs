@@ -417,6 +417,50 @@ pub(crate) fn passing_dir() -> std::path::PathBuf {
     std::env::temp_dir().join("prompt_canvas_media")
 }
 
+/// What the name of a sound made by this PC's own voices starts with.
+pub(crate) const FREE_VOICE: &str = "voice_";
+/// The most those sounds take together.
+const FREE_VOICE_MAX: u64 = 2 << 30;
+
+/// Lets the oldest sounds of this PC's own voices go, past `FREE_VOICE_MAX`: a long text's is
+/// 100 MB, and nothing took them away. Only files of that name: what earlier versions left
+/// in the folder may have been paid for. The canvas's own (`in_use`) and new ones stay.
+pub(crate) fn prune_free_speech(in_use: &std::collections::HashSet<std::path::PathBuf>) {
+    prune_free_in(&passing_dir(), in_use, FREE_VOICE_MAX, 24 * 3600);
+}
+
+fn prune_free_in(
+    dir: &std::path::Path,
+    in_use: &std::collections::HashSet<std::path::PathBuf>,
+    most: u64,
+    young_secs: u64,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(FREE_VOICE) && name.ends_with(".wav")
+        })
+        .filter_map(|e| {
+            let m = e.metadata().ok().filter(|m| m.is_file())?;
+            Some((m.modified().ok()?, m.len(), e.path()))
+        })
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    let mut held = 0u64;
+    for (at, len, path) in files {
+        held = held.saturating_add(len);
+        let young = at.elapsed().is_ok_and(|age| age.as_secs() < young_secs);
+        if held > most && !young && !in_use.contains(&path) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Whether a path is a plain file this app generated (inside a media folder, no `..`).
 /// Imported files can name any path, and playing one goes through the OS shell.
 pub fn is_own_media(path: &str) -> bool {
@@ -702,6 +746,36 @@ mod tests {
         assert!(is_own_media(&second.display().to_string()));
         let _ = std::fs::remove_file(first);
         let _ = std::fs::remove_file(second);
+    }
+
+    /// Speech by this PC's own voices is let go once there is too much of it, the oldest
+    /// first; what the canvas uses, new files and others' names stay.
+    #[test]
+    fn free_speech_is_kept_within_a_size() {
+        let dir = std::env::temp_dir().join(format!("symphony-free-{}", unique_stem("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(10 * 24 * 3600);
+        let make = |name: &str, age: u64| {
+            let path = dir.join(name);
+            std::fs::write(&path, [0u8; 100]).unwrap();
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(old - Duration::from_secs(age)).unwrap();
+            path
+        };
+        let used = make("voice_used.wav", 900);
+        let oldest = make("voice_a.wav", 500);
+        let newer = make("voice_b.wav", 10);
+        let paid = make("node_3.wav", 1000);
+        let picture = make("voice_c.png", 1000);
+        prune_free_in(&dir, &[used.clone()].into(), 100, 3600);
+        assert!(!oldest.exists());
+        for p in [&used, &newer, &paid, &picture] {
+            assert!(p.exists(), "{}", p.display());
+        }
+        // Made within the hour: a job may still be at it.
+        prune_free_in(&dir, &Default::default(), 0, 365 * 24 * 3600);
+        assert!(newer.exists() && used.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 12-23, s6: what is made goes where nothing clears it, and what earlier versions left

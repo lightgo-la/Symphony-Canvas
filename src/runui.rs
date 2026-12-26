@@ -3,6 +3,7 @@
 
 use eframe::egui;
 
+use crate::gui::OwnUndo as _;
 use crate::i18n::{Lang, t};
 use crate::menupage::unmarked;
 use crate::node::{FailPolicy, MAX_AUTO_RETRIES, NodeMode, PromptNode};
@@ -659,14 +660,14 @@ impl App {
                             egui::TextEdit::singleline(&mut var.name)
                                 .hint_text(t(lang, "이름"))
                                 .text_color_opt((!ok).then_some(crate::theme::err_ink())),
-                        );
+                        ).own_undo();
                         let secret = var.is_secret();
                         let value = ui.add_sized(
                             [value_w, height],
                             egui::TextEdit::singleline(&mut var.value)
                                 .password(secret)
                                 .hint_text(t(lang, "값")),
-                        );
+                        ).own_undo();
                         changed |= name.changed() || value.changed();
                         if crate::gui::icon_button(ui, &pal, crate::gui::Icon::Close, t(lang, "삭제"))
                             .clicked()
@@ -961,7 +962,7 @@ impl App {
             if cfg!(test) {
                 work();
             } else {
-                std::thread::spawn(work);
+                crate::aside::spawn("run-history", work);
             }
             rx
         }

@@ -316,8 +316,8 @@ impl App {
 pub enum SkillJob {
     /// Writing a skill draft from a judged result.
     Draft(usize),
-    /// Measuring how often a skill is switched on.
-    Trigger(String),
+    /// Measuring how often a skill is switched on (its name, the model asked).
+    Trigger(String, String),
     /// Uploading a skill to Claude (name, local digest).
     Upload(String, String),
 }
@@ -735,6 +735,23 @@ impl App {
                 self.add_node_spend(*judge, u, cost);
             }
         }
+        // What a trigger check cost, finished or not, is said with its result.
+        let mut cost = String::new();
+        if let SkillJob::Trigger(_, model) = &kind {
+            let spent = match &result {
+                crate::run::JobResult::Llm { usage, .. } => *usage,
+                crate::run::JobResult::Error(e) => e.billed(),
+                _ => None,
+            };
+            if let Some(u) = spent.filter(|u| u.calls > 0) {
+                let usd = crate::pricing::cost(model, &u, chrono::Utc::now());
+                cost = format!(
+                    " · {} · {}",
+                    crate::pricing::format_tokens(&u),
+                    crate::pricing::format_cost(usd)
+                );
+            }
+        }
         let text = match result {
             crate::run::JobResult::Text(t)
             | crate::run::JobResult::Llm { text: t, .. }
@@ -747,7 +764,7 @@ impl App {
                 self.skill_report =
                     t(lang, "스킬 초안을 저장했습니다(승인 전): {dir}").replace("{dir}", &dir);
             }
-            (SkillJob::Trigger(name), Ok(report)) => {
+            (SkillJob::Trigger(name, _), Ok(report)) => {
                 self.skill_report = t(lang, "트리거 평가 '{name}': {report}")
                     .replace("{name}", &name)
                     .replace("{report}", &crate::i18n::translated(lang, &report));
@@ -768,7 +785,20 @@ impl App {
                 self.skill_report = t(lang, "스킬 작업 실패: {e}").replace("{e}", &e);
             }
         }
+        self.skill_report.push_str(&cost);
         self.status = self.skill_report.clone();
+    }
+
+    /// Whether a trigger check runs, and with `stop` tells it to end: the call out now is the
+    /// last, and what was paid is still told.
+    pub(crate) fn trigger_check(&self, stop: bool) -> bool {
+        let Some((job, SkillJob::Trigger(..))) = &self.skill_job else {
+            return false;
+        };
+        if stop && let Some(flag) = &job.cancel {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        true
     }
 }
 
@@ -824,6 +854,27 @@ impl App {
     /// against the approved manifest (nothing is read before approval).
     pub(crate) fn approve_and_fetch(&mut self, name: &str, location: &str) {
         self.approve_skill_at(name, location);
+        self.fetch_mcp_skill(name, location, false);
+    }
+
+    /// Reads again the skills of server `server` that are approved as they are now: a new
+    /// connection knows their names only, and they showed as approved but did not run.
+    pub(crate) fn read_approved_skills(&mut self, server: &str) {
+        let from = Origin::Mcp(server.to_string());
+        let approvals = &self.config.skill_approvals;
+        let again: Vec<(String, String)> = self
+            .mcp_skills
+            .iter()
+            .filter(|s| s.origin == from && s.body.is_empty() && skills::is_approved(approvals, s))
+            .map(|s| (s.name.clone(), s.location()))
+            .collect();
+        for (name, location) in again {
+            self.fetch_mcp_skill(&name, &location, true);
+        }
+    }
+
+    /// `again`: approved before; only read after a new connection.
+    fn fetch_mcp_skill(&mut self, name: &str, location: &str, again: bool) {
         let Some(skill) = self
             .mcp_skills
             .iter()
@@ -848,7 +899,7 @@ impl App {
                 let got = client
                     .read_resource(&uri, timeout)
                     .map_err(|e| e.to_string());
-                let _ = tx.send((owned, got));
+                let _ = tx.send((owned, again, got));
             });
         self.mcp_skill_fetch.push(rx);
     }
@@ -858,7 +909,14 @@ impl App {
         let mut keep = Vec::new();
         for rx in std::mem::take(&mut self.mcp_skill_fetch) {
             match rx.try_recv() {
-                Ok(((name, location), got)) => {
+                // Not read this time (the server is slow, the line went): the approval holds,
+                // and the next connection reads it.
+                Ok(((name, _), true, Err(e))) => {
+                    self.skill_report = t(lang, "서버 스킬 '{name}'을 쓸 수 없습니다: {e}")
+                        .replace("{name}", &name)
+                        .replace("{e}", &e);
+                }
+                Ok(((name, location), again, got)) => {
                     let outcome = got.and_then(|text| {
                         let skill = self
                             .mcp_skills
@@ -868,6 +926,7 @@ impl App {
                         skills::accept_mcp_body(skill, &text)
                     });
                     self.skill_report = match outcome {
+                        Ok(()) if again => continue,
                         Ok(()) => {
                             t(lang, "서버 스킬 '{name}'을 읽었습니다.").replace("{name}", &name)
                         }
@@ -923,33 +982,94 @@ impl App {
             offered.push(target.clone());
         }
         let model = self.config.model.clone();
+        // Three paid calls for each query: held to the limit of a run, and asked for twice.
+        let provider = self.config.provider;
+        if provider.bills() {
+            let calls = queries.len() as u64 * 3;
+            let list: u64 = offered
+                .iter()
+                .map(|s| crate::estimate::rough_tokens(&s.description) + 20)
+                .sum();
+            let asked: u64 = queries
+                .iter()
+                .map(|q| crate::estimate::rough_tokens(&q.query))
+                .sum();
+            let (input, output) = (asked * 3 + (list + 200) * calls, 200 * calls);
+            if let Some(over) = self.call_over_limit(provider, &model, input, output) {
+                self.skill_report = over;
+                return;
+            }
+            let armed = self
+                .trigger_armed
+                .take()
+                .is_some_and(|(n, at)| n == name && at.elapsed() < crate::run::PRESS_AGAIN);
+            if !armed {
+                self.trigger_armed = Some((name.to_string(), std::time::Instant::now()));
+                let used = crate::llm::Usage {
+                    calls,
+                    input,
+                    output,
+                    ..Default::default()
+                };
+                let usd = crate::pricing::cost(&model, &used, chrono::Utc::now());
+                self.skill_report = paid_calls_ask(lang, calls, usd);
+                return;
+            }
+        }
         let target_name = target.name.clone();
-        let rx =
-            crate::run::spawn_job_pub(
-                "job-skill-trigger".to_string(),
-                move || match trigger_report(&*client, &model, &offered, &target_name, &queries) {
-                    Ok(r) => crate::run::JobResult::Text(r),
-                    Err(e) => crate::run::JobResult::Error(crate::run::JobError::Other(e)),
-                },
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stopped, used_model) = (stop.clone(), model.clone());
+        let rx = crate::run::spawn_job_pub("job-skill-trigger".to_string(), move || {
+            let mut spent = crate::llm::Usage::default();
+            let got = trigger_report(
+                &*client,
+                &model,
+                &offered,
+                &target_name,
+                &queries,
+                &stopped,
+                &mut spent,
             );
+            match got {
+                Ok(text) => crate::run::JobResult::Llm {
+                    text,
+                    usage: Some(spent),
+                    model,
+                },
+                Err(e) => crate::run::JobResult::Error(
+                    crate::run::JobError::Other(e).after((spent.calls > 0).then_some(spent)),
+                ),
+            }
+        });
         let timeout = self.timeout().saturating_mul(10);
-        self.skill_job = Some((
-            crate::run::PendingJob::simple(rx, timeout),
-            SkillJob::Trigger(name.to_string()),
-        ));
+        let mut job = crate::run::PendingJob::simple(rx, timeout);
+        job.cancel = Some(stop);
+        self.skill_job = Some((job, SkillJob::Trigger(name.to_string(), used_model)));
         self.skill_report = t(lang, "트리거 평가 중…").to_string();
     }
 }
 
+/// What is asked before many paid calls start.
+pub(crate) fn paid_calls_ask(lang: crate::i18n::Lang, calls: u64, usd: Option<f64>) -> String {
+    t(
+        lang,
+        "유료 호출 약 {n}번 · {usd}. 시작하려면 한 번 더 누르세요.",
+    )
+    .replace("{n}", &calls.to_string())
+    .replace("{usd}", &crate::pricing::format_cost(usd))
+}
+
 /// Runs each query 3 times with only the skill tool on offer and counts how often the model
 /// switches `target` on. A query passes when "on at least half the time" matches
-/// `should_trigger`.
+/// `should_trigger`. `spent`: what the calls used, those before an error or `stop` too.
 pub fn trigger_report(
     client: &dyn crate::llm::LlmClient,
     model: &str,
     offered: &[Skill],
     target: &str,
     queries: &[skills::TriggerQuery],
+    stop: &std::sync::atomic::AtomicBool,
+    spent: &mut crate::llm::Usage,
 ) -> Result<String, String> {
     struct NoTools;
     impl crate::agent::ToolBackend for NoTools {
@@ -982,6 +1102,9 @@ pub fn trigger_report(
     for q in queries {
         let mut hits = 0;
         for _ in 0..3 {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("작업을 취소했습니다.".to_string());
+            }
             let req = LlmRequest::new(q.query.clone(), vec![], model.to_string()).with_options(
                 None,
                 Some(1024),
@@ -991,6 +1114,9 @@ pub fn trigger_report(
             let turn = client
                 .chat_tools(&req, &[], &specs)
                 .map_err(|e| e.to_string())?;
+            if let Some(used) = &turn.usage {
+                spent.add(used);
+            }
             if turn
                 .calls
                 .iter()
@@ -1118,6 +1244,35 @@ mod tests {
         (app, root)
     }
 
+    /// 12-26, B11: a paid provider's check says how many calls it makes and waits for a
+    /// second press; over the run limit it does not start at all.
+    #[test]
+    fn a_paid_trigger_check_asks_first() {
+        let (mut app, root) = app_with_skill("---\nname: brief\ndescription: d\n---\nBody");
+        std::fs::create_dir_all(root.join("brief/evals")).unwrap();
+        std::fs::write(
+            root.join("brief/evals/eval_queries.json"),
+            r#"[{"query":"a","should_trigger":true},{"query":"b","should_trigger":false}]"#,
+        )
+        .unwrap();
+        app.rescan_skills();
+        app.config.provider = Provider::Claude;
+        app.config.model = "claude-sonnet-5-5".to_string();
+        app.spawn_trigger_eval("brief");
+        let asked = app.skill_report.clone();
+        let waits = app.skill_job.is_none() && app.trigger_armed.is_some();
+        app.trigger_armed = None;
+        app.config.budget_usd = 0.000_001;
+        app.spawn_trigger_eval("brief");
+        let held = app.skill_job.is_none() && app.trigger_armed.is_none();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            waits && asked.contains("6번") && asked.contains('$'),
+            "{asked}"
+        );
+        assert!(held, "{}", app.skill_report);
+    }
+
     /// S9: trigger evaluation counts how often the model turns the skill on (3 runs a query).
     #[test]
     fn trigger_report_counts_activations() {
@@ -1162,7 +1317,7 @@ mod tests {
                     text: String::new(),
                     calls,
                     raw: serde_json::Value::Null,
-                    usage: None,
+                    usage: Some(crate::llm::Usage::default()),
                     stop: String::new(),
                 })
             }
@@ -1180,6 +1335,20 @@ mod tests {
         let picky = Picky {
             tries: std::sync::atomic::AtomicUsize::new(0),
         };
+        // Stopped before it began: nothing is asked.
+        let mut spent = crate::llm::Usage::default();
+        let stopped = std::sync::atomic::AtomicBool::new(true);
+        let none = trigger_report(
+            &picky,
+            "m",
+            &[],
+            "brief",
+            &[q("write a brief", true)],
+            &stopped,
+            &mut spent,
+        );
+        assert!(none.is_err());
+        assert_eq!(picky.tries.load(std::sync::atomic::Ordering::Relaxed), 0);
         let report = trigger_report(
             &picky,
             "m",
@@ -1191,8 +1360,11 @@ mod tests {
                 q("hello", false),
                 q("sometimes", true),
             ],
+            &std::sync::atomic::AtomicBool::new(false),
+            &mut spent,
         )
         .unwrap();
+        assert_eq!(spent.calls, 12, "four queries, three times each");
         // "sometimes" is on 2 of 3 times: at least half, so it counts as on.
         assert!(report.starts_with("통과 3/4"), "{report}");
         assert!(

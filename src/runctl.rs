@@ -145,6 +145,10 @@ pub(crate) struct BlockedStart {
     pub(crate) resumed: Option<String>,
     /// What it was held for, when that is not the limit on its cost.
     pub(crate) why: Option<String>,
+    /// What the run it goes on from had spent (`RunCtl::carry`).
+    pub(crate) carry: (f64, u64),
+    /// It is a row of an evaluation suite: whether it only pretends to send and save.
+    pub(crate) suite: Option<bool>,
 }
 
 /// Paid nodes in one run started by hand from which it is asked about first: with no limit
@@ -210,6 +214,10 @@ pub(crate) struct RunCtl {
     /// limit. Tried again with the same limit, an answer that takes longer than it (a
     /// call that waits for the whole answer) was cut at the same point and paid each time.
     pub(crate) stretched: HashMap<usize, u32>,
+    /// Nodes waiting for their tools' servers (see `App::waits_for_tools`).
+    pub(crate) tool_waits: HashSet<usize>,
+    /// When a running node's answer last said anything (see `retry::out_of_time`).
+    pub(crate) heard: HashMap<usize, std::sync::Arc<crate::retry::Heard>>,
     /// What the node's earlier tries of its current run used (a failed agent's steps, an
     /// answer lost to thinking): added to the try that ends it. Set on the card by the
     /// try that ended it alone, a retry or a fallback took the cost of the others out of
@@ -371,6 +379,21 @@ pub(crate) fn recorded_vars<'a>(
 }
 
 impl RunCtl {
+    /// Whether the batch is a row of an evaluation suite, and one that only pretends.
+    pub(crate) fn suite_state(&self) -> Option<bool> {
+        self.suite_row.then_some(self.pretend)
+    }
+
+    /// Makes the next batch a suite's row again (`suite_state`), or no row.
+    pub(crate) fn set_suite_state(&mut self, suite: Option<bool>) {
+        self.suite_row = suite.is_some();
+        self.pretend = suite == Some(true);
+        self.vars_from_suite = suite.is_some();
+        if suite.is_none() {
+            self.row_memory = None;
+        }
+    }
+
     /// Drops everything tied to running jobs (cancel all, document swap).
     pub(crate) fn clear_jobs(&mut self) {
         self.retry.clear();
@@ -541,6 +564,15 @@ pub(crate) fn write_record(path: &Path, json: &str) {
     }
 }
 
+/// Writes `text` to `path` and waits until the disk has it: renamed over the old file before
+/// that, a power cut left an empty one.
+pub(crate) fn write_through(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
 /// Writes a file of the app's own folder, whole or not at all.
 pub(crate) fn write_file(path: &Path, json: &str) -> bool {
     if let Some(dir) = path.parent() {
@@ -548,7 +580,7 @@ pub(crate) fn write_file(path: &Path, json: &str) -> bool {
     }
     // Whole or nothing: a reader (resume on the next start) never sees half a file.
     let tmp = path.with_extension("json.tmp");
-    let done = std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, path).is_ok();
+    let done = write_through(&tmp, json).is_ok() && std::fs::rename(&tmp, path).is_ok();
     if !done {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -858,6 +890,10 @@ pub struct RunRecord {
     /// offered it and ran every node again, paid twice.
     #[serde(default)]
     pub pid: u32,
+    /// It was a row of an evaluation suite: whether it only pretended to send and save.
+    /// Not kept, a resumed row sent its mails and wrote its files (12-26, A1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite: Option<bool>,
     /// Counts the whole writes: the steps beside the file (see `RunStep`) go with the
     /// write they came after, and with no other.
     #[serde(default)]

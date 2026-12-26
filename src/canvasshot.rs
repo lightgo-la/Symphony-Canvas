@@ -169,7 +169,7 @@ impl App {
         let (path, rect, ppp) = (shot.path.clone(), shot.rect, shot.ppp);
         self.end_canvas_shot();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        crate::aside::spawn("canvas-picture", move || {
             let saved = canvas_part(&image, rect, ppp)
                 .ok_or_else(|| "empty".to_string())
                 .and_then(|part| write_picture(&part, &path))

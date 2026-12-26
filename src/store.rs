@@ -407,6 +407,12 @@ pub struct AppConfig {
     /// Dropped cards snap to the canvas grid.
     #[serde(default)]
     pub snap_grid: bool,
+    /// A prompt card made by hand starts simple: its title bar and prompt (F7 opens it).
+    #[serde(default = "default_true")]
+    pub new_simple: bool,
+    /// YouTube's terms were agreed to here, before its first video played in the app.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub video_terms: bool,
     /// Connection values of the providers that are not active right now.
     #[serde(default, deserialize_with = "lenient_vec")]
     pub profiles: Vec<ProviderProfile>,
@@ -522,6 +528,10 @@ pub struct AppConfig {
     /// Recent blueprint descriptions, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blueprint_history: Vec<String>,
+    /// MCP servers the person connected and has not disconnected: connected again by itself
+    /// at the next start, and when one ended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_auto: Vec<String>,
     /// Serves this canvas as an MCP server on 127.0.0.1 (off by default).
     #[serde(default)]
     pub mcp_serve: bool,
@@ -587,6 +597,9 @@ pub struct AppConfig {
     /// How the assistant works on this PC: which AI, and what it may do by itself.
     #[serde(default, deserialize_with = "lenient")]
     pub assist: crate::assist::Prefs,
+    /// The desktop widget: open or not, where it is, and which AI answers in it.
+    #[serde(default, deserialize_with = "lenient")]
+    pub widget: crate::deskwidget::Prefs,
     /// The design of AI reports (window and files); None follows the app's theme.
     #[serde(default, deserialize_with = "lenient")]
     pub report_design: Option<crate::reportdesign::Design>,
@@ -824,6 +837,8 @@ impl Default for AppConfig {
             text_size: default_text_size(),
             text_mono: false,
             snap_grid: false,
+            new_simple: true,
+            video_terms: false,
             profiles: Vec::new(),
             deepseek_thinking: false,
             claude_cache: false,
@@ -860,6 +875,7 @@ impl Default for AppConfig {
             otel_headers: String::new(),
             otel_content: false,
             knowledge: Vec::new(),
+            mcp_auto: Vec::new(),
             mcp_serve: false,
             mcp_serve_port: default_serve_port(),
             mcp_serve_token: String::new(),
@@ -879,6 +895,7 @@ impl Default for AppConfig {
             live_ai_auto: false,
             live_ai_block: String::new(),
             assist: crate::assist::Prefs::default(),
+            widget: crate::deskwidget::Prefs::default(),
             report_design: None,
             report_designs: Vec::new(),
             speech: crate::speech::SpeechConfig::default(),
@@ -963,6 +980,21 @@ impl StoredDoc {
             }
         }
         serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+    }
+
+    /// Takes the canvas out and leaves the settings.
+    pub fn empty_canvas(&mut self) {
+        self.nodes.clear();
+        self.notes.clear();
+        self.groups.clear();
+        self.vars.clear();
+        self.next_id = self.next_id.max(1);
+        self.untrusted = false;
+        self.extras = Default::default();
+        self.config.doc_path.clear();
+        self.config.doc_dirty = false;
+        self.config.doc_held = DocHeld::default();
+        self.config.doc_stamp = None;
     }
 
     pub fn from_json(text: &str) -> Result<Self, String> {
@@ -1371,6 +1403,12 @@ pub fn keep_newer(path: &std::path::Path) -> Option<std::path::PathBuf> {
     keep_aside(path, "newer")
 }
 
+/// A copy of the save file whose canvas ended the app twice as it opened, before a start
+/// with an empty one. Returns where it went.
+pub fn keep_crashing(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    keep_aside(path, "crashing")
+}
+
 fn keep_aside(path: &std::path::Path, why: &str) -> Option<std::path::PathBuf> {
     if !path.exists() {
         return None;
@@ -1391,7 +1429,12 @@ impl StoredDoc {
     /// what unlocks something. Opening a file never takes keys or tokens from it, so they
     /// would only travel with the file.
     pub fn without_secrets(&self) -> StoredDoc {
-        let mut doc = self.clone();
+        self.clone().strip_secrets()
+    }
+
+    /// `without_secrets` of a document that is not needed as it is any more.
+    pub fn strip_secrets(self) -> StoredDoc {
+        let mut doc = self;
         doc.config.doc_path.clear();
         doc.config.doc_dirty = false;
         doc.config.doc_held = DocHeld::default();
@@ -1418,6 +1461,7 @@ impl StoredDoc {
         }
         doc.config.mcp_serve = false;
         doc.config.mcp_serve_token.clear();
+        doc.config.mcp_auto.clear();
         doc.config.speech.strip_secrets();
         doc
     }
@@ -1434,6 +1478,8 @@ impl StoredDoc {
         doc.config.rail5_noted = true;
         doc.config.gradient_noted = true;
         doc.config.design_note = false;
+        doc.config.new_simple = true;
+        doc.config.video_terms = false;
         doc.config.look_for_new = false;
         doc.config.auto_update = false;
         doc.config.looked_for_new = 0;
@@ -1534,6 +1580,7 @@ impl StoredDoc {
         doc.config.report_designs.clear();
         doc.config.keymap.clear();
         doc.config.assist = crate::assist::Prefs::default();
+        doc.config.widget = crate::deskwidget::Prefs::default();
         // Switches that loosen this PC's safety: the next one decides for itself.
         doc.config.mcp_approvals = false;
         doc.config.agent_destructive = false;
@@ -2313,7 +2360,7 @@ impl AutosaveWorker {
         doc: impl FnOnce() -> StoredDoc + Send + 'static,
     ) {
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        crate::aside::spawn("autosave", move || {
             let _ = tx.send(save_to(&path, &doc()));
         });
         self.running = Some(rx);
@@ -2408,12 +2455,14 @@ pub fn keep_replaced(dir: &std::path::Path, doc: &StoredDoc) -> Result<std::path
                 .collect()
         })
         .unwrap_or_default();
+    // One opened from here and saved again (it has a backup beside it) is a document the
+    // person works in: it was deleted with the rest (12-26, A2).
+    files.retain(|p| !backup_path(p).exists());
     // The names sort by time.
     files.sort();
     let extra = files.len().saturating_sub(KEEP_REPLACED);
     for old in files.into_iter().take(extra) {
         let _ = std::fs::remove_file(&old);
-        let _ = std::fs::remove_file(backup_path(&old));
     }
     Ok(path)
 }
@@ -2542,6 +2591,7 @@ mod tests {
         node.context.push(ContextBlock::new("srv", "ctx"));
         let cfg = AppConfig {
             saved_key: "EEE".to_string(),
+            mcp_auto: vec!["files".to_string()],
             mcp_serve: true,
             mcp_serve_token: "SERVE-TOKEN".to_string(),
             remember_key: true,
@@ -3305,6 +3355,7 @@ mod tests {
             auto_approve_secs: 9,
             system_output_folders: vec!["C:/me/out".into()],
             blueprint_history: vec!["my private plan".into()],
+            mcp_auto: vec!["files".to_string()],
             mcp_serve: true,
             mcp_serve_token: "t".into(),
             mcp_approvals: true,
@@ -3320,12 +3371,21 @@ mod tests {
             rail5_noted: false,
             gradient_noted: false,
             design_note: true,
+            new_simple: false,
+            video_terms: true,
             look_for_new: true,
             auto_update: true,
             looked_for_new: 9,
             ..AppConfig::default()
         };
         cfg.keymap.insert("save".into(), "F5".into());
+        cfg.widget = crate::deskwidget::Prefs {
+            open: true,
+            on_top: false,
+            at: Some([10.0, 20.0]),
+            size: Some([400.0, 500.0]),
+            provider: Some(Provider::Local),
+        };
         cfg.assist = crate::assist::Prefs {
             provider: Some(Provider::Local),
             apply: false,
@@ -3450,6 +3510,7 @@ mod tests {
             "auto_approve_secs",
             "system_output_folders",
             "blueprint_history",
+            "mcp_auto",
             "mcp_serve",
             "mcp_serve_token",
             "mcp_approvals",
@@ -3460,10 +3521,13 @@ mod tests {
             "crawl_allow_private",
             "report_designs",
             "assist",
+            "widget",
             "keymap",
             "rail5_noted",
             "gradient_noted",
             "design_note",
+            "new_simple",
+            "video_terms",
             "look_for_new",
             "auto_update",
             "looked_for_new",

@@ -134,9 +134,9 @@ pub fn search(
     })?;
     let key = key.unwrap_or_default();
     let send = |req: reqwest::blocking::RequestBuilder| -> Result<String, String> {
-        let resp = req.send().map_err(|e| e.without_url().to_string())?;
+        let resp = send_again(req, 2).map_err(|e| crate::http::why(&e))?;
         let status = resp.status();
-        let body = resp.text().map_err(|e| e.without_url().to_string())?;
+        let body = resp.text().map_err(|e| crate::http::why(&e))?;
         if !status.is_success() {
             let short: String = body.chars().take(200).collect();
             return Err(format!("검색 API 오류({}): {short}", status.as_u16()));
@@ -524,18 +524,23 @@ fn kept_client(
     timeout: Duration,
     make: impl FnOnce() -> Result<reqwest::blocking::Client, String>,
 ) -> Result<reqwest::blocking::Client, String> {
-    type Kept = HashMap<(Built, bool, u128), reqwest::blocking::Client>;
-    static KEPT: std::sync::LazyLock<std::sync::Mutex<Kept>> =
-        std::sync::LazyLock::new(Default::default);
-    let key = (kind, flag, timeout.as_millis());
-    if let Some(c) = KEPT.lock().ok().and_then(|k| k.get(&key).cloned()) {
-        return Ok(c);
-    }
-    let client = make()?;
-    if let Ok(mut k) = KEPT.lock() {
-        k.insert(key, client.clone());
-    }
-    Ok(client)
+    KEPT_CLIENTS.get((kind, flag, timeout.as_millis()), make)
+}
+
+static KEPT_CLIENTS: crate::http::Clients<(Built, bool, u128)> = crate::http::Clients::new();
+
+/// The next request makes its client anew (see `http::lost_touch`).
+pub(crate) fn forget_clients() {
+    KEPT_CLIENTS.forget();
+}
+
+/// Sends a request that only reads, again when it did not get there or the server was busy: a
+/// web step ended over one 503. A server that asks for more than 20 seconds is not waited for.
+fn send_again(
+    req: reqwest::blocking::RequestBuilder,
+    more: u32,
+) -> Result<reqwest::blocking::Response, reqwest::Error> {
+    crate::http::send_passing(req, more, 20, &|| true)
 }
 
 fn crawl_client(
@@ -609,6 +614,8 @@ pub fn http_call(
         b.build().map_err(|e| e.to_string())
     })?;
     let method = reqwest::Method::from_bytes(spec.method.as_bytes()).map_err(|e| e.to_string())?;
+    // Sent again only when it reads: a POST that failed may have been taken.
+    let more = if method.is_safe() { 2 } else { 0 };
     let mut req = client.request(method, url);
     for (k, v) in &spec.headers {
         req = req.header(k.as_str(), v.as_str());
@@ -625,12 +632,12 @@ pub fn http_call(
         }
         req = req.body(spec.body.clone());
     }
-    let resp = req.send().map_err(|e| {
+    let resp = send_again(req, more).map_err(|e| {
         if e.is_timeout() {
             "시간 초과".to_string()
         } else {
             // Not `e.to_string()`: it carries the whole address, `{{env:…}}` tokens included.
-            e.without_url().to_string()
+            crate::http::why(&e)
         }
     })?;
     let status = resp.status();
@@ -639,12 +646,7 @@ pub fn http_call(
     let mut raw = Vec::new();
     resp.take(HTTP_BODY_MAX + 1)
         .read_to_end(&mut raw)
-        .map_err(|e| {
-            format!(
-                "응답 읽기 실패: {}",
-                crate::llm::without_urls(&e.to_string())
-            )
-        })?;
+        .map_err(|e| format!("응답 읽기 실패: {}", crate::http::why_read(&e)))?;
     let cut = raw.len() as u64 > HTTP_BODY_MAX;
     raw.truncate(HTTP_BODY_MAX as usize);
     // The cut can land inside a character, and some servers send legacy encodings.
@@ -742,7 +744,7 @@ impl Robots {
     /// there" (4xx) allows everything, and a server error or no answer at all allows nothing
     /// (it was taken as "allow everything").
     pub fn fetch(client: &reqwest::blocking::Client, origin: &str) -> Self {
-        let resp = match client.get(format!("{origin}/robots.txt")).send() {
+        let resp = match send_again(client.get(format!("{origin}/robots.txt")), 1) {
             Ok(r) => r,
             Err(_) => return Self::nothing(),
         };
@@ -1013,10 +1015,7 @@ fn fetch_page(
     client: &reqwest::blocking::Client,
     url: &Url,
 ) -> Result<(String, String, Vec<String>, Url, Url), String> {
-    let resp = client
-        .get(url.clone())
-        .send()
-        .map_err(|e| e.without_url().to_string())?;
+    let resp = send_again(client.get(url.clone()), 1).map_err(|e| crate::http::why(&e))?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
@@ -1029,7 +1028,7 @@ fn fetch_page(
     let mut bytes = Vec::new();
     resp.take(PAGE_LIMIT)
         .read_to_end(&mut bytes)
-        .map_err(|e| crate::llm::without_urls(&e.to_string()).into_owned())?;
+        .map_err(|e| crate::http::why_read(&e))?;
     let raw = decode_body(&bytes, &ctype);
     if !is_html {
         return Ok((
@@ -1089,28 +1088,141 @@ fn read_page_landed_with(
     timeout: Duration,
     allow_private: bool,
 ) -> Result<(String, Option<String>, String), String> {
+    let (raw, is_html, landed) = page_raw(url, timeout, allow_private)?;
+    let landed = landed.to_string();
+    if !is_html {
+        return Ok((raw.trim().to_string(), None, landed));
+    }
+    Ok((html_to_text(&raw).0, page_date(&raw), landed))
+}
+
+/// A page's HTML as it came, for what it says about itself, and where it was read.
+pub(crate) fn page_html(
+    url: &str,
+    timeout: Duration,
+    allow_private: bool,
+) -> Result<(String, Url), String> {
+    page_raw(url, timeout, allow_private).map(|(raw, _, landed)| (raw, landed))
+}
+
+/// The client for one address, which is one of the open web unless `allow_private`.
+fn one_page(
+    url: &Url,
+    timeout: Duration,
+    allow_private: bool,
+) -> Result<reqwest::blocking::Client, String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("주소가 아닙니다: {url}"));
+    }
+    if !allow_private && literal_ip_blocked(url) {
+        return Err(format!("내부 주소라서 건너뜀: {url}"));
+    }
     let opts = CrawlOptions {
         depth: 0,
         max_pages: 1,
         allow_private,
     };
-    let client = crawl_client(&opts, timeout)?;
+    crawl_client(&opts, timeout)
+}
+
+/// What a site hands out in one small piece (a picture, some JSON), and its type. One larger
+/// than `most` is an error.
+pub(crate) fn small_file(
+    url: &Url,
+    most: u64,
+    timeout: Duration,
+    allow_private: bool,
+) -> Result<(Vec<u8>, String), String> {
+    let client = one_page(url, timeout, allow_private)?;
+    let resp = send_again(client.get(url.clone()), 1).map_err(|e| crate::http::why(&e))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let ctype = content_type(&resp);
+    let mut bytes = Vec::new();
+    resp.take(most + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| crate::http::why_read(&e))?;
+    if bytes.len() as u64 > most {
+        return Err("파일이 너무 큽니다".to_string());
+    }
+    Ok((bytes, ctype))
+}
+
+/// Why a file was not saved.
+#[derive(Debug, PartialEq)]
+pub(crate) enum NotSaved {
+    /// Nobody wants it any more.
+    Stopped,
+    TooLarge,
+    Failed(String),
+}
+
+/// Saves a file of the web at `to`: how large it is, and its type. `going` hears how much is
+/// there so far, and says whether to go on.
+pub(crate) fn save_file(
+    url: &Url,
+    to: &std::path::Path,
+    most: u64,
+    allow_private: bool,
+    going: &dyn Fn(u64) -> bool,
+) -> Result<(u64, String), NotSaved> {
+    use std::io::Write as _;
+    let client = one_page(url, FILE_TIME, allow_private).map_err(NotSaved::Failed)?;
+    let rules = Robots::fetch_kept(&client, &url.origin().ascii_serialization());
+    if !rules.allows(&robots_target(url)) {
+        return Err(NotSaved::Failed(format!("robots.txt가 막은 페이지: {url}")));
+    }
+    let mut resp = send_again(client.get(url.clone()), 1)
+        .map_err(|e| NotSaved::Failed(crate::http::why(&e)))?;
+    if !resp.status().is_success() {
+        return Err(NotSaved::Failed(format!("HTTP {}", resp.status().as_u16())));
+    }
+    if resp.content_length().is_some_and(|n| n > most) {
+        return Err(NotSaved::TooLarge);
+    }
+    let ctype = content_type(&resp);
+    let failed = |e: std::io::Error| NotSaved::Failed(crate::http::why_read(&e));
+    let mut file = std::fs::File::create(to).map_err(failed)?;
+    let mut piece = vec![0u8; 256 * 1024];
+    let mut size = 0u64;
+    loop {
+        if !going(size) {
+            return Err(NotSaved::Stopped);
+        }
+        let n = resp.read(&mut piece).map_err(failed)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > most {
+            return Err(NotSaved::TooLarge);
+        }
+        file.write_all(&piece[..n]).map_err(failed)?;
+    }
+    if size == 0 {
+        return Err(NotSaved::Failed("0 bytes".to_string()));
+    }
+    Ok((size, ctype))
+}
+
+/// The most time a file may take to come.
+const FILE_TIME: Duration = Duration::from_secs(1800);
+
+/// One page as text, whether it is HTML, and where it was read. Keeps to robots.txt.
+fn page_raw(
+    url: &str,
+    timeout: Duration,
+    allow_private: bool,
+) -> Result<(String, bool, Url), String> {
     let url = Url::parse(url.trim()).map_err(|e| e.to_string())?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(format!("주소가 아닙니다: {url}"));
-    }
-    if !allow_private && literal_ip_blocked(&url) {
-        return Err(format!("내부 주소라서 건너뜀: {url}"));
-    }
+    let client = one_page(&url, timeout, allow_private)?;
     let origin = url.origin().ascii_serialization();
     let rules = Robots::fetch_kept(&client, &origin);
     if !rules.allows(&robots_target(&url)) {
         return Err(format!("robots.txt가 막은 페이지: {url}"));
     }
-    let resp = client
-        .get(url.clone())
-        .send()
-        .map_err(|e| e.without_url().to_string())?;
+    let resp = send_again(client.get(url.clone()), 1).map_err(|e| crate::http::why(&e))?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
@@ -1129,13 +1241,8 @@ fn read_page_landed_with(
     let mut bytes = Vec::new();
     resp.take(PAGE_LIMIT)
         .read_to_end(&mut bytes)
-        .map_err(|e| crate::llm::without_urls(&e.to_string()).into_owned())?;
-    let raw = decode_body(&bytes, &ctype);
-    let landed = landed.to_string();
-    if !is_html {
-        return Ok((raw.trim().to_string(), None, landed));
-    }
-    Ok((html_to_text(&raw).0, page_date(&raw), landed))
+        .map_err(|e| crate::http::why_read(&e))?;
+    Ok((decode_body(&bytes, &ctype), is_html, landed))
 }
 
 /// The publication day a page states (`article:published_time`, JSON-LD `datePublished`,
@@ -1157,7 +1264,7 @@ pub fn page_date(html: &str) -> Option<String> {
         .find_map(|re| re.captures(html).map(|c| c[1].to_string()))
 }
 
-fn html_title(html: &str) -> String {
+pub(crate) fn html_title(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     lower
         .find("<title")
@@ -1168,6 +1275,53 @@ fn html_title(html: &str) -> String {
         })
         .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
         .unwrap_or_default()
+}
+
+/// Every start tag of `name` in a page, without its brackets.
+fn tags<'a>(html: &'a str, lower: &str, name: &str) -> Vec<&'a str> {
+    let open = format!("<{name}");
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(&open) {
+        let start = from + i;
+        let Some(len) = lower[start..].find('>') else {
+            break;
+        };
+        from = start + len;
+        // `<videos>` is no `<video>`.
+        if lower.as_bytes()[start + open.len()].is_ascii_whitespace() {
+            out.push(&html[start..from]);
+        }
+    }
+    out
+}
+
+/// The `<meta>`s of a page that name something: the name in small letters, and what it says.
+pub(crate) fn metas(html: &str) -> Vec<(String, String)> {
+    let lower = html.to_ascii_lowercase();
+    tags(html, &lower, "meta")
+        .into_iter()
+        .filter_map(|tag| {
+            let name = ["property", "name", "itemprop"]
+                .iter()
+                .find_map(|k| attr(tag, k))?;
+            Some((
+                name.trim().to_ascii_lowercase(),
+                decode_entities(attr(tag, "content")?.trim()),
+            ))
+        })
+        .collect()
+}
+
+/// The addresses a page's players load: its own videos first, then what it embeds.
+pub(crate) fn sources(html: &str) -> Vec<String> {
+    let lower = html.to_ascii_lowercase();
+    ["video", "source", "iframe"]
+        .iter()
+        .flat_map(|name| tags(html, &lower, name))
+        .filter_map(|tag| attr(tag, "src").or_else(|| attr(tag, "data-src")))
+        .map(|src| decode_entities(&src))
+        .collect()
 }
 
 /// Value of an attribute in a start tag (double or single quotes).

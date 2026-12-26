@@ -296,7 +296,8 @@ pub(crate) struct Source {
     pub(crate) title: String,
     /// Empty for the canvas memory and the knowledge base.
     pub(crate) url: String,
-    /// The text the model got: the search snippet and the best passages of the page.
+    /// The text the model got: the search snippet and the best passages of the page. Empty
+    /// for a web page once the answer is written (`let_go`).
     pub(crate) excerpt: String,
     #[serde(default, deserialize_with = "crate::store::lenient")]
     pub(crate) origin: Origin,
@@ -304,6 +305,17 @@ pub(crate) struct Source {
     pub(crate) date: Option<String>,
     /// Someone else wrote it (a web page, memory that holds outside text).
     pub(crate) outside: bool,
+}
+
+impl Source {
+    /// Lets go of a web page's words once the answer stands: nothing reads them again, they
+    /// are the site's, and saved with the canvas they went to everyone it was shared with
+    /// (Brave's terms allow no storing at all). The title and the address stay, to cite it.
+    fn let_go(&mut self) {
+        if self.origin == Origin::Web {
+            self.excerpt = String::new();
+        }
+    }
 }
 
 /// How the web took part.
@@ -568,6 +580,8 @@ pub(crate) struct Job {
     cancel: Arc<AtomicBool>,
     started: Instant,
     timeout: Duration,
+    /// When its answer last said anything.
+    heard: Arc<crate::retry::Heard>,
     /// The cost estimate shown while it runs.
     estimate: Option<f64>,
     subject_outside: bool,
@@ -911,6 +925,8 @@ impl LiveAi {
                 self.next_id += 1;
                 a.id = self.next_id;
                 a.subject_outside |= untrusted;
+                // Files of earlier versions still hold the pages' words.
+                a.sources.iter_mut().for_each(Source::let_go);
                 // A file's answer is drawn every frame and sent again on "make again":
                 // its lengths are held to what the app itself makes.
                 cap_chars(&mut a.text, MAX_ANSWER_CHARS);
@@ -1388,12 +1404,12 @@ fn gather(
                 .iter()
                 .map(|&i| {
                     let url = &hits[i].url;
-                    s.spawn(move || (web.fetch)(url).ok())
+                    crate::aside::spawn_in(s, move || (web.fetch)(url).ok())
                 })
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().ok().flatten())
+                .map(|h| h?.join().ok().flatten())
                 .collect()
         });
         for (i, page) in wave.into_iter().zip(got) {
@@ -1446,13 +1462,16 @@ fn gather_claims(
     let found: Vec<Result<Vec<Source>, String>> = std::thread::scope(|s| {
         let handles: Vec<_> = claims
             .iter()
-            .map(|(_, q)| s.spawn(|| gather(web, std::slice::from_ref(q), block, NARROW, cancel)))
+            .map(|(_, q)| {
+                let search = || gather(web, std::slice::from_ref(q), block, NARROW, cancel);
+                crate::aside::spawn_in(s, search)
+            })
             .collect();
         handles
             .into_iter()
             .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err("검색 결과가 없습니다".to_string()))
+                h.and_then(|h| h.join().ok())
+                    .unwrap_or_else(|| Err("검색 결과가 없습니다".to_string()))
             })
             .collect()
     });
@@ -1799,9 +1818,11 @@ fn run(
             (got, streamed)
         };
         let (a, b) = std::thread::scope(|s| {
-            let a = s.spawn(|| ask(client, &alone));
-            let b = s.spawn(|| ask(second, &other));
-            (a.join(), b.join())
+            let a = crate::aside::spawn_in(s, || ask(client, &alone));
+            let b = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(second, &other)));
+            // With no room for a thread, one after the other.
+            let a = a.map_or_else(|| Ok(ask(client, &alone)), |a| a.join());
+            (a, b)
         });
         let ((a, a_streamed), (b, b_streamed)) = (
             a.unwrap_or((Err(LlmError::Cancelled), String::new())),
@@ -1903,7 +1924,7 @@ fn headings_down(text: &str) -> String {
 
 /// An answer's text, with a line under one that stopped at the output limit: it read as
 /// the whole report (12-22, R14).
-fn with_cut_note(out: crate::llm::LlmOutput, lang: Lang) -> String {
+pub(crate) fn with_cut_note(out: crate::llm::LlmOutput, lang: Lang) -> String {
     if out.usage.is_none_or(|u| u.cut == 0) {
         return out.text;
     }
@@ -1949,6 +1970,7 @@ pub(crate) fn stream_or_why(
             if cancel.load(Ordering::Relaxed) {
                 return false;
             }
+            crate::retry::news();
             if let Some(Ok(mut p)) = partial.map(Mutex::lock) {
                 p.push_str(piece);
             }
@@ -2882,9 +2904,12 @@ impl App {
             text.clone(),
         );
         let w_follow = follow.clone();
+        let heard = crate::retry::Heard::new();
+        let news = Arc::clone(&heard);
         let spawned = std::thread::Builder::new()
             .name("job-live-ai".to_string())
             .spawn(move || {
+                crate::retry::listen(&news);
                 let set = |s: &'static str| {
                     if let Ok(mut g) = w_stage.lock() {
                         *g = s;
@@ -2912,7 +2937,7 @@ impl App {
                     over: Some(&over),
                     follow: w_follow.as_ref(),
                 };
-                let done = run(
+                let mut done = run(
                     kind,
                     &w_subject,
                     &w_text,
@@ -2923,6 +2948,7 @@ impl App {
                     &w_cancel,
                     &set,
                 );
+                done.sources.iter_mut().for_each(Source::let_go);
                 let _ = tx.send(done);
             });
         if spawned.is_err() {
@@ -2955,6 +2981,7 @@ impl App {
             cancel,
             started: Instant::now(),
             timeout,
+            heard,
             estimate,
             subject_outside,
             follow,
@@ -3005,7 +3032,9 @@ impl App {
         };
         let done = match job.rx.try_recv() {
             Ok(done) => done,
-            Err(mpsc::TryRecvError::Empty) if job.started.elapsed() <= job.timeout => {
+            Err(mpsc::TryRecvError::Empty)
+                if !crate::retry::out_of_time(job.started, job.timeout, Some(&job.heard)) =>
+            {
                 self.live_ai.job = Some(job);
                 return;
             }
@@ -3206,6 +3235,7 @@ impl App {
         let text = no_templates(&a.copy_text(lang));
         self.add_node_in_view(title, text.clone());
         if let Some(node) = self.nodes.last_mut() {
+            node.set_view(crate::node::CardView::Whole);
             node.mode = crate::node::NodeMode::Template;
             node.output = text;
             node.outside_output = a.outside();
@@ -3248,14 +3278,16 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        crate::aside::spawn("save-answer", move || {
             let made = match (&word, made_as) {
                 (Some(r), MadeAs::Word) => crate::reportview::report_docx(r),
                 (Some(r), MadeAs::Pdf) => crate::reportview::report_pdf(r),
                 (Some(r), MadeAs::Page) => Ok(crate::reportview::report_html(r).into_bytes()),
                 _ => crate::filegen::render_as_text(lang, &path, &text, &title, &design),
             };
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
             let written = made
+                .map(|b| crate::aimark::marked(ext, b))
                 .and_then(|b| crate::store::replace_file(&path, &b).map_err(|e| e.to_string()))
                 .map(|()| path.display().to_string());
             let _ = tx.send(written);
@@ -5058,6 +5090,27 @@ pub(crate) mod tests {
             );
             assert!(!worth_keeping(from, &[]), "{from:?}");
         }
+    }
+
+    /// A canvas of an earlier version loses the pages' words as it opens, and keeps what the
+    /// person's own documents and memory said.
+    #[test]
+    fn an_older_canvas_lets_go_of_the_pages_words() {
+        let from = |origin| Source {
+            title: "제목".into(),
+            url: "https://a.example/".into(),
+            excerpt: "본문의 한 대목".into(),
+            origin,
+            date: None,
+            outside: true,
+        };
+        let sources = [Origin::Web, Origin::Memory, Origin::Knowledge].map(from);
+        let mut live = LiveAi::default();
+        live.load(vec![answer(sources.into(), WebUse::Used(1))], false);
+        let kept = &live.saved()[0].sources;
+        let words: Vec<_> = kept.iter().map(|s| s.excerpt.is_empty()).collect();
+        assert_eq!(words, [true, false, false]);
+        assert!(kept[0].title == "제목" && kept[0].url == "https://a.example/");
     }
 
     pub(crate) fn answer(sources: Vec<Source>, web: WebUse) -> Answer {

@@ -242,7 +242,7 @@ impl NodeImages {
         }
         let (tx, rx) = mpsc::channel();
         let (file, repaint) = (path.to_string(), ctx.clone());
-        std::thread::spawn(move || {
+        crate::aside::spawn("card-picture", move || {
             let _ = tx.send(decode(&file, side));
             repaint.request_repaint();
         });

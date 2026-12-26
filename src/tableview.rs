@@ -4,7 +4,7 @@
 use eframe::egui::{self, Color32, Id, Sense};
 
 use crate::app::App;
-use crate::cards::{CARD_BG_PRESETS, menu_check, menu_item};
+use crate::cards::{CARD_BG_PRESETS, LeftDrag as _, menu_check, menu_item};
 use crate::filedialog::FileFor;
 use crate::i18n::{Lang, t};
 use crate::node::{CellAlign, MemoStyle, NoteTable, short_title};
@@ -426,8 +426,15 @@ pub(crate) fn table_menu(ui: &mut egui::Ui, lang: Lang, info: &TableMenuInfo) ->
 }
 
 /// A button with the lines of a paragraph set to that side (`Auto`: an "A" for automatic).
-fn side_button(ui: &mut egui::Ui, name: &str, align: CellAlign, on: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(egui::vec2(26.0, 22.0), Sense::click());
+pub(crate) fn side_button(
+    ui: &mut egui::Ui,
+    name: &str,
+    align: CellAlign,
+    on: bool,
+) -> egui::Response {
+    // As tall as the row's other widgets: 2 px more pushed the bar over a memo onto it.
+    let size = egui::vec2(26.0, ui.spacing().interact_size.y);
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
     let look = ui.style().interact_selectable(&resp, on);
     ui.painter().rect(
@@ -438,7 +445,7 @@ fn side_button(ui: &mut egui::Ui, name: &str, align: CellAlign, on: bool) -> egu
         egui::StrokeKind::Inside,
     );
     let ink = look.text_color();
-    let inner = r.shrink2(egui::vec2(6.0, 5.5));
+    let inner = egui::Rect::from_center_size(r.center(), egui::vec2(14.0, 11.0));
     if align == CellAlign::Auto {
         let font = egui::FontId::proportional(13.0);
         let at = r.center();
@@ -800,15 +807,18 @@ struct Paper {
     /// The header row: halfway between the paper and its lines; the total row a little.
     head: Color32,
     foot: Color32,
+    /// The cells' own colours.
+    own: std::rc::Rc<crate::node::FillMap>,
 }
 
 impl Paper {
-    fn new(fill: Color32, edge: Color32) -> Self {
+    fn new(fill: Color32, edge: Color32, table: &NoteTable) -> Self {
         Paper {
             fill,
             edge,
             head: mix(fill, edge, 0.5),
             foot: mix(fill, edge, 0.3),
+            own: std::rc::Rc::new(table.fill_map()),
         }
     }
 
@@ -818,7 +828,7 @@ impl Paper {
         } else {
             self.fill
         };
-        table.fill_of(r, c).map_or(plain, rgb)
+        self.own.get(r, c).map_or(plain, rgb)
     }
 }
 
@@ -833,11 +843,12 @@ struct Words {
     body: egui::TextFormat,
     head: egui::TextFormat,
     foot: egui::TextFormat,
+    own: std::rc::Rc<crate::node::FillMap>,
 }
 
 impl Words {
     fn of(&self, table: &NoteTable, r: usize, c: usize) -> egui::TextFormat {
-        match table.fill_of(r, c) {
+        match self.own.get(r, c) {
             // On a cell's own colour, the words take an ink that reads on it.
             Some(own) => {
                 crate::memofont::memo_format_on(&self.style, self.font.clone(), INK, rgb(own))
@@ -901,7 +912,9 @@ fn paint_lines(p: &egui::Painter, g: &Grid<'_>, paper: &Paper, ui_z: f32) {
         p.rect_filled(a.union(b), 0.0, paper.head);
     }
     for f in &table.fills {
-        if let Some(rect) = g.span_rect(f.r, f.c) {
+        if let Some(rect) = g.span_rect(f.r, f.c)
+            && rect.intersects(p.clip_rect())
+        {
             p.rect_filled(rect, 0.0, rgb(f.rgb));
         }
     }
@@ -1243,7 +1256,7 @@ impl App {
             .note_cell
             .filter(|(cid, ..)| *cid == id)
             .map(|(_, r, c)| [r, c]);
-        let paper = Paper::new(fill, edge);
+        let paper = Paper::new(fill, edge, g.table);
         let painter = ui
             .painter()
             .with_clip_rect(g.all().expand(1.0).intersect(clip));
@@ -1292,6 +1305,7 @@ impl App {
             z: ui_z,
             font,
             style,
+            own: std::rc::Rc::clone(&paper.own),
         }
     }
 
@@ -1376,13 +1390,13 @@ impl App {
         } else if body_resp.dragged_by(right) {
             // Not a move: a right press that only ended link mode.
         } else {
-            if body_resp.dragged() {
+            if body_resp.left_dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             } else if body_resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
             }
-            out.drag_started = body_resp.drag_started();
-            if body_resp.dragged() {
+            out.drag_started = body_resp.left_drag_started();
+            if body_resp.left_dragged() {
                 out.drag = Some(body_resp.drag_delta());
             }
         }
@@ -1503,16 +1517,16 @@ impl App {
                 Id::unique(("note-col-edge", at.id, i)),
                 Sense::click_and_drag(),
             );
-            if er.hovered() || er.dragged() {
+            if er.hovered() || er.left_dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
             if er.double_clicked() {
                 did.fit_col = Some(i - 1);
             }
-            if er.drag_started() {
+            if er.left_drag_started() {
                 self.push_undo_gesture();
             }
-            if er.dragged() && er.drag_delta().x != 0.0 {
+            if er.left_dragged() && er.drag_delta().x != 0.0 {
                 let (a, b) = (g.col_shares[i - 1], g.col_shares[i]);
                 let least = (crate::node::TABLE_COL_MIN * at.z / g.body.width())
                     .min(a)
@@ -1526,7 +1540,7 @@ impl App {
                 }
                 self.dirty = true;
             }
-            if er.drag_stopped() && g.table.wrap {
+            if er.left_drag_stopped() && g.table.wrap {
                 self.table_fit.push(at.id);
             }
         }
@@ -1561,16 +1575,16 @@ impl App {
                 Id::unique(("note-row-edge", at.id, r)),
                 Sense::click_and_drag(),
             );
-            if er.hovered() || er.dragged() {
+            if er.hovered() || er.left_dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
             }
             if er.double_clicked() {
                 did.fit_row = Some(r);
             }
-            if er.drag_started() {
+            if er.left_drag_started() {
                 self.push_undo_gesture();
             }
-            if er.dragged() && er.drag_delta().y != 0.0 {
+            if er.left_dragged() && er.drag_delta().y != 0.0 {
                 let (a, b) = (g.row_shares[r], g.row_shares[next]);
                 let least = (row_least / g.data_px).min(a).min(b);
                 let d = (er.drag_delta().y / g.data_px).clamp(least - a, b - least);

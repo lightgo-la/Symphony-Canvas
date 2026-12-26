@@ -464,7 +464,9 @@ pub fn save(doc_id: &str, run: &SuiteRun) -> Result<(), String> {
     let tag = &crate::skills::sha256_hex(run.suite.as_bytes())[..8];
     let path = dir.join(format!("run-{}-{tag}.json", run.started));
     let json = serde_json::to_vec_pretty(run).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| e.to_string())
+    // Beside it first: each row writes over the ones before it, and a full disk in the middle
+    // took them along.
+    crate::store::replace_file(&path, &json).map_err(|e| e.to_string())
 }
 
 /// A renamed suite keeps its results: its runs go under the new name (they are found by
@@ -503,6 +505,7 @@ pub fn list(doc_id: &str, suite: &str) -> Vec<SuiteRun> {
     };
     let mut out: Vec<SuiteRun> = entries
         .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .filter_map(|e| std::fs::read_to_string(e.path()).ok())
         .filter_map(|t| serde_json::from_str::<SuiteRun>(&t).ok())
         // Only this suite's: another whose name maps to the same folder was compared

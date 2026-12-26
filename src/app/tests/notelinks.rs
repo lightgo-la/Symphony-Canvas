@@ -185,7 +185,7 @@ fn links_go_with_their_note_and_are_cut_by_a_click() {
     run_frame(&mut app, &mut frame, &ctx, vec![]);
     assert!(app.nodes[0].note_inputs.is_empty());
     let again = app.add_note(Some([20.0, 440.0]));
-    assert_eq!(again, image, "setup: the number is used again");
+    assert_ne!(again, image, "a deleted note's number is not used again");
     run_frame(&mut app, &mut frame, &ctx, vec![]);
     assert!(app.nodes[0].note_inputs.is_empty());
     app.undo();

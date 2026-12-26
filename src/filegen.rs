@@ -131,7 +131,7 @@ fn is_rule(line: &str) -> bool {
     t.len() >= 3 && (t.chars().all(|c| c == '-') || t.chars().all(|c| c == '*'))
 }
 
-fn is_table_rule(line: &str) -> bool {
+pub(crate) fn is_table_rule(line: &str) -> bool {
     let t = line.trim();
     t.contains('-') && t.contains('|') && t.chars().all(|c| "|-: \t".contains(c))
 }
@@ -200,7 +200,21 @@ fn unwrapped(lines: &[String]) -> String {
         line.trim_end_matches(|c| "*_`\"'”’」』)]）".contains(c))
             .ends_with(['.', '!', '?', ':', ';', '。', '！', '？', '：', '…'])
     };
+    // "이영희: 네" after a long turn is a turn of its own, not the end of the one before.
+    let turn = |line: &String| {
+        let Some(at) = line.find([':', '：']) else {
+            return false;
+        };
+        let (who, said) = line.split_at(at);
+        let who = who.trim();
+        !who.is_empty()
+            && wide(who) <= 20
+            && who.split_whitespace().count() <= 3
+            && !who.contains(['.', ',', '?', '!', '(', ')'])
+            && (said.starts_with('：') || said.len() == 1 || said[1..].starts_with(' '))
+    };
     let wrapped = (60..=120).contains(&edge)
+        && !lines[1..].iter().any(turn)
         && lines.windows(2).all(at_edge)
         && !lines.iter().rev().skip(1).all(ends);
     lines.join(if wrapped { " " } else { "\n" })
@@ -208,12 +222,13 @@ fn unwrapped(lines: &[String]) -> String {
 
 /// A paragraph's lines one by one, bold that runs over a line break kept on both sides.
 fn para_lines(text: &str) -> Vec<String> {
-    let bold = text.matches("**").count().is_multiple_of(2);
+    let bolds = |s: &str| code_kept(s).matches("**").count();
+    let bold = bolds(text).is_multiple_of(2);
     let mut open = false;
     text.split('\n')
         .map(|line| {
             let before = if open { "**" } else { "" };
-            open ^= bold && line.matches("**").count() % 2 == 1;
+            open ^= bold && bolds(line) % 2 == 1;
             format!("{before}{line}{}", if open { "**" } else { "" })
         })
         .collect()
@@ -315,20 +330,37 @@ pub(crate) fn broken_lines(text: &str) -> String {
         .replace("<br>", "\n")
 }
 
+/// Stand-ins for `*` and `[` inside code (private use characters, which no text has).
+const CODE_STAR: char = '\u{E0F0}';
+const CODE_BRACKET: char = '\u{E0F1}';
+
+/// `text` with the signs inside its `code` set aside: there `a**2` is no bold.
+fn code_kept(text: &str) -> std::borrow::Cow<'_, str> {
+    static CODE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"``[^`]+``|`[^`]+`").unwrap());
+    CODE.replace_all(text, |c: &regex::Captures<'_>| {
+        c[0].replace('*', CODE_STAR.encode_utf8(&mut [0; 4]))
+            .replace('[', CODE_BRACKET.encode_utf8(&mut [0; 4]))
+    })
+}
+
 /// Text with its inline markdown read: (words, bold) pieces.
 pub(crate) fn runs(text: &str) -> Vec<(String, bool)> {
     static LINK: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"\[([^\]]+)\]\(([^)]+)\)").unwrap());
-    let linked = LINK.replace_all(text, "$1 ($2)").replace('`', "");
+    let back = |s: &str| s.replace(CODE_STAR, "*").replace(CODE_BRACKET, "[");
+    let linked = LINK
+        .replace_all(&code_kept(text), "$1 ($2)")
+        .replace('`', "");
     let pieces: Vec<&str> = linked.split("**").collect();
     if pieces.len().is_multiple_of(2) {
-        return vec![(linked.clone(), false)];
+        return vec![(back(&linked), false)];
     }
     pieces
         .iter()
         .enumerate()
         .filter(|(_, p)| !p.is_empty())
-        .map(|(i, p)| (p.to_string(), i % 2 == 1))
+        .map(|(i, p)| (back(p), i % 2 == 1))
         .collect()
 }
 
@@ -1159,9 +1191,15 @@ pub(crate) fn written_number(t: &str) -> Option<Written<'_>> {
         regex::Regex::new(r"^([+-]?)(₩|\$)?([+-]?)(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(%|원)?$")
             .unwrap()
     });
+    // `△1,000`, `(1,000)`: words in the sheet, its total was short of them (12-26, A8).
+    let loss = crate::dataprof::accounting_minus(t);
+    let t = loss.unwrap_or(t);
     let caps = NUMBER.captures(t)?;
     let (sign_a, sign_b) = (&caps[1], &caps[3]);
     if (!sign_a.is_empty() && !sign_b.is_empty()) || crate::dataprof::dialled(t) {
+        return None;
+    }
+    if loss.is_some() && !(sign_a.is_empty() && sign_b.is_empty()) {
         return None;
     }
     let suffix = caps.get(6).map(|m| m.as_str());
@@ -1179,7 +1217,7 @@ pub(crate) fn written_number(t: &str) -> Option<Written<'_>> {
     let mut value: f64 = format!("{int}.{}", if frac.is_empty() { "0" } else { frac })
         .parse()
         .ok()?;
-    if sign_a == "-" || sign_b == "-" {
+    if loss.is_some() || sign_a == "-" || sign_b == "-" {
         value = -value;
     }
     if suffix == Some("%") {
@@ -1623,7 +1661,14 @@ fn delimited(lang: Lang, text: &str, separator: char, excel_bom: bool) -> String
             .map(|cell| {
                 let cell = safe_cell(cell);
                 if separator == '\t' {
-                    cell.replace(['\t', '\n', '\r'], " ")
+                    let cell = cell.replace(['\t', '\n', '\r'], " ");
+                    // One that starts with a quote opens a quoted field, which took the
+                    // cells after it in.
+                    if cell.starts_with('"') {
+                        format!("\"{}\"", cell.replace('"', "\"\""))
+                    } else {
+                        cell
+                    }
                 } else if cell.contains([',', '"', '\n', '\r']) {
                     format!("\"{}\"", cell.replace('"', "\"\""))
                 } else {
@@ -1637,14 +1682,30 @@ fn delimited(lang: Lang, text: &str, separator: char, excel_bom: bool) -> String
     out
 }
 
+/// `names`, one said again with a number: under one name JSON keeps the last value only.
+fn distinct<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for said in names {
+        let mut name = said.clone();
+        let mut n = 2;
+        while out.contains(&name) {
+            name = format!("{said} ({n})");
+            n += 1;
+        }
+        out.push(name);
+    }
+    out
+}
+
 /// A table's rows as a JSON array of objects, its lines `pad` in. Written by hand so the
 /// fields keep the table's column order.
 fn json_array(table: &Sheet, pad: &str) -> String {
     let quoted = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    let keys = distinct(table.rows[0].iter());
     let objects: Vec<String> = table.rows[1..]
         .iter()
         .map(|row| {
-            let fields: Vec<String> = table.rows[0]
+            let fields: Vec<String> = keys
                 .iter()
                 .zip(row)
                 .map(|(k, v)| format!("{pad}    {}: {}", quoted(k), quoted(v)))
@@ -1673,16 +1734,7 @@ fn json(lang: Lang, text: &str) -> String {
         // Each by its name: only the first was saved, and nothing said there were more
         // (12-24, B4).
         many => {
-            let mut names: Vec<String> = Vec::new();
-            for table in many {
-                let mut name = table.name.clone();
-                let mut n = 2;
-                while names.contains(&name) {
-                    name = format!("{} ({n})", table.name);
-                    n += 1;
-                }
-                names.push(name);
-            }
+            let names = distinct(many.iter().map(|table| &table.name));
             let parts: Vec<String> = names
                 .iter()
                 .zip(many)
@@ -2327,6 +2379,9 @@ fn hwp_table(n: usize, rows: &[Vec<String>], aligns: &[CellAlign], stripes: bool
 }
 
 /// Hancom's document format, a zip of XML (OWPML, KS X 6101).
+///
+/// 본 제품은 한컴의 HWP 문서 파일(.hwp) 공개 문서를 참고하여 개발하였습니다. (Hancom asks for
+/// this sentence in the program, its manual and its source.)
 fn hwpx(text: &str, design: &Design) -> Result<Vec<u8>, String> {
     let hp = "xmlns:hp=\"http://www.hancom.co.kr/hwpml/2011/paragraph\"";
     let hs = "xmlns:hs=\"http://www.hancom.co.kr/hwpml/2011/section\"";
@@ -3735,7 +3790,7 @@ mod tests {
             let (table, _) = crate::node::NoteTable::from_rows(vec![vec![cell.to_string()]]);
             let bytes = xlsx_of_table(Lang::Ko, &table, &look()).unwrap();
             assert!(xlsx_value(cell).is_some(), "{cell} is words");
-            let back = crate::attach::excel_table(&bytes).unwrap();
+            let (back, _) = crate::attach::excel_table(&bytes).unwrap();
             assert_eq!(back, [[cell]]);
         }
         assert_eq!(xlsx_value("1.50"), Some((1.5, 13)));

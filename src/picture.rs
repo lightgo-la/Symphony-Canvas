@@ -386,6 +386,7 @@ impl PictureJob {
             let e = JobError::Parse("이미지 형식을 알 수 없음".to_string());
             return JobResult::Error(spent(e, usage, cost));
         };
+        let bytes = crate::aimark::marked(ext, bytes);
         match crate::media::save_media(&self.stem, ext, &bytes) {
             Err(e) => JobResult::Error(spent(JobError::Other(e), usage, cost)),
             Ok(p) => {
@@ -911,7 +912,7 @@ mod tests {
         let (path, usage, cost, model) = paid(go(j));
         assert_eq!(
             std::fs::read(&path).unwrap(),
-            png(),
+            crate::aimark::marked("png", png()),
             "not the thought image"
         );
         assert_eq!(model, "gemini-nano-banana-3");

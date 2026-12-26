@@ -900,13 +900,33 @@ mod tests {
         );
     }
 
-    /// 10,000 table, text box and canvas picture scenarios (12-20).
+    // 10,000 table, text box and canvas picture scenarios (12-20), in four parts that run at
+    // the same time: one took a minute and a half by itself.
     #[test]
-    fn usability_ten_thousand_table_scenarios() {
+    fn usability_ten_thousand_table_scenarios_1() {
+        table_scenarios(0..2500);
+    }
+
+    #[test]
+    fn usability_ten_thousand_table_scenarios_2() {
+        table_scenarios(2500..5000);
+    }
+
+    #[test]
+    fn usability_ten_thousand_table_scenarios_3() {
+        table_scenarios(5000..7500);
+    }
+
+    #[test]
+    fn usability_ten_thousand_table_scenarios_4() {
+        table_scenarios(7500..10000);
+    }
+
+    fn table_scenarios(seeds: std::ops::Range<u64>) {
         let mut bad = 0_usize;
         let mut samples: Vec<String> = Vec::new();
         let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
-        for seed in 0..10_000_u64 {
+        for seed in seeds {
             for f in eval_table(seed) {
                 bad += 1;
                 let kind = f.split_once(": ").map_or(f.as_str(), |(_, k)| k);

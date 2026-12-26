@@ -150,6 +150,25 @@ pub fn linkedin_url(text: &str) -> String {
     )
 }
 
+/// WhatsApp's documented link (wa.me): the text in it, the chat picked there.
+pub fn whatsapp_url(text: &str) -> String {
+    capped_link("https://wa.me/?text=", text)
+}
+
+/// Telegram's share link: the text in it, the chat picked there. The text goes in `url`: a
+/// link whose `url` is empty, or starts with "@", opens nothing in the app.
+pub fn telegram_url(text: &str) -> String {
+    capped_link(
+        "https://t.me/share/url?url=",
+        text.trim_start_matches(|c: char| c == '@' || c.is_whitespace()),
+    )
+}
+
+/// Discord has no link that takes a text, so this opens the direct messages.
+pub fn discord_url() -> &'static str {
+    "https://discord.com/channels/@me"
+}
+
 /// Instagram has no text prefill, so this opens home.
 pub fn instagram_url() -> &'static str {
     "https://www.instagram.com/"
@@ -303,6 +322,8 @@ mod tests {
                 ("x", x_url(text)),
                 ("linkedin", linkedin_url(text)),
                 ("threads", threads_url(text)),
+                ("whatsapp", whatsapp_url(text)),
+                ("telegram", telegram_url(text)),
             ] {
                 assert!(url.len() <= MAX_LINK, "{name}: {}", url.len());
                 // Cut at whole characters; a long text still fills most of the room (an X
@@ -312,10 +333,23 @@ mod tests {
                     "{name}: {}",
                     url.len()
                 );
-                let q = url.split_once("text=").unwrap().1;
+                let q = url.rsplit_once('=').unwrap().1;
                 assert!(!q.ends_with('%') && q.as_bytes()[q.len().saturating_sub(2)] != b'%');
             }
         }
+    }
+
+    #[test]
+    fn messenger_links_carry_the_text() {
+        assert_eq!(
+            whatsapp_url("가 &b"),
+            "https://wa.me/?text=%EA%B0%80%20%26b"
+        );
+        assert_eq!(
+            telegram_url(" @모두 a"),
+            "https://t.me/share/url?url=%EB%AA%A8%EB%91%90%20a"
+        );
+        assert!(discord_url().starts_with("https://discord.com/"));
     }
 
     #[test]

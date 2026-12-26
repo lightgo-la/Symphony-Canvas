@@ -26,6 +26,8 @@ pub(crate) enum Win {
     McpAsk,
     Resume,
     Assist,
+    CloseFailed,
+    Player,
 }
 
 /// A dialog keeps the canvas from taking input; a side window floats beside it.
@@ -36,7 +38,7 @@ pub(crate) enum Kind {
 }
 
 impl Win {
-    pub(crate) const ALL: [Win; 19] = [
+    pub(crate) const ALL: [Win; 21] = [
         Win::Settings,
         Win::About,
         Win::NewConfirm,
@@ -56,6 +58,8 @@ impl Win {
         Win::McpAsk,
         Win::Resume,
         Win::Assist,
+        Win::CloseFailed,
+        Win::Player,
     ];
 
     pub(crate) fn id(self) -> &'static str {
@@ -79,6 +83,8 @@ impl Win {
             Win::McpAsk => "mcp-ask",
             Win::Resume => "modal-resume",
             Win::Assist => "assist-window",
+            Win::CloseFailed => "modal-close-failed",
+            Win::Player => "player-window",
         }
     }
 
@@ -92,6 +98,7 @@ impl Win {
             | Win::Blueprint
             | Win::Tool
             | Win::CombinedZoom
+            | Win::CloseFailed
             | Win::Palette => Kind::Dialog,
             _ => Kind::Side,
         }
@@ -126,6 +133,8 @@ impl Win {
             Win::McpAsk => !app.asks.queue.is_empty(),
             Win::Resume => app.runctl.resume.is_some(),
             Win::Assist => app.assist.open && !app.assist.window,
+            Win::CloseFailed => app.close_failed.is_some(),
+            Win::Player => app.videos.playing.is_some(),
         }
     }
 
@@ -154,6 +163,8 @@ impl Win {
             Win::Versions => app.versions_open = false,
             Win::Memory => app.memory_open = false,
             Win::Assist => app.assist.open = false,
+            Win::CloseFailed => app.close_failed = None,
+            Win::Player => app.videos.playing = None,
             Win::McpAsk | Win::Resume => {}
         }
     }
@@ -226,6 +237,11 @@ impl Win {
             Win::Versions => app.versions_open = true,
             Win::Memory => app.memory_open = true,
             Win::Assist => app.open_assist(),
+            Win::CloseFailed => app.close_failed = Some("자동 저장 실패".to_string()),
+            Win::Player => {
+                let id = app.add_video_node("https://youtu.be/aqz-KE-bpKQ", None);
+                app.play_video(id);
+            }
             Win::McpAsk | Win::Resume => return false,
         }
         true

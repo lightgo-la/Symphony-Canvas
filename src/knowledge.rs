@@ -194,6 +194,11 @@ pub struct Index {
     /// Files that could not be read, with why.
     #[serde(default)]
     pub skipped: Vec<(String, String)>,
+    /// Sum of the `.vec` file these chunks belong to (0: written before there was one). The
+    /// two files change one after the other: an end in between left the new vectors beside the
+    /// old chunks, and with as many of both a search answered with the wrong passages.
+    #[serde(default, skip_serializing)]
+    pub vec_sum: u64,
     /// `chunks.len() * dims` unit-length values, kept in the `.vec` file.
     #[serde(skip)]
     pub vectors: Vec<f32>,
@@ -328,6 +333,56 @@ pub fn rename_index(old: &str, new: &str, others: &[&str]) -> Result<(), String>
     Ok(())
 }
 
+/// Deletes the index of a base that was removed: a new base got the same name ("docs1") and
+/// answered from the removed one's documents.
+pub fn remove_index(name: &str) {
+    let Some(path) = index_path(name) else {
+        return;
+    };
+    for json in [Some(path), part_path(name)].into_iter().flatten() {
+        let _ = std::fs::remove_file(&json);
+        let _ = std::fs::remove_file(tmp_of(&json));
+        let _ = std::fs::remove_file(json.with_extension("vec"));
+    }
+    forget_loaded(name);
+}
+
+/// What `counts` found, by index file, with the file's stamp.
+type Counts = Option<(usize, usize, String)>;
+type Counted = std::collections::HashMap<PathBuf, ((u64, u64), Counts)>;
+static COUNTED: std::sync::LazyLock<std::sync::Mutex<Counted>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Files, chunks and model of a base's index, without its vectors. Kept until the file
+/// changes: the settings asked for all of it, chunks and vectors, every three seconds.
+pub fn counts(name: &str) -> Counts {
+    #[derive(serde::Deserialize)]
+    struct Head {
+        dims: usize,
+        model: String,
+        files: Vec<serde::de::IgnoredAny>,
+        chunks: Vec<serde::de::IgnoredAny>,
+    }
+    let path = index_path(name)?;
+    let now = stamp(&path)?;
+    let mut kept = COUNTED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((was, counts)) = kept.get(&path)
+        && *was == now
+    {
+        return counts.clone();
+    }
+    let counts = std::fs::read(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Head>(&raw).ok())
+        .filter(|c| {
+            let vectors = std::fs::metadata(path.with_extension("vec")).map_or(0, |m| m.len());
+            vectors == (c.chunks.len() * c.dims * 4) as u64
+        })
+        .map(|c| (c.files.len(), c.chunks.len(), c.model));
+    kept.insert(path, (now, counts.clone()));
+    counts
+}
+
 /// Where a build that stopped keeps what it finished while a whole index is in use.
 fn part_path(name: &str) -> Option<PathBuf> {
     Some(index_paths(name)?.0.with_extension("part.json"))
@@ -357,20 +412,53 @@ pub fn known(cfg: &KbConfig) -> Option<Index> {
 fn load_at(name: &str, path: &Path) -> Result<Index, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|_| format!("지식 묶음 '{name}'의 색인이 없습니다. 설정에서 색인을 만드세요"))?;
-    let mut index: Index =
+    let index: Index =
         serde_json::from_str(&text).map_err(|e| format!("색인을 읽지 못했습니다: {e}"))?;
     let raw = std::fs::read(path.with_extension("vec"))
         .map_err(|e| format!("색인 벡터를 읽지 못했습니다: {e}"))?;
-    index.vectors = raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
-    if index.vectors.len() != index.chunks.len() * index.dims {
-        return Err("색인이 손상되었습니다. 다시 만드세요".to_string());
+    if index.owns(&raw) {
+        return Ok(index.with_vectors(&raw));
     }
-    Ok(index)
+    // A save that ended between its two files left the chunks of these vectors beside them.
+    let next = tmp_of(path);
+    let index = std::fs::read(&next)
+        .ok()
+        .and_then(|text| serde_json::from_slice::<Index>(&text).ok())
+        .filter(|i| i.vec_sum != 0 && i.owns(&raw))
+        .ok_or("색인이 손상되었습니다. 다시 만드세요")?;
+    let _ = std::fs::rename(&next, path);
+    Ok(index.with_vectors(&raw))
+}
+
+impl Index {
+    /// Whether `raw` (a `.vec` file) holds the vectors of these chunks.
+    fn owns(&self, raw: &[u8]) -> bool {
+        raw.len() == self.chunks.len() * self.dims * 4
+            && (self.vec_sum == 0 || self.vec_sum == sum_of(raw))
+    }
+
+    fn with_vectors(mut self, raw: &[u8]) -> Index {
+        self.vectors = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        self
+    }
+}
+
+/// A quick sum that tells one `.vec` file from another (never 0).
+fn sum_of(raw: &[u8]) -> u64 {
+    let (words, rest) = raw.as_chunks::<8>();
+    let mix = |h: u64, w: u64| (h.rotate_left(5) ^ w).wrapping_mul(0x517C_C1B7_2722_0A95);
+    let mut h = words
+        .iter()
+        .fold(raw.len() as u64, |h, w| mix(h, u64::from_le_bytes(*w)));
+    for b in rest {
+        h = mix(h, u64::from(*b));
+    }
+    h.max(1)
 }
 
 fn save(name: &str, index: &Index) -> Result<(), String> {
@@ -392,29 +480,68 @@ fn save_at(name: &str, path: &Path, index: &Index) -> Result<(), String> {
     for v in &index.vectors {
         raw.extend_from_slice(&v.to_le_bytes());
     }
-    // Vectors first: a meta file is only ever next to the vectors it describes.
+    #[derive(serde::Serialize)]
+    struct Saved<'a> {
+        #[serde(flatten)]
+        index: &'a Index,
+        vec_sum: u64,
+    }
+    let json = serde_json::to_vec(&Saved {
+        index,
+        vec_sum: sum_of(&raw),
+    })
+    .map_err(|e| e.to_string())?;
+    // Both are on the disk before either takes its place, the vectors first: what an end in
+    // between leaves, `load_at` puts right.
     let vec_path = path.with_extension("vec");
-    write_atomic(&vec_path, &raw)?;
-    let json = serde_json::to_vec(index).map_err(|e| e.to_string())?;
-    write_atomic(path, &json)?;
+    let written = write_tmp(path, &json).and_then(|json| Ok((json, write_tmp(&vec_path, &raw)?)));
+    let (json, vec) = written.inspect_err(|_| {
+        let _ = std::fs::remove_file(tmp_of(path));
+    })?;
+    let placed = std::fs::rename(&vec, &vec_path).map_err(|e| {
+        let _ = std::fs::remove_file(&vec);
+        let _ = std::fs::remove_file(&json);
+        e.to_string()
+    });
+    placed.and_then(|()| std::fs::rename(&json, path).map_err(|e| e.to_string()))?;
     // A save in the same clock tick as the last one may leave the files' modified times
     // as they were, so the kept copy goes with every save, not only when the times differ.
     forget_loaded(name);
     Ok(())
 }
 
-/// Writes the file whole or not at all: a full disk leaves the one that was there.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension(format!(
+/// The file beside `path` that its next contents are written to.
+fn tmp_of(path: &Path) -> PathBuf {
+    path.with_extension(format!(
         "{}.tmp",
         path.extension().and_then(|e| e.to_str()).unwrap_or("")
-    ));
-    std::fs::write(&tmp, bytes)
-        .and_then(|()| std::fs::rename(&tmp, path))
+    ))
+}
+
+/// Writes `bytes` beside `path`, on the disk before it is told as written: renamed into place
+/// before that, a power cut left a file of the right name with nothing in it.
+fn write_tmp(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    let tmp = tmp_of(path);
+    std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.sync_all()
+        })
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             e.to_string()
-        })
+        })?;
+    Ok(tmp)
+}
+
+/// Writes the file whole or not at all: a full disk leaves the one that was there.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = write_tmp(path, bytes)?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
 }
 
 // ── Embedding ───────────────────────────────────────────────────
@@ -466,6 +593,45 @@ pub struct HttpEmbedder {
     pub key: Option<String>,
     pub model: String,
     pub timeout: Duration,
+    /// Raised when nobody wants the vectors any more: a wait before another try ends.
+    pub stop: Option<std::sync::Arc<AtomicBool>>,
+}
+
+/// Tries a request for vectors gets on top of its first: a folder of a thousand files is
+/// hundreds of them, and one 429 (a limit a minute) ended the whole indexing.
+const EMBED_TRIES: u32 = 5;
+
+/// Why a request for vectors failed, and whether it may pass.
+struct Unembedded(String, Option<Option<u64>>);
+
+impl crate::retry::Passing for Unembedded {
+    fn passes(&self) -> Option<Option<u64>> {
+        self.1
+    }
+}
+
+/// The JSON a request for vectors is answered with.
+fn embed_once(req: reqwest::blocking::RequestBuilder) -> Result<serde_json::Value, Unembedded> {
+    let lost = |e: reqwest::Error| {
+        let may_pass = (!e.is_timeout()).then_some(None);
+        let why = crate::http::why(&e);
+        Unembedded(format!("임베딩 요청 실패: {why}"), may_pass)
+    };
+    let resp = req.send().map_err(lost)?;
+    let status = resp.status().as_u16();
+    let wait = crate::llm::retry_after(resp.headers());
+    let body = resp.text().map_err(lost)?;
+    if !(200..300).contains(&status) {
+        let wait = wait.or_else(|| crate::retry::wait_in_body(&body));
+        return Err(Unembedded(
+            format!(
+                "임베딩 API 오류({status}): {}",
+                body.chars().take(300).collect::<String>()
+            ),
+            crate::retry::passing_status(status, &body).then_some(wait),
+        ));
+    }
+    serde_json::from_str(&body).map_err(|e| Unembedded(format!("임베딩 응답 해석 실패: {e}"), None))
 }
 
 /// The part of an endpoint before its API path (`…/api/…`, `…/v1…`).
@@ -587,17 +753,21 @@ impl HttpEmbedder {
                 },
             ),
         };
-        let resp = req.send().map_err(|e| format!("임베딩 요청 실패: {e}"))?;
-        let status = resp.status().as_u16();
-        let body = resp.text().unwrap_or_default();
-        if !(200..300).contains(&status) {
-            return Err(format!(
-                "임베딩 API 오류({status}): {}",
-                body.chars().take(300).collect::<String>()
-            ));
-        }
-        let v: serde_json::Value =
-            serde_json::from_str(&body).map_err(|e| format!("임베딩 응답 해석 실패: {e}"))?;
+        let going = || {
+            self.stop
+                .as_ref()
+                .is_none_or(|s| !s.load(Ordering::Relaxed))
+        };
+        let v = crate::retry::again(
+            EMBED_TRIES,
+            &going,
+            || {
+                let req = req.try_clone();
+                embed_once(req.ok_or_else(|| Unembedded("임베딩 요청 실패".to_string(), None))?)
+            },
+            |_| {},
+        )
+        .map_err(|e| e.0)?;
         let rows = pick(&v).ok_or("임베딩 응답에 벡터가 없습니다")?;
         if rows.len() != texts.len() {
             return Err(format!(
@@ -826,6 +996,17 @@ pub fn build(
     cancel: &AtomicBool,
     progress: &dyn Fn(usize, usize),
 ) -> Result<Index, String> {
+    build_keeping(cfg, embedder, cancel, progress, KEEP_EVERY)
+}
+
+/// `build`, keeping what is finished every `every`.
+fn build_keeping(
+    cfg: &KbConfig,
+    embedder: &dyn Embedder,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(usize, usize),
+    every: std::time::Duration,
+) -> Result<Index, String> {
     let found = {
         let used = load(&cfg.name).ok();
         files_of(cfg, used.as_ref())?
@@ -919,10 +1100,22 @@ pub fn build(
     }
     let total = todo.len();
     progress(0, total);
+    // A whole index goes on being used, and what this build has made is kept beside it.
+    let in_use = load(&cfg.name).is_ok_and(|i| !i.files.is_empty());
+    let mut kept_at = std::time::Instant::now();
+    let mut keep_every = every;
     for (done, group) in todo.chunks(BATCH).enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            save_partial(&cfg.name, index, kept);
+            save_partial(&cfg.name, in_use, &index, &kept);
             return Err("취소됨".to_string());
+        }
+        // What is paid for is on the disk soon after: kept at a stop only, all of it was gone
+        // when the app was closed or ended meanwhile.
+        if kept_at.elapsed() >= keep_every {
+            let start = std::time::Instant::now();
+            save_partial(&cfg.name, in_use, &index, &kept);
+            kept_at = std::time::Instant::now();
+            keep_every = every.max(start.elapsed() * 10);
         }
         let texts: Vec<String> = group
             .iter()
@@ -931,7 +1124,7 @@ pub fn build(
         let vecs = match embedder.embed(&texts) {
             Ok(vecs) => vecs,
             Err(e) => {
-                save_partial(&cfg.name, index, kept);
+                save_partial(&cfg.name, in_use, &index, &kept);
                 return Err(e);
             }
         };
@@ -940,6 +1133,7 @@ pub fn build(
                 index.dims = v.len();
             }
             if v.len() != index.dims || v.is_empty() {
+                save_partial(&cfg.name, in_use, &index, &kept);
                 return Err(format!(
                     "벡터 길이가 다릅니다 ({} ≠ {}). 모델을 바꿨다면 색인을 지우고 다시 만드세요",
                     v.len(),
@@ -961,17 +1155,20 @@ pub fn build(
     Ok(index)
 }
 
-/// What a build that stopped (cancelled, a failed batch) had finished: the files whose
-/// chunks all have vectors, saved so the next build embeds only the rest. Thrown away,
-/// every embedding already paid for was paid again. It becomes the index only when there is
-/// none: a whole one stays in use, and this is kept beside it (12-22, L2: a rebuild that was
-/// stopped left the base with a part of its files).
-fn save_partial(name: &str, index: Index, kept: Vec<Option<Vec<f32>>>) {
+/// How often a build that goes on keeps what it has finished (longer when that takes long).
+const KEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a build has finished when it stops (cancelled, a failed batch) or on its way: the
+/// files whose chunks all have vectors, saved so the next build embeds only the rest. Thrown
+/// away, every embedding already paid for was paid again. It becomes the index only when there
+/// is none (`in_use` false): a whole one stays in use, and this is kept beside it (12-22, L2: a
+/// rebuild that was stopped left the base with a part of its files).
+fn save_partial(name: &str, in_use: bool, index: &Index, kept: &[Option<Vec<f32>>]) {
     if index.dims == 0 {
         return;
     }
     let mut missing = vec![false; index.files.len()];
-    for (c, v) in index.chunks.iter().zip(&kept) {
+    for (c, v) in index.chunks.iter().zip(kept) {
         if v.is_none() {
             missing[c.file] = true;
         }
@@ -983,19 +1180,18 @@ fn save_partial(name: &str, index: Index, kept: Vec<Option<Vec<f32>>>) {
         vectors: Vec::new(),
         ..index.clone_meta()
     };
-    for (i, f) in index.files.into_iter().enumerate() {
+    for (i, f) in index.files.iter().enumerate() {
         if !missing[i] {
             place[i] = Some(out.files.len());
-            out.files.push(f);
+            out.files.push(f.clone());
         }
     }
-    for (c, v) in index.chunks.into_iter().zip(kept) {
+    for (c, v) in index.chunks.iter().zip(kept) {
         if let (Some(file), Some(v)) = (place[c.file], v) {
-            out.chunks.push(Chunk { file, ..c });
+            out.chunks.push(Chunk { file, ..c.clone() });
             out.vectors.extend(v);
         }
     }
-    let in_use = load(name).is_ok_and(|i| !i.files.is_empty());
     let _ = match part_path(name) {
         Some(part) if in_use => save_at(name, &part, &out),
         _ => save(name, &out),
@@ -1510,6 +1706,125 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A6: what is paid for is on the disk while the build goes on, not only when it stops:
+    /// the app closed in the middle lost all of it.
+    #[test]
+    fn a_build_on_its_way_keeps_what_it_has() {
+        struct Watch(String, std::sync::Mutex<Vec<usize>>);
+        impl Embedder for Watch {
+            fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+                let there = load(&self.0).map_or(0, |i| i.files.len());
+                self.1.lock().unwrap().push(there);
+                WordEmbedder.embed(texts)
+            }
+        }
+        let dir = temp_dir("onway");
+        for i in 0..BATCH * 3 {
+            std::fs::write(dir.join(format!("f{i:03}.txt")), format!("문서 {i}번")).unwrap();
+        }
+        let mut cfg = KbConfig::new(&format!("onway{}", std::process::id()));
+        cfg.folders = vec![dir.display().to_string()];
+        let watch = Watch(cfg.name.clone(), Default::default());
+        let none = AtomicBool::new(false);
+        build_keeping(&cfg, &watch, &none, &|_, _| {}, Duration::ZERO).unwrap();
+        let there = watch.1.into_inner().unwrap();
+        assert_eq!(there.len(), 3);
+        assert!(
+            there[1] > 0 || there[2] > 0,
+            "nothing until the end: {there:?}"
+        );
+
+        // The counts of its index, and B11: a base taken away takes its index along.
+        let (files, chunks, _) = counts(&cfg.name).expect("an index");
+        assert_eq!((files, chunks), (BATCH * 3, BATCH * 3));
+        let path = index_path(&cfg.name).unwrap();
+        remove_index(&cfg.name);
+        assert!(!path.exists() && !path.with_extension("vec").exists());
+        assert!(counts(&cfg.name).is_none());
+        assert!(load(&cfg.name).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// B10: a save that ended between its two files is finished at the next read.
+    #[test]
+    fn an_index_saved_by_half_is_put_together() {
+        let dir = temp_dir("half");
+        std::fs::write(dir.join("a.txt"), "첫 글").unwrap();
+        let mut cfg = KbConfig::new(&format!("half{}", std::process::id()));
+        cfg.folders = vec![dir.display().to_string()];
+        let none = AtomicBool::new(false);
+        build(&cfg, &WordEmbedder, &none, &|_, _| {}).unwrap();
+        let path = index_path(&cfg.name).unwrap();
+        let old = std::fs::read(&path).unwrap();
+        std::fs::write(dir.join("b.txt"), "둘째 글").unwrap();
+        let whole = build(&cfg, &WordEmbedder, &none, &|_, _| {}).unwrap();
+        // The new vectors are in place, the new chunks still beside the old ones.
+        std::fs::rename(&path, tmp_of(&path)).unwrap();
+        std::fs::write(&path, &old).unwrap();
+        forget_loaded(&cfg.name);
+        let got = load(&cfg.name).unwrap();
+        assert_eq!(
+            (got.files.len(), got.vectors.len()),
+            (2, whole.vectors.len())
+        );
+        remove_index(&cfg.name);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A6: a rate limit is waited out, a refused key is not.
+    #[test]
+    fn an_embedding_told_to_wait_is_asked_again() {
+        use std::io::{Read, Write};
+        let ask = |answers: Vec<(&'static str, &'static str)>| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}/v1beta/x", listener.local_addr().unwrap());
+            let n = answers.len();
+            let server = std::thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let (mut asked, start) = (0, std::time::Instant::now());
+                while asked < n && start.elapsed() < Duration::from_secs(5) {
+                    let Ok((mut sock, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    sock.set_nonblocking(false).unwrap();
+                    let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+                    while !String::from_utf8_lossy(&got).trim_end().ends_with("]}") {
+                        let read = sock.read(&mut buf).unwrap();
+                        got.extend_from_slice(&buf[..read]);
+                    }
+                    let (status, body) = answers[asked];
+                    asked += 1;
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+                asked
+            });
+            let e = HttpEmbedder {
+                provider: Provider::Gemini,
+                endpoint,
+                key: Some("k".to_string()),
+                model: "m".to_string(),
+                timeout: Duration::from_secs(5),
+                stop: None,
+            };
+            let got = e.embed(&["글".to_string()]);
+            (got, server.join().unwrap())
+        };
+        let ok = ("200 OK", r#"{"embeddings":[{"values":[1.0]}]}"#);
+        let busy = (
+            "429 Too Many Requests",
+            r#"{"error":{"message":"rate limit"}}"#,
+        );
+        let (got, asked) = ask(vec![busy, busy, ok]);
+        assert_eq!((got, asked), (Ok(vec![vec![1.0]]), 3));
+        let (got, _) = ask(vec![("401 Unauthorized", "{}")]);
+        assert!(got.is_err());
+    }
+
     /// A build that fails part way keeps what it finished: the next one embeds only the
     /// rest (it used to pay for every chunk again).
     #[test]
@@ -1614,6 +1929,7 @@ pub(crate) mod tests {
             key: None,
             model: "m".to_string(),
             timeout: Duration::from_secs(1),
+            stop: None,
         };
         assert_eq!(
             e(Provider::Local, "http://127.0.0.1:11434/api/chat")
@@ -1680,6 +1996,7 @@ pub(crate) mod tests {
                 key: Some("k".to_string()),
                 model: model.to_string(),
                 timeout: Duration::from_secs(10),
+                stop: None,
             };
             if question {
                 assert_eq!(e.embed_query("납기").unwrap(), vec![1.0, 0.0]);

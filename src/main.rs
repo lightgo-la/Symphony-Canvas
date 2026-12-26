@@ -7,8 +7,10 @@
 
 mod agent;
 mod ahead;
+mod aimark;
 mod alarm;
 mod app;
+mod aside;
 mod askui;
 mod assist;
 mod assistui;
@@ -20,9 +22,11 @@ mod canvasimage;
 mod canvasshot;
 mod cardparts;
 mod cards;
+mod closing;
 mod commands;
 mod copytext;
 mod dataprof;
+mod deskwidget;
 mod editwin;
 mod eleven;
 mod estimate;
@@ -30,6 +34,7 @@ mod evals;
 mod exec;
 mod filedialog;
 mod filegen;
+mod filmframes;
 mod filmsound;
 mod flow;
 mod fonts;
@@ -68,6 +73,7 @@ mod otel;
 mod panels;
 mod pdftext;
 mod picture;
+mod player;
 mod pricing;
 mod proctree;
 #[cfg(test)]
@@ -75,6 +81,7 @@ mod qc;
 mod reportdesign;
 mod reportview;
 mod resultimage;
+mod retry;
 mod rightpage;
 mod run;
 mod runctl;
@@ -106,8 +113,11 @@ mod transcribe;
 #[cfg(test)]
 mod usability;
 mod versions;
+mod videowatch;
 mod voice;
 mod web;
+mod webvideo;
+mod webvideo_ui;
 mod winreg;
 mod writeon;
 mod zoom;
@@ -184,7 +194,10 @@ fn main() -> eframe::Result<()> {
     // a child while the app is open): a second copy shows the first and leaves.
     let _instance = match store::store_path() {
         Some(store) => match instance::acquire_for(&store) {
-            instance::Start::First(lock) => Some(lock),
+            instance::Start::First(lock) => {
+                closing::began(&store);
+                Some(lock)
+            }
             instance::Start::AlreadyRunning => {
                 if !instance::show_other_copy() {
                     instance::say_already_running();
@@ -226,6 +239,8 @@ fn main() -> eframe::Result<()> {
     // The Windows exe has no console, so without this a PC whose graphics driver has no
     // OpenGL (many with an Arm processor) saw the app end without a word.
     if let Err(e) = &started {
+        // Told here, and no fault of the canvas.
+        closing::ended();
         report_startup_failure(&e.to_string());
     }
     started

@@ -46,6 +46,13 @@ pub struct PromptNode {
     /// Files on this PC sent with the prompt for the model to analyze.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
+    /// Web video nodes: the link, and what its site said about it.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::webvideo::WebVideo::is_empty",
+        deserialize_with = "crate::store::lenient"
+    )]
+    pub video: crate::webvideo::WebVideo,
     /// How hard the model thinks (Claude `effort`, Gemini `thinkingLevel`). None = default.
     /// A newer build's value loads as None (see `store::lenient`), not as a failed file.
     #[serde(
@@ -118,7 +125,11 @@ pub struct PromptNode {
     #[serde(default, deserialize_with = "crate::store::lenient")]
     pub input_scope: InputScope,
     /// The scope it had when it became an audio node (`set_mode`).
-    #[serde(skip)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::store::lenient"
+    )]
     pub scope_before: Option<InputScope>,
     /// What it does when one of its inputs failed.
     #[serde(
@@ -345,6 +356,7 @@ impl PromptNode {
             note_inputs: Vec::new(),
             note_feed: Default::default(),
             attachments: Vec::new(),
+            video: Default::default(),
             effort: None,
             provider: None,
             temperature: None,
@@ -437,6 +449,7 @@ impl PromptNode {
             note_inputs: self.note_inputs.clone(),
             note_feed: self.note_feed.clone(),
             attachments: self.attachments.clone(),
+            video: self.video.clone(),
             effort: self.effort,
             provider: self.provider,
             temperature: self.temperature,
@@ -609,6 +622,8 @@ impl PromptNode {
                 }
             } else if self.picture_only || self.prompt_only {
                 let box_h = self.height_per_scale() * self.height_scale.max(MIN_SCALE);
+                let video = self.mode == NodeMode::WebVideo && !self.picture_only;
+                let box_h = box_h + if video { VIDEO_H } else { 0.0 };
                 (SIMPLE_CARD_H + box_h) * fit_of(w) * squeeze(self.height_scale)
             } else {
                 h
@@ -887,8 +902,20 @@ impl PromptNode {
         }
     }
 
+    /// The time limit of a node that has none of its own, from the app's.
+    pub fn usual_time(&self, app: std::time::Duration) -> std::time::Duration {
+        if self.mode == NodeMode::WebVideo {
+            app.max(crate::webvideo::LEAST_TIME)
+        } else {
+            app
+        }
+    }
+
     /// Has nothing to run: its mode needs a prompt and it is empty.
     pub fn lacks_prompt(&self) -> bool {
+        if self.mode == NodeMode::WebVideo {
+            return crate::webvideo::link_of(self).is_none();
+        }
         self.needs_prompt() && self.prompt.trim().is_empty()
     }
 
@@ -1147,6 +1174,8 @@ fn least_height(tall: f32, hs: f32, per: f32) -> f32 {
 /// The simple card's prompt box at a height scale of 1, and all the rest of that card.
 pub const SIMPLE_PROMPT_H: f32 = 110.0;
 const SIMPLE_CARD_H: f32 = 56.0;
+/// The picture of a video on its card, its link and who watches it, at 100%.
+const VIDEO_H: f32 = 206.0;
 /// Canvas width of a picture without a card at 100%, and the least it is made.
 pub(crate) const BARE_W: f32 = 160.0;
 const MIN_BARE_W: f32 = BARE_W * MIN_SCALE;
@@ -1392,6 +1421,9 @@ pub enum NodeMode {
     WebCrawl,
     /// The model answers using its provider's own web search (Claude, Gemini), with sources.
     AiSearch,
+    /// Watches a video of the web (YouTube, a video file, a page with one) and answers about
+    /// it (`webvideo`).
+    WebVideo,
     /// Searches a knowledge base (the person's documents) and lists the best passages.
     Knowledge,
     /// Searches a knowledge base, then the model answers from the passages with sources.
@@ -1411,7 +1443,7 @@ pub enum NodeMode {
 
 impl NodeMode {
     /// Every selectable mode, in combobox order (`Unknown` is not selectable).
-    pub const ALL: [NodeMode; 49] = [
+    pub const ALL: [NodeMode; 50] = [
         NodeMode::Normal,
         NodeMode::Agent,
         NodeMode::Image,
@@ -1457,6 +1489,7 @@ impl NodeMode {
         NodeMode::WebAnswer,
         NodeMode::WebCrawl,
         NodeMode::AiSearch,
+        NodeMode::WebVideo,
         NodeMode::Knowledge,
         NodeMode::KnowledgeAnswer,
         NodeMode::MemoryRead,
@@ -1511,6 +1544,7 @@ impl NodeMode {
             NodeMode::WebAnswer => "웹 검색 + 답변",
             NodeMode::WebCrawl => "웹 크롤링",
             NodeMode::AiSearch => "AI 내장 검색",
+            NodeMode::WebVideo => "웹 영상",
             NodeMode::Knowledge => "지식 검색",
             NodeMode::KnowledgeAnswer => "지식 검색 + 답변",
             NodeMode::MemoryRead => "기억 읽기",
@@ -1546,6 +1580,7 @@ impl NodeMode {
             NodeMode::WebAnswer => "질문 (웹에서 찾아 답합니다):",
             NodeMode::WebCrawl => "URL (한 줄에 하나):",
             NodeMode::AiSearch => "질문 (AI 공급자의 웹 검색으로 답합니다):",
+            NodeMode::WebVideo => "영상에서 알고 싶은 것 (비우면 요약):",
             NodeMode::Knowledge => "찾을 내용 (비우면 입력 그대로, {{input}} 사용 가능):",
             NodeMode::KnowledgeAnswer => "질문 (내 문서에서 찾아 답합니다, {{input}} 사용 가능):",
             NodeMode::MemoryRead => "읽을 기억 (이름 · * 전부 · ?낱말 찾기):",
@@ -1582,6 +1617,7 @@ impl NodeMode {
             NodeMode::WebSearch => "예: 2026 생성형 AI 트렌드",
             NodeMode::WebAnswer => "예: 올해 출시된 오픈소스 LLM 중 한국어가 강한 것은?",
             NodeMode::WebCrawl => "예: https://example.com",
+            NodeMode::WebVideo => "예: 핵심 주장과 근거를 시각과 함께 정리해 주세요",
             NodeMode::Knowledge => "예: ACME 계약의 납기 조건",
             NodeMode::KnowledgeAnswer => "예: 지난 분기 회의에서 정한 예산은?",
             NodeMode::MemoryRead => "예: 보낸 소식",
@@ -1623,6 +1659,7 @@ impl NodeMode {
             | NodeMode::WebAnswer
             | NodeMode::WebCrawl
             | NodeMode::AiSearch
+            | NodeMode::WebVideo
             | NodeMode::Knowledge
             | NodeMode::KnowledgeAnswer => ModeGroup::Web,
             NodeMode::Summarize
@@ -1680,6 +1717,9 @@ impl NodeMode {
             ),
             NodeMode::WebAnswer => Some(
                 "함께 온 웹 검색 결과만 근거로 질문에 답하세요. 문장마다 근거가 된 결과 번호를 [1]처럼 붙이고, 결과에 없는 내용은 모른다고 말하세요. 마지막에 참고한 링크를 나열하세요.",
+            ),
+            NodeMode::WebVideo => Some(
+                "함께 온 영상이나 장면 그림과 web:video 블록의 글만 근거로 답하세요. 장면이나 말을 들 때는 시각을 [분:초]로 붙이고, 거기서 알 수 없는 것은 모른다고 말하세요.",
             ),
             _ => None,
         }
@@ -1761,6 +1801,10 @@ impl NodeMode {
             ),
             NodeMode::WebAnswer => (
                 "Answer the question only from the accompanying web search results. Mark each sentence with the number of the result it rests on, like [1], and say so when the results do not hold the answer. List the links you used at the end.",
+                true,
+            ),
+            NodeMode::WebVideo => (
+                "Answer only from the accompanying video, or the pictures of its scenes, and the text of the web:video block. Give the time of a scene or a statement as [minutes:seconds], and say so when it does not tell.",
                 true,
             ),
             _ => return None,
@@ -1964,6 +2008,22 @@ impl CanvasNote {
                 .join("\n"),
             _ => self.text.clone(),
         }
+    }
+}
+
+/// The colours of a table's cells by their place (see `NoteTable::fill_map`).
+#[derive(Clone, Debug, Default)]
+pub struct FillMap {
+    cols: usize,
+    at: Vec<Option<[u8; 3]>>,
+}
+
+impl FillMap {
+    pub fn get(&self, r: usize, c: usize) -> Option<[u8; 3]> {
+        if c >= self.cols {
+            return None;
+        }
+        self.at.get(r * self.cols + c).copied().flatten()
     }
 }
 
@@ -2352,7 +2412,27 @@ impl NoteTable {
         }
     }
 
+    /// The cells' colours, to look many of them up: found one by one in the list, a table of
+    /// 5,000 coloured cells took 8 ms a frame.
+    pub fn fill_map(&self) -> FillMap {
+        let cols = self.cols();
+        if self.fills.is_empty() {
+            return FillMap::default();
+        }
+        let mut at = vec![None; cols * self.rows.len()];
+        for f in self.fills.iter().filter(|f| f.c < cols) {
+            // The first one counts, as in `fill_of`.
+            if let Some(slot) = at.get_mut(f.r * cols + f.c)
+                && slot.is_none()
+            {
+                *slot = Some(f.rgb);
+            }
+        }
+        FillMap { cols, at }
+    }
+
     /// A cell's own colour.
+    #[cfg(test)]
     pub fn fill_of(&self, r: usize, c: usize) -> Option<[u8; 3]> {
         self.fills
             .iter()
@@ -2457,6 +2537,12 @@ impl NoteTable {
         if self.rows.len() <= 1 || at >= self.rows.len() {
             return false;
         }
+        // The words of a joined cell are in its first row: they go on to the next.
+        let firsts = self.merges.iter().filter(|m| m.r == at && m.rows > 1);
+        let kept: Vec<usize> = firsts.map(|m| m.c).collect();
+        for &c in &kept {
+            self.rows[at + 1][c] = std::mem::take(&mut self.rows[at][c]);
+        }
         self.rows.remove(at);
         if at < self.heights.len() {
             self.heights.remove(at);
@@ -2469,8 +2555,8 @@ impl NoteTable {
             }
         }
         self.merges.retain(|m| m.rows >= 1 && m.rows * m.cols > 1);
-        self.move_marks(|r, _| {
-            let kept = *r != at;
+        self.move_marks(|r, c| {
+            let kept = *r != at || kept.contains(c);
             *r -= usize::from(*r > at);
             kept
         });
@@ -2484,6 +2570,11 @@ impl NoteTable {
             return false;
         }
         let mut shares = self.shares();
+        let firsts = self.merges.iter().filter(|m| m.c == at && m.cols > 1);
+        let kept: Vec<usize> = firsts.map(|m| m.r).collect();
+        for &r in &kept {
+            self.rows[r][at + 1] = std::mem::take(&mut self.rows[r][at]);
+        }
         for row in &mut self.rows {
             row.remove(at);
         }
@@ -2505,8 +2596,8 @@ impl NoteTable {
             }
         }
         self.merges.retain(|m| m.cols >= 1 && m.rows * m.cols > 1);
-        self.move_marks(|_, c| {
-            let kept = *c != at;
+        self.move_marks(|r, c| {
+            let kept = *c != at || kept.contains(r);
             *c -= usize::from(*c > at);
             kept
         });
@@ -2645,11 +2736,27 @@ impl NoteTable {
         true
     }
 
+    /// Whether the words of `range` together are more than one cell holds.
+    pub fn too_long_joined(&self, range: [usize; 4]) -> bool {
+        let [r0, c0, r1, c1] = range;
+        let rows = self.rows.iter().take(r1 + 1).skip(r0);
+        let cells = rows.flat_map(|row| row.iter().take(c1 + 1).skip(c0));
+        let words: Vec<&str> = cells
+            .map(String::as_str)
+            .filter(|w| !w.is_empty())
+            .collect();
+        cell_too_long(&words.join(" "))
+    }
+
     /// Joins the cells of `range` into one, their words kept in its top-left cell. False
-    /// when it is one cell, or joined cells stick out of it.
+    /// when it is one cell, joined cells stick out of it, or the words would be cut.
     pub fn merge(&mut self, range: [usize; 4]) -> bool {
         let [r0, c0, r1, c1] = range;
-        if r1 >= self.rows.len() || c1 >= self.cols() || (r0 == r1 && c0 == c1) {
+        if r1 >= self.rows.len()
+            || c1 >= self.cols()
+            || (r0 == r1 && c0 == c1)
+            || self.too_long_joined(range)
+        {
             return false;
         }
         if self
@@ -2835,6 +2942,12 @@ impl NoteTable {
                     if nums.is_empty() || nums.len() * 2 < filled.len() {
                         return None;
                     }
+                    // `▲1,000` and `(500)` were left out of the sum without a word, and △ is
+                    // a rise where ▽ stands for the falls: no sum rather than a wrong one.
+                    let falls = filled.iter().any(|s| s.starts_with(['▽', '▼']));
+                    if falls || filled.iter().any(|s| crate::dataprof::unsure_sign(s)) {
+                        return None;
+                    }
                     let sum: f64 = nums.iter().map(|n| n.value).sum();
                     let value = match kind {
                         TableTotal::Sum => sum,
@@ -2951,6 +3064,7 @@ impl NumberLook {
     fn of(cell: &str) -> Option<NumberLook> {
         let value = crate::dataprof::number(cell)?;
         let t = cell.trim();
+        let t = crate::dataprof::accounting_minus(t).unwrap_or(t);
         let prefix = ["₩", "$", "€", "£", "¥"]
             .into_iter()
             .find(|p| t.trim_start_matches(['+', '-']).starts_with(p))
@@ -3188,6 +3302,38 @@ pub struct MemoStyle {
     pub italic: bool,
     pub underline: bool,
     pub strike: bool,
+    /// A table note's cells have sides of their own (`NoteTable::sides`) and do not read this.
+    #[serde(
+        skip_serializing_if = "TextAlign::is_left",
+        deserialize_with = "crate::store::lenient"
+    )]
+    pub align: TextAlign,
+}
+
+/// Where a memo's lines sit between its edges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl TextAlign {
+    pub fn is_left(&self) -> bool {
+        *self == Self::Left
+    }
+}
+
+impl From<TextAlign> for CellAlign {
+    fn from(align: TextAlign) -> Self {
+        match align {
+            TextAlign::Left => Self::Left,
+            TextAlign::Center => Self::Center,
+            TextAlign::Right => Self::Right,
+        }
+    }
 }
 
 impl MemoStyle {
@@ -4314,6 +4460,35 @@ pub fn combined_results(nodes: &[PromptNode]) -> String {
             out.push_str("\n\n");
         }
         out.push_str(&format!("## {}\n{}", node.title, node.output));
+    }
+    out
+}
+
+/// The first `max` characters of the `combined_results` of the nodes in `its`, "…" after
+/// them when that cut anything. Only as much is copied.
+pub fn combined_head(
+    nodes: &[PromptNode],
+    its: &std::collections::HashSet<usize>,
+    max: usize,
+) -> String {
+    let mut ordered: Vec<&PromptNode> = nodes
+        .iter()
+        .filter(|n| its.contains(&n.id) && !n.output.trim().is_empty())
+        .collect();
+    ordered.sort_by_key(|n| n.id);
+    let mut out = String::new();
+    let mut left = max;
+    for (i, node) in ordered.into_iter().enumerate() {
+        let gap = if i > 0 { "\n\n" } else { "" };
+        for part in [gap, "## ", &node.title, "\n", &node.output] {
+            let (kept, cut) = head(part, left);
+            out.push_str(kept);
+            left -= kept.chars().count();
+            if cut {
+                out.push('…');
+                return out;
+            }
+        }
     }
     out
 }

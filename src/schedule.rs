@@ -259,7 +259,7 @@ impl Schedule {
                         }
                         day = day.succ_opt()?;
                     }
-                    let day_start = local_at(day, NaiveTime::MIN)?;
+                    let day_start = day_start(day)?;
                     slot = grid_at_or_after(anchor, step, day_start)?;
                 }
                 self.day_on(slot.date_naive()).then_some(slot)
@@ -515,6 +515,16 @@ pub fn parse_target(date: &str, time: &str, now: DateTime<Local>) -> Option<Date
 }
 
 /// Local time for a date+time. In a DST fold takes the earlier one; in a gap, none.
+/// The first moment of a day. Where the clocks go forward at midnight (Chile, Cuba) a day
+/// has no 00:00, and an interval schedule that looked for it stopped.
+fn day_start(d: NaiveDate) -> Option<DateTime<Local>> {
+    first_hour(|t| local_at(d, t))
+}
+
+fn first_hour<T>(at: impl Fn(NaiveTime) -> Option<T>) -> Option<T> {
+    (0..4).find_map(|h| at(NaiveTime::from_hms_opt(h, 0, 0)?))
+}
+
 fn local_at(d: NaiveDate, t: NaiveTime) -> Option<DateTime<Local>> {
     NaiveDateTime::new(d, t)
         .and_local_timezone(Local)
@@ -536,6 +546,14 @@ pub fn fmt_when(dt: DateTime<Local>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 12-26, C12: a day whose clocks skip midnight starts at its first hour there is.
+    #[test]
+    fn a_day_without_a_midnight_starts_an_hour_later() {
+        let one = NaiveTime::from_hms_opt(1, 0, 0).unwrap();
+        assert_eq!(first_hour(|t| (t >= one).then_some(t)), Some(one));
+        assert_eq!(first_hour(Some), Some(NaiveTime::MIN));
+    }
 
     /// DeepSeek's peaks (weekday 01-04 and 06-10 UTC) push a run to the end of the peak;
     /// other hours and weekends stay. A schedule with the option lands only off-peak.

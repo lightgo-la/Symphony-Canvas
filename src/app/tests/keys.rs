@@ -427,23 +427,23 @@ fn a_key_is_changed_by_pressing_a_new_one() {
     // Ctrl+C comes as a copy, not as a key: refused all the same.
     b.key("Ctrl+C");
     assert!(b.app.keys.capture_note.contains("지정할 수 없습니다"));
-    b.key("F7");
+    b.key("F10");
     assert_eq!(b.app.keys.capture, None);
-    assert_eq!(b.app.config.keymap["new-document"], "F7");
+    assert_eq!(b.app.config.keymap["new-document"], "F10");
     b.key("F1");
     assert!(!b.app.shortcuts_open);
-    b.key("F7");
+    b.key("F10");
     assert!(b.app.new_confirm_open);
     b.app.new_confirm_open = false;
     b.frames(1);
     // Kept in the file, and left out of a shared one.
     let text = b.app.snapshot().to_json().unwrap();
     let back = crate::store::StoredDoc::from_json(&text).unwrap();
-    assert_eq!(back.config.keymap["new-document"], "F7");
+    assert_eq!(back.config.keymap["new-document"], "F10");
     assert!(back.for_sharing().config.keymap.is_empty());
     // Back to the table's keys: not while another command has one of them.
     b.app
-        .set_key(Cmd::Undo, Chord::parse("F9").unwrap())
+        .set_key(Cmd::Undo, Chord::parse("F12").unwrap())
         .unwrap();
     b.app
         .set_key(Cmd::Vars, Chord::parse("Ctrl+Z").unwrap())
@@ -2213,7 +2213,7 @@ fn a_click_elsewhere_stops_picking_a_key() {
         b.app.keys.capture, None,
         "still picking after a click on the canvas"
     );
-    b.key("F7");
+    b.key("F10");
     assert!(b.app.config.keymap.is_empty(), "{:?}", b.app.config.keymap);
     // A click in the window itself keeps it.
     press_key_button(&mut b, Cmd::NewDoc);
@@ -2260,13 +2260,13 @@ fn ctrl_x_while_picking_a_key_cuts_nothing() {
 fn hints_name_the_leader_and_delete_keys_there_are_now() {
     let mut b = Bench::new();
     b.app
-        .set_key(Cmd::Leader, Chord::parse("F6").unwrap())
+        .set_key(Cmd::Leader, Chord::parse("F11").unwrap())
         .unwrap();
     b.app.shortcuts_open = true;
     b.frames(2);
     let (app, frame) = (&mut b.app, &mut b.frame);
     let rows = labels_containing(&b.ctx, "Space", |ctx| app.update(ctx, frame));
-    assert!(rows.iter().any(|l| l == "F6 Space"), "{rows:?}");
+    assert!(rows.iter().any(|l| l == "F11 Space"), "{rows:?}");
     assert!(!rows.iter().any(|l| l == "Space Space"), "{rows:?}");
     b.app.shortcuts_open = false;
     b.app
@@ -2281,8 +2281,8 @@ fn hints_name_the_leader_and_delete_keys_there_are_now() {
     b.app.config.keymap.insert("delete".into(), String::new());
     b.frames(1);
     b.app.confirm_multi_delete = None;
-    b.keys("F6 N X");
-    assert!(b.app.status.contains("F6 N X"), "{}", b.app.status);
+    b.keys("F11 N X");
+    assert!(b.app.status.contains("F11 N X"), "{}", b.app.status);
 }
 
 /// K10: a text box clicked while the palette is open takes the cursor (the palette closes),
@@ -2419,4 +2419,70 @@ fn esc_on_the_run_history_lets_its_records_go() {
     b.key("Escape");
     assert!(!b.app.runctl.history_open);
     assert!(b.app.runctl.history.is_none(), "the records stay in memory");
+}
+
+/// F5, F6 and F7 (run all, run the selection, simple) work while a prompt is typed in, where
+/// Ctrl+Enter, Shift+Enter and S are the box's; F6 and F7 are of the card typed in. The keys
+/// from before still work on the canvas, and none works behind a dialog.
+#[test]
+fn run_and_simple_keys_work_while_typing() {
+    let typing_in = |id: usize, picked: &[usize]| {
+        let mut b = Bench::new();
+        b.app.config.provider = crate::store::Provider::Mock;
+        b.pick(picked);
+        let field = egui::Id::unique(("card-prompt", id));
+        b.ctx.memory_mut(|m| m.request_focus(field));
+        b.frames(2);
+        assert!(crate::app::text_focused(&b.ctx), "setup: not typing");
+        b.key("End");
+        b.text("새 글");
+        assert!(node(&b, id).prompt.contains("새 글"), "setup: not typed");
+        b
+    };
+    let queue = |b: &Bench| {
+        let mut q = b.app.batch.queue().to_vec();
+        q.sort_unstable();
+        q
+    };
+    let mut b = typing_in(1, &[]);
+    b.key("F5");
+    assert_eq!(queue(&b), [1, 2, 3, 4], "{}", b.app.status);
+    // Another card is the selection: the one typed in is run, not that one.
+    let mut b = typing_in(1, &[4]);
+    b.key("F6");
+    assert_eq!((queue(&b), b.picked()), (vec![1], vec![1]));
+    // It is one of the selection: all of it is run.
+    let mut b = typing_in(1, &[1, 4]);
+    b.key("F6");
+    assert_eq!(queue(&b), [1, 4]);
+    let mut b = typing_in(1, &[]);
+    b.key("F7");
+    assert!(node(&b, 1).prompt_only && !node(&b, 2).prompt_only);
+    b.key("F7");
+    assert!(!node(&b, 1).prompt_only, "again for the whole card");
+    // On the canvas, both keys of each.
+    for (key, ids) in [
+        ("Ctrl+Enter", vec![1, 2, 3, 4]),
+        ("F5", vec![1, 2, 3, 4]),
+        ("Shift+Enter", vec![2]),
+        ("F6", vec![2]),
+    ] {
+        let mut b = Bench::new();
+        b.app.config.provider = crate::store::Provider::Mock;
+        b.pick(&[2]);
+        b.key(key);
+        assert_eq!(queue(&b), ids, "{key}: {}", b.app.status);
+    }
+    for key in ["S", "F7"] {
+        let mut b = Bench::new();
+        b.pick(&[2]);
+        b.key(key);
+        assert!(node(&b, 2).prompt_only, "{key}");
+    }
+    let mut b = Bench::new();
+    b.pick(&[2]);
+    b.app.show_settings = true;
+    b.frames(2);
+    b.keys("F5 F6 F7");
+    assert!(!b.app.batch.is_active() && !node(&b, 2).prompt_only);
 }

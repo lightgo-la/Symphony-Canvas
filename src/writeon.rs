@@ -20,6 +20,8 @@ pub(crate) struct WriteOn {
     stop: Arc<AtomicBool>,
     started: Instant,
     limit: Duration,
+    /// When the rest last said anything (None: the limit is the node's own, kept strictly).
+    heard: Option<Arc<crate::retry::Heard>>,
 }
 
 impl WriteOn {
@@ -28,6 +30,7 @@ impl WriteOn {
         from: String,
         stop: Arc<AtomicBool>,
         limit: Duration,
+        heard: Option<Arc<crate::retry::Heard>>,
     ) -> Self {
         Self {
             rx,
@@ -35,6 +38,7 @@ impl WriteOn {
             stop,
             started: Instant::now(),
             limit,
+            heard,
         }
     }
 }
@@ -244,7 +248,8 @@ impl App {
         for (id, job) in &self.write_on {
             match job.rx.try_recv() {
                 Ok(got) => done.push((*id, got)),
-                Err(mpsc::TryRecvError::Empty) if job.started.elapsed() <= job.limit => {}
+                Err(mpsc::TryRecvError::Empty)
+                    if !crate::retry::out_of_time(job.started, job.limit, job.heard.as_ref()) => {}
                 Err(mpsc::TryRecvError::Empty) => {
                     done.push((*id, JobResult::Error(crate::run::JobError::Timeout)));
                 }

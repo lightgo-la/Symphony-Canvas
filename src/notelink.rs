@@ -1,9 +1,11 @@
 //! Notes as sources: a table, a text, a memo or a picture on the canvas linked into a node,
 //! which is sent what it holds as if it were an earlier node's answer.
 //!
-//! Notes have numbers of their own (a node and a note can both be 3), and a deleted note's
-//! number is used again. So a node keeps its notes apart from its inputs (`note_inputs`),
-//! and a link to a note that is gone is dropped at once (`feed_notes`).
+//! Notes have numbers of their own (a node and a note can both be 3), so a node keeps its
+//! notes apart from its inputs (`note_inputs`). A deleted note's number is not used again
+//! (`App::new_note_id`); before 12-26 it was, and a version saved then may name another note
+//! by it (`Version::note_ids`). A link to a note that is gone is dropped at once
+//! (`feed_notes`).
 
 use crate::i18n::{Lang, t};
 use crate::node::{CanvasNote, PORT_HIT, PromptNode, out_port};
@@ -59,7 +61,7 @@ impl NoteFeed {
                 if blank {
                     String::new()
                 } else {
-                    tb.to_markdown()
+                    markdown_of(note.id, tb)
                 }
             }
             _ => note.text.clone(),
@@ -73,8 +75,41 @@ impl NoteFeed {
     }
 }
 
+/// A table as Markdown, made again only when the table changed: asked for every frame and
+/// for each node that starts, a big one took 1.4 ms each time.
+fn markdown_of(id: usize, table: &crate::node::NoteTable) -> String {
+    type Made = std::collections::HashMap<usize, (crate::node::NoteTable, String)>;
+    thread_local! {
+        static MADE: std::cell::RefCell<Made> = Default::default();
+    }
+    MADE.with_borrow_mut(|made| {
+        if let Some((of, text)) = made.get(&id)
+            && of == table
+        {
+            return text.clone();
+        }
+        // Tables of canvases long closed do not stay.
+        if made.len() >= 64 {
+            made.clear();
+        }
+        let text = table.to_markdown();
+        made.insert(id, (table.clone(), text.clone()));
+        text
+    })
+}
+
 /// Gives each node what its notes hold now, and drops its links to notes that are gone.
 pub(crate) fn feed_notes(nodes: &mut [PromptNode], notes: &[CanvasNote], lang: Lang) {
+    // This runs every frame: a note is read once for all the cards it goes to, and copied
+    // only into those where it is new.
+    let linked: std::collections::HashSet<usize> =
+        nodes.iter().flat_map(|n| &n.note_inputs).copied().collect();
+    let feeds: std::collections::HashMap<usize, NoteFeed> = if linked.is_empty() {
+        Default::default()
+    } else {
+        let mine = notes.iter().filter(|n| linked.contains(&n.id));
+        mine.map(|n| (n.id, NoteFeed::of(n, lang))).collect()
+    };
     for node in nodes {
         if node.note_inputs.is_empty() {
             if !node.note_feed.is_empty() {
@@ -84,15 +119,10 @@ pub(crate) fn feed_notes(nodes: &mut [PromptNode], notes: &[CanvasNote], lang: L
         }
         let mut seen = std::collections::HashSet::new();
         node.note_inputs
-            .retain(|id| notes.iter().any(|n| n.id == *id) && seen.insert(*id));
-        let feed: Vec<NoteFeed> = node
-            .note_inputs
-            .iter()
-            .filter_map(|id| notes.iter().find(|n| n.id == *id))
-            .map(|n| NoteFeed::of(n, lang))
-            .collect();
-        if *node.note_feed != feed {
-            node.note_feed = Arc::new(feed);
+            .retain(|id| feeds.contains_key(id) && seen.insert(*id));
+        let feed = || node.note_inputs.iter().filter_map(|id| feeds.get(id));
+        if !node.note_feed.iter().eq(feed()) {
+            node.note_feed = Arc::new(feed().cloned().collect());
         }
     }
 }
@@ -131,6 +161,13 @@ pub(crate) fn takes_note(node: &PromptNode, note: &CanvasNote) -> bool {
 impl App {
     pub(crate) fn refresh_note_feeds(&mut self) {
         feed_notes(&mut self.nodes, &self.notes, self.config.lang);
+    }
+
+    /// The same for one node, about to start.
+    pub(crate) fn refresh_note_feed_of(&mut self, id: usize) {
+        if let Some(i) = self.nodes.iter().position(|n| n.id == id) {
+            feed_notes(&mut self.nodes[i..=i], &self.notes, self.config.lang);
+        }
     }
 
     /// The note being linked, while one is.
@@ -236,16 +273,40 @@ impl App {
             return;
         }
         let name = crate::attach::file_name(path);
-        let limit = crate::attach::max_bytes(path);
-        let read = crate::attach::read_capped(std::path::Path::new(path), limit)
-            .and_then(|b| crate::attach::text_of(path, &b))
-            .and_then(|text| {
-                if text.chars().count() > MAX_NOTE_CHARS {
-                    Err("파일이 너무 큽니다".to_string())
-                } else {
-                    Ok(text.replace("\r\n", "\n"))
-                }
-            });
+        let path = path.to_string();
+        let read = move || {
+            let limit = crate::attach::max_bytes(&path);
+            crate::attach::read_capped(std::path::Path::new(&path), limit)
+                .and_then(|b| crate::attach::text_of(&path, &b))
+                .and_then(|text| {
+                    if text.chars().count() > MAX_NOTE_CHARS {
+                        Err("파일이 너무 큽니다".to_string())
+                    } else {
+                        Ok(text.replace("\r\n", "\n"))
+                    }
+                })
+        };
+        if cfg!(test) {
+            self.note_from_file(&name, read(), at);
+            return;
+        }
+        // On a thread: a workbook of 50 MB held the window while it was read.
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::aside::spawn("dropped-file", move || {
+            let _ = tx.send(read());
+        });
+        self.status = t(lang, "파일을 여는 중…").to_string();
+        self.text_drops.push((name, at, rx));
+    }
+
+    /// The words of a dropped file as a note, or why there are none.
+    pub(crate) fn note_from_file(
+        &mut self,
+        name: &str,
+        read: Result<String, String>,
+        at: Option<[f32; 2]>,
+    ) {
+        let lang = self.config.lang;
         match read {
             Ok(text) => {
                 let id = self.add_note(at);
@@ -255,7 +316,7 @@ impl App {
                 }
                 self.note_focus = None;
                 self.status =
-                    t(lang, "글 파일을 메모지로 가져왔습니다: {name}").replace("{name}", &name);
+                    t(lang, "글 파일을 메모지로 가져왔습니다: {name}").replace("{name}", name);
             }
             Err(e) => {
                 self.status = format!("{name}: {}", crate::i18n::translated(lang, &e));

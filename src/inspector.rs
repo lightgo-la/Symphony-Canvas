@@ -535,6 +535,8 @@ impl App {
         let mut bits: Vec<Edit> = Vec::new();
         let mut acts: Vec<Act> = Vec::new();
         let (mut armed, mut typed, mut gesture) = (false, false, false);
+        let mut video_act = None;
+        let video_aids = self.video_aids();
         // A section a chip led to last frame: it opens and comes into view now.
         let jump = self.insp_jump.take();
         ui.scope(|ui| {
@@ -783,6 +785,25 @@ impl App {
                     } else {
                         place.knowledge(ui, node, &mut did);
                     }
+                    if node.mode == NodeMode::WebVideo {
+                        let mut panel = crate::webvideo_ui::Panel {
+                            at: "insp",
+                            scale: 1.0,
+                            lang,
+                            eyes: crate::webvideo_ui::eyes(node, &self.config, video_aids),
+                            videos: &mut self.videos,
+                        };
+                        let link = panel.link(ui, node, f32::INFINITY);
+                        video_act = panel.reader(ui, node);
+                        let part = panel.part(ui, node);
+                        let script = panel.script(ui, node);
+                        armed |= link.armed || part.armed || script.armed;
+                        if link.typed || part.typed || script.typed {
+                            typed = true;
+                            self.touched.insert(sel);
+                            self.dirty = true;
+                        }
+                    }
                     let (prompt, _) = long_text(
                         ui,
                         Id::unique(("insp-prompt", sel)),
@@ -854,6 +875,9 @@ impl App {
                         node.mode,
                         crate::node::NodeMode::SystemWrite | crate::node::NodeMode::FileWrite
                     ) {
+                        if node.mode == NodeMode::SystemWrite && node.form_file.is_none() {
+                            ui.label(subtle(t(lang, crate::speech_ui::MARKED)));
+                        }
                         // The button first, at the right: a file's name takes what is left.
                         egui::Sides::new().shrink_left().truncate().show(
                             ui,
@@ -1005,6 +1029,9 @@ impl App {
         let released = ui.ctx().input(|i| i.pointer.any_released());
         let clicked = self.take_press_changes(released);
         self.settle_text_undo(armed, typed);
+        if let (Some(sel), Some(act)) = (sel, video_act) {
+            self.video_act(sel, act);
+        }
         if gesture || !bits.is_empty() || !clicked.is_empty() {
             self.push_undo_clicked(&clicked);
         }

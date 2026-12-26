@@ -205,7 +205,27 @@ impl App {
             if !spec.repeat {
                 self.keys.held = Some(key);
             }
+            if matches!(spec.cmd, Cmd::RunSelected | Cmd::Simple) {
+                self.pick_card_typed_in(ctx);
+            }
             self.run_command(spec.cmd, true);
+        }
+    }
+
+    /// The card whose prompt has the cursor becomes the selection, unless it is in it: a
+    /// click into a prompt does not pick its card, and another one picked before was run.
+    fn pick_card_typed_in(&mut self, ctx: &egui::Context) {
+        let Some(focused) = ctx.memory(|m| m.focused()) else {
+            return;
+        };
+        let typed_in = self
+            .nodes
+            .iter()
+            .map(|n| n.id)
+            .find(|id| egui::Id::unique(("card-prompt", *id)) == focused);
+        if let Some(id) = typed_in.filter(|id| !self.selected.contains(id)) {
+            self.selected.clear();
+            self.selected.insert(id);
         }
     }
 
@@ -251,6 +271,9 @@ impl App {
             // before this): it also switched the selected card off (12-23, u1).
             let cells = self.table_sel.is_some() || self.note_cell_focus;
             return free && !cells && !egui::Popup::is_any_open(ctx);
+        }
+        if chord.is_function_key() && spec.cmd.while_typing() {
+            return !self.modal_open();
         }
         match spec.scope {
             Scope::Always => true,

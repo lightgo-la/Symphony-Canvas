@@ -8,3 +8,11 @@ embedded fonts. Their copyright notices, license elections, source pointers,
 and full license texts are provided in THIRD_PARTY_NOTICES.txt.
 
 The app icon (the letter S with a treble clef) was generated with AI.
+
+This product was developed with reference to Hancom's published documentation
+of the HWP document file (.hwp):
+본 제품은 한컴의 HWP 문서 파일(.hwp) 공개 문서를 참고하여 개발하였습니다.
+
+Notes on copyright, AI-generated results and personal data are in
+src/legal/en.md (English) and src/legal/ko.md (Korean), and in the program
+under About.

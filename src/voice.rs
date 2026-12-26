@@ -429,8 +429,10 @@ impl VoiceJob {
                 .flatten()
                 .find_map(|p| p["inlineData"]["data"].as_str())
                 .and_then(crate::mcpwire::decode_base64);
-            let Some(wav) = wav.filter(|w| !w.is_empty()) else {
-                let why = gemini_refusal(&v).unwrap_or_else(|| "NO_AUDIO".to_string());
+            // Sound that came and a reason it stopped (`OTHER`): not the whole of it.
+            let refused = gemini_refusal(&v);
+            let Some(wav) = wav.filter(|w| !w.is_empty() && refused.is_none()) else {
+                let why = refused.unwrap_or_else(|| "NO_AUDIO".to_string());
                 let e = JobError::Refused(format!("소리를 만들지 않았습니다 ({why})"));
                 return Err(failed(e, used));
             };
@@ -499,6 +501,23 @@ mod tests {
         assert_eq!(u.output, 250 * sent.len() as u64);
         let want = crate::pricing::cost(MODELS[0], &u, chrono::Utc::now());
         assert!(want.is_some_and(|c| c > 0.0) && out.cost == want);
+    }
+
+    #[test]
+    fn a_made_voice_says_that_it_is_one() {
+        let fake = Fake::start(|_| Reply::json(200, said()));
+        let j = Reader::Gemini(job(&fake.base, "안녕하세요."));
+        let stem = crate::media::unique_stem("audio_ai");
+        let (each, going) = (Duration::from_secs(20), Default::default());
+        let made = crate::run::make_paid_speech(&j, &stem, each, &going, &|_, _| {});
+        let crate::run::JobResult::Priced { text, .. } = made else {
+            panic!("no voice was made");
+        };
+        let file = std::fs::read(&text).unwrap();
+        std::fs::remove_file(&text).unwrap();
+        assert!(crate::aimark::tests::says("wav", &file));
+        let long = speech::wav_info_bytes(&file).unwrap().seconds();
+        assert!((long - 0.2).abs() < 1e-6, "{long}");
     }
 
     #[test]

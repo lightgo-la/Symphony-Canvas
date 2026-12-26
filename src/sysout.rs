@@ -959,20 +959,28 @@ pub fn save_all(
     title: &str,
     design: &crate::reportdesign::Design,
 ) -> Result<String, String> {
-    save_all_form(lang, paths, text, title, design, None)
+    save_all_form(lang, paths, text, title, design, (None, false))
 }
 
 /// `save_all` with the node's company form: each file of the form's kind is the form
-/// filled in from `text` (`formfill`).
+/// filled in from `text` (`formfill`), with the form's own properties. `ai`: an AI wrote the
+/// text, and every other file says so in its properties (`aimark`).
 pub fn save_all_form(
     lang: crate::i18n::Lang,
     paths: &[PathBuf],
     text: &str,
     title: &str,
     design: &crate::reportdesign::Design,
-    form: Option<&str>,
+    (form, ai): (Option<&str>, bool),
 ) -> Result<String, String> {
     let media = own_media(text);
+    let own = |path: &Path, bytes: Vec<u8>| {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        match ai {
+            true => write(path, &crate::aimark::marked(ext, bytes)),
+            false => write(path, &bytes),
+        }
+    };
     if let Some(form) = form
         && media.is_none()
         && !paths.iter().any(|p| crate::formfill::fills(form, p))
@@ -992,7 +1000,7 @@ pub fn save_all_form(
             // Laid out by the app: a model's HTML, SVG or XHTML kept as written ran its
             // scripts when opened, and what the model wrote may come from a web page.
             (None, _) => crate::filegen::render_as_text(lang, path, text, title, design)
-                .and_then(|bytes| write(path, &bytes)),
+                .and_then(|bytes| own(path, bytes)),
         };
         match made {
             Ok(done) => {

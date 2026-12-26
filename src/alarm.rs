@@ -123,7 +123,7 @@ pub fn post_json(url: &str, bearer: Option<&str>, body: &serde_json::Value) -> R
     // reqwest errors print their URL, and the Telegram bot token and Discord webhook
     // secret live in the URL: strip it before the message reaches the screen.
     req.send()
-        .map_err(|e| format!("전송 실패: {}", e.without_url()))?
+        .map_err(|e| format!("전송 실패: {}", crate::http::why(&e)))?
         .error_for_status()
         .map_err(|e| format!("서버 오류: {}", e.without_url()))?;
     Ok(())

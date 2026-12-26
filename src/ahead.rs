@@ -31,6 +31,11 @@ const PAGE: u64 = 2_000;
 const FIGURES: u64 = 900;
 /// Tokens of one picture sent along.
 const PICTURE: u64 = 1_500;
+/// Tokens of a scene of a video (a small picture), of a second of talk written down, and of
+/// the record an AI writes of a video.
+const SCENE: u64 = 500;
+const TALK: u64 = 4;
+const RECORD: u64 = 1_500;
 /// Tokens a provider's own web search adds to the request it is made in.
 const OWN_SEARCH: u64 = 6_000;
 /// Tokens a tool's answer adds to an agent's conversation, and the call that asked for it.
@@ -387,7 +392,7 @@ impl App {
 
     /// Runs one card for the person who pressed its button.
     pub(crate) fn run_card(&mut self, id: usize) {
-        if !self.held_for_blanks(&[id]) {
+        if !self.held_for_blanks(&[id]) && !self.run_after_videos(&[id]) {
             self.spawn_generate(id);
         }
     }
@@ -486,6 +491,9 @@ impl App {
                 est.searches += 1;
             }
             if let Some(guess) = self.guess_embedding(node, &sent) {
+                est.add(guess, canvas.node_of(id));
+            }
+            for guess in self.guess_video(node) {
                 est.add(guess, canvas.node_of(id));
             }
             hands_on.insert(id, answers);
@@ -692,6 +700,20 @@ impl App {
         match node.mode {
             NodeMode::WebSearch | NodeMode::WebAnswer => u64::from(cfg.search_max) * HIT,
             NodeMode::WebCrawl => u64::from(cfg.crawl_max_pages) * PAGE,
+            NodeMode::WebVideo => {
+                use crate::webvideo::Gets;
+                let eyes = self.eyes_of(node, self.video_aids());
+                let script = rough_tokens(&node.video.script);
+                match crate::webvideo::gets(node, &eyes) {
+                    Some(Gets::Video) => node.video.tokens() + script,
+                    Some(Gets::Words) => PAGE,
+                    Some(Gets::Script) => script,
+                    Some(Gets::Told(_)) => RECORD,
+                    Some(Gets::Scenes) => self.scene_tokens(node, &eyes),
+                    Some(Gets::Speech) => node.video.likely_seconds() * TALK,
+                    _ => 0,
+                }
+            }
             // Passages end at a paragraph: about half of what they may hold.
             NodeMode::Knowledge | NodeMode::KnowledgeAnswer => {
                 let size = self
@@ -705,6 +727,64 @@ impl App {
             }
             _ => 0,
         }
+    }
+
+    /// Tokens a video's scenes come to, with what is said in it.
+    fn scene_tokens(&self, node: &PromptNode, eyes: &crate::videowatch::Eyes) -> u64 {
+        let seconds = node.video.likely_seconds();
+        let scenes = crate::videowatch::scene_count(seconds as f64, eyes.scenes()) as u64;
+        let talk = match (rough_tokens(&node.video.script), eyes.hears) {
+            (0, true) => seconds * TALK,
+            (script, _) => script,
+        };
+        scenes * SCENE + talk
+    }
+
+    /// What is paid on the way to a video node's own AI: the one that watches it for it, and
+    /// the speech engine.
+    fn guess_video(&self, node: &PromptNode) -> Vec<NodeGuess> {
+        use crate::webvideo::{Eye, Gets};
+        let mut out = Vec::new();
+        if node.mode != NodeMode::WebVideo {
+            return out;
+        }
+        let eyes = self.eyes_of(node, self.video_aids());
+        let gets = crate::webvideo::gets(node, &eyes);
+        let guess = NodeGuess {
+            id: node.id,
+            calls: 1,
+            from_records: true,
+            ..Default::default()
+        };
+        if let Some(Gets::Told(eye)) = gets {
+            let (model, input) = match eye {
+                Eye::Gemini => (self.config.model_for(Provider::Gemini), node.video.tokens()),
+                Eye::Flash => (
+                    crate::llm::DEEPSEEK_EYES.to_string(),
+                    self.scene_tokens(node, &eyes),
+                ),
+            };
+            let told = NodeGuess {
+                model,
+                input,
+                output: RECORD,
+                ..guess.clone()
+            };
+            out.push(told.priced(chrono::Utc::now()));
+        }
+        let listens = matches!(
+            gets,
+            Some(Gets::Scenes | Gets::Speech | Gets::Told(Eye::Flash))
+        );
+        if listens
+            && eyes.hears
+            && node.video.script.trim().is_empty()
+            && let Some(ears) = self.video_ears()
+        {
+            let long = node.video.known_seconds().map(|s| s as f64);
+            out.push(ears.guess(guess, long, None, &ears.gemini_model));
+        }
+        out
     }
 
     /// Whether the node asks a search service that bills by the search (its price is the
@@ -876,7 +956,7 @@ impl App {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        crate::aside::spawn("count-tokens", move || {
             let counted: Vec<(usize, u64)> = asks
                 .into_iter()
                 .filter_map(|(id, client, req)| match client.count_tokens(&req) {

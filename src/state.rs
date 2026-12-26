@@ -25,6 +25,12 @@ const PASTE_MAX: usize = 20_000;
 const BIG_CANVAS: usize = 1_000;
 /// Bytes from which a canvas file is read aside.
 const OPEN_ASIDE_FROM: u64 = 4 << 20;
+/// A dropped text file being read: its name, where its note goes, its words.
+type TextDrop = (
+    String,
+    Option<[f32; 2]>,
+    std::sync::mpsc::Receiver<Result<String, String>>,
+);
 /// A canvas file being read, and what comes of it.
 type Opening = (
     std::path::PathBuf,
@@ -52,11 +58,16 @@ pub(crate) type CanvasSave = std::sync::mpsc::Receiver<Result<(String, [u32; 2])
 /// a hundred version files, or a whole index, at 30 frames a second while a run went on.
 pub(crate) struct Recent<T> {
     got: Option<(Instant, String, std::sync::Arc<T>)>,
+    /// On its way from a thread, and what for (see `aside`).
+    making: Option<(String, std::sync::mpsc::Receiver<T>)>,
 }
 
 impl<T> Default for Recent<T> {
     fn default() -> Self {
-        Self { got: None }
+        Self {
+            got: None,
+            making: None,
+        }
     }
 }
 
@@ -78,6 +89,45 @@ impl<T> Recent<T> {
         }
     }
 
+    /// `get` for what takes long to make: made on a thread, the window showing what it had
+    /// for `key` until then (None: nothing yet).
+    pub(crate) fn aside(
+        &mut self,
+        key: &str,
+        ttl: Duration,
+        ctx: &egui::Context,
+        make: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<std::sync::Arc<T>>
+    where
+        T: Send + 'static,
+    {
+        if cfg!(test) {
+            return Some(self.get(key, ttl, make));
+        }
+        if let Some((k, rx)) = &self.making {
+            match rx.try_recv() {
+                Ok(v) => {
+                    self.got = Some((Instant::now(), k.clone(), std::sync::Arc::new(v)));
+                    self.making = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.making = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let had = self.got.as_ref().filter(|(_, k, _)| k == key);
+        let fresh = had.is_some_and(|(at, ..)| at.elapsed() < ttl);
+        if !fresh && self.making.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ctx.clone();
+            crate::aside::spawn("side-window", move || {
+                let _ = tx.send(make());
+                ctx.request_repaint();
+            });
+            self.making = Some((key.to_string(), rx));
+        }
+        had.map(|(_, _, v)| v.clone())
+    }
+
     /// What is kept now, however old.
     #[cfg(test)]
     pub(crate) fn peek(&self) -> Option<&T> {
@@ -87,6 +137,7 @@ impl<T> Recent<T> {
     /// Made again on the next look (what it came from just changed).
     pub(crate) fn clear(&mut self) {
         self.got = None;
+        self.making = None;
     }
 }
 
@@ -128,6 +179,9 @@ pub(crate) struct BlueprintRequest {
 
 /// A plan shown before it goes on the canvas: nodes can be left out and edited.
 pub(crate) struct BlueprintPreview {
+    /// One for each plan: its boxes are its own. A revised plan that came while the keyboard
+    /// was in one got the plan before back with Ctrl+Z.
+    pub(crate) serial: u64,
     /// The description it was made from (sent again with a revision request).
     pub(crate) desc: String,
     pub(crate) plan: crate::blueprint::BlueprintPlan,
@@ -142,6 +196,38 @@ pub(crate) struct BlueprintPreview {
 pub(crate) const AUTOSAVE_IN_RUN: Duration = Duration::from_secs(5);
 /// The longest it waits for a canvas whose writes are slow.
 pub(crate) const AUTOSAVE_IN_RUN_MAX: Duration = Duration::from_secs(60);
+/// The same outside a run, for a change and for a move of the view alone.
+const AUTOSAVE_EDIT: Duration = Duration::from_millis(500);
+const AUTOSAVE_EDIT_MAX: Duration = Duration::from_secs(15);
+const AUTOSAVE_VIEW: Duration = Duration::from_secs(3);
+
+/// Bytes of text from which "save" writes the document on a thread of its own.
+const SAVE_ASIDE_FROM: usize = 1 << 20;
+
+/// Most undo steps, how much text they may hold together, and the steps kept whatever
+/// they hold.
+const UNDO_STEPS: usize = 50;
+const UNDO_BYTES: usize = 200 << 20;
+const UNDO_KEPT: usize = 5;
+
+/// What writing a document file came to: where a newer build's file was kept.
+type DocWritten = Result<Option<std::path::PathBuf>, String>;
+
+/// A document file being written, and what to put back should it fail.
+pub(crate) struct DocSave {
+    path: std::path::PathBuf,
+    /// The file and the id the document had before.
+    before: String,
+    old_id: String,
+    forked: bool,
+    /// All of it is this app's own (see `writes_back_held_files`).
+    own: bool,
+    /// The app's copy had changes to write too.
+    was_dirty: bool,
+    done: Option<std::sync::mpsc::Receiver<DocWritten>>,
+    /// Asked for once more meanwhile.
+    again: bool,
+}
 
 /// Snapshot for undoing structural changes (excludes text typing).
 #[derive(Clone)]
@@ -189,6 +275,8 @@ pub(crate) struct SnapNodes {
     nodes: Vec<std::sync::Arc<PromptNode>>,
     /// Per card, in order: output and earlier output.
     texts: Vec<(std::sync::Arc<str>, Option<std::sync::Arc<str>>)>,
+    /// Bytes of text in them that the undo step before does not share (`App::undo_add`).
+    alone: usize,
 }
 
 impl SnapNodes {
@@ -235,7 +323,46 @@ impl SnapNodes {
             node.prev_output = prev_out;
             kept.push(card);
         }
-        SnapNodes { nodes: kept, texts }
+        SnapNodes {
+            nodes: kept,
+            texts,
+            alone: 0,
+        }
+    }
+
+    /// Bytes of text these cards hold that `prev`'s do not hold already.
+    fn bytes_beside(&self, prev: Option<&SnapNodes>) -> usize {
+        use std::sync::Arc;
+        // Mostly the same cards in the same places; looked up only where they are not.
+        let mut by_id: Option<HashMap<usize, usize>> = None;
+        let mut total = 0;
+        for (i, (card, (output, earlier))) in self.nodes.iter().zip(&self.texts).enumerate() {
+            let at = prev.and_then(|p| match p.nodes.get(i) {
+                Some(n) if n.id == card.id => Some(i),
+                _ => by_id
+                    .get_or_insert_with(|| {
+                        p.nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect()
+                    })
+                    .get(&card.id)
+                    .copied(),
+            });
+            let old = at.zip(prev).map(|(i, p)| (&p.nodes[i], &p.texts[i]));
+            let held = |text: &Arc<str>| {
+                old.is_some_and(|(_, (o, e))| {
+                    Arc::ptr_eq(o, text) || e.as_ref().is_some_and(|e| Arc::ptr_eq(e, text))
+                })
+            };
+            if !held(output) {
+                total += output.len();
+            }
+            if let Some(e) = earlier.as_ref().filter(|e| !held(e)) {
+                total += e.len();
+            }
+            if !old.is_some_and(|(n, _)| Arc::ptr_eq(n, card)) {
+                total += std::mem::size_of::<PromptNode>() + card.prompt.len();
+            }
+        }
+        total
     }
 
     /// Whether `nodes` are these cards, outputs and all.
@@ -276,7 +403,8 @@ impl SnapNodes {
             }
         }
         for n in &self.nodes {
-            for path in [&n.image_path, &n.audio_path].into_iter().flatten() {
+            let files = [&n.image_path, &n.audio_path, &n.form_file];
+            for path in files.into_iter().flatten().chain(&n.attachments) {
                 out.push(path.as_str().into());
             }
         }
@@ -503,8 +631,9 @@ pub(crate) enum ResultsWinFilter {
     Errors,
 }
 
-/// An MCP skill's SKILL.md read after approval: ((name, server), text or error).
-pub(crate) type SkillFetch = ((String, String), Result<String, String>);
+/// An MCP skill's SKILL.md read after approval: ((name, server), whether it was approved
+/// before and is only read again, text or error).
+pub(crate) type SkillFetch = ((String, String), bool, Result<String, String>);
 
 pub struct App {
     pub(crate) nodes: Vec<PromptNode>,
@@ -512,6 +641,8 @@ pub struct App {
     pub(crate) status: String,
     pub(crate) canvas: [f32; 2],
     pub(crate) config: AppConfig,
+    /// The web videos asked about, and the one that plays.
+    pub(crate) videos: crate::webvideo_ui::Videos,
     /// Session key. Kept in memory only. Never save or serialize it.
     pub(crate) session_key: String,
     /// Session keys of the providers that are not active (memory only, like `session_key`).
@@ -541,6 +672,24 @@ pub struct App {
     pub(crate) autosave_cards: Option<SnapNodes>,
     /// Autosaves started: what was kept changed since a number was seen.
     pub(crate) save_gen: u64,
+    /// The cards as last taken for an undo step or a save, the texts of which the next one
+    /// shares: a press on the canvas right after opening a document or a run copied every
+    /// answer (54 ms at 5,000 cards), and the next press did again.
+    last_cards: Option<SnapNodes>,
+    /// The app's own copy lacks something that is no change to the canvas: where the view
+    /// is, which file it is in, the words of an open edit window.
+    pub(crate) copy_behind: bool,
+    /// The document file being written aside, and the one this session wrote last (as it
+    /// was then: nobody else's words are in it).
+    doc_save: Option<DocSave>,
+    doc_wrote: Option<(std::path::PathBuf, [u64; 2])>,
+    /// Closing was called off: why the canvas could not be saved. And: close all the same.
+    pub(crate) close_failed: Option<String>,
+    pub(crate) close_anyway: bool,
+    /// Canvases another took the place of, being written aside.
+    pub(crate) keeping: Vec<std::thread::JoinHandle<Result<(), String>>>,
+    /// The open edit window's words as last kept (see `App::tend_draft`).
+    pub(crate) draft: Option<crate::closing::Draft>,
     /// Node thumbnail texture cache: id -> (path, handle).
     pub(crate) node_textures: crate::nodeimage::NodeImages,
     /// Picture notes' textures, by note id (decoded sharper than a card's).
@@ -564,6 +713,8 @@ pub struct App {
     pub(crate) show_minimap: bool,
     /// Last error per MCP server.
     pub(crate) mcp_errors: HashMap<String, String>,
+    /// When a server to connect by itself is tried next, by name (see `App::keep_connected`).
+    pub(crate) mcp_again: HashMap<String, crate::run::Reconnect>,
     /// Screen rect of the central canvas. Refreshed every frame to keep nodes inside.
     pub(crate) central_rect: Option<[f32; 4]>,
     /// Canvas zoom factor + pan offset (screen px).
@@ -620,6 +771,8 @@ pub struct App {
     pub(crate) keys: crate::keyui::KeyUi,
     /// Third-party open-source and embedded font notices window.
     pub(crate) notices_open: bool,
+    /// It shows the notes on use and privacy, not the licenses.
+    pub(crate) notices_use: bool,
     pub(crate) notices_filter: String,
     /// The status message as last drawn, and since when: it fades once old.
     pub(crate) status_seen: String,
@@ -652,6 +805,8 @@ pub struct App {
     pub(crate) feedback_open: bool,
     /// A file being read aside, to be opened when it is there.
     pub(crate) opening: Option<Opening>,
+    /// Text files dropped on the canvas, being read (see `App::drop_text_file`).
+    pub(crate) text_drops: Vec<TextDrop>,
     /// Heights of the blueprint preview's rows last drawn, by row (see
     /// `blueprint_preview_ui`).
     pub(crate) blueprint_row_heights: HashMap<usize, f32>,
@@ -900,6 +1055,8 @@ pub struct App {
     pub(crate) live_ai: crate::liveai::LiveAi,
     /// The assistant: its widget and the conversation about this document.
     pub(crate) assist: crate::assist::Assist,
+    /// The small window on the desktop that asks and runs with this one out of the way.
+    pub(crate) widget: crate::deskwidget::Widget,
     /// Settings' part about the size of made pictures and sounds, and clearing them out.
     pub(crate) tidy: crate::tidy::Tidy,
     /// What the About window knows of the newest release.
@@ -907,6 +1064,12 @@ pub struct App {
     /// That release on its way in, and whether the app starts again once it is.
     pub(crate) update: crate::selfupdate::Update,
     pub(crate) update_restart: bool,
+    /// The person pressed "get it": it goes in though the switch is off.
+    pub(crate) update_asked: bool,
+    /// A suite with very many paid calls, or a skill's trigger check, asked for once: a
+    /// second press starts it.
+    pub(crate) suite_armed: Option<(usize, std::time::Instant)>,
+    pub(crate) trigger_armed: Option<(String, std::time::Instant)>,
     /// The exe a test lets it change.
     #[cfg(test)]
     pub(crate) update_exe: Option<std::path::PathBuf>,
@@ -985,6 +1148,14 @@ impl App {
             touched: std::collections::HashSet::new(),
             autosave_cards: None,
             save_gen: 0,
+            last_cards: None,
+            copy_behind: false,
+            doc_save: None,
+            doc_wrote: None,
+            close_failed: None,
+            close_anyway: false,
+            keeping: Vec::new(),
+            draft: None,
             node_textures: Default::default(),
             note_textures: crate::nodeimage::NodeImages::with_side(crate::nodeimage::CANVAS_SIDE),
             open_ctx: std::collections::HashSet::new(),
@@ -997,6 +1168,7 @@ impl App {
             show_about: false,
             show_minimap: true,
             mcp_errors: HashMap::new(),
+            mcp_again: HashMap::new(),
             central_rect: None,
             zoom: 1.0,
             scroll_zones: HashMap::new(),
@@ -1022,6 +1194,7 @@ impl App {
             table_typed: false,
             keys: crate::keyui::KeyUi::default(),
             notices_open: false,
+            notices_use: false,
             notices_filter: String::new(),
             status_seen: String::new(),
             status_at: Instant::now(),
@@ -1039,6 +1212,7 @@ impl App {
             feedback: String::new(),
             feedback_open: false,
             opening: None,
+            text_drops: Vec::new(),
             blueprint_row_heights: HashMap::new(),
             focus_search: false,
             menu_page: Some(crate::menupage::MenuPage::Run),
@@ -1049,6 +1223,7 @@ impl App {
             tiles_painted: None,
             shown_title: String::new(),
             file_dialogs: Default::default(),
+            videos: Default::default(),
             form_seen: Default::default(),
             autosaver: Default::default(),
             press_fields: Vec::new(),
@@ -1175,6 +1350,9 @@ impl App {
             newer: Default::default(),
             update: Default::default(),
             update_restart: false,
+            update_asked: false,
+            suite_armed: None,
+            trigger_armed: None,
             #[cfg(test)]
             update_exe: None,
             voice_list: Default::default(),
@@ -1198,6 +1376,7 @@ impl App {
             write_on_for: None,
             live_ai: Default::default(),
             assist: Default::default(),
+            widget: Default::default(),
             undo_serial: 0,
             skill_report: String::new(),
             mcp_skill_fetch: Vec::new(),
@@ -1219,9 +1398,22 @@ impl App {
             app.dirty = true;
         }
         // Version and evaluation folders of documents long gone, past a total size.
-        std::thread::spawn({
+        // Thirty-two languages, unpacked for the first card with an answer.
+        crate::aside::spawn("fail-marks", || {
+            crate::node::fail_mark("[");
+        });
+        crate::aside::spawn("tidy-at-start", {
             let current = app.extras.doc_id.clone();
-            move || crate::versions::prune_old_documents(&current)
+            let sounds = app.nodes.iter().filter_map(|n| n.audio_path.as_deref());
+            let sounds = sounds.map(std::path::PathBuf::from).collect();
+            move || {
+                // The first run under a budget read thirty records on the window's thread.
+                if let Some(dir) = crate::runctl::runs_dir() {
+                    crate::runctl::list_record_heads(&dir, 30);
+                }
+                crate::versions::prune_old_documents(&current);
+                crate::media::prune_free_speech(&sounds);
+            }
         });
         // A run the app went away during (closed or crashed) is offered again.
         if app.config.keep_runs > 0 {
@@ -1275,13 +1467,26 @@ impl App {
     }
 
     pub(crate) fn restore(&mut self) -> bool {
+        self.restore_after(crate::closing::last_end())
+    }
+
+    /// `restore` for a start that found the one before it ended as `last` says.
+    pub(crate) fn restore_after(&mut self, last: crate::closing::LastEnd) -> bool {
         let Some(path) = store_path() else {
             return false;
         };
         // Half-written temp files of earlier saves (a crash, a full disk).
         crate::store::remove_stale_tmp(&path);
         let lang = self.config.lang;
-        let (doc, from_backup) = match crate::store::load_checked(&path) {
+        // Reading the file may itself be what ends the app: it is kept, and not read.
+        if last.leaves_file_unread()
+            && let Some(aside) = crate::store::quarantine(&path)
+        {
+            self.config.lang = crate::i18n::Lang::of_system();
+            self.status = crashing_note(self.config.lang, &aside);
+            return false;
+        }
+        let (mut doc, from_backup) = match crate::store::load_checked(&path) {
             Ok(loaded) => (loaded.doc, loaded.main_failed),
             Err(e) => {
                 // No saved configuration to keep: the system's language, as on a first run
@@ -1324,6 +1529,17 @@ impl App {
         }
         if doc.nodes.is_empty() && doc.next_id == 0 {
             return false;
+        }
+        // The app ended twice right after it opened this canvas: opened a third time, there
+        // was no way out of it.
+        let mut set_aside = None;
+        if last.sets_canvas_aside()
+            && !(doc.nodes.is_empty() && doc.notes.is_empty())
+            && let Some(aside) = crate::store::keep_crashing(&path)
+        {
+            doc.empty_canvas();
+            self.dirty = true;
+            set_aside = Some(crashing_note(doc.config.lang, &aside));
         }
         // A newer build's file: the next save writes it without what this one did not know,
         // so it is kept as it is first, and the person is told (12-24, A3).
@@ -1385,7 +1601,12 @@ impl App {
         // to say, in one line: with one note standing for all, who came from before the
         // five-page rail heard of the rail and not of the new look (12-24, D1).
         let lang = self.config.lang;
-        let mut news: Vec<String> = backup_note.into_iter().chain(unread).collect();
+        let ended = match set_aside {
+            Some(note) => Some(note),
+            None if last.crashed => Some(self.last_end_note(last)),
+            None => None,
+        };
+        let mut news: Vec<String> = ended.into_iter().chain(backup_note).chain(unread).collect();
         if self.autosave_blocked.is_none() && news.is_empty() {
             if !self.config.rail5_noted {
                 // Once, for who knew the seven-page rail: where its make and edit pages went.
@@ -1439,20 +1660,11 @@ impl App {
         if self.dirty {
             self.doc_dirty = true;
         }
-        if !self.dirty || self.autosaver.busy() || self.autosave_blocked.is_some() {
+        let blocked = self.autosave_blocked.is_some() || self.doc_save.is_some();
+        if !(self.dirty || self.copy_behind) || self.autosaver.busy() || blocked {
             return;
         }
-        // During a batch every finished node changes the canvas: saving the whole file at
-        // each (0.5 s apart) wrote gigabytes over a 500-node run. Every few seconds then; at
-        // the end the usual half second. A big canvas waits longer, eight times what its
-        // last write took: 5,000 long answers made a 200 MB file that took 2.4 s to write,
-        // every 5 s for the whole run.
-        let every = if self.batch.is_active() {
-            (self.autosaver.last_took() * 8).clamp(AUTOSAVE_IN_RUN, AUTOSAVE_IN_RUN_MAX)
-        } else {
-            Duration::from_millis(500)
-        };
-        if self.last_save.elapsed() < every {
+        if self.last_save.elapsed() < self.autosave_every() {
             return;
         }
         // Writing the whole document stutters a pan or drag; wait for it to end (not forever).
@@ -1460,6 +1672,23 @@ impl App {
             return;
         }
         self.start_autosave();
+    }
+
+    /// How far apart autosaves are. During a batch every finished node changes the canvas:
+    /// saving the whole file at each (0.5 s apart) wrote gigabytes over a 500-node run.
+    /// Every few seconds then; at the end the usual half second. A big canvas waits longer,
+    /// eight times what its last write took: 5,000 long answers made a 200 MB file that took
+    /// 2.4 s to write, every 5 s for the whole run, and zooming about for 15 s wrote a 54 MB
+    /// one eight times. Where the view is can wait longest.
+    pub(crate) fn autosave_every(&self) -> Duration {
+        let took = self.autosaver.last_took();
+        if self.batch.is_active() {
+            (took * 8).clamp(AUTOSAVE_IN_RUN, AUTOSAVE_IN_RUN_MAX)
+        } else if self.dirty {
+            (took * 8).clamp(AUTOSAVE_EDIT, AUTOSAVE_EDIT_MAX)
+        } else {
+            (took * 20).clamp(AUTOSAVE_VIEW, AUTOSAVE_IN_RUN_MAX)
+        }
     }
 
     /// `save_now` for a canvas just put there: the app's copy is written aside, as an
@@ -1481,12 +1710,19 @@ impl App {
             // During a run the answers change after every undo step: shared with the last
             // save's cards instead, kept while the run goes on (they hold one copy of the
             // texts until it ends).
-            let prev = match &self.autosave_cards {
-                Some(c) if self.batch.is_active() => Some(c),
-                _ => self.undo.last().map(|s| &s.nodes),
+            let cards = if self.batch.is_active() {
+                let prev = self.autosave_cards.as_ref().or(self.last_cards.as_ref());
+                let prev = prev.or_else(|| self.undo.last().map(|s| &s.nodes));
+                let cards = SnapNodes::of(&mut self.nodes, prev);
+                self.autosave_cards = Some(cards.clone());
+                cards
+            } else {
+                // What the last save of a run wrote is nearest to what is there now.
+                if let Some(cards) = self.autosave_cards.take() {
+                    self.last_cards = Some(cards);
+                }
+                self.share_cards()
             };
-            let cards = SnapNodes::of(&mut self.nodes, prev);
-            self.autosave_cards = self.batch.is_active().then(|| cards.clone());
             self.save_gen = self.save_gen.wrapping_add(1);
             let doc = self.snapshot_without_nodes();
             self.autosaver.start_with(path, move || StoredDoc {
@@ -1494,10 +1730,28 @@ impl App {
                 ..doc
             });
             self.dirty = false;
+            self.copy_behind = false;
             self.touched.clear();
             // Updates the timestamp even on failure so retries never hammer the disk every frame.
             self.last_save = Instant::now();
         }
+    }
+
+    /// The cards as they are now, sharing every text that did not change since they were
+    /// last taken.
+    fn share_cards(&mut self) -> SnapNodes {
+        let prev = self.last_cards.as_ref();
+        let prev = prev.or_else(|| self.undo.last().map(|s| &s.nodes));
+        let cards = SnapNodes::of(&mut self.nodes, prev);
+        self.last_cards = Some(cards.clone());
+        cards
+    }
+
+    /// Only the view moved (a pan, a zoom): worth keeping, not worth writing the whole
+    /// document over and over for.
+    pub(crate) fn mark_view_moved(&mut self) {
+        self.copy_behind = true;
+        self.doc_dirty = true;
     }
 
     pub(crate) fn mark_dirty(&mut self) {
@@ -1757,10 +2011,9 @@ impl App {
 
     /// The canvas as its document file gets it: no keys or tokens, and what opening the
     /// file switched off put back where it was not changed since.
+    #[cfg(test)]
     pub(crate) fn document_for_file(&self) -> StoredDoc {
-        let mut doc = self.snapshot().without_secrets();
-        self.config.doc_held.restore_into(&mut doc);
-        doc
+        for_file(self.snapshot(), &self.config.doc_held)
     }
 
     pub(crate) fn doc_file(&self) -> DocFile {
@@ -1788,6 +2041,7 @@ impl App {
             Ok(()) => {
                 self.last_save = Instant::now();
                 self.dirty = false;
+                self.copy_behind = false;
                 self.touched.clear();
                 self.status = t(lang, "저장했습니다.").to_string();
                 true
@@ -1802,27 +2056,41 @@ impl App {
     /// Ctrl+S and the menu's "save": into the document file it came from, or asks where
     /// the first time.
     pub(crate) fn save_document(&mut self) {
+        // Pressed again while the file is being written: once more after that, without the
+        // window waiting for it (2 s for a document of 100 MB).
+        if let Some(save) = &mut self.doc_save {
+            save.again = true;
+            return;
+        }
         if self.config.doc_path.is_empty() {
             self.ask_save_as();
         } else {
             let path = std::path::PathBuf::from(&self.config.doc_path);
-            self.save_document_checked(&path);
+            if !self.ask_overwrite(&path) {
+                self.save_document_aside(&path);
+            }
         }
     }
 
     /// Writes the document back to its own file, unless that file changed since this
     /// canvas read or wrote it (another PC through a synced folder): then asks first.
     pub(crate) fn save_document_checked(&mut self, path: &std::path::Path) -> bool {
-        if self.doc_changed_elsewhere(path) {
+        self.settle_doc_save();
+        !self.ask_overwrite(path) && self.save_document_to(path)
+    }
+
+    /// Asks before the file is written over, when it changed elsewhere.
+    fn ask_overwrite(&mut self, path: &std::path::Path) -> bool {
+        let changed = self.doc_changed_elsewhere(path);
+        if changed {
             self.overwrite_confirm = Some(path.to_path_buf());
             self.status = t(
                 self.config.lang,
                 "문서 파일이 다른 곳에서 바뀌었습니다. 덮어쓸지 골라 주세요.",
             )
             .to_string();
-            return false;
         }
-        self.save_document_to(path)
+        changed
     }
 
     /// The document file's (modified ms, length) now, None when it cannot be read.
@@ -1906,7 +2174,121 @@ impl App {
     /// Writes the document (no keys or tokens) to `path`, which becomes the document's
     /// file. The app's own copy is saved too, so a restart comes back to the same file.
     pub(crate) fn save_document_to(&mut self, path: &std::path::Path) -> bool {
+        self.settle_doc_save();
+        let save = self.begin_doc_save(path);
+        let written = self.doc_writer(path)();
+        self.end_doc_save(save, written, false)
+    }
+
+    /// `save_document_to` for who does not wait for it: a big document is written on a
+    /// thread of its own (one of 100 MB held the window for up to 6 s).
+    pub(crate) fn save_document_aside(&mut self, path: &std::path::Path) {
+        if self.text_bytes() < SAVE_ASIDE_FROM {
+            self.save_document_to(path);
+            return;
+        }
+        self.settle_doc_save();
+        let mut save = self.begin_doc_save(path);
+        let write = self.doc_writer(path);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("save".to_string())
+            .spawn(move || {
+                let _ = tx.send(write());
+            });
+        if spawned.is_err() {
+            let written = self.doc_writer(path)();
+            self.end_doc_save(save, written, false);
+            return;
+        }
+        save.done = Some(rx);
+        self.doc_save = Some(save);
+        self.dirty = false;
+        self.doc_dirty = false;
+        self.status = t(self.config.lang, "저장하는 중…").to_string();
+    }
+
+    /// Roughly how much text the canvas holds.
+    fn text_bytes(&self) -> usize {
+        self.nodes
+            .iter()
+            .map(|n| {
+                n.output.len() + n.prompt.len() + n.prev_output.as_ref().map_or(0, String::len)
+            })
+            .sum()
+    }
+
+    /// Takes in a document file written aside once it is there.
+    pub(crate) fn poll_doc_save(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = self.doc_save.as_ref().and_then(|s| s.done.as_ref()) else {
+            return;
+        };
+        let written = match rx.try_recv() {
+            Ok(written) => written,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => Err("save thread stopped".to_string()),
+        };
+        if let Some(save) = self.doc_save.take() {
+            let again = save.again;
+            let saved = self.end_doc_save(save, written, true);
+            if again && saved && (self.dirty || self.doc_dirty) {
+                self.save_document();
+            }
+        }
+    }
+
+    /// Waits for a document file being written aside: another is about to be written, or
+    /// another canvas to take this one's place.
+    pub(crate) fn settle_doc_save(&mut self) {
+        if let Some(mut save) = self.doc_save.take()
+            && let Some(rx) = save.done.take()
+        {
+            let written = rx.recv().unwrap_or_else(|e| Err(e.to_string()));
+            let (again, path) = (save.again, save.path.clone());
+            let saved = self.end_doc_save(save, written, true);
+            // What the second press asked for is not left out.
+            if again && saved && (self.dirty || self.doc_dirty) {
+                self.save_document_to(&path);
+            }
+        }
+    }
+
+    /// Writes the document as it is now to `path`, wherever it is called.
+    fn doc_writer(
+        &mut self,
+        path: &std::path::Path,
+    ) -> impl FnOnce() -> DocWritten + Send + 'static {
+        let cards = self.share_cards();
+        let doc = self.snapshot_without_nodes();
+        let held = self.config.doc_held.clone();
         let lang = self.config.lang;
+        // The file as this session wrote it has nothing this build does not know.
+        let mine = self
+            .doc_wrote
+            .as_ref()
+            .is_some_and(|(p, stamp)| p == path && Self::file_stamp(path) == Some(*stamp));
+        let path = path.to_path_buf();
+        move || {
+            // A newer build's file, about to be written without what this one does not know:
+            // kept as it is first, as the app's own copy is.
+            let kept = (!mine)
+                .then(|| std::fs::read_to_string(&path).ok())
+                .flatten()
+                .and_then(|text| StoredDoc::from_json(&text).ok())
+                .and_then(|doc| unread_note(lang, &doc.unread))
+                .and_then(|_| crate::store::keep_newer(&path));
+            let nodes = cards.into_nodes();
+            save_to(&path, &for_file(StoredDoc { nodes, ..doc }, &held))?;
+            Ok(kept)
+        }
+    }
+
+    /// `path` becomes the document's file, before it is written.
+    fn begin_doc_save(&mut self, path: &std::path::Path) -> DocSave {
         let before = std::mem::replace(&mut self.config.doc_path, path.display().to_string());
         // "Save as" to another file makes a second document: it gets an id of its own, so
         // the two do not share (and prune) one version and evaluation history. The new
@@ -1918,19 +2300,51 @@ impl App {
         }
         // A picture or form opening dropped goes back into the file as it was: such a file
         // is not all this app's own.
-        let own = !self.writes_back_held_files();
-        match save_to(path, &self.document_for_file()) {
-            Ok(()) => {
+        DocSave {
+            path: path.to_path_buf(),
+            before,
+            old_id,
+            forked,
+            own: !self.writes_back_held_files(),
+            was_dirty: self.dirty,
+            done: None,
+            again: false,
+        }
+    }
+
+    /// The document file was written, or not. `aside`: while the canvas could change, and
+    /// the app's copy is written the same way.
+    fn end_doc_save(&mut self, save: DocSave, written: DocWritten, aside: bool) -> bool {
+        let lang = self.config.lang;
+        let DocSave {
+            path,
+            before,
+            old_id,
+            forked,
+            own,
+            was_dirty,
+            ..
+        } = save;
+        let path = path.as_path();
+        match written {
+            Ok(kept) => {
                 if forked && !old_id.is_empty() {
                     crate::versions::fork_history(&old_id, &self.extras.doc_id);
                     self.assist.renamed(&old_id, &self.extras.doc_id);
                 }
                 crate::versions::note_file(&self.extras.doc_id, path);
                 self.config.doc_stamp = Self::file_stamp(path);
+                self.doc_wrote = self.config.doc_stamp.map(|s| (path.to_path_buf(), s));
                 self.note_own_doc(path, own);
                 self.overwrite_confirm = None;
-                self.doc_dirty = false;
+                // Written aside, the canvas may have changed since it was taken.
+                self.doc_dirty = aside && (self.dirty || self.doc_dirty);
                 let mut saved = t(lang, "저장했습니다: {name}").replace("{name}", &doc_name(path));
+                if let Some(kept) = kept {
+                    let old =
+                        t(lang, "[저장됨] {path}").replace("{path}", &kept.display().to_string());
+                    saved = format!("{saved} · {old}");
+                }
                 // Told, or the empty value came as a surprise on the next PC (12-24, A10).
                 let left_out: Vec<&str> = self
                     .vars
@@ -1944,7 +2358,14 @@ impl App {
                     saved = format!("{saved} · {note}");
                 }
                 let blocked = self.autosave_blocked.is_some();
-                if self.save_now() {
+                if aside && !blocked {
+                    self.status = saved;
+                    if self.autosaver.busy() {
+                        self.copy_behind = true;
+                    } else {
+                        self.start_autosave();
+                    }
+                } else if self.save_now() {
                     self.status = if blocked {
                         // The note that autosave is back on.
                         format!("{saved} · {}", self.status)
@@ -1963,6 +2384,11 @@ impl App {
                 self.config.doc_path = before;
                 if forked {
                     self.extras.doc_id = old_id;
+                }
+                if aside {
+                    self.doc_dirty = true;
+                    self.dirty |= was_dirty;
+                    self.copy_behind = true;
                 }
                 self.status = t(lang, "저장 실패: {e}").replace("{e}", &e);
                 false
@@ -1996,11 +2422,31 @@ impl App {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let file = path.to_path_buf();
-        std::thread::spawn(move || {
+        crate::aside::spawn("open-canvas", move || {
             let _ = tx.send(crate::store::load_checked(&file));
         });
         self.opening = Some((path.to_path_buf(), rx));
         self.status = t(self.config.lang, "파일을 여는 중…").to_string();
+    }
+
+    /// Puts the words of dropped files on the canvas once they are read.
+    pub(crate) fn poll_text_drops(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        if self.text_drops.is_empty() {
+            return;
+        }
+        for (name, at, rx) in std::mem::take(&mut self.text_drops) {
+            match rx.try_recv() {
+                Ok(read) => self.note_from_file(&name, read, at),
+                Err(TryRecvError::Empty) => self.text_drops.push((name, at, rx)),
+                Err(TryRecvError::Disconnected) => {
+                    self.note_from_file(&name, Err("작업이 중단됨".to_string()), at);
+                }
+            }
+        }
+        if !self.text_drops.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
     }
 
     /// Puts a file read aside on the canvas once it is there.
@@ -2027,6 +2473,7 @@ impl App {
         path: &std::path::Path,
         read: Result<crate::store::Loaded, String>,
     ) -> bool {
+        self.settle_doc_save();
         // A file this app wrote and nobody changed since: the person's own document.
         let own = self.is_own_doc(path);
         match read {
@@ -2099,21 +2546,35 @@ impl App {
     /// Writes the canvas about to be replaced (opening a file, starting new) next to the
     /// save file, the newest five kept: undo is in memory only, 50 steps, without the AI
     /// answers, so an unsaved canvas opened over was gone after a restart. Written on its
-    /// own thread; the returned handle is for tests.
-    pub(crate) fn keep_replaced_canvas(&mut self) -> Option<std::thread::JoinHandle<()>> {
+    /// own thread, which the app waits for before it ends (`keeping`).
+    pub(crate) fn keep_replaced_canvas(&mut self) {
+        self.settle_doc_save();
         if self.nodes.is_empty() && self.notes.is_empty() {
-            return None;
+            return;
         }
         self.keep_open_edit();
-        let dir = crate::store::replaced_dir()?;
-        let doc = self.snapshot();
+        let Some(dir) = crate::store::replaced_dir() else {
+            return;
+        };
+        let cards = self.share_cards();
+        let doc = self.snapshot_without_nodes();
         // The kept file is where the document is now: its history is not of a document gone.
         let history = crate::versions::dir(&doc.extras.doc_id);
-        Some(std::thread::spawn(move || {
-            if let (Ok(kept), Some(history)) = (crate::store::keep_replaced(&dir, &doc), history) {
+        let keep = move || {
+            let nodes = cards.into_nodes();
+            let kept = crate::store::keep_replaced(&dir, &StoredDoc { nodes, ..doc })?;
+            if let Some(history) = history {
                 crate::versions::note_file_at(&history, &kept);
             }
-        }))
+            Ok(())
+        };
+        match std::thread::Builder::new()
+            .name("keep".to_string())
+            .spawn(keep)
+        {
+            Ok(job) => self.keeping.push(job),
+            Err(e) => self.status = e.to_string(),
+        }
     }
 
     /// Opens a JSON file picked from the file dialog. Cancel does nothing.
@@ -2201,11 +2662,13 @@ impl App {
         // The column count that keeps the cards largest; full size whenever it fits.
         let fit = |cols: usize| {
             let rows = count.div_ceil(cols) as f32;
-            let need_w = 2.0 * margin + cols as f32 * (TILE_W + gap_x) - gap_x;
+            // The margins are as wide at any zoom: counted as shrinking with the cards, they
+            // left the third one 8 px past the edge of a 584 px canvas.
+            let need_w = cols as f32 * (TILE_W + gap_x) - gap_x;
             // The last row grows past TILE_H as the others do: with no room kept for it, its
             // card ended a pixel below the canvas on Ubuntu. The margin takes the rest.
             let need_h = rows * (TILE_H + gap_y) - 16.0;
-            (avail_w / need_w)
+            ((avail_w - 2.0 * margin).max(1.0) / need_w)
                 .min((avail_h - top - margin).max(1.0) / need_h)
                 .min(1.0)
         };
@@ -2234,10 +2697,12 @@ impl App {
         self.reset_ui_memory = true;
         self.push_undo();
         let file = self.doc_file();
+        let extras = self.extras_with_answers();
         let safety = self.undo.pop().map(|snap| UndoSnap {
             doc_swap: true,
             with_vars: false,
             doc_file: Some(file),
+            extras,
             ..snap
         });
         self.forget_document_state();
@@ -2359,9 +2824,35 @@ impl App {
         self.mark_dirty();
     }
 
+    /// "Prompt 4": the name of the next card made by hand. Counted from the cards on the
+    /// canvas, not from `next_id`, which never goes back: with every card deleted the next
+    /// one is "Prompt 1" again.
+    pub(crate) fn next_prompt_title(&self) -> String {
+        let form = t(self.config.lang, "프롬프트 {}");
+        let (before, after) = form.split_once("{}").unwrap_or((form, ""));
+        let number = |title: &str| -> Option<usize> {
+            let n = title.strip_prefix(before)?.strip_suffix(after)?;
+            n.parse().ok()
+        };
+        let used = self.nodes.iter().filter_map(|n| number(&n.title)).max();
+        let n = used.unwrap_or(0).max(self.nodes.len()).saturating_add(1);
+        form.replace("{}", &n.to_string())
+    }
+
+    /// A prompt card made by hand, simple unless that is turned off. Cards made for a file,
+    /// a skill or an answer stay whole: the simple card has no place for what they hold.
+    pub(crate) fn add_prompt_node(&mut self, title: String, prompt: String) {
+        self.add_node(title, prompt, true);
+        if self.config.new_simple
+            && let Some(n) = self.nodes.last_mut()
+        {
+            n.set_view(crate::node::CardView::Prompt);
+        }
+    }
+
     /// "Add node" from the UI: adds and brings the new card into view.
     pub(crate) fn add_node_in_view(&mut self, title: String, prompt: String) {
-        self.add_node(title, prompt, true);
+        self.add_prompt_node(title, prompt);
         if let Some((id, pos)) = self.nodes.last().map(|n| (n.id, n.pos)) {
             // Zoomed out a new card is a speck among specks: picked, it is found, and it has
             // its resize knob.
@@ -2401,14 +2892,28 @@ impl App {
         }
     }
 
-    fn snap_nodes(&mut self) -> SnapNodes {
-        SnapNodes::of(&mut self.nodes, self.undo.last().map(|s| &s.nodes))
+    /// The document's extras with its AI answers, for the step before another document takes
+    /// its place. Without them, undoing an "open" and saving wrote the first document's file
+    /// with no answers, paid for as they were (12-26, A3).
+    fn extras_with_answers(&self) -> std::sync::Arc<crate::versions::DocExtras> {
+        std::sync::Arc::new(crate::versions::DocExtras {
+            ai_answers: self.live_ai.saved(),
+            ..self.extras.clone()
+        })
+    }
+
+    /// Puts back the document extras of a step (`extras_with_answers`).
+    fn take_back_extras(&mut self, extras: std::sync::Arc<crate::versions::DocExtras>) {
+        self.extras = std::sync::Arc::unwrap_or_clone(extras);
+        let answers = std::mem::take(&mut self.extras.ai_answers);
+        self.live_ai.load(answers, false);
+        self.ai_seen_upto = self.ai_newest();
     }
 
     /// The canvas as it is now, as an undo step.
     pub(crate) fn snap_here(&mut self) -> UndoSnap {
         UndoSnap {
-            nodes: self.snap_nodes(),
+            nodes: self.share_cards(),
             next_id: self.next_id,
             groups: self.groups.clone(),
             notes: self.notes.clone(),
@@ -2454,11 +2959,36 @@ impl App {
         }
         self.focus_snap = None;
         self.undo_serial += 1;
-        self.undo.push(snap);
-        if self.undo.len() > 50 {
-            self.undo.remove(0);
-        }
+        self.undo_add(snap);
         self.redo.clear();
+    }
+
+    /// Puts a step on the undo list, and lets go of the oldest ones past its size: fifty
+    /// runs of 2,000 cards with long answers held 827 MB.
+    fn undo_add(&mut self, mut snap: UndoSnap) {
+        let before = self.undo.last().map(|s| &s.nodes);
+        snap.nodes.alone = snap.nodes.bytes_beside(before) + notes_bytes(&snap.notes);
+        self.undo.push(snap);
+        let over = self.undo.len().saturating_sub(UNDO_STEPS);
+        self.undo.drain(..over);
+        self.trim_undo(UNDO_BYTES);
+    }
+
+    /// Lets go of the oldest steps while they hold more than `limit` together. What the
+    /// first of them holds counts whole; each one after it, what it does not share.
+    fn trim_undo(&mut self, limit: usize) {
+        let mut later: usize = self.undo.iter().skip(1).map(|s| s.nodes.alone).sum();
+        let mut from = 0;
+        while self.undo.len() - from > UNDO_KEPT {
+            let first = &self.undo[from];
+            let whole = first.nodes.bytes_beside(None) + notes_bytes(&first.notes);
+            if whole + later <= limit {
+                break;
+            }
+            from += 1;
+            later -= self.undo[from].nodes.alone;
+        }
+        self.undo.drain(..from);
     }
 
     /// Keeps the state from before the press while a gesture may start (button held, nothing
@@ -2486,17 +3016,7 @@ impl App {
         if !released {
             return Vec::new();
         }
-        let changed: Vec<_> = self
-            .press_fields
-            .iter()
-            .filter(|(id, f)| {
-                self.nodes
-                    .iter()
-                    .find(|n| n.id == *id)
-                    .is_some_and(|n| crate::node::NodeFields::of(n) != *f)
-            })
-            .cloned()
-            .collect();
+        let changed = self.changed_since(&self.press_fields);
         if !changed.is_empty() {
             self.press_fields.clear();
         }
@@ -2522,19 +3042,31 @@ impl App {
         let Some((_, before)) = &self.key_fields else {
             return;
         };
-        let changed: Vec<_> = before
-            .iter()
-            .filter(|(id, was)| {
-                self.nodes
-                    .iter()
-                    .find(|n| n.id == *id)
-                    .is_some_and(|n| crate::node::NodeFields::of(n) != *was)
-            })
-            .cloned()
-            .collect();
+        let changed = self.changed_since(before);
         if !changed.is_empty() {
             self.push_undo_clicked(&changed);
         }
+    }
+
+    /// Those of `before` whose card has other settings now. The cards by their number: each
+    /// looked for in the whole list, a click on a canvas of 5,000 took cards² steps.
+    pub(crate) fn changed_since(
+        &self,
+        before: &[(usize, crate::node::NodeFields)],
+    ) -> Vec<(usize, crate::node::NodeFields)> {
+        if before.is_empty() {
+            return Vec::new();
+        }
+        let now: std::collections::HashMap<usize, &PromptNode> =
+            self.nodes.iter().map(|n| (n.id, n)).collect();
+        before
+            .iter()
+            .filter(|(id, was)| {
+                now.get(id)
+                    .is_some_and(|n| crate::node::NodeFields::of(n) != *was)
+            })
+            .cloned()
+            .collect()
     }
 
     /// Undo point for a gesture detected this frame: the pre-frame state when there is one.
@@ -2555,8 +3087,10 @@ impl App {
                         fields.apply(n);
                     }
                 }
+                let prev = self.last_cards.as_ref();
+                let prev = prev.or_else(|| self.undo.last().map(|s| &s.nodes));
                 self.push_snap(UndoSnap {
-                    nodes: SnapNodes::of(&mut nodes, self.undo.last().map(|s| &s.nodes)),
+                    nodes: SnapNodes::of(&mut nodes, prev),
                     next_id: self.next_id,
                     groups: self.groups.clone(),
                     notes: self.notes.clone(),
@@ -2591,14 +3125,23 @@ impl App {
         }
         if let Some(snap) = self.undo.pop() {
             self.undo_serial += 1;
+            if snap.doc_swap {
+                self.settle_doc_save();
+            }
+            let extras = if snap.doc_swap {
+                self.extras_with_answers()
+            } else {
+                self.snap_extras()
+            };
+            let nodes = self.share_cards();
             self.redo.push(UndoSnap {
-                nodes: SnapNodes::of(&mut self.nodes, self.redo.last().map(|s| &s.nodes)),
+                nodes,
                 next_id: self.next_id,
                 groups: self.groups.clone(),
                 notes: self.notes.clone(),
                 vars: self.vars.clone(),
                 untrusted: self.untrusted,
-                extras: self.snap_extras(),
+                extras,
                 doc_swap: snap.doc_swap,
                 with_vars: snap.with_vars,
                 doc_file: snap.doc_swap.then(|| self.doc_file()),
@@ -2623,7 +3166,7 @@ impl App {
             self.notes = snap.notes;
             if snap.doc_swap {
                 self.vars = snap.vars;
-                self.extras = std::sync::Arc::unwrap_or_clone(snap.extras);
+                self.take_back_extras(snap.extras);
                 if let Some(file) = snap.doc_file {
                     self.set_doc_file(file);
                 }
@@ -2646,15 +3189,23 @@ impl App {
         self.focus_snap = None;
         if let Some(snap) = self.redo.pop() {
             self.undo_serial += 1;
-            let nodes = self.snap_nodes();
-            self.undo.push(UndoSnap {
+            if snap.doc_swap {
+                self.settle_doc_save();
+            }
+            let nodes = self.share_cards();
+            let extras = if snap.doc_swap {
+                self.extras_with_answers()
+            } else {
+                self.snap_extras()
+            };
+            self.undo_add(UndoSnap {
                 nodes,
                 next_id: self.next_id,
                 groups: self.groups.clone(),
                 notes: self.notes.clone(),
                 vars: self.vars.clone(),
                 untrusted: self.untrusted,
-                extras: self.snap_extras(),
+                extras,
                 doc_swap: snap.doc_swap,
                 with_vars: snap.with_vars,
                 doc_file: snap.doc_swap.then(|| self.doc_file()),
@@ -2677,7 +3228,7 @@ impl App {
             self.notes = snap.notes;
             if snap.doc_swap {
                 self.vars = snap.vars;
-                self.extras = std::sync::Arc::unwrap_or_clone(snap.extras);
+                self.take_back_extras(snap.extras);
                 if let Some(file) = snap.doc_file {
                     self.set_doc_file(file);
                 }
@@ -2774,6 +3325,7 @@ impl App {
         // A "really remove" or a name edit was armed by index on the outgoing document's
         // list: kept, one click removed the next document's entry at that place.
         self.confirm_remove = None;
+        self.text_drops.clear();
         self.name_edit = None;
         // The answers speak of the outgoing document's results.
         self.live_ai.clear();
@@ -2789,6 +3341,9 @@ impl App {
         self.blueprint_preview = None;
         self.blueprint_extra.clear();
         self.focus_snap = None;
+        // Its cards have the same numbers as the next document's.
+        self.last_cards = None;
+        self.autosave_cards = None;
         self.selected.clear();
         self.touched.clear();
         self.linking = None;
@@ -3005,9 +3560,11 @@ impl App {
     pub(crate) fn apply_doc_as(&mut self, doc: StoredDoc, own: bool) {
         self.push_undo();
         let file = self.doc_file();
+        let extras = self.extras_with_answers();
         if let Some(snap) = self.undo.last_mut() {
             snap.doc_swap = true;
             snap.doc_file = Some(file);
+            snap.extras = extras;
         }
         let mut nodes = doc.nodes;
         for node in nodes.iter_mut() {
@@ -3090,8 +3647,9 @@ impl App {
         self.live_ai.load(answers, true);
         // Somebody else's words, in whatever kind of card: the assistant reads them all, and
         // was told by them what to do (12-24). Runs ask only for the cards that act.
-        self.untrusted =
-            (!own && !self.nodes.is_empty()) || self.nodes.iter().any(|n| n.needs_trust());
+        self.untrusted = doc.untrusted
+            || (!own && !self.nodes.is_empty())
+            || self.nodes.iter().any(|n| n.needs_trust());
         self.prune_stale_refs();
         self.status = t(self.config.lang, "캔버스를 가져왔습니다.").to_string();
         self.mark_dirty();
@@ -3138,6 +3696,9 @@ impl App {
         }
         self.runctl.vars_override = None;
         self.runctl.vars_from_suite = false;
+        if self.suite_drive.is_none() {
+            self.runctl.set_suite_state(None);
+        }
         self.runctl.discount = false;
         self.runctl.force_chain = false;
         // A replay's recording and a resume's leftovers were this run's too: kept, the
@@ -3688,10 +4249,19 @@ impl App {
             self.mark_dirty();
             return true;
         }
+        // The address of a video: a node that shows it, and can be asked about it.
+        if crate::webvideo::link(text).is_some_and(|l| l.is_video()) {
+            let at = at.map(|pos| {
+                let shift = PASTE_STEP * self.free_paste_step(pos) as f32;
+                [pos[0] + shift, pos[1] + shift]
+            });
+            self.add_video_node(text, at);
+            return true;
+        }
         // Plain text: a new node with it as the prompt, titled by its first line.
         let first: String = text.lines().next().unwrap_or("").chars().take(24).collect();
         let id = self.next_id;
-        self.add_node(first, text.to_string(), true);
+        self.add_prompt_node(first, text.to_string());
         if let Some(pos) = at {
             let step = self.free_paste_step(pos);
             let shift = PASTE_STEP * step as f32;
@@ -3730,11 +4300,23 @@ impl App {
         true
     }
 
+    /// The number of the next note. Never a deleted one's: a version put back links its cards
+    /// by number, and a card read a note it was never linked to (12-26, A10).
+    pub(crate) fn new_note_id(&mut self) -> usize {
+        let linked = self.nodes.iter().flat_map(|n| &n.note_inputs);
+        let used = self.notes.iter().map(|n| &n.id).chain(linked).max();
+        // A file can name any number: one past `u32` is not this app's.
+        let next = self.extras.next_note.min(u32::MAX as usize);
+        let id = next.max(used.map_or(1, |n| n.saturating_add(1)));
+        self.extras.next_note = id.saturating_add(1);
+        id
+    }
+
     /// Adds a sticky note at canvas point `at` (else the view center), ready for typing.
     pub(crate) fn add_note(&mut self, at: Option<[f32; 2]>) -> usize {
         let lang = self.config.lang;
         self.push_undo();
-        let id = self.notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        let id = self.new_note_id();
         let pos = at.unwrap_or_else(|| self.to_canvas(self.zoom_center()));
         let colors = crate::node::NOTE_COLORS;
         self.notes.push(crate::node::CanvasNote {
@@ -3761,7 +4343,7 @@ impl App {
     pub(crate) fn add_text_box(&mut self, at: Option<[f32; 2]>) -> usize {
         let lang = self.config.lang;
         self.push_undo();
-        let id = self.notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        let id = self.new_note_id();
         let pos = at.unwrap_or_else(|| self.to_canvas(self.zoom_center()));
         self.notes.push(crate::node::CanvasNote {
             id,
@@ -3795,7 +4377,7 @@ impl App {
         use crate::node::{NOTE_HEAD, NOTE_MIN, NoteTable, TABLE_PAD, TABLE_ROW_H};
         let lang = self.config.lang;
         self.push_undo();
-        let id = self.notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        let id = self.new_note_id();
         let table = NoteTable::new(cols, rows);
         let (cols, rows) = (table.cols(), table.rows.len());
         let size = [
@@ -3863,7 +4445,7 @@ impl App {
             }
         };
         self.push_undo();
-        let id = self.notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        let id = self.new_note_id();
         let size = crate::node::image_note_size(kept.w, kept.h, None);
         let pos = at.unwrap_or_else(|| {
             let c = self.to_canvas(self.zoom_center());
@@ -4559,6 +5141,38 @@ pub(crate) fn some_names(names: &[&str]) -> String {
     } else {
         shown
     }
+}
+
+/// The document `doc` as its file gets it (see `App::document_for_file`). Somebody else's
+/// canvas is still theirs once saved here: opened again as this app's own file, it was
+/// trusted unasked (12-26, A4). Any other PC distrusts it anyway.
+fn for_file(doc: StoredDoc, held: &crate::store::DocHeld) -> StoredDoc {
+    let untrusted = doc.untrusted;
+    let mut doc = doc.strip_secrets();
+    held.restore_into(&mut doc);
+    doc.untrusted = untrusted;
+    doc
+}
+
+/// Bytes of text in the notes of an undo step (each step has its own copy of them).
+fn notes_bytes(notes: &[crate::node::CanvasNote]) -> usize {
+    let cells = |t: &crate::node::NoteTable| -> usize {
+        let cell = std::mem::size_of::<String>();
+        t.rows.iter().flatten().map(|c| c.len() + cell).sum()
+    };
+    notes
+        .iter()
+        .map(|n| std::mem::size_of_val(n) + n.text.len() + n.table.as_ref().map_or(0, cells))
+        .sum()
+}
+
+/// Said of a start with an empty canvas, the one before it being in the file `aside`.
+fn crashing_note(lang: crate::i18n::Lang, aside: &std::path::Path) -> String {
+    t(
+        lang,
+        "앱이 켜지자마자 꺼지는 일이 이어져 빈 캔버스로 시작했습니다. 이전 캔버스는 여기에 그대로 있습니다: {path}",
+    )
+    .replace("{path}", &aside.display().to_string())
 }
 
 /// Said of a file some of whose values this build does not know (`StoredDoc::unread`).

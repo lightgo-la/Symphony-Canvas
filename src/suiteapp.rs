@@ -6,6 +6,7 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::evals::{self, Check, CheckKind, RowResult, Suite, SuiteRun};
+use crate::gui::OwnUndo as _;
 use crate::i18n::t;
 use crate::state::App;
 use crate::theme::{section_title, subtle};
@@ -240,10 +241,14 @@ impl App {
             return;
         }
         // The whole suite against the limits: one canvas run per row.
+        let ids: Vec<usize> = crate::node::runnable_ids(&self.nodes, &[]);
+        let est = self.estimate_run(&ids);
+        let total_usd = est.usd() * rows.len() as f64;
+        let armed = self
+            .suite_armed
+            .take()
+            .is_some_and(|(at, when)| at == i && when.elapsed() < crate::run::PRESS_AGAIN);
         if self.config.budget_usd > 0.0 || self.config.budget_tokens > 0 {
-            let ids: Vec<usize> = crate::node::runnable_ids(&self.nodes, &[]);
-            let est = self.estimate_run(&ids);
-            let total_usd = est.usd() * rows.len() as f64;
             let total_tokens = est.tokens() * rows.len() as u64;
             let over_usd = self.config.budget_usd > 0.0 && total_usd > self.config.budget_usd;
             let over_tok =
@@ -258,6 +263,14 @@ impl App {
                 .replace("{n}", &rows.len().to_string());
                 return;
             }
+        }
+        // As many paid calls as a run of the canvas asks about, limit or not.
+        let calls = est.paid() * rows.len();
+        if calls >= crate::runctl::ASK_FROM && !armed {
+            self.suite_armed = Some((i, std::time::Instant::now()));
+            let usd = (est.unpriced() < est.paid()).then_some(total_usd);
+            self.status = crate::skillapp::paid_calls_ask(lang, calls as u64, usd);
+            return;
         }
         let version = self.save_version().unwrap_or_default();
         self.suite_drive = Some(SuiteDrive {
@@ -347,6 +360,11 @@ impl App {
                     .unwrap_or_default();
             }
             drive.out.rows.push(row);
+            // Kept row by row, as a run that was stopped: closed on the way, the rows graded
+            // (and paid for) were lost. The end writes over it.
+            drive.out.stopped = true;
+            let doc = self.doc_id();
+            let _ = evals::save(&doc, &drive.out);
         }
         if drive.stop || drive.next >= drive.rows.len() {
             drive.out.stopped = cut || drive.cut > 0 || drive.next < drive.rows.len();
@@ -393,8 +411,10 @@ impl App {
         let run = drive.out;
         self.seen.suite_runs.clear();
         let doc = self.doc_id();
-        let before = evals::list(&doc, &run.suite).into_iter().next();
-        let _ = evals::save(&doc, &run);
+        let before = evals::list(&doc, &run.suite)
+            .into_iter()
+            .find(|r| r.started != run.started);
+        let saved = evals::save(&doc, &run);
         let mut line = t(lang, "평가 '{name}': {p}/{n} 통과 · ${usd}")
             .replace("{name}", &run.suite)
             .replace("{p}", &run.passed().to_string())
@@ -413,6 +433,10 @@ impl App {
                 &t(lang, " · 중간에 멈춘 {n}행은 채점하지 않음")
                     .replace("{n}", &drive.cut.to_string()),
             );
+        }
+        if let Err(e) = saved {
+            line.push_str(" · ");
+            line.push_str(&t(lang, "저장 실패: {e}").replace("{e}", &e));
         }
         // Once, for the suite: every row ended with an alarm of its own.
         self.launch_alarm(line.clone());
@@ -502,9 +526,15 @@ impl App {
             .collect::<Vec<_>>()
             .join("\u{1f}");
         let names: Vec<String> = self.extras.suites.iter().map(|s| s.name.clone()).collect();
-        let all_runs = self.seen.suite_runs.get(&key, Duration::from_secs(2), || {
-            names.iter().map(|n| evals::list(&doc, n)).collect()
-        });
+        // Every result file read and parsed: on a thread, or a suite of many rows held the
+        // window every two seconds.
+        let all_runs = self
+            .seen
+            .suite_runs
+            .aside(&key, Duration::from_secs(5), ctx, move || {
+                names.iter().map(|n| evals::list(&doc, n)).collect()
+            });
+        let all_runs = all_runs.unwrap_or_default();
         // Above the cards, and the canvas under it is not the canvas: as the history window.
         self.stage_modal_rect(ctx, "suites-window");
         let screen_h = ctx.content_rect().height();
@@ -650,10 +680,15 @@ impl App {
             return;
         }
         let doc = self.doc_id();
+        let of = doc.clone();
         let versions = self
             .seen
             .versions
-            .get(&doc, Duration::from_secs(2), || crate::versions::list(&doc));
+            .aside(&doc, Duration::from_secs(2), ctx, move || {
+                crate::versions::list(&of)
+            });
+        let reading = versions.is_none();
+        let versions = versions.unwrap_or_default();
         // Hashing serializes every card (94 ms at 5,000): made again when the canvas was
         // saved since, not once a second. Every change that is kept goes through the autosave.
         let key = format!("{doc}#{}", self.save_gen);
@@ -686,7 +721,9 @@ impl App {
                     lang,
                     "실행을 시작할 때마다 캔버스(노드·연결·프롬프트·모델, 결과 제외)를 판으로 남깁니다. 판을 고르면 지금과 무엇이 다른지 보여 줍니다.",
                 )));
-                if versions.is_empty() {
+                if reading {
+                    ui.spinner();
+                } else if versions.is_empty() {
                     ui.label(t(lang, "아직 남은 판이 없습니다. 한 번 실행하세요."));
                 }
                 egui::ScrollArea::vertical()
@@ -755,6 +792,11 @@ impl App {
         }
         self.version_pick = pick;
         self.versions_open = open;
+        if !open {
+            // A hundred versions of a big canvas are not kept for a window that is closed.
+            self.seen.versions.clear();
+            crate::versions::forget_read();
+        }
     }
 }
 
@@ -802,6 +844,7 @@ fn suite_editor(
                     .desired_width(300.0)
                     .hint_text("C:\\data\\cases.csv"),
             )
+            .own_undo()
             .changed();
         if ui
             .small_button("…")
@@ -857,6 +900,7 @@ fn suite_editor(
                             .desired_width(220.0)
                             .hint_text("{{expected}}"),
                     )
+                    .own_undo()
                     .changed();
             }
             if ui

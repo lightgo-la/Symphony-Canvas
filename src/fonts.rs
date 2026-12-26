@@ -105,7 +105,26 @@ pub fn install_for(ctx: &Context, lang: crate::i18n::Lang) -> String {
 /// The fonts of `install_for` and the first one's name.
 pub(crate) fn definitions(lang: crate::i18n::Lang) -> (FontDefinitions, String) {
     let mut fonts = FontDefinitions::default();
-    let chain = font_chain(lang);
+    // Read side by side: one after another, their files (50 MB) held the first window for
+    // 150 ms after a restart.
+    let (chain, emoji, bold_face, cjk_bold, latin_bold) = std::thread::scope(|s| {
+        let emoji = crate::aside::spawn_in(s, find_emoji_font);
+        let bold = crate::aside::spawn_in(s, find_bold_font);
+        let cjk = crate::aside::spawn_in(s, || find_cjk_font(lang, true));
+        let latin = crate::aside::spawn_in(s, || {
+            use crate::i18n::Lang;
+            let own = !matches!(lang, Lang::Ko | Lang::En);
+            own.then(|| find_latin_font(true)).flatten()
+        });
+        let chain = font_chain(lang);
+        (
+            chain,
+            emoji.and_then(|h| h.join().ok().flatten()),
+            bold.and_then(|h| h.join().ok().flatten()),
+            cjk.and_then(|h| h.join().ok().flatten()),
+            latin.and_then(|h| h.join().ok().flatten()),
+        )
+    });
     let latin_first = chain.first().is_some_and(|(key, ..)| key == "app-latin");
     // A Korean or English UI is drawn in the Korean font: without it (no Malgun Gothic) the
     // chain started with the Chinese or Latin font, which have no Hangul, and the notice
@@ -133,7 +152,7 @@ pub(crate) fn definitions(lang: crate::i18n::Lang) -> (FontDefinitions, String) 
     }
     // Last of all, what none of those draw: an AI's answers are full of newer emoji (🟢, 🥇,
     // 🧠), and each was a box.
-    if let Some((_, font)) = find_emoji_font() {
+    if let Some((_, font)) = emoji {
         fonts.font_data.insert("app-emoji".to_string(), font.into());
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             let list = fonts.families.entry(family).or_default();
@@ -147,19 +166,19 @@ pub(crate) fn definitions(lang: crate::i18n::Lang) -> (FontDefinitions, String) 
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    if let Some(font) = find_bold_font() {
+    if let Some(font) = bold_face {
         fonts
             .font_data
             .insert("app-korean-bold".to_string(), font.into());
         bold.insert(0, "app-korean-bold".to_string());
     }
-    if let Some((_, font)) = find_cjk_font(lang, true) {
+    if let Some((_, font)) = cjk_bold {
         fonts
             .font_data
             .insert("app-cjk-bold".to_string(), font.into());
         bold.insert(0, "app-cjk-bold".to_string());
     }
-    if latin_first && let Some((_, font)) = find_latin_font(true) {
+    if latin_first && let Some((_, font)) = latin_bold {
         fonts
             .font_data
             .insert("app-latin-bold".to_string(), font.into());

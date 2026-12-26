@@ -2687,7 +2687,8 @@ mod tests {
         let out = dir.join("out.docx");
         let text = r#"{"고객": "한빛"}"#;
         let save = |paths: &[std::path::PathBuf]| {
-            crate::sysout::save_all_form(lang, paths, text, "견적", &design(), Some(&form_name))
+            let form = (Some(form_name.as_str()), false);
+            crate::sysout::save_all_form(lang, paths, text, "견적", &design(), form)
         };
         let done = save(std::slice::from_ref(&out)).unwrap();
         assert!(done.contains("out.docx"), "{done}");

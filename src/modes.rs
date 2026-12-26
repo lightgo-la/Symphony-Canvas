@@ -256,6 +256,17 @@ impl NodeMode {
                 sandbox: false,
                 ..MODEL
             },
+            // Its link goes to the video's site, all it says to the node's AI. The files
+            // attached go along with the video.
+            NodeMode::WebVideo => Traits {
+                work: Work::LookUpModel,
+                outside: true,
+                steady: false,
+                prompt: false,
+                prose: false,
+                sandbox: false,
+                ..MODEL
+            },
             NodeMode::KnowledgeAnswer => Traits {
                 work: Work::LookUpModel,
                 places: true,
@@ -550,7 +561,9 @@ impl PromptNode {
     /// the chosen AI provider: a search API, or the pages it fetches. Its inputs do not go
     /// along, so only a caller's values hold it.
     pub fn sends_own_prompt_out(&self) -> bool {
-        self.traits().goes == Goes::OwnPrompt
+        // A video node with no link in its box looks for one in its prompt.
+        let named = self.mode == NodeMode::WebVideo && self.video.url.trim().is_empty();
+        named || self.traits().goes == Goes::OwnPrompt
     }
 }
 
@@ -663,6 +676,7 @@ mod tests {
                 M::KnowledgeAnswer,
                 M::DataProfile,
                 M::DataAnswer,
+                M::WebVideo,
             ],
         );
         is(
@@ -686,11 +700,12 @@ mod tests {
                 M::Http,
                 M::Agent,
                 M::SubCanvas,
+                M::WebVideo,
             ],
         );
         is(
             &|n| n.sends_own_prompt_out(),
-            &[M::WebSearch, M::WebAnswer, M::WebCrawl],
+            &[M::WebSearch, M::WebAnswer, M::WebCrawl, M::WebVideo],
         );
         is(
             &|n| n.mode.is_local(),

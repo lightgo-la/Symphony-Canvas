@@ -751,8 +751,7 @@ pub fn send_failed(e: reqwest::Error, secrets: &[String]) -> JobError {
     if e.is_timeout() {
         JobError::Timeout
     } else {
-        let text = scrub(&e.without_url().to_string(), secrets);
-        JobError::Network(scrub(&crate::llm::trim_error(&text), secrets))
+        JobError::Network(scrub(&crate::http::why(&e), secrets))
     }
 }
 
@@ -777,7 +776,10 @@ pub struct Try<'g, 'a> {
 
 /// Sends what `build` makes (built again for every try: an upload body is read once).
 /// A 429 waits for `Retry-After` (or `pace.retry_wait`) and tries again, at most
-/// `pace.max_retries` times; any other error status is an error with the body's message.
+/// `pace.max_retries` times. So do a server that turned it away unread (503, 529) and one that
+/// was not reached at all: over one of those, the pieces read before it (paid) or the
+/// recording just uploaded were thrown away. Any other error status is an error with the
+/// body's message.
 pub fn send<'g>(
     t: &Try<'g, '_>,
     build: &mut dyn FnMut() -> Result<reqwest::blocking::RequestBuilder, JobError>,
@@ -803,7 +805,26 @@ pub fn send_or<'g>(
             Some(g) => Some(g.enter(t.deadline, &mut || (t.stop)())?),
             None => None,
         };
-        let resp = build()?.send().map_err(failed)?;
+        let request = build()?;
+        let sent = stoppable(t.stop, || request.send());
+        let resp = match sent {
+            Ok(resp) => resp,
+            Err(_) if (t.stop)() => return Err(JobError::Cancelled),
+            Err(e) => {
+                let wait = t.pace.backoff(tries + 1);
+                let again = e.is_connect()
+                    && tries < t.pace.max_retries.min(CONNECT_RETRIES)
+                    && Instant::now() + wait < t.deadline;
+                let e = failed(e);
+                if !again {
+                    return Err(e);
+                }
+                drop(turn);
+                tries += 1;
+                pause(wait, t.deadline, t.stop)?;
+                continue;
+            }
+        };
         let status = resp.status().as_u16();
         if resp.status().is_success() {
             return Ok(Held { resp, turn });
@@ -812,6 +833,18 @@ pub fn send_or<'g>(
         let body = resp.text().unwrap_or_default();
         drop(turn);
         let msg = error_line(&body, t.secrets);
+        if matches!(status, 503 | 529) {
+            let wait = wait.unwrap_or_else(|| t.pace.backoff(tries + 1));
+            if tries >= t.pace.max_retries
+                || wait > t.pace.retry_cap
+                || Instant::now() + wait >= t.deadline
+            {
+                return Err(JobError::ApiStatus(status, msg));
+            }
+            tries += 1;
+            pause(wait, t.deadline, t.stop)?;
+            continue;
+        }
         if status != 429 {
             return Err(JobError::ApiStatus(status, msg));
         }
@@ -829,11 +862,48 @@ pub fn send_or<'g>(
     }
 }
 
+/// Tries a request that never reached the service gets on top of its first.
+const CONNECT_RETRIES: u32 = 2;
+
+thread_local! {
+    /// What says that the upload this thread is sending is not wanted any more.
+    static STOP: std::cell::Cell<Option<&'static dyn Fn() -> bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `send` with `stop` asked before each piece of an upload's body is read. A cancelled
+/// upload went on to its last byte: a recording of hours, over a slow line.
+fn stoppable<T>(stop: &dyn Fn() -> bool, send: impl FnOnce() -> T) -> T {
+    struct Back(Option<&'static dyn Fn() -> bool>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            STOP.set(self.0);
+        }
+    }
+    // SAFETY: only `Watched::read` on this thread calls it, while `send` runs: `Back` takes it
+    // out again before `stop` can go away, on a panic too.
+    let stop = unsafe { std::mem::transmute::<&dyn Fn() -> bool, &'static dyn Fn() -> bool>(stop) };
+    let _back = Back(STOP.replace(Some(stop)));
+    send()
+}
+
+/// An upload's body: reading it ends as soon as the upload is stopped. reqwest's blocking
+/// client reads it on the thread that sends.
+struct Watched<R>(R);
+
+impl<R: Read> Read for Watched<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if STOP.get().is_some_and(|stop| stop()) {
+            return Err(std::io::Error::other("stopped"));
+        }
+        self.0.read(buf)
+    }
+}
+
 /// The JSON of a successful response.
 pub fn json_of(held: Held<'_>, secrets: &[String]) -> Result<serde_json::Value, JobError> {
-    held.resp
-        .json()
-        .map_err(|e| JobError::Parse(scrub(&e.without_url().to_string(), secrets)))
+    let body = held.resp.bytes().map_err(|e| send_failed(e, secrets))?;
+    serde_json::from_slice(&body).map_err(|e| JobError::Parse(scrub(&e.to_string(), secrets)))
 }
 
 /// What one status check came back with.
@@ -1068,7 +1138,7 @@ impl Multipart {
         reader = Box::new(reader.chain(std::io::Cursor::new(close)));
         Ok((
             format!("multipart/form-data; boundary={}", self.boundary),
-            reqwest::blocking::Body::sized(reader, len),
+            reqwest::blocking::Body::sized(Watched(reader), len),
         ))
     }
 }
@@ -1083,7 +1153,7 @@ pub fn file_body(path: &Path, offset: u64, len: u64) -> Result<reqwest::blocking
     })?;
     f.seek(SeekFrom::Start(offset))
         .map_err(|e| JobError::Other(e.to_string()))?;
-    Ok(reqwest::blocking::Body::sized(f.take(len), len))
+    Ok(reqwest::blocking::Body::sized(Watched(f.take(len)), len))
 }
 
 pub fn file_label(path: &Path) -> String {
@@ -1721,6 +1791,22 @@ mod tests {
     use super::fake::*;
     use super::*;
     use std::sync::atomic::Ordering;
+
+    /// B7: a stopped upload reads no more of its file, and what stopped it is not asked by
+    /// an upload after it.
+    #[test]
+    fn a_stopped_upload_reads_no_further() {
+        let stopped = std::cell::Cell::new(false);
+        let mut body = Watched(std::io::repeat(1).take(100));
+        let mut piece = [0u8; 10];
+        let stop = || stopped.get();
+        stoppable(&stop, || {
+            assert_eq!(body.read(&mut piece).unwrap(), 10);
+            stopped.set(true);
+            assert!(body.read(&mut piece).is_err());
+        });
+        assert_eq!(body.read(&mut piece).unwrap(), 10, "still held to it");
+    }
 
     #[test]
     fn the_gate_lets_one_request_at_a_time_and_spaces_them() {

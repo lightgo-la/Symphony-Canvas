@@ -43,6 +43,22 @@ pub struct Table {
     pub name: String,
     pub header: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    /// The columns its longest row had, when they were too many to keep (0: all kept).
+    pub cut_from: usize,
+}
+
+/// Empty cells a table may be filled up with, beside twice the cells it has.
+const FILL_MAX: usize = 2_000_000;
+
+/// How many of `width` columns a table of `rows` rows keeps, filled up to that width. One line
+/// of 501 cells in a file of 30,000 short ones made 15 million cells (385 MB from 282 KB), and
+/// larger files ended the app: such a table keeps its header's columns.
+fn kept_width(rows: usize, cells: usize, header: usize, width: usize) -> usize {
+    let most = FILL_MAX.max(cells.saturating_mul(2));
+    if rows.saturating_mul(width) <= most {
+        return width;
+    }
+    header.clamp(1, width).min((most / rows).max(1))
 }
 
 /// What the prompt of a data node may ask for (one per line, `이름: 값`).
@@ -203,11 +219,11 @@ pub fn tables_from_text(lang: Lang, name: &str, text: &str, strict: bool) -> Vec
                 found.push(t);
             }
         }
-    } else if let Some(t) = json_table(lang, name, text) {
-        found.push(t);
-    } else if let Some(t) = markdown_table(lang, name, text) {
-        // Before the JSON look: an answer from "[1] …" to "… [2]" holds its table too.
-        found.push(t);
+    } else if let Some(tables) = json_tables(lang, name, text) {
+        found = tables;
+    } else if let Some(tables) = markdown_tables(lang, name, text) {
+        // Before the JSON look: an answer from "[1] …" to "… [2]" holds its tables too.
+        found = tables;
     } else if looks_like_json(text) {
         // JSON that is no table is not comma-separated text either.
     } else if !(strict && prose(text)) {
@@ -247,7 +263,16 @@ fn looks_like_json(text: &str) -> bool {
     (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']'))
 }
 
-fn json_table(lang: Lang, name: &str, text: &str) -> Option<Table> {
+/// A table's name in a text of `many`.
+fn part_name(lang: Lang, name: &str, i: usize, many: bool) -> String {
+    if !many {
+        return name.to_string();
+    }
+    let table = t(lang, "표 {n}").replace("{n}", &(i + 1).to_string());
+    format!("{name} · {table}")
+}
+
+fn json_tables(lang: Lang, name: &str, text: &str) -> Option<Vec<Table>> {
     if !text.trim_start().starts_with(['[', '{']) {
         return None;
     }
@@ -272,13 +297,30 @@ fn json_table(lang: Lang, name: &str, text: &str) -> Option<Table> {
                 rows.extend(map["data"].as_array().into_iter().flatten().cloned());
                 rows
             }
-            Ok(serde_json::Value::Object(map)) => map
-                .values()
-                .filter_map(|v| v.as_array())
-                .filter(|a| !a.is_empty() && a.iter().all(|r| r.is_object() || r.is_array()))
-                .max_by_key(|a| a.len())
-                .cloned()
-                .unwrap_or_else(|| vec![serde_json::Value::Object(map)]),
+            Ok(serde_json::Value::Object(map)) => {
+                let lists: Vec<(&String, &Vec<serde_json::Value>)> = map
+                    .iter()
+                    .filter_map(|(key, v)| Some((key, v.as_array()?)))
+                    .filter(|(_, a)| {
+                        !a.is_empty() && a.iter().all(|r| r.is_object() || r.is_array())
+                    })
+                    .collect();
+                match lists.as_slice() {
+                    [] => vec![serde_json::Value::Object(map)],
+                    [(_, one)] => (*one).clone(),
+                    // Each by its own name: only the longest was read, and nothing said there
+                    // were more.
+                    many => {
+                        let tables = many
+                            .iter()
+                            .filter_map(|(key, a)| {
+                                rows_table(lang, &format!("{name} · {key}"), (*a).clone())
+                            })
+                            .collect();
+                        return Some(tables);
+                    }
+                }
+            }
             _ => trimmed
                 .lines()
                 .filter(|l| !l.trim().is_empty())
@@ -288,6 +330,11 @@ fn json_table(lang: Lang, name: &str, text: &str) -> Option<Table> {
     } else {
         return None;
     };
+    rows_table(lang, name, rows).map(|table| vec![table])
+}
+
+/// JSON rows as a table: lists (the first is the header) or objects.
+fn rows_table(lang: Lang, name: &str, rows: Vec<serde_json::Value>) -> Option<Table> {
     let cell = |v: &serde_json::Value| match v {
         serde_json::Value::Null => String::new(),
         serde_json::Value::String(s) => s.clone(),
@@ -304,13 +351,18 @@ fn json_table(lang: Lang, name: &str, text: &str) -> Option<Table> {
         return None;
     }
     let mut header: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&String> = Default::default();
+    let mut cells = 0;
     for r in &rows {
         for key in r.as_object()?.keys() {
-            if !header.contains(key) {
+            cells += 1;
+            if seen.insert(key) {
                 header.push(key.clone());
             }
         }
     }
+    let all = header.len();
+    header.truncate(kept_width(rows.len(), cells, all, all));
     let body = rows
         .iter()
         .filter_map(|r| r.as_object())
@@ -321,26 +373,45 @@ fn json_table(lang: Lang, name: &str, text: &str) -> Option<Table> {
                 .collect()
         })
         .collect();
-    Some(shaped(lang, name, header, body))
+    let cut_from = if header.len() < all { all } else { 0 };
+    Some(Table {
+        cut_from,
+        ..shaped(lang, name, header, body)
+    })
 }
 
 /// `| a | b |` rows with a `|---|---|` line under the header.
-fn markdown_table(lang: Lang, name: &str, text: &str) -> Option<Table> {
-    static RULE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$").unwrap());
+/// Every one in the text; the rule line is what a saved file takes for one (`|--|--|` was
+/// read as a row, and its columns of numbers as words).
+fn markdown_tables(lang: Lang, name: &str, text: &str) -> Option<Vec<Table>> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let at = lines
-        .windows(2)
-        .position(|w| w[0].starts_with('|') && RULE.is_match(w[1]))?;
     // An escaped bar (`\|`, as this app's own reports write it) stays in its cell.
     let split = crate::filegen::cells;
-    let header = split(lines[at]);
-    let body = lines[at + 2..]
-        .iter()
-        .take_while(|l| l.starts_with('|'))
-        .map(|l| split(l))
-        .collect();
-    Some(shaped(lang, name, header, body))
+    let mut found: Vec<(Vec<String>, Vec<Vec<String>>)> = Vec::new();
+    let mut at = 0;
+    while at + 1 < lines.len() {
+        if !lines[at].starts_with('|') || !crate::filegen::is_table_rule(lines[at + 1]) {
+            at += 1;
+            continue;
+        }
+        let body: Vec<Vec<String>> = lines[at + 2..]
+            .iter()
+            .take_while(|l| l.starts_with('|'))
+            .map(|l| split(l))
+            .collect();
+        let rows = body.len();
+        found.push((split(lines[at]), body));
+        at += 2 + rows;
+    }
+    if found.is_empty() {
+        return None;
+    }
+    let many = found.iter().filter(|(_, body)| !body.is_empty()).count() > 1;
+    let tables = found
+        .into_iter()
+        .enumerate()
+        .map(|(i, (header, body))| shaped(lang, &part_name(lang, name, i, many), header, body));
+    Some(tables.collect())
 }
 
 /// Whether lines with commas are sentences and no rows: the first line, which would name
@@ -373,17 +444,10 @@ fn delimited(lang: Lang, name: &str, text: &str, delim: Option<char>) -> Vec<Tab
     let records = parse_records(text, delim);
     let parts = whole_tables(&records);
     let many = parts.len() > 1;
-    let named = |i: usize| match many {
-        true => {
-            let table = t(lang, "표 {n}").replace("{n}", &(i + 1).to_string());
-            format!("{name} · {table}")
-        }
-        false => name.to_string(),
-    };
     parts
         .into_iter()
         .enumerate()
-        .filter_map(|(i, records)| records_table(lang, &named(i), records))
+        .filter_map(|(i, records)| records_table(lang, &part_name(lang, name, i, many), records))
         .collect()
 }
 
@@ -597,13 +661,18 @@ pub(crate) fn unmark(cell: &mut String) {
 /// Names every column (blank ones `열N`, repeats `이름 (2)`) and makes every row as wide as
 /// the header.
 fn shaped(lang: Lang, name: &str, header: Vec<String>, rows: Vec<Vec<String>>) -> Table {
-    let width = rows
+    let full = rows
         .iter()
         .map(Vec::len)
         .max()
         .unwrap_or(0)
         .max(header.len());
+    let cells = rows.iter().map(Vec::len).sum();
+    let width = kept_width(rows.len(), cells, header.len(), full);
     let mut names: Vec<String> = Vec::new();
+    let mut taken: std::collections::HashSet<String> = Default::default();
+    // Where the numbers of a name used again and again go on.
+    let mut next: HashMap<String, usize> = HashMap::new();
     for i in 0..width {
         let base = header
             .get(i)
@@ -611,11 +680,14 @@ fn shaped(lang: Lang, name: &str, header: Vec<String>, rows: Vec<Vec<String>>) -
             .filter(|h| !h.is_empty())
             .unwrap_or_else(|| t(lang, "열{n}").replace("{n}", &(i + 1).to_string()));
         let mut candidate = base.clone();
-        let mut n = 2;
-        while names.contains(&candidate) {
-            candidate = format!("{base} ({n})");
-            n += 1;
+        if taken.contains(&candidate) {
+            let n = next.entry(base.clone()).or_insert(2);
+            while taken.contains(&candidate) {
+                candidate = format!("{base} ({n})");
+                *n += 1;
+            }
         }
+        taken.insert(candidate.clone());
         names.push(candidate);
     }
     let rows = rows
@@ -630,6 +702,7 @@ fn shaped(lang: Lang, name: &str, header: Vec<String>, rows: Vec<Vec<String>>) -
         name: name.to_string(),
         header: names,
         rows,
+        cut_from: if width < full { full } else { 0 },
     }
 }
 
@@ -691,11 +764,39 @@ pub(crate) fn by_value(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     }
 }
 
-/// A number as people write it in tables: `1,234.5`, `₩3,000`, `12%`, `5원`.
+/// A minus as accounts write it: `△1,000`, `−1,000` (U+2212), `(1,000)`. The amount without
+/// it. Brackets only round an amount with a comma or a currency: `(1)` numbers an item and
+/// `(2025)` is a year. `▲` is no minus here: a rise is written so as often as a loss.
+pub(crate) fn accounting_minus(t: &str) -> Option<&str> {
+    const MONEY: [char; 5] = ['₩', '$', '€', '£', '¥'];
+    let amount = |s: &str| s.starts_with(|c: char| c.is_ascii_digit() || MONEY.contains(&c));
+    if let Some(rest) = t.strip_prefix(['△', '\u{2212}']) {
+        return Some(rest.trim_start()).filter(|s| amount(s));
+    }
+    let inside = t.strip_prefix('(')?.strip_suffix(')')?.trim();
+    let marked = inside.contains(',') || inside.starts_with(MONEY) || inside.ends_with('원');
+    (marked && amount(inside)).then_some(inside)
+}
+
+/// A cell that may be a minus or not: `▲1,000`, `▼3`, `(500)`. A sum with one of them left
+/// out, or read the wrong way, is a wrong sum.
+pub(crate) fn unsure_sign(cell: &str) -> bool {
+    let t = cell.trim();
+    let bare = t
+        .strip_prefix(['▲', '▼', '▽', '△'])
+        .or_else(|| t.strip_prefix('(').and_then(|s| s.strip_suffix(')')));
+    number(t).is_none() && bare.is_some_and(|s| number(s).is_some())
+}
+
+/// A number as people write it in tables: `1,234.5`, `₩3,000`, `12%`, `5원`, and a loss as
+/// accounts do (`accounting_minus`).
 pub fn number(s: &str) -> Option<f64> {
     static THOUSANDS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$").unwrap());
     let t = s.trim();
+    if let Some(loss) = accounting_minus(t) {
+        return number(loss).filter(|v| *v >= 0.0).map(|v| -v);
+    }
     if dialled(t) || names_something(t) {
         return None;
     }
@@ -904,6 +1005,17 @@ pub fn report(lang: Lang, table: &Table, spec: &Spec) -> String {
             .replace("{rows}", &rows.to_string())
             .replace("{cols}", &table.header.len().to_string())
     );
+    if table.cut_from > 0 {
+        out.push_str(
+            &t(
+                lang,
+                "[칸이 {n}개까지 있는 행이 있어 앞 {m}개만 읽었습니다]",
+            )
+            .replace("{n}", &table.cut_from.to_string())
+            .replace("{m}", &table.header.len().to_string()),
+        );
+        out.push('\n');
+    }
     let mut missing: Vec<String> = Vec::new();
     let picked: Vec<usize> = if spec.columns.is_empty() {
         (0..table.header.len()).collect()
@@ -1282,6 +1394,38 @@ mod tests {
 
     fn table(text: &str) -> Table {
         tables_from_text(Lang::Ko, "t", text, false).remove(0)
+    }
+
+    /// A4: one long line does not make every row that long.
+    #[test]
+    fn one_wide_line_does_not_widen_the_table() {
+        let mut text = "[시트 1]\n이름\t값\n".to_string();
+        for i in 0..30_000 {
+            let line = if i == 7 {
+                "x\t".repeat(500) + "끝"
+            } else {
+                format!("a{i}\t{i}")
+            };
+            text.push_str(&line);
+            text.push('\n');
+        }
+        let t = table(&text);
+        assert_eq!((t.header.len(), t.rows.len(), t.cut_from), (2, 30_000, 501));
+        assert!(t.rows.iter().all(|r| r.len() == 2));
+        let r = report(Lang::Ko, &t, &Spec::default());
+        assert!(r.contains("501"), "not told: {}", &r[..200.min(r.len())]);
+        // A small one is filled up as before.
+        let t = table("[시트 1]\na\tb\n1\t2\t3\n4\n");
+        assert_eq!((t.header.len(), t.cut_from), (3, 0));
+        // Objects that share no key are a table as wide as they are many.
+        let rows: Vec<String> = (0..5_000).map(|i| format!(r#"{{"k{i}":{i}}}"#)).collect();
+        let t = table(&format!("[{}]", rows.join(",")));
+        assert_eq!(t.cut_from, 5_000);
+        assert!(
+            t.header.len() * t.rows.len() <= FILL_MAX,
+            "{}",
+            t.header.len()
+        );
     }
 
     #[test]

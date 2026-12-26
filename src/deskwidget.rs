@@ -1,0 +1,1169 @@
+//! The desktop widget: a small window of its own that stays above other programs. A question
+//! is asked and its answer read there, or a card of the canvas is run, with the big window
+//! out of the way.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, CornerRadius, Key, Margin, Rect, ResizeDirection, RichText, Sense, Stroke,
+    ViewportCommand, ViewportId, vec2,
+};
+
+use crate::assistui::{line, mark_line, send_button, turning};
+use crate::filegen::Block;
+use crate::gui::{Icon, icon_button, paint_icon};
+use crate::i18n::t;
+use crate::llm::{LlmError, LlmOutput, LlmRequest, Usage};
+use crate::node::NodeMode;
+use crate::state::App;
+use crate::store::Provider;
+use crate::theme::{Palette, TEXT_SMALL, bold, err_ink, mix, palette, subtle, subtle_ink};
+
+/// Its first size, the smallest it can be made, and the biggest one that is believed.
+const SIZE: [f32; 2] = [360.0, 430.0];
+const MIN: [f32; 2] = [280.0, 260.0];
+const MOST: [f32; 2] = [1600.0, 1600.0];
+/// The size of the words in it.
+const TEXT: f32 = 14.0;
+/// Questions and answers it keeps until the app closes.
+const KEPT: usize = 30;
+/// How far from its border the window is taken hold of.
+const EDGE: f32 = 6.0;
+/// What is reckoned for an answer when a request is held to the run's budget.
+const ANSWER: u64 = 1_500;
+
+/// Where it is and how it answers on this PC (a setting; a shared canvas never carries it).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub open: bool,
+    /// Above other programs.
+    pub on_top: bool,
+    /// Its top left corner on the desktop, in points; None: the screen's top right.
+    #[serde(deserialize_with = "crate::store::lenient")]
+    pub at: Option<[f32; 2]>,
+    #[serde(deserialize_with = "crate::store::lenient")]
+    pub size: Option<[f32; 2]>,
+    /// The AI that answers its questions; None: the app's own.
+    #[serde(deserialize_with = "crate::store::lenient")]
+    pub provider: Option<Provider>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            open: false,
+            on_top: true,
+            at: None,
+            size: None,
+            provider: None,
+        }
+    }
+}
+
+/// How a question ended.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum End {
+    /// Not yet.
+    Asked,
+    Told,
+    Stopped,
+    Failed(String),
+}
+
+/// A question asked in the widget, and what came of it.
+#[derive(Clone, Debug)]
+pub(crate) struct Talk {
+    id: u64,
+    pub(crate) ask: String,
+    pub(crate) answer: String,
+    pub(crate) end: End,
+    provider: Provider,
+    model: String,
+    pub(crate) usage: Option<Usage>,
+    pub(crate) cost: Option<f64>,
+    /// What it used is reckoned, not told by the service (it was stopped).
+    estimated: bool,
+    /// It is a card of the canvas already.
+    kept: bool,
+}
+
+/// What a request came back with.
+struct Answered {
+    out: Result<LlmOutput, LlmError>,
+    usage: Option<Usage>,
+    estimated: bool,
+}
+
+struct Job {
+    /// The question it answers.
+    talk: u64,
+    rx: mpsc::Receiver<Answered>,
+    /// The answer as it streams in.
+    partial: Arc<Mutex<String>>,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    timeout: Duration,
+    heard: Arc<crate::retry::Heard>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// How its window is made. Told anew every frame, it stays as it was when it opened: a
+/// place that followed the window would pull it back from where it is being dragged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Start {
+    at: Option<[f32; 2]>,
+    size: [f32; 2],
+    /// It takes the keyboard: a person called it. Back with the app, it does not.
+    active: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Widget {
+    pub(crate) draft: String,
+    /// The card it runs, and the document that is in; None: a question of its own.
+    pub(crate) card: Option<(String, usize)>,
+    pub(crate) talks: Vec<Talk>,
+    /// Which of them is shown.
+    shown: usize,
+    job: Option<Job>,
+    /// Stopped ones whose bill is still to come.
+    late: Vec<Job>,
+    /// Why nothing was started.
+    pub(crate) note: String,
+    start: Option<Start>,
+    called: bool,
+    /// Frames the message box still asks for the keyboard.
+    focus: u8,
+    /// The answer on show, taken apart: once for each text.
+    read: Option<(u64, Vec<Block>)>,
+    /// Enter was pressed; it is sent a frame later, with what the input method still held.
+    due: bool,
+    /// The run asks something in the big window: that is brought back.
+    pub(crate) asks_big: bool,
+}
+
+/// What was pressed, done once the window is drawn.
+enum Act {
+    Go,
+    Stop,
+    Copy(String),
+    Keep(u64),
+    See(usize),
+    Show(usize),
+    Pick(Option<usize>),
+    Ai(Option<Provider>),
+    Settings,
+    Top,
+    /// The big window put away, or brought back.
+    Big(bool),
+    Close,
+}
+
+/// Whether the window's header would be on a screen with the window at `at`: a monitor that
+/// was unplugged took it along.
+fn reachable(at: [f32; 2], size: [f32; 2], on_a_screen: impl Fn([f32; 2]) -> bool) -> bool {
+    at.iter().all(|v| v.is_finite()) && on_a_screen([at[0] + size[0] / 2.0, at[1] + 16.0])
+}
+
+/// A size read from the settings, as one a window can have.
+fn sized(size: Option<[f32; 2]>) -> [f32; 2] {
+    let size = size.filter(|s| s.iter().all(|v| v.is_finite()));
+    let size = size.unwrap_or(SIZE);
+    [
+        size[0].clamp(MIN[0], MOST[0]),
+        size[1].clamp(MIN[1], MOST[1]),
+    ]
+}
+
+/// The top right of a screen of `monitor` points.
+fn corner_of(monitor: egui::Vec2, size: [f32; 2]) -> [f32; 2] {
+    [(monitor.x - size[0] - 24.0).max(0.0), 72.0]
+}
+
+#[cfg(windows)]
+fn on_a_screen(at: [f32; 2], points: f32) -> bool {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+    let point = POINT {
+        x: (at[0] * points) as i32,
+        y: (at[1] * points) as i32,
+    };
+    // SAFETY: it only looks the point up.
+    !unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) }.is_null()
+}
+
+/// The window manager keeps windows in reach there.
+#[cfg(not(windows))]
+fn on_a_screen(_: [f32; 2], _: f32) -> bool {
+    true
+}
+
+/// Which border or corner of `window` the pointer is on.
+fn edge_at(window: Rect, p: egui::Pos2) -> Option<ResizeDirection> {
+    if !window.contains(p) {
+        return None;
+    }
+    let (left, right) = (p.x - window.min.x < EDGE, window.max.x - p.x < EDGE);
+    let (top, bottom) = (p.y - window.min.y < EDGE, window.max.y - p.y < EDGE);
+    Some(match (left, right, top, bottom) {
+        (true, _, true, _) => ResizeDirection::NorthWest,
+        (_, true, true, _) => ResizeDirection::NorthEast,
+        (true, _, _, true) => ResizeDirection::SouthWest,
+        (_, true, _, true) => ResizeDirection::SouthEast,
+        (true, ..) => ResizeDirection::West,
+        (_, true, ..) => ResizeDirection::East,
+        (_, _, true, _) => ResizeDirection::North,
+        (_, _, _, true) => ResizeDirection::South,
+        _ => return None,
+    })
+}
+
+fn edge_cursor(way: ResizeDirection) -> egui::CursorIcon {
+    use egui::CursorIcon as C;
+    match way {
+        ResizeDirection::North | ResizeDirection::South => C::ResizeVertical,
+        ResizeDirection::East | ResizeDirection::West => C::ResizeHorizontal,
+        ResizeDirection::NorthEast | ResizeDirection::SouthWest => C::ResizeNeSw,
+        ResizeDirection::NorthWest | ResizeDirection::SouthEast => C::ResizeNwSe,
+    }
+}
+
+/// The big window is put away.
+fn big_is_away(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        let big = i.raw.viewports.get(&ViewportId::ROOT);
+        big.and_then(|v| v.minimized) == Some(true)
+    })
+}
+
+fn put_big_away(ctx: &egui::Context, away: bool) {
+    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(away));
+    if !away {
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+    }
+}
+
+fn hash_of(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+impl App {
+    // ── Open and close ──────────────────────────────────────────────
+
+    /// Opens the widget, or brings it up, with the cursor in its box.
+    pub(crate) fn open_widget(&mut self) {
+        if !self.config.widget.open {
+            self.config.widget.open = true;
+            self.mark_dirty();
+        }
+        self.widget.called = true;
+        self.widget.focus = 3;
+    }
+
+    pub(crate) fn close_widget(&mut self) {
+        self.config.widget.open = false;
+        self.widget.start = None;
+        self.mark_dirty();
+    }
+
+    pub(crate) fn toggle_widget(&mut self) {
+        if self.config.widget.open {
+            self.close_widget();
+        } else {
+            self.open_widget();
+        }
+    }
+
+    pub(crate) fn widget_provider(&self) -> Provider {
+        self.config.widget.provider.unwrap_or(self.config.provider)
+    }
+
+    /// The card it runs, when that is on this canvas still.
+    pub(crate) fn widget_card(&self) -> Option<usize> {
+        let (doc, id) = self.widget.card.as_ref()?;
+        let here = *doc == self.extras.doc_id && self.nodes.iter().any(|n| n.id == *id);
+        here.then_some(*id)
+    }
+
+    pub(crate) fn widget_busy(&self) -> bool {
+        match self.widget_card() {
+            Some(id) => self.widget_card_runs(id),
+            None => self.widget.job.is_some(),
+        }
+    }
+
+    /// Its question is on the way.
+    pub(crate) fn widget_asks(&self) -> bool {
+        self.widget.job.is_some()
+    }
+
+    pub(crate) fn widget_waits(&self) -> bool {
+        !self.widget.late.is_empty()
+    }
+
+    fn widget_card_runs(&self, id: usize) -> bool {
+        self.pending.contains_key(&id)
+            || self.runctl.retry.contains_key(&id)
+            || self.write_on.contains_key(&id)
+            || (self.batch.is_active() && self.batch.queue().contains(&id))
+    }
+
+    // ── Asking ──────────────────────────────────────────────────────
+
+    /// What Enter does: the card is run, or the question asked.
+    pub(crate) fn run_widget(&mut self) {
+        if self.widget_busy() {
+            return;
+        }
+        self.widget.note.clear();
+        match self.widget_card() {
+            Some(id) => self.run_widget_card(id),
+            None => self.ask_widget(),
+        }
+    }
+
+    fn run_widget_card(&mut self, id: usize) {
+        // What the card's own button would say in the big window's status line, which is
+        // not seen from here.
+        let before = std::mem::take(&mut self.status);
+        let asked = self.modal_open();
+        self.run_card(id);
+        // A key that is missing is asked for in the big window.
+        self.widget.asks_big = !asked && self.modal_open();
+        if !self.widget_card_runs(id) {
+            self.widget.note = self.status.clone();
+        }
+        if self.status.is_empty() {
+            self.status = before;
+        }
+    }
+
+    fn ask_widget(&mut self) {
+        let lang = self.config.lang;
+        let ask = self.widget.draft.trim().to_string();
+        if ask.is_empty() {
+            return;
+        }
+        let provider = self.widget_provider();
+        if !self.provider_ready(provider) {
+            self.widget.note =
+                t(lang, "키가 없습니다. 설정에서 키를 넣으면 쓸 수 있습니다.").to_string();
+            return;
+        }
+        let model = self.config.model_for(provider);
+        // As a new prompt card with nothing set would ask it.
+        let system = NodeMode::default().system_preset_in(lang);
+        let mut req = LlmRequest::new(ask.clone(), Vec::new(), model.clone()).with_options(
+            None,
+            None,
+            system.unwrap_or_default(),
+        );
+        req.lang = lang;
+        if let Some(why) = self.past_budget(&req, ANSWER) {
+            self.widget.note = why;
+            return;
+        }
+        let limit = crate::llm::with_retry_room(&req, self.timeout());
+        let client = self.client_for(provider);
+        let partial = Arc::new(Mutex::new(String::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let heard = crate::retry::Heard::new();
+        let (tx, rx) = mpsc::channel();
+        let (live, stop, news) = (partial.clone(), cancel.clone(), Arc::clone(&heard));
+        let work = move || {
+            crate::retry::listen(&news);
+            let (mut usage, mut estimated) = (None, false);
+            let out = crate::liveai::stream_or_why(
+                client.as_ref(),
+                &req,
+                Some(&live),
+                &stop,
+                &mut usage,
+                &mut estimated,
+            );
+            let _ = tx.send(Answered {
+                out,
+                usage,
+                estimated,
+            });
+        };
+        let thread = std::thread::Builder::new().name("job-widget".to_string());
+        if let Err(e) = thread.spawn(work) {
+            self.widget.note = e.to_string();
+            return;
+        }
+        let id = self.widget.talks.last().map_or(1, |talk| talk.id + 1);
+        self.widget.talks.push(Talk {
+            id,
+            ask,
+            answer: String::new(),
+            end: End::Asked,
+            provider,
+            model,
+            usage: None,
+            cost: None,
+            estimated: false,
+            kept: false,
+        });
+        let past = self.widget.talks.len().saturating_sub(KEPT);
+        self.widget.talks.drain(..past);
+        self.widget.shown = self.widget.talks.len() - 1;
+        self.widget.job = Some(Job {
+            talk: id,
+            rx,
+            partial,
+            cancel,
+            started: Instant::now(),
+            timeout: limit,
+            heard,
+        });
+    }
+
+    /// As if the question on its way had been waited for as long as it may take.
+    #[cfg(test)]
+    pub(crate) fn age_widget_job(&mut self) {
+        let job = self.widget.job.as_mut().expect("a question on its way");
+        job.started -= job.timeout + Duration::from_secs(1);
+        job.heard = crate::retry::Heard::new();
+    }
+
+    /// Stops what the widget has running. What came so far stays, and is paid for.
+    pub(crate) fn stop_widget(&mut self) {
+        if let Some(id) = self.widget_card() {
+            self.cancel_node(id);
+            return;
+        }
+        if let Some(job) = self.widget.job.take() {
+            self.end_widget_job(job, End::Stopped);
+        }
+    }
+
+    /// Ends a question whose answer is not waited for; its bill still is.
+    fn end_widget_job(&mut self, job: Job, end: End) {
+        job.cancel.store(true, Ordering::Relaxed);
+        let so_far = job.partial.lock().map(|p| p.clone()).unwrap_or_default();
+        if let Some(talk) = self.widget.talks.iter_mut().find(|w| w.id == job.talk) {
+            talk.answer = so_far;
+            talk.end = end;
+        }
+        self.widget.late.push(job);
+    }
+
+    fn bill_widget(&mut self, talk: u64, answered: &Answered) {
+        let Some(talk) = self.widget.talks.iter_mut().find(|w| w.id == talk) else {
+            return;
+        };
+        let Some(used) = answered.usage else {
+            return;
+        };
+        talk.usage = Some(used);
+        talk.cost = crate::pricing::cost(&talk.model, &used, chrono::Utc::now());
+        talk.estimated = answered.estimated;
+    }
+
+    /// Takes in what came for the widget (every frame, the window seen or not).
+    pub(crate) fn poll_widget(&mut self) {
+        for job in std::mem::take(&mut self.widget.late) {
+            match job.rx.try_recv() {
+                Ok(answered) => self.bill_widget(job.talk, &answered),
+                Err(mpsc::TryRecvError::Empty) if job.started.elapsed() < job.timeout * 2 => {
+                    self.widget.late.push(job);
+                }
+                Err(_) => {}
+            }
+        }
+        let Some(job) = self.widget.job.take() else {
+            return;
+        };
+        let lang = self.config.lang;
+        let answered = match job.rx.try_recv() {
+            Ok(answered) => answered,
+            Err(mpsc::TryRecvError::Empty) => {
+                if crate::retry::out_of_time(job.started, job.timeout, Some(&job.heard)) {
+                    let why = crate::i18n::translated(lang, &LlmError::Timeout.to_string());
+                    self.end_widget_job(job, End::Failed(why));
+                } else {
+                    self.widget.job = Some(job);
+                }
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Answered {
+                out: Err(LlmError::Transport("작업이 중단됨".to_string())),
+                usage: None,
+                estimated: false,
+            },
+        };
+        self.bill_widget(job.talk, &answered);
+        let so_far = job.partial.lock().map(|p| p.clone()).unwrap_or_default();
+        let Some(talk) = self.widget.talks.iter_mut().find(|w| w.id == job.talk) else {
+            return;
+        };
+        match answered.out {
+            Ok(out) => {
+                talk.answer = crate::liveai::with_cut_note(out, lang);
+                talk.end = End::Told;
+                // The next question is written on an empty box; this one is over its answer.
+                if self.widget.draft.trim() == talk.ask {
+                    self.widget.draft.clear();
+                }
+            }
+            Err(e) => {
+                talk.answer = so_far;
+                talk.end = End::Failed(crate::i18n::translated(lang, &e.to_string()));
+            }
+        }
+    }
+
+    /// Puts a question and its answer on the canvas as a card.
+    fn keep_widget_talk(&mut self, id: u64) {
+        let Some(talk) = self.widget.talks.iter_mut().find(|w| w.id == id) else {
+            return;
+        };
+        talk.kept = true;
+        let talk = talk.clone();
+        let title = self.next_prompt_title();
+        self.add_node_in_view(title.clone(), talk.ask);
+        let own = self.config.provider;
+        if let Some(n) = self.nodes.last_mut() {
+            n.output = talk.answer;
+            n.provider = (talk.provider != own).then_some(talk.provider);
+            n.last_usage = talk.usage;
+            n.last_cost = talk.cost;
+        }
+        self.mark_dirty();
+        let lang = self.config.lang;
+        self.widget.note =
+            t(lang, "캔버스에 '{title}' 노드로 넣었습니다.").replace("{title}", &title);
+    }
+
+    // ── The window ──────────────────────────────────────────────────
+
+    pub(crate) fn render_widget(&mut self, ctx: &egui::Context) {
+        if !self.config.widget.open {
+            return;
+        }
+        let lang = self.config.lang;
+        let called = std::mem::take(&mut self.widget.called);
+        let stands = self.widget.start.is_some();
+        let start = *self.widget.start.get_or_insert_with(|| {
+            let size = sized(self.config.widget.size);
+            let points = ctx.pixels_per_point();
+            let left = self.config.widget.at;
+            let left = left.filter(|at| reachable(*at, size, |p| on_a_screen(p, points)));
+            let monitor = ctx.input(|i| i.viewport().monitor_size);
+            Start {
+                at: left.or(monitor.map(|m| corner_of(m, size))),
+                size,
+                active: called,
+            }
+        });
+        let mut window = egui::ViewportBuilder::default()
+            .with_title(t(lang, "바탕화면 위젯"))
+            .with_inner_size(start.size)
+            .with_min_inner_size(MIN)
+            .with_decorations(false)
+            .with_taskbar(false)
+            .with_active(start.active)
+            .with_window_level(if self.config.widget.on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            });
+        if let Some(at) = start.at {
+            window = window.with_position(at);
+        }
+        let id = ViewportId(egui::Id::unique("widget_os_window"));
+        ctx.show_viewport_immediate(id, window, |vui, class| {
+            let vctx = &vui.ctx().clone();
+            let pal = palette(self.config.theme);
+            let border = mix(pal.window, vui.visuals().text_color(), 0.22);
+            let frame = egui::Frame::new()
+                .fill(pal.window)
+                .stroke(Stroke::new(1.0, border))
+                .inner_margin(Margin::same(10));
+            let mut acts = Vec::new();
+            egui::CentralPanel::default()
+                .frame(frame)
+                .show(vui, |ui| self.widget_body(ui, &pal, &mut acts));
+            // Inside the big window (no windows of its own there) it is moved by that one.
+            if class != egui::ViewportClass::EmbeddedWindow {
+                self.widget_edges(vctx);
+                self.widget_place(vctx);
+                // Called again while it is open, it is brought up.
+                if called && stands {
+                    vctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    vctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                if vctx.input(|i| i.viewport().close_requested()) {
+                    acts.push(Act::Close);
+                }
+            }
+            for act in acts {
+                self.widget_do(vctx, act);
+            }
+            if std::mem::take(&mut self.widget.asks_big) {
+                put_big_away(vctx, false);
+            }
+        });
+    }
+
+    /// It has no frame of the system's: its border is taken hold of here.
+    fn widget_edges(&self, ctx: &egui::Context) {
+        let window = ctx.content_rect();
+        let Some(way) = ctx
+            .pointer_hover_pos()
+            .and_then(|p| edge_at(window, p))
+            .filter(|_| !egui::Popup::is_any_open(ctx))
+        else {
+            return;
+        };
+        ctx.set_cursor_icon(edge_cursor(way));
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(way));
+        }
+    }
+
+    /// Where it was left, for the next start.
+    fn widget_place(&mut self, ctx: &egui::Context) {
+        let (outer, inner, away) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect, v.inner_rect, v.minimized == Some(true))
+        });
+        let (Some(outer), Some(inner)) = (outer, inner) else {
+            return;
+        };
+        if away || inner.width() < 1.0 {
+            return;
+        }
+        let near = |a: Option<[f32; 2]>, b: [f32; 2]| {
+            a.is_some_and(|a| (a[0] - b[0]).abs() < 1.0 && (a[1] - b[1]).abs() < 1.0)
+        };
+        let at = [outer.min.x.round(), outer.min.y.round()];
+        let size = [inner.width().round(), inner.height().round()];
+        let prefs = &mut self.config.widget;
+        if !near(prefs.at, at) || !near(prefs.size, size) {
+            (prefs.at, prefs.size) = (Some(at), Some(size));
+            self.mark_dirty();
+        }
+    }
+
+    fn widget_do(&mut self, ctx: &egui::Context, act: Act) {
+        // The next word goes on in the box, whatever was pressed for this one.
+        if matches!(act, Act::Go | Act::Stop) {
+            self.widget.focus = 2;
+        }
+        match act {
+            Act::Go => self.run_widget(),
+            Act::Stop => self.stop_widget(),
+            Act::Copy(text) => ctx.copy_text(text),
+            Act::Keep(id) => self.keep_widget_talk(id),
+            Act::See(id) => {
+                self.selected = [id].into_iter().collect();
+                self.focus_node(id);
+                put_big_away(ctx, false);
+            }
+            Act::Show(at) => self.widget.shown = at,
+            Act::Pick(card) => {
+                self.widget.note.clear();
+                self.widget.card = card.map(|id| (self.extras.doc_id.clone(), id));
+                self.widget.focus = 3;
+            }
+            Act::Ai(to) => {
+                self.config.widget.provider = to;
+                self.widget.note.clear();
+                self.mark_dirty();
+            }
+            Act::Settings => {
+                self.open_ai_settings();
+                put_big_away(ctx, false);
+            }
+            Act::Top => {
+                self.config.widget.on_top = !self.config.widget.on_top;
+                self.mark_dirty();
+            }
+            Act::Big(away) => put_big_away(ctx, away),
+            Act::Close => self.close_widget(),
+        }
+    }
+
+    fn widget_body(&mut self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
+        self.widget_header(ui, pal, acts);
+        self.widget_picks(ui, acts);
+        ui.add_space(2.0);
+        self.widget_box(ui, pal, acts);
+        if !self.widget.note.is_empty() {
+            mark_line(ui, Icon::Info, subtle_ink(), &self.widget.note);
+        }
+        ui.add_space(4.0);
+        self.widget_result(ui, pal, acts);
+    }
+
+    /// What it is, and what is done with the window. The free part of the row moves it.
+    fn widget_header(&mut self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
+        let lang = self.config.lang;
+        let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 28.0));
+        let grip = ui.interact(
+            row,
+            ui.scope_id().with("widget-grip"),
+            Sense::click_and_drag(),
+        );
+        if grip.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (icon, _) = ui.allocate_exact_size(vec2(18.0, 28.0), Sense::hover());
+            let icon = Rect::from_center_size(icon.center(), vec2(15.0, 15.0));
+            paint_icon(ui.painter(), icon, Icon::Sparkle, line(pal));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if icon_button(ui, pal, Icon::Close, t(lang, "위젯 닫기")).clicked() {
+                    acts.push(Act::Close);
+                }
+                let away = big_is_away(ui.ctx());
+                let (icon, label) = if away {
+                    (Icon::Expand, t(lang, "큰 창 열기"))
+                } else {
+                    (Icon::Collapse, t(lang, "큰 창 내려놓기 (위젯만 남김)"))
+                };
+                if icon_button(ui, pal, icon, label).clicked() {
+                    acts.push(Act::Big(!away));
+                }
+                let on_top = self.config.widget.on_top;
+                let (icon, label) = if on_top {
+                    (Icon::Pin, t(lang, "항상 위에 있음 · 누르면 풉니다"))
+                } else {
+                    (Icon::PinOff, t(lang, "다른 창 위에 항상 두기"))
+                };
+                if icon_button(ui, pal, icon, label).clicked() {
+                    acts.push(Act::Top);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let name = bold(RichText::new("Symphony Canvas").size(TEXT_SMALL + 0.5));
+                    ui.add(egui::Label::new(name).truncate().selectable(false));
+                });
+            });
+        });
+    }
+
+    /// What is run (a question of its own, or a card), and by which AI.
+    fn widget_picks(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let lang = self.config.lang;
+        let card = self.widget_card();
+        let node = card.and_then(|id| self.nodes.iter().find(|n| n.id == id));
+        let what = match node {
+            Some(n) => n.title.clone(),
+            None => t(lang, "빠른 질문").to_string(),
+        };
+        let named = |p: Provider, model: String| match p {
+            // The demo answers by itself: the model that is set is not asked.
+            Provider::Mock => p.label(lang).to_string(),
+            _ => format!("{} · {model}", p.short()),
+        };
+        let ai = match node {
+            Some(n) if n.mode.calls_provider() => named(self.node_provider(n), self.node_model(n)),
+            Some(n) => t(lang, n.mode.label()).to_string(),
+            None => {
+                let p = self.widget_provider();
+                named(p, self.config.model_for(p))
+            }
+        };
+        let font = egui::FontId::proportional(TEXT_SMALL);
+        // The first has what it needs up to a half; the AI, all that is left.
+        let whole = ui.available_width();
+        let cut = |ui: &egui::Ui, s: &str, wide: f32| {
+            crate::gui::cut_text(ui.painter(), s, wide.max(50.0), &font)
+        };
+        ui.horizontal(|ui| {
+            let what =
+                RichText::new(format!("{} ⏷", cut(ui, &what, whole / 2.0 - 34.0))).size(TEXT_SMALL);
+            let pick = ui.menu_button(what, |ui| self.widget_cards(ui, card, acts));
+            pick.response
+                .on_hover_text(t(lang, "바로 물어보거나, 캔버스의 노드를 골라 실행합니다"));
+            let mark = if card.is_some() { 4.0 } else { 40.0 };
+            let ai_cut = cut(ui, &ai, ui.available_width() - mark);
+            if card.is_some() {
+                ui.label(subtle(ai_cut).size(TEXT_SMALL)).on_hover_text(ai);
+                return;
+            }
+            ui.menu_button(
+                RichText::new(format!("{ai_cut} ⏷")).size(TEXT_SMALL),
+                |ui| match self.ai_menu(ui, self.config.widget.provider) {
+                    Some(crate::assistui::AiPick::Ai(to)) => acts.push(Act::Ai(to)),
+                    Some(crate::assistui::AiPick::Settings) => acts.push(Act::Settings),
+                    None => {}
+                },
+            );
+        });
+    }
+
+    /// The canvas's cards to choose from.
+    fn widget_cards(&self, ui: &mut egui::Ui, card: Option<usize>, acts: &mut Vec<Act>) {
+        let lang = self.config.lang;
+        ui.set_width(250.0);
+        let own = egui::Button::selectable(card.is_none(), t(lang, "빠른 질문"));
+        if ui.add(own).clicked() {
+            acts.push(Act::Pick(None));
+            ui.close();
+        }
+        ui.separator();
+        let cards: Vec<usize> = (0..self.nodes.len())
+            .filter(|i| self.nodes[*i].mode != NodeMode::Unknown)
+            .collect();
+        if cards.is_empty() {
+            ui.label(subtle(t(lang, "캔버스에 노드가 없습니다")));
+            return;
+        }
+        let high = ui.spacing().interact_size.y;
+        egui::ScrollArea::vertical()
+            .id_salt("widget-cards")
+            .max_height(260.0)
+            .show_rows(ui, high, cards.len(), |ui, rows| {
+                for i in rows {
+                    let n = &self.nodes[cards[i]];
+                    let row = egui::Button::selectable(card == Some(n.id), n.title.as_str())
+                        .truncate()
+                        .min_size(vec2(ui.available_width(), high));
+                    if ui.add(row).on_hover_text(t(lang, n.mode.label())).clicked() {
+                        acts.push(Act::Pick(Some(n.id)));
+                        ui.close();
+                    }
+                }
+            });
+    }
+
+    /// The question, or the card's prompt, and its button.
+    fn widget_box(&mut self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
+        let lang = self.config.lang;
+        let busy = self.widget_busy();
+        let card = self.widget_card();
+        let at = card.and_then(|id| self.nodes.iter().position(|n| n.id == id));
+        let id = egui::Id::unique(("widget-input", card));
+        let focused = ui.memory(|m| m.has_focus(id));
+        let hint = match at {
+            Some(at) => t(lang, self.nodes[at].mode.prompt_hint_key()),
+            None => t(lang, "무엇이든 물어보세요"),
+        };
+        let ready = match at {
+            Some(at) => !self.nodes[at].lacks_prompt(),
+            None => !self.widget.draft.trim().is_empty(),
+        };
+        let due = std::mem::take(&mut self.widget.due);
+        let edge = if focused {
+            line(pal)
+        } else {
+            mix(pal.window, ui.visuals().text_color(), 0.28)
+        };
+        let fill = ui.visuals().extreme_bg_color;
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(if focused { 1.6 } else { 1.0 }, edge))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin {
+                left: 10,
+                right: 6,
+                top: 7,
+                bottom: 5,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let text = match at {
+                    Some(at) => &mut self.nodes[at].prompt,
+                    None => &mut self.widget.draft,
+                };
+                let resp = egui::ScrollArea::vertical()
+                    .id_salt("widget-input-scroll")
+                    .max_height(96.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(text)
+                                .id(id)
+                                .frame(egui::Frame::NONE)
+                                .font(egui::FontId::proportional(TEXT))
+                                .hint_text(hint)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                // Enter runs; a new line is Shift+Enter.
+                                .return_key(egui::KeyboardShortcut::new(
+                                    egui::Modifiers::SHIFT,
+                                    Key::Enter,
+                                )),
+                        )
+                    })
+                    .inner;
+                if self.widget.focus > 0 {
+                    self.widget.focus -= 1;
+                    resp.request_focus();
+                    ui.ctx().request_repaint();
+                }
+                if at.is_some() {
+                    // What is typed in a card's prompt is one step to undo. Asked after the focus
+                    // is given: a frame later it is no longer new.
+                    self.settle_text_undo(resp.gained_focus(), resp.changed());
+                    if resp.changed() {
+                        self.mark_dirty();
+                    }
+                }
+                let enter = resp.has_focus() && ui.input(crate::assistui::plain_enter);
+                if enter && !busy {
+                    self.widget.due = true;
+                    ui.ctx().request_repaint();
+                }
+                // Up in an empty box brings the last question back, to be asked changed.
+                if at.is_none()
+                    && resp.has_focus()
+                    && self.widget.draft.is_empty()
+                    && ui.input(|i| i.key_pressed(Key::ArrowUp))
+                    && let Some(last) = self.widget.talks.last()
+                {
+                    self.widget.draft = last.ask.clone();
+                }
+                if due && ready {
+                    acts.push(Act::Go);
+                }
+                ui.horizontal(|ui| {
+                    let keys = subtle(t(lang, "Enter 실행 · Shift+Enter 줄 바꿈"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if busy {
+                            if send_button(ui, pal, Icon::Stop, t(lang, "중지"), true).clicked() {
+                                acts.push(Act::Stop);
+                            }
+                        } else if send_button(ui, pal, Icon::Play, t(lang, "실행"), ready).clicked()
+                        {
+                            acts.push(Act::Go);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(keys.size(TEXT_SMALL)).truncate());
+                        });
+                    });
+                });
+            });
+    }
+
+    /// What came of it, filling the rest of the window over a row of what is done with it.
+    fn widget_result(&mut self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
+        let lang = self.config.lang;
+        let card = self.widget_card();
+        let foot = 30.0;
+        let room = (ui.available_height() - foot - ui.spacing().item_spacing.y).max(40.0);
+        let live = match card {
+            Some(id) => self.streams.get(&id).cloned(),
+            None => self.widget.job.as_ref().map(|job| job.partial.clone()),
+        };
+        let busy = self.widget_busy();
+        let live = live.filter(|_| busy);
+        let live = live.and_then(|text| text.lock().ok().map(|text| text.clone()));
+        let since = match card {
+            Some(id) => self.pending.get(&id).map(|job| job.started),
+            None => self.widget.job.as_ref().map(|job| job.started),
+        };
+        let shown = self.widget.shown.min(self.widget.talks.len().max(1) - 1);
+        let talk = self.widget.talks.get(shown).filter(|_| card.is_none());
+        let node = card.and_then(|id| self.nodes.iter().find(|n| n.id == id));
+        let whole = match (&live, node, talk) {
+            (Some(live), ..) => live.clone(),
+            (None, Some(_), _) if busy => String::new(),
+            (None, Some(n), _) => n.output.clone(),
+            (None, None, Some(talk)) => talk.answer.clone(),
+            (None, None, None) => String::new(),
+        };
+        let (part, cut) = crate::cards::window_cut(lang, &whole, live.is_some());
+        let hash = hash_of(part);
+        if self.widget.read.as_ref().is_none_or(|(h, _)| *h != hash) {
+            self.widget.read = Some((hash, crate::filegen::blocks(part)));
+        }
+        let picture = node.filter(|_| !busy).and_then(|n| n.image_path.clone());
+        let used = match (node, talk) {
+            (Some(n), _) => n.last_usage.map(|u| (u, n.last_cost, false)),
+            (None, Some(talk)) => talk.usage.map(|u| (u, talk.cost, talk.estimated)),
+            _ => None,
+        };
+        let talk = talk.cloned();
+        // An answer of a card and one of a question are scrolled each for itself.
+        let salt = (card, talk.as_ref().map(|talk| talk.id));
+        egui::ScrollArea::vertical()
+            .id_salt(("widget-result", salt))
+            .max_height(room)
+            .min_scrolled_height(room)
+            .auto_shrink([false, false])
+            .stick_to_bottom(busy)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                if let Some(talk) = &talk {
+                    let ask = crate::assist::one_line(&talk.ask, 200);
+                    let ask = egui::Label::new(subtle(ask).size(TEXT_SMALL)).truncate();
+                    ui.add(ask).on_hover_text(&talk.ask);
+                }
+                if let (Some(id), Some(path)) = (card, &picture) {
+                    self.widget_picture(ui, id, path);
+                }
+                if let Some((_, blocks)) = &self.widget.read {
+                    crate::reportview::words(ui, pal, TEXT, blocks);
+                }
+                if let Some(cut) = cut {
+                    ui.label(subtle(cut).size(TEXT_SMALL));
+                }
+                if card.is_some_and(|id| self.approvals.contains_key(&id)) {
+                    // What is approved is read where all of it is seen: on the canvas.
+                    let wait = t(lang, "승인 대기 중");
+                    mark_line(ui, Icon::Warn, crate::theme::warn_ink(ui), wait);
+                } else if busy {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        let spent = since.map(|s| s.elapsed()).unwrap_or_default();
+                        turning(ui.painter(), r.center(), 6.0, spent, line(pal));
+                        let secs = format!("{}{}", spent.as_secs(), t(lang, "초"));
+                        ui.label(subtle(format!("{} · {secs}", t(lang, "실행 중"))));
+                    });
+                } else {
+                    match talk.as_ref().map(|talk| &talk.end) {
+                        Some(End::Failed(why)) => mark_line(ui, Icon::Warn, err_ink(), why),
+                        Some(End::Stopped) => {
+                            mark_line(ui, Icon::Stop, subtle_ink(), t(lang, "중지했습니다"));
+                        }
+                        Some(_) => {}
+                        None if whole.is_empty() && picture.is_none() => {
+                            let hint = if card.is_some() {
+                                t(lang, "실행하면 결과가 여기에 나옵니다")
+                            } else {
+                                t(
+                                    lang,
+                                    "물어볼 것을 적고 Enter를 누르세요. 답이 여기에 나옵니다.",
+                                )
+                            };
+                            ui.label(subtle(hint));
+                        }
+                        None => {}
+                    }
+                }
+            });
+        let row = ui.available_width();
+        ui.allocate_ui_with_layout(
+            vec2(row, foot),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if !busy
+                    && !whole.trim().is_empty()
+                    && icon_button(ui, pal, Icon::Copy, t(lang, "답 복사")).clicked()
+                {
+                    acts.push(Act::Copy(whole.clone()));
+                }
+                if let Some(id) = card {
+                    let label = t(lang, "캔버스에서 보기");
+                    if icon_button(ui, pal, Icon::Nodes, label).clicked() {
+                        acts.push(Act::See(id));
+                    }
+                }
+                if let Some(talk) = &talk
+                    && !busy
+                    && !talk.kept
+                    && !talk.answer.trim().is_empty()
+                {
+                    let label = t(lang, "질문과 답을 캔버스에 노드로 넣기");
+                    if icon_button(ui, pal, Icon::AddBox, label).clicked() {
+                        acts.push(Act::Keep(talk.id));
+                    }
+                }
+                let all = self.widget.talks.len();
+                if card.is_none() && all > 1 && !busy {
+                    let turn = |ui: &mut egui::Ui, mark: &str, label: &str, on: bool| {
+                        let b = egui::Button::new(mark)
+                            .frame(false)
+                            .min_size(vec2(22.0, 26.0));
+                        let r = ui.add_enabled(on, b).on_hover_text(label);
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, label));
+                        r.clicked()
+                    };
+                    if turn(ui, "◀", t(lang, "이전 답"), shown > 0) {
+                        acts.push(Act::Show(shown - 1));
+                    }
+                    ui.label(subtle(format!("{}/{all}", shown + 1)).size(TEXT_SMALL));
+                    if turn(ui, "▶", t(lang, "다음 답"), shown + 1 < all) {
+                        acts.push(Act::Show(shown + 1));
+                    }
+                }
+                if let Some((used, cost, estimated)) = used.filter(|_| !busy) {
+                    let about = if estimated { "≈ " } else { "" };
+                    let line = format!(
+                        "{about}{} · {}",
+                        crate::pricing::format_tokens(&used),
+                        crate::pricing::format_cost(cost)
+                    );
+                    let line = egui::Label::new(subtle(line).size(TEXT_SMALL)).truncate();
+                    ui.add_space(4.0);
+                    ui.add(line);
+                }
+            },
+        );
+    }
+
+    fn widget_picture(&mut self, ui: &mut egui::Ui, id: usize, path: &str) {
+        let lang = self.config.lang;
+        match self.node_textures.load(ui.ctx(), id, path) {
+            crate::nodeimage::NodeImage::Ready(tex) => {
+                let image = egui::Image::new(&tex).max_width(ui.available_width());
+                ui.add(image.corner_radius(CornerRadius::same(6)));
+            }
+            crate::nodeimage::NodeImage::Loading => {
+                ui.label(subtle(t(lang, "(이미지 불러오는 중…)")));
+            }
+            crate::nodeimage::NodeImage::Missing => {
+                ui.label(subtle(t(lang, "(이미지를 찾을 수 없음)")));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::pos2;
+
+    /// A window left on a monitor that is gone comes back where it can be reached.
+    #[test]
+    fn it_opens_where_it_can_be_reached() {
+        let one_screen =
+            |p: [f32; 2]| (0.0..1920.0).contains(&p[0]) && (0.0..1080.0).contains(&p[1]);
+        let size = [360.0, 430.0];
+        assert!(reachable([100.0, 100.0], size, one_screen));
+        // Half out at the side its header can still be taken hold of; above the top not.
+        assert!(reachable([-100.0, 0.0], size, one_screen));
+        assert!(!reachable([-300.0, 0.0], size, one_screen));
+        assert!(!reachable([100.0, -200.0], size, one_screen));
+        assert!(!reachable([2400.0, 100.0], size, one_screen));
+        assert!(!reachable([f32::NAN, 0.0], size, |_| true));
+        assert_eq!(corner_of(vec2(1920.0, 1080.0), size), [1536.0, 72.0]);
+        assert_eq!(corner_of(vec2(300.0, 200.0), size), [0.0, 72.0]);
+        assert_eq!(sized(None), SIZE);
+        assert_eq!(sized(Some([10.0, 1e9])), [MIN[0], MOST[1]]);
+        assert_eq!(sized(Some([f32::INFINITY, 400.0])), SIZE);
+    }
+
+    #[test]
+    fn its_border_is_taken_hold_of() {
+        let w = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 200.0));
+        let at = |x, y| edge_at(w, pos2(x, y));
+        assert_eq!(at(150.0, 100.0), None);
+        assert_eq!(at(2.0, 2.0), Some(ResizeDirection::NorthWest));
+        assert_eq!(at(298.0, 2.0), Some(ResizeDirection::NorthEast));
+        assert_eq!(at(2.0, 198.0), Some(ResizeDirection::SouthWest));
+        assert_eq!(at(298.0, 198.0), Some(ResizeDirection::SouthEast));
+        assert_eq!(at(2.0, 100.0), Some(ResizeDirection::West));
+        assert_eq!(at(298.0, 100.0), Some(ResizeDirection::East));
+        assert_eq!(at(150.0, 2.0), Some(ResizeDirection::North));
+        assert_eq!(at(150.0, 198.0), Some(ResizeDirection::South));
+        assert_eq!(at(320.0, 100.0), None);
+    }
+}

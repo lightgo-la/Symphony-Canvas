@@ -1130,9 +1130,6 @@ const EN_RUNTIME: &[(&str, &str)] = &[
         "JSON을 찾지 못했습니다. 다시 생성해 보세요.",
         "No JSON found. Try generating it again.",
     ),
-    ("텔레그램", "Telegram"),
-    ("디스코드", "Discord"),
-    ("왓츠앱", "WhatsApp"),
     ("{}: 전송 실패: {}", "{}: send failed: {}"),
     ("{}: 서버 오류: {}", "{}: server error: {}"),
     ("전송 실패: {}", "Send failed: {}"),
@@ -2996,6 +2993,268 @@ const EN_TABLE: &[(&str, &str)] = &[
         "A 3×3 table where you are looking · pick its size from the canvas right-click menu",
     ),
     ("여기에 텍스트 추가", "Add text here"),
+    ("웹 영상", "Web video"),
+    (
+        "영상에서 알고 싶은 것 (비우면 요약):",
+        "What to find out from the video (empty: a summary):",
+    ),
+    (
+        "예: 핵심 주장과 근거를 시각과 함께 정리해 주세요",
+        "E.g. list the main claims and their evidence, with times",
+    ),
+    (
+        "영상 링크가 없습니다. 카드에 링크를 넣으세요.",
+        "There is no video link. Put one in the card.",
+    ),
+    (
+        "영상 정보를 읽지 못했습니다: {why}",
+        "Could not read about the video: {why}",
+    ),
+    (
+        "이 페이지에서 AI가 볼 수 있는 영상 파일을 찾지 못했고, 읽을 글도 거의 없습니다.",
+        "This page has no video file the AI can watch, and hardly any text to read.",
+    ),
+    (
+        "※ 영상을 직접 보지 않고 페이지의 제목·설명 글만 읽고 쓴 답입니다.",
+        "※ The video itself was not watched: this answer rests on the page's title and description only.",
+    ),
+    ("영상을 받는 중… {n}MB", "Fetching the video… {n} MB"),
+    (
+        "영상 파일이 너무 큽니다 (한도 {max}MB).",
+        "The video file is too large (limit {max} MB).",
+    ),
+    (
+        "영상을 Gemini에 올리는 중…",
+        "Uploading the video to Gemini…",
+    ),
+    (
+        "Gemini가 올린 영상을 처리하지 못했습니다 (FAILED)",
+        "Gemini could not process the uploaded video (FAILED)",
+    ),
+    (
+        "비공개이거나 없는 영상입니다 ({e})",
+        "The video is private or does not exist ({e})",
+    ),
+    ("웹 영상 추가", "Add web video"),
+    ("여기에 웹 영상 추가", "Add web video here"),
+    (
+        "유튜브 같은 영상 링크를 넣어 앱에서 보고, 프롬프트로 내용을 분석합니다",
+        "Put in a video link, such as YouTube's: watch it in the app and analyze it with a prompt",
+    ),
+    (
+        "영상 링크 붙여넣기 (유튜브·비메오·TED·mp4…)",
+        "Paste a video link (YouTube, Vimeo, TED, mp4…)",
+    ),
+    (
+        "영상 링크를 아래에 붙여 넣으세요",
+        "Paste a video link below",
+    ),
+    ("영상 보기", "Watch video"),
+    ("영상 정보를 가져오는 중…", "Reading about the video…"),
+    (
+        "Gemini가 영상을 직접 보고 답합니다",
+        "Gemini watches the video and answers",
+    ),
+    (
+        "영상은 보지 않고 페이지 글만 읽습니다",
+        "Reads the page's text, not the video",
+    ),
+    ("+ 분석", "+ Ask"),
+    (
+        "이 영상에 대해 묻는 프롬프트 노드를 이어 붙입니다. 여러 개를 붙여 서로 다른 AI와 질문을 쓸 수 있습니다",
+        "Links a prompt node to ask about this video. Add several to use different AIs and questions",
+    ),
+    (
+        "{eye} 모델이 영상을 보고, {ai} 모델이 답합니다",
+        "{eye} watches the video, {ai} answers",
+    ),
+    (
+        "장면 그림과 말소리로 분석합니다",
+        "Analyzes the scenes and the speech",
+    ),
+    (
+        "장면 그림으로 분석합니다 (말소리 제외)",
+        "Analyzes the scenes (without the speech)",
+    ),
+    (
+        "말소리를 받아 적어 분석합니다",
+        "Analyzes the speech, written down",
+    ),
+    (
+        "붙여 넣은 대본으로 분석합니다",
+        "Analyzes the transcript you pasted",
+    ),
+    (
+        "데모 답입니다. AI를 연결하면 영상을 분석합니다",
+        "Demo answers. Connect an AI to have the video analyzed",
+    ),
+    ("대본 넣기", "Add transcript"),
+    (
+        "Gemini 키나 대본이 있어야 분석합니다",
+        "Needs a Gemini key or a transcript",
+    ),
+    ("대본", "Transcript"),
+    ("영상 분석", "Video analysis"),
+    (
+        "영상 분석 노드를 이어 붙였습니다. 질문을 고쳐 실행하면 영상부터 살펴봅니다.",
+        "Linked a video analysis node. Edit its question and run it: the video is looked at first.",
+    ),
+    ("말소리", "Speech"),
+    (
+        "이 영상을 분석하려면 Gemini 키를 설정하거나 '대본 넣기'로 대본을 붙여 넣으세요.",
+        "To analyze this video, set a Gemini key or paste its transcript with 'Add transcript'.",
+    ),
+    (
+        "{eye} 모델이 영상을 보는 중…",
+        "{eye} is watching the video…",
+    ),
+    (
+        "영상에서 장면을 꺼내는 중…",
+        "Taking the scenes out of the video…",
+    ),
+    (
+        "말소리를 받아 적는 중… {n}/{all}",
+        "Writing down the speech… {n}/{all}",
+    ),
+    (
+        "볼 구간이 영상이 끝난 뒤입니다 (영상 길이 {long}).",
+        "The part to watch starts after the video ends (its length is {long}).",
+    ),
+    (
+        "이 PC에서 영상의 장면을 꺼내지 못했습니다.",
+        "This PC could not take the scenes out of the video.",
+    ),
+    (
+        "이 PC에서 영상의 소리를 꺼내지 못했습니다",
+        "This PC could not take the sound out of the video",
+    ),
+    (
+        "※ 말소리는 듣지 못하고 장면 그림만 보고 쓴 답입니다.",
+        "※ The speech was not heard: this answer rests on the pictures of the scenes only.",
+    ),
+    (
+        "※ 말소리를 끝까지 받아 적지 못했습니다: {why}",
+        "※ The speech could not be written down to its end: {why}",
+    ),
+    (
+        "※ 장면은 보지 못하고 말소리만 받아 적어 쓴 답입니다.",
+        "※ The scenes were not seen: this answer rests on the speech only.",
+    ),
+    (
+        "말소리가 없는 영상입니다. 그림을 보는 AI를 고르세요.",
+        "Nobody speaks in this video. Pick an AI that takes pictures.",
+    ),
+    (
+        "Enter 실행 · Shift+Enter 줄 바꿈",
+        "Enter runs · Shift+Enter new line",
+    ),
+    ("다른 창 위에 항상 두기", "Keep above other windows"),
+    (
+        "다른 프로그램 위에 떠 있는 작은 창에서 바로 묻거나 노드를 실행하고 결과를 봅니다",
+        "Ask right away or run a node, and read the result, in a small window above other programs",
+    ),
+    ("다음 답", "Next answer"),
+    ("무엇이든 물어보세요", "Ask anything"),
+    (
+        "물어볼 것을 적고 Enter를 누르세요. 답이 여기에 나옵니다.",
+        "Type a question and press Enter. The answer appears here.",
+    ),
+    (
+        "바로 물어보거나, 캔버스의 노드를 골라 실행합니다",
+        "Ask right away, or pick a node of the canvas to run",
+    ),
+    ("바탕화면 위젯", "Desktop widget"),
+    ("빠른 질문", "Quick question"),
+    (
+        "실행하면 결과가 여기에 나옵니다",
+        "Run it and the result appears here",
+    ),
+    ("위젯 닫기", "Close widget"),
+    ("이전 답", "Previous answer"),
+    ("중지했습니다", "Stopped"),
+    (
+        "질문과 답을 캔버스에 노드로 넣기",
+        "Put the question and answer on the canvas as a node",
+    ),
+    (
+        "캔버스에 '{title}' 노드로 넣었습니다.",
+        "Added to the canvas as the node '{title}'.",
+    ),
+    (
+        "캔버스에 노드가 없습니다",
+        "There are no nodes on the canvas",
+    ),
+    ("캔버스에서 보기", "Show on the canvas"),
+    (
+        "큰 창 내려놓기 (위젯만 남김)",
+        "Minimize the main window (keep only the widget)",
+    ),
+    ("큰 창 열기", "Open the main window"),
+    (
+        "항상 위에 있음 · 누르면 풉니다",
+        "Always on top · click to turn off",
+    ),
+    (
+        "TED는 영상을 AI에 쓰는 것을 허락하지 않아 보기만 합니다.",
+        "TED does not allow its videos to be used with AI, so this one can only be watched.",
+    ),
+    (
+        "이 영상을 분석하려면 '대본 넣기'로 대본을 붙여 넣으세요.",
+        "To analyze this video, paste its transcript with 'Add transcript'.",
+    ),
+    ("대본이 있어야 분석합니다", "Needs a transcript to analyze"),
+    (
+        "가지고 있거나 써도 되는 대본을 붙여 넣으면 어떤 AI로도 분석합니다",
+        "Paste a transcript you own or may use, and any AI can analyze it",
+    ),
+    (
+        "권리가 있거나 허락받은 영상과 대본만 넣으세요.",
+        "Use only videos and transcripts you have the rights to or permission for.",
+    ),
+    (
+        "YouTube 영상은 YouTube 서비스 약관에 따라 재생합니다. 재생하면 YouTube와 Google이 시청 정보를 받습니다.",
+        "YouTube videos play under the YouTube Terms of Service. When you play one, YouTube and Google receive viewing data.",
+    ),
+    ("YouTube 약관", "YouTube terms"),
+    ("Google 개인정보처리방침", "Google Privacy Policy"),
+    ("동의하고 재생", "Agree and play"),
+    (
+        "DuckDuckGo는 키 없이 씁니다. 공식 API가 아니라 결과 페이지를 읽으므로 개인이 가볍게 쓸 때만 고르세요. 업무나 많은 검색에는 키가 있는 검색 API를 쓰세요.",
+        "DuckDuckGo needs no key. It has no official API: its results page is read, so pick it for light personal use only. For work or many searches, use a search API with a key.",
+    ),
+    (
+        "무료 등급 키로 보낸 내용은 Google이 제품 개선에 쓰고 사람이 볼 수 있습니다. 개인정보나 비밀은 넣지 마세요.",
+        "Google may use what you send with a free-tier key to improve its products, and people may read it. Leave out personal or secret information.",
+    ),
+    (
+        "AI가 만든 파일의 속성에는 'AI-generated' 표시를 넣습니다.",
+        "Files made by AI are marked 'AI-generated' in their properties.",
+    ),
+    ("이용 안내와 개인정보", "Use and privacy"),
+    (
+        "저작권, 영상 사이트의 약관, AI 표시, 데이터가 가는 곳",
+        "Copyright, video sites' terms, AI marks, where data goes",
+    ),
+    ("볼 구간", "Part to watch"),
+    ("끝", "End"),
+    (
+        "분:초로 적습니다 (예: 1:30). 비우면 처음부터 끝까지 봅니다",
+        "As minutes:seconds (e.g. 1:30). Empty: from start to end",
+    ),
+    ("브라우저에서 열기", "Open in browser"),
+    (
+        "웹 영상 노드를 추가했습니다. 링크를 붙여 넣으세요.",
+        "Added a web video node. Paste a link.",
+    ),
+    (
+        "웹 영상 노드를 만들었습니다. ▶를 누르면 앱에서 보고, 실행하면 내용을 분석합니다.",
+        "Made a web video node. ▶ plays it in the app; running it analyzes the video.",
+    ),
+    (
+        "앱 안에서 재생하지 못해 브라우저로 열었습니다: {why}",
+        "Could not play it in the app, so it was opened in the browser: {why}",
+    ),
+    ("재생기를 여는 중…", "Opening the player…"),
     ("여기에 표 추가", "Add a table here"),
     ("텍스트 추가", "Add text"),
     ("표 추가", "Add table"),
@@ -3522,6 +3781,22 @@ const EN_TABLE: &[(&str, &str)] = &[
         "Adjust the voice here (off: as saved at ElevenLabs)",
     ),
     ("안정감:", "Stability:"),
+    (
+        "생성형 AI로 글, 그림, 목소리를 만드는 앱입니다. AI의 답은 틀릴 수 있으니 중요한 내용은 확인하세요.",
+        "This app makes text, pictures and voices with generative AI. AI answers can be wrong: check what matters.",
+    ),
+    (
+        "Brave 약관은 검색 결과를 저장하거나 AI 모델을 학습시키는 데 쓰는 것을 금지합니다. '{mode}' 노드의 결과는 캔버스에 저장되니, 남겨 둘 결과에는 다른 검색을 쓰세요.",
+        "Brave's terms do not allow storing its results or using them to train AI models. What a '{mode}' node finds is saved with the canvas, so use another search for results you keep.",
+    ),
+    (
+        "Serper는 Google과 관계없는 회사이며 Google 검색 결과를 모아 보내 줍니다. 찾은 글과 그림의 권리는 그 사이트에 있습니다.",
+        "Serper is not affiliated with Google; it collects Google's search results and sends them. The rights in what is found belong to those sites.",
+    ),
+    (
+        "ElevenLabs 무료 요금제로 만든 목소리는 상업적으로 쓸 수 없습니다.",
+        "Voices made on ElevenLabs' free plan may not be used commercially.",
+    ),
     (
         "글이 ElevenLabs로 나갑니다. 1,000자에 약 {usd}입니다. 듣는 사람에게 AI 목소리라고 알려 주세요.",
         "The text goes to ElevenLabs. About {usd} for 1,000 characters. Tell listeners that the voice is AI.",
@@ -4321,6 +4596,44 @@ const EN_TABLE: &[(&str, &str)] = &[
         "MCP '{name}': the server ended, so it was disconnected. Connect it again.",
     ),
     ("MCP '{name}' 연결 중…", "Connecting MCP '{name}'…"),
+    (
+        "바꾸기 전 캔버스를 따로 보관하지 못했습니다: {e}",
+        "Could not keep a copy of the canvas before it was replaced: {e}",
+    ),
+    (
+        "지난번에 앱이 갑자기 꺼졌습니다. 마지막으로 자동 저장된 상태에서 이어집니다.",
+        "The app closed unexpectedly last time. You are continuing from the last autosave.",
+    ),
+    (
+        "저장하지 못해 닫지 않았습니다",
+        "Not closed, because saving failed",
+    ),
+    (
+        "이 캔버스의 내용은 {path}에 저장돼 있습니다.",
+        "This canvas is saved in {path}.",
+    ),
+    (
+        "이대로 닫으면 마지막 변경이 사라집니다.",
+        "If you close now, your last changes are lost.",
+    ),
+    ("그래도 닫기", "Close anyway"),
+    ("저장하는 중…", "Saving…"),
+    (
+        "앱이 켜지자마자 꺼지는 일이 이어져 빈 캔버스로 시작했습니다. 이전 캔버스는 여기에 그대로 있습니다: {path}",
+        "The app kept closing right after it started, so it opened with an empty canvas. The previous canvas is still here: {path}",
+    ),
+    (
+        "응답 한 줄이 너무 깁니다 ({}MB 넘음)",
+        "One line of the response is too long (over {} MB)",
+    ),
+    (
+        "서버 응답이 너무 큽니다",
+        "The server's response is too large",
+    ),
+    (
+        "[칸이 {n}개까지 있는 행이 있어 앞 {m}개만 읽었습니다]",
+        "[Some rows have up to {n} cells; only the first {m} were read]",
+    ),
     ("도구 목록을 불러오는 중…", "Loading tool lists…"),
     ("내보내기 실패: {e}", "Export failed: {e}"),
     ("{} 복사", "{} copy"),
@@ -4401,10 +4714,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     (
         "검색 API 키는 이 PC의 사용자 계정으로 암호화(DPAPI)해 설정 파일에 보관하고, 내보내기 파일에서는 빠집니다.",
         "Search API keys are kept in the settings file encrypted for this PC's user account (DPAPI), and left out of exports.",
-    ),
-    (
-        "DuckDuckGo는 키 없이 씁니다 (결과 페이지를 읽음).",
-        "DuckDuckGo needs no key (it reads the results page).",
     ),
     ("크롤링 깊이:", "Crawl depth:"),
     (
@@ -5666,6 +5975,14 @@ const EN_TABLE: &[(&str, &str)] = &[
         "Without a selection the whole canvas is saved as SKILL.md + assets/canvas.json",
     ),
     ("한 번 더 누르면 올립니다.", "Click again to upload."),
+    (
+        "유료 호출 약 {n}번 · {usd}. 시작하려면 한 번 더 누르세요.",
+        "About {n} paid calls · {usd}. Press again to start.",
+    ),
+    (
+        "합친 글이 한 칸에 들어가는 {n}자를 넘어 합칠 수 없습니다.",
+        "The joined text is over the {n} characters a cell holds, so the cells were not joined.",
+    ),
     ("스킬로 저장했습니다: {dir}", "Saved as a skill: {dir}"),
     (
         "노드 '{title}': 샌드박스 스킬은 Claude 노드에서만 됩니다.",
@@ -7143,6 +7460,25 @@ const EN_TABLE: &[(&str, &str)] = &[
         "Opens an X post with the start of the results (280 characters)",
     ),
     ("X 작성 창을 열었습니다.", "Opened an X post."),
+    ("텔레그램", "Telegram"),
+    ("디스코드", "Discord"),
+    ("왓츠앱", "WhatsApp"),
+    (
+        "{name}에서 받을 대화를 고릅니다. 긴 글은 앞부분만 담기고 전체는 복사됩니다",
+        "Pick the chat in {name}. A long text goes in part; all of it is copied",
+    ),
+    (
+        "{name} 창을 열었습니다. 글이 잘렸으면 붙여넣으세요 (전체 글은 복사됨).",
+        "Opened {name}. If the text is cut, paste (all of it is copied).",
+    ),
+    (
+        "글을 복사하고 {name} 창을 엽니다",
+        "Copies the text and opens {name}",
+    ),
+    (
+        "글을 복사했습니다. {name} 대화에 붙여넣으세요.",
+        "Text copied. Paste it into a {name} chat.",
+    ),
     (
         "글을 복사하고 LinkedIn 작성 창을 엽니다",
         "Copies the text and opens a LinkedIn post",

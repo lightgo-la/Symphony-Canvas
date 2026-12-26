@@ -480,7 +480,10 @@ fn sheet_part(i: usize, target: &Option<String>) -> Option<String> {
 /// The first worksheet's cells, for a canvas table: a cell's line breaks kept, and a number
 /// as its cell's format shows it (`1,200`, `4,000원`, `12.5%`, a date), not the bare value
 /// the sheet holds (`1200`, `4000`, `0.125`). Rows empty at the end are left out.
-pub(crate) fn excel_table(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
+/// With them, how many other sheets have something in them (not the one of an answer's
+/// words, `filegen::WORDS_SHEET`).
+#[allow(clippy::type_complexity)]
+pub(crate) fn excel_table(bytes: &[u8]) -> Result<(Vec<Vec<String>>, usize), String> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|_| "문서를 열지 못했습니다 (암호가 걸렸거나 손상된 파일)".to_string())?;
     let zip = &mut zip;
@@ -492,13 +495,28 @@ pub(crate) fn excel_table(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
     let dates = styles.as_deref().map(date_styles).unwrap_or_default();
     let shapes = styles.as_deref().map(number_shapes).unwrap_or_default();
     let base_1904 = workbook.contains("date1904=\"1\"") || workbook.contains("date1904=\"true\"");
-    let part = sheets
+    let mut parts = sheets
         .iter()
         .enumerate()
-        .find_map(|(i, (_, target))| sheet_part(i, target))
+        .filter_map(|(i, (_, target))| sheet_part(i, target));
+    let part = parts
+        .next()
         .ok_or_else(|| "문서에서 시트를 찾지 못했습니다".to_string())?;
     let xml = entry(zip, &part)?;
     unpacked.spend(xml.len())?;
+    let filled = |xml: &str| {
+        (xml.contains("<v>") || xml.contains("<is>")) && !xml.contains(crate::filegen::WORDS_SHEET)
+    };
+    let mut others = 0;
+    for part in parts {
+        if let Ok(xml) = entry(zip, &part) {
+            // Too much to look into: the first sheet comes all the same.
+            if unpacked.spend(xml.len()).is_err() {
+                break;
+            }
+            others += usize::from(filled(&xml));
+        }
+    }
     let mut room = Budget::new(MAX_OFFICE_TEXT);
     let (rows, _) = sheet_cells(&xml, &shared, &dates, Some(&shapes), base_1904, &mut room);
     let mut rows: Vec<Vec<String>> = rows
@@ -519,7 +537,7 @@ pub(crate) fn excel_table(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
     {
         rows.pop();
     }
-    Ok(rows)
+    Ok((rows, others))
 }
 
 /// A workbook read back (R2): each sheet's name, whether it is the sheet of an answer's
@@ -875,6 +893,10 @@ impl NumShape {
                 '0' | '#' | '?' if !past => {
                     digits = true;
                     if point {
+                        // As many as Excel takes; far more ended the app.
+                        if decimals == 30 {
+                            return None;
+                        }
                         decimals += 1;
                         optional = if c == '#' { optional + 1 } else { 0 };
                     }
@@ -1607,6 +1629,8 @@ pub(crate) mod tests {
     #[test]
     fn number_formats_show_numbers_as_excel_does() {
         let shown = |code: &str, v: f64| NumShape::parse(code).map(|s| s.show(v));
+        // B19: more decimals than Rust writes out ended the app.
+        assert_eq!(shown(&format!("0.{}", "0".repeat(70_000)), 1.5), None);
         assert_eq!(shown("#,##0", 1234567.0).as_deref(), Some("1,234,567"));
         assert_eq!(shown("#,##0.00", 1200.5).as_deref(), Some("1,200.50"));
         assert_eq!(shown("#,##0\"원\"", 4000.0).as_deref(), Some("4,000원"));

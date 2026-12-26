@@ -74,7 +74,14 @@ pub(crate) fn parent_of(frame: &eframe::Frame) -> Option<isize> {
 }
 
 /// A window by its handle, for `set_parent` on the dialog's own thread.
-struct Parent(std::num::NonZeroIsize);
+pub(crate) struct Parent(std::num::NonZeroIsize);
+
+impl Parent {
+    #[cfg_attr(any(not(windows), test), allow(dead_code))]
+    pub(crate) fn of(window: isize) -> Option<Self> {
+        std::num::NonZeroIsize::new(window).map(Self)
+    }
+}
 
 impl raw_window_handle::HasWindowHandle for Parent {
     fn window_handle(
@@ -224,13 +231,18 @@ impl FileDialogs {
         self.parent = parent;
     }
 
+    /// The main window, as `parent_of` gave it.
+    pub(crate) fn parent(&self) -> Option<isize> {
+        self.parent
+    }
+
     fn ask_with(&mut self, purpose: FileFor, pick: impl FnOnce() -> Vec<PathBuf> + Send + 'static) {
         if self.open.is_some() {
             self.refused = true;
             return;
         }
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        crate::aside::spawn("file-dialog", move || {
             let _ = tx.send(pick());
         });
         self.open = Some((purpose, rx));
@@ -330,7 +342,7 @@ impl App {
         let path = path.to_path_buf();
         let title = t(lang, "Symphony Canvas 결과");
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        crate::aside::spawn("result-picture", move || {
             // Whole in memory first: a failure leaves the file that was there.
             let saved = crate::resultimage::png(title, &sections, lang).and_then(|(png, cut)| {
                 crate::store::replace_file(&path, &png).map_err(|e| e.to_string())?;
@@ -369,9 +381,7 @@ impl App {
                     Err(e) => t(lang, "내보내기 실패: {e}").replace("{e}", &e.to_string()),
                 };
             }
-            FileFor::SaveAs(_) => {
-                self.save_document_to(path);
-            }
+            FileFor::SaveAs(_) => self.save_document_aside(path),
             FileFor::SaveThenNew => {
                 // Cancelled in the confirm window while the file dialog was still up.
                 if self.new_confirm_open && self.save_document_to(path) {

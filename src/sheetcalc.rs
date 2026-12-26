@@ -838,8 +838,11 @@ impl<B: Book> Reader<'_, B> {
                 } else if name == "TRUE" || name == "FALSE" {
                     Ex::Val(Val::Bool(name == "TRUE"))
                 } else {
+                    // Counted with the formula it stands in: each of twenty names made of the
+                    // next one twice was a million of the last.
+                    self.grown()?;
                     let f = self.book.name(&n).ok_or(Unknown)?;
-                    let e = read(&f, self.sheet, self.book, self.depth + 1)?;
+                    let e = read_on(&f, self.sheet, self.book, self.depth + 1, &mut self.size)?;
                     self.depth -= 1;
                     return Ok(e);
                 }
@@ -852,6 +855,17 @@ impl<B: Book> Reader<'_, B> {
 }
 
 fn read<B: Book>(formula: &str, sheet: usize, book: &mut B, depth: usize) -> Result<Ex, Unknown> {
+    read_on(formula, sheet, book, depth, &mut 0)
+}
+
+/// `read`, for a part of a formula that has `size` operators so far.
+fn read_on<B: Book>(
+    formula: &str,
+    sheet: usize,
+    book: &mut B,
+    depth: usize,
+    size: &mut usize,
+) -> Result<Ex, Unknown> {
     let mut r = Reader {
         parts: pieces(formula)
             .into_iter()
@@ -861,9 +875,10 @@ fn read<B: Book>(formula: &str, sheet: usize, book: &mut B, depth: usize) -> Res
         sheet,
         book,
         depth,
-        size: 0,
+        size: *size,
     };
     let e = r.level(0)?;
+    *size = r.size;
     if r.at == r.parts.len() {
         Ok(e)
     } else {
@@ -1655,6 +1670,13 @@ mod tests {
             ["견적", "S 3"].iter().position(|n| *n == name)
         }
         fn name(&self, name: &str) -> Option<String> {
+            // Each made of the next one twice.
+            if let Some(n) = name.strip_prefix("겹_").and_then(|n| n.parse::<u32>().ok()) {
+                return Some(match n {
+                    30 => "1".to_string(),
+                    n => format!("SUM(겹_{0},겹_{0})", n + 1),
+                });
+            }
             (name == "부가세율").then(|| "0.1".to_string())
         }
         fn cells(&mut self, a: Area) -> Option<Vec<(u32, u32)>> {
@@ -1715,6 +1737,15 @@ mod tests {
         .map(|(k, f)| (k, f.to_string()))
         .collect();
         Cells { values, formulas }
+    }
+
+    /// B19: thirty names, each made of the next one twice, are a billion parts: left to Excel.
+    #[test]
+    fn names_that_double_are_given_up() {
+        let start = std::time::Instant::now();
+        assert_eq!(worked_out("겹_1", 0, &mut cells()), Err(Unknown));
+        assert_eq!(worked_out("겹_27", 0, &mut cells()), Ok(Val::Num(8.0)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 
     /// Results as Excel 16 gives them for the same cells (checked against it 12-22).

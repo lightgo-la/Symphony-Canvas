@@ -57,9 +57,13 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // The main window, for file dialogs to sit on: without it one could open behind
         // the app and leave only "a dialog is already open".
-        self.file_dialogs
-            .set_parent(crate::filedialog::parent_of(frame));
-        self.frame_logic(ctx);
+        let window = crate::filedialog::parent_of(frame);
+        #[cfg(windows)]
+        if let Some(window) = window {
+            crate::closing::listen_for_session_end(window);
+        }
+        self.file_dialogs.set_parent(window);
+        self.logic_then_close(ctx);
     }
 
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -67,6 +71,12 @@ impl eframe::App for App {
         self.canvas_shot_begin(root.ctx());
         self.frame_ui(root);
         self.canvas_shot_end(&root.ctx().clone());
+        let window = self.file_dialogs.parent();
+        self.tend_player(&root.ctx().clone(), window);
+        // What this last frame itself changed (a letter typed with the close).
+        if self.close_failed.is_none() {
+            self.guard_close(&root.ctx().clone());
+        }
     }
 
     /// eframe's periodic hook (every 30 s with the `persistence` feature). Only starts the
@@ -77,20 +87,15 @@ impl eframe::App for App {
         self.autosave(false);
     }
 
-    /// Always called on close: flushes a change made inside the autosave debounce window.
+    /// Always called on close, after `guard_close` has saved: what changed in the frames
+    /// since, and the writes still going on other threads.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // A batch still running can be taken up again on the next start.
-        if self.batch.is_active() {
-            self.end_run_record(crate::runctl::RunState::Interrupted);
-            self.runctl.flush();
-        }
-        if let Some(Err(_)) = self.autosaver.wait() {
-            self.dirty = true;
-        }
-        self.keep_open_edit();
-        if self.dirty {
-            self.save_now();
-        }
+        // Its window is this one's: it goes first.
+        self.videos.player.close();
+        self.save_for_close();
+        self.end_of_run_records();
+        self.wait_for_files();
+        crate::closing::ended();
         self.finish_update();
     }
 }
@@ -110,10 +115,15 @@ impl App {
             || self.blueprint_job.is_some()
             || self.live_ai.job.is_some()
             || self.assist.job.is_some()
+            || self.widget_asks()
             || !self.write_on.is_empty()
         {
             Some(Duration::from_millis(33))
-        } else if !self.pending.is_empty() || !self.runctl.bills.is_empty() || self.assist.waits() {
+        } else if !self.pending.is_empty()
+            || !self.runctl.bills.is_empty()
+            || self.assist.waits()
+            || self.widget_waits()
+        {
             Some(Duration::from_secs(1))
         } else {
             None
@@ -126,6 +136,9 @@ impl App {
         let lang = self.config.lang;
         self.poll_jobs();
         self.poll_opening(ctx);
+        self.poll_text_drops(ctx);
+        self.poll_doc_save(ctx);
+        self.poll_keeping();
         self.serve_canvas(ctx);
         if let Some(wait) = self.job_wake() {
             ctx.request_repaint_after(wait);
@@ -145,6 +158,9 @@ impl App {
             ctx.request_repaint_after(
                 left.min(Duration::from_millis(500)) + Duration::from_millis(20),
             );
+        }
+        if let Some(left) = self.reconnect_in() {
+            ctx.request_repaint_after(left + Duration::from_millis(20));
         }
         // Background MCP work only needs an occasional look, not every frame.
         if !self.mcp_connecting.is_empty() || self.tools_job.is_some() {
@@ -186,6 +202,7 @@ impl App {
         self.poll_newer(ctx);
         self.poll_update(ctx);
         self.poll_voices(ctx);
+        self.poll_videos(ctx);
         self.poll_asks();
         if !self.asks.queue.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -197,17 +214,31 @@ impl App {
         if self.kb_job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
+        self.tend_draft();
         self.autosave(ctx.input(|i| i.pointer.any_down()));
-        if self.dirty {
+        if self.dirty || self.copy_behind {
             // Wake up for the debounced save even if nothing else repaints.
-            ctx.request_repaint_after(Duration::from_millis(600));
+            let left = self
+                .autosave_every()
+                .saturating_sub(self.last_save.elapsed());
+            ctx.request_repaint_after(left + Duration::from_millis(100));
         }
+        if self.edit_win.is_some() {
+            ctx.request_repaint_after(crate::closing::KEEP_DRAFT_EVERY);
+        }
+    }
+
+    /// A frame's logic, then what a close asked for needs. Not the other way round: the
+    /// answers that come in with the closing frame are then saved, or asked about, as well.
+    fn logic_then_close(&mut self, ctx: &egui::Context) {
+        self.frame_logic(ctx);
+        self.guard_close(ctx);
     }
 
     /// One frame as eframe runs it: logic, then the window.
     #[cfg(test)]
     pub(crate) fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.frame_logic(ctx);
+        self.logic_then_close(ctx);
         ctx.root_ui(|root| eframe::App::ui(self, root, frame));
     }
 
@@ -291,11 +322,14 @@ impl App {
         self.render_new_confirm(ctx);
         self.render_open_confirm(ctx);
         self.render_overwrite_confirm(ctx);
+        self.render_close_failed(ctx);
         self.render_combined_zoom(ctx);
         self.render_note_bar(ctx);
         self.render_memo_format(ctx);
+        self.render_player(ctx);
         self.os_windows(ctx);
         self.render_assist_window(ctx);
+        self.render_widget(ctx);
         self.tools_under_windows(ctx);
         // Finalize the overlay rects collected this frame.
         // The next frame's wheel-zoom check reads them.
@@ -536,15 +570,22 @@ pub(crate) mod tests {
     mod canvas_tables;
     mod eleven;
     mod keys;
+    mod legal1226;
+    mod newnode1226;
     mod notelinks;
     mod notesel;
     mod panels;
     mod repro1223;
     mod repro1224;
+    mod repro1226;
     mod resize1225;
     mod scale1225;
+    mod stab1226;
     mod table_editing;
+    mod textalign1226;
     mod voicefile;
+    mod webvideo1226;
+    mod widget1226;
 
     use super::*;
     use crate::node::{NodeMode, PromptNode, in_port, out_port, rects_overlap};
@@ -3017,6 +3058,8 @@ pub(crate) mod tests {
         assert!(!a.text.is_empty());
         assert_eq!(a.web, crate::liveai::WebUse::Used(a.sources.len()));
         assert!(a.sources[0].url.starts_with("https://example.test/"));
+        let held = a.sources.iter().any(|s| !s.excerpt.is_empty());
+        assert!(!held, "the pages' own words are not kept with the answer");
         // The answer shows in the window with its sources.
         let shown = labels_at(&ctx, "[1] 시험 출처", |ctx| draw(ctx, &mut app));
         assert_eq!(shown.len(), 1, "sources not listed");
@@ -3451,6 +3494,7 @@ pub(crate) mod tests {
         app.live_answer_to_node(id);
         let node = app.nodes.last().unwrap();
         assert_eq!(node.mode, NodeMode::Template);
+        assert!(!node.prompt_only, "it shows the answer");
         assert!(node.title.starts_with("[AI 요약] s"), "{}", node.title);
         assert!(node.output.contains("출처"), "{}", node.output);
         assert!(node.outside_output);
@@ -3602,6 +3646,7 @@ pub(crate) mod tests {
             page.contains("<header class=\"band rule\">"),
             "the kept design"
         );
+        assert!(page.contains(crate::aimark::MARK));
         let _ = std::fs::remove_dir_all(&dir);
         let back = labels_at(&ctx, "앱 테마 따르기", |ctx| draw(ctx, &mut app));
         left_click_in(&ctx, *back.last().unwrap(), |ctx| draw(ctx, &mut app));
@@ -4222,6 +4267,7 @@ pub(crate) mod tests {
         wait(&mut app);
         let word = std::fs::read(dir.join("보고.docx")).unwrap();
         assert!(word.starts_with(b"PK"), "a docx is a zip");
+        assert!(crate::aimark::tests::says("docx", &word));
         // Laid out as the AI window shows it: the facts and the section table.
         let mut z = zip::ZipArchive::new(std::io::Cursor::new(&word)).unwrap();
         let mut doc = String::new();
@@ -5078,7 +5124,8 @@ pub(crate) mod tests {
         assert!(!app.dirty, "released: it should save");
         app.autosaver.wait();
         app.dirty = true;
-        app.last_save = ago(6);
+        // Past the longest wait between saves: how long depends on what the last one took.
+        app.last_save = ago(16);
         app.autosave(true);
         assert!(
             !app.dirty,
@@ -7790,14 +7837,17 @@ pub(crate) mod tests {
         );
     }
 
-    /// Runs one node and waits for its job (offline jobs only).
+    /// Runs one node and waits for its job (offline jobs only). On a PC with every core busy
+    /// Windows takes half a minute to begin with a video at times.
     fn run_node_to_end(app: &mut App, id: usize) {
         app.spawn_generate(id);
         let start = std::time::Instant::now();
         while app.pending.contains_key(&id) {
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(20),
-                "job hung"
+                start.elapsed() < std::time::Duration::from_secs(90),
+                "job hung: {:?} · {:?}",
+                app.nodes.iter().find(|n| n.id == id).map(|n| &n.output),
+                app.status
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
             app.poll_jobs();
@@ -11939,7 +11989,8 @@ pub(crate) mod tests {
             app.node_menu_pick(&ctx, a, P::EditTitle),
             Some(crate::cards::NodeAction::ZoomTo)
         ));
-        assert_eq!(app.undo.len(), steps + 1, "title edit is an undo step");
+        // The box alone changes nothing: its step comes with the first letter (12-26, C2).
+        assert_eq!(app.undo.len(), steps, "opening the box is no step");
         run_frame(&mut app, &mut frame, &ctx, vec![]);
         assert!(app.editing_title.is_none(), "no title field on a tile");
         app.nodes[0].title_only = true;
@@ -11947,7 +11998,7 @@ pub(crate) mod tests {
             app.node_menu_pick(&ctx, a, P::Memo),
             Some(crate::cards::NodeAction::ZoomTo)
         ));
-        assert!(!app.nodes[0].title_only && app.undo.len() == steps + 2);
+        assert!(!app.nodes[0].title_only && app.undo.len() == steps + 1);
         for _ in 0..40 {
             run_frame(&mut app, &mut frame, &ctx, vec![]);
         }
@@ -16090,6 +16141,25 @@ for line in sys.stdin:
                 .system_prefix
                 .contains("Shared body")
         );
+        // 12-26, B14: a new connection knows names only; what was approved is read again.
+        app.mcp_skills = entries
+            .iter()
+            .filter_map(|e| crate::skills::from_mcp_entry("canvas", e))
+            .collect();
+        assert!(!app.skill_approved(&app.mcp_skills[0]));
+        app.read_approved_skills("canvas");
+        let start = std::time::Instant::now();
+        while app.mcp_skills[0].body.is_empty() {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "{}",
+                app.skill_report
+            );
+            server_app.pump_canvas_calls();
+            app.poll_mcp_skill_fetch();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.skill_approved(&app.mcp_skills[0]));
         server_app.config.mcp_serve = false;
         server_app.serve_canvas(&ctx);
         let _ = std::fs::remove_dir_all(&dir);
@@ -16572,7 +16642,7 @@ for line in sys.stdin:
         }
     }
 
-    /// The five sites are one row; a press on one opens its page and copies the text where
+    /// The sites are one row; a press on one opens its page and copies the text where
     /// the page takes none.
     #[test]
     fn the_sites_are_behind_one_row() {
@@ -16600,6 +16670,23 @@ for line in sys.stdin:
             "{opened:?}"
         );
         assert!(seen(&mut app, &mut frame).is_none(), "folded again");
+        // The messengers: the text is in the link where there is one that takes it, and on
+        // the clipboard for all three.
+        for (name, site, carries) in [
+            ("텔레그램", "https://t.me/share/url?url=", true),
+            ("왓츠앱", "https://wa.me/?text=", true),
+            ("디스코드", "https://discord.com/", false),
+        ] {
+            click_named(&mut app, &mut frame, &ctx, row);
+            let copied = canvas_tables::click_named(&mut app, &mut frame, &ctx, name);
+            assert!(copied.concat().contains("결과 글"), "{name}: {copied:?}");
+            let opened = crate::gui::opened_in_test();
+            assert_eq!(opened.len(), 1, "{name}: {opened:?}");
+            assert!(opened[0].starts_with(site), "{name}: {opened:?}");
+            let word = crate::share::percent_encode("결과 글");
+            assert_eq!(opened[0].contains(&word), carries, "{name}: {opened:?}");
+            assert!(app.status.contains(name), "{}", app.status);
+        }
     }
 
     /// An unusable answer is asked for once more; a second one fails without a preview.
@@ -18398,6 +18485,12 @@ for line in sys.stdin:
     /// each batch is "in progress" once, then ended; the results answer node-1 … node-9.
     /// Every request line goes to the receiver.
     fn batch_server() -> (String, std::sync::mpsc::Receiver<String>) {
+        batch_server_that(false)
+    }
+
+    /// `goes_on`: a batch is worked on until it is asked to stop, however often it is looked
+    /// at. The other ends at the second look.
+    fn batch_server_that(goes_on: bool) -> (String, std::sync::mpsc::Receiver<String>) {
         use std::io::{Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -18409,6 +18502,7 @@ for line in sys.stdin:
             // The first results download fails once: the answers are paid for, so the client
             // must ask again rather than drop them.
             let mut results_failed = false;
+            let mut going = goes_on;
             for stream in listener.incoming().take(200) {
                 let Ok(mut s) = stream else { break };
                 let mut buf = Vec::new();
@@ -18446,11 +18540,12 @@ for line in sys.stdin:
                     format!(r#"{{"id":"msgbatch_{made}","processing_status":"in_progress"}}"#)
                 } else if let Some(id) = path.strip_prefix("/v1/messages/batches/") {
                     if id.ends_with("/cancel") {
+                        going = false;
                         r#"{"processing_status":"canceling"}"#.to_string()
                     } else {
                         let n = asked.entry(id.to_string()).or_insert(0);
                         *n += 1;
-                        if *n == 1 {
+                        if going || *n == 1 {
                             r#"{"processing_status":"in_progress","request_counts":{"processing":1,"succeeded":0}}"#.to_string()
                         } else {
                             format!(

@@ -7,6 +7,7 @@
 //! (the web, HTTP, an agent) keeps that mark in memory, and a read that returns it marks
 //! its output the same way, so a page read once cannot steer later runs unchecked.
 
+use crate::gui::OwnUndo as _;
 use crate::i18n::t;
 use crate::state::App;
 
@@ -405,6 +406,7 @@ impl App {
                         });
                         if ui
                             .add(egui::TextEdit::multiline(&mut item.text).desired_rows(2).desired_width(f32::INFINITY))
+                            .own_undo()
                             .changed()
                         {
                             changed = true;
@@ -420,17 +422,28 @@ impl App {
                         ui.separator();
                     }
                 });
+                // Twice, as one by one: they go for good.
+                let all = "\u{0}all";
+                let sure = armed.as_deref() == Some(all);
+                let label = if sure { "정말 지우기" } else { "모두 지우기" };
                 if !self.extras.memory.is_empty()
                     && crate::gui::weighted_button(
                         ui,
                         &pal,
-                        t(lang, "모두 지우기"),
+                        t(lang, label),
                         crate::gui::Weight::Danger,
                         true,
                     )
                     .clicked()
                 {
-                    clear = true;
+                    clear = sure;
+                    ui.data_mut(|d| {
+                        if sure {
+                            d.remove::<String>(armed_id);
+                        } else {
+                            d.insert_temp(armed_id, all.to_string());
+                        }
+                    });
                 }
             });
         if let Some(i) = drop {

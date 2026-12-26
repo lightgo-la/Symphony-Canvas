@@ -57,6 +57,28 @@ enum Act {
     Trust,
 }
 
+/// What was picked in a menu of AIs.
+pub(crate) enum AiPick {
+    /// None: the app's own.
+    Ai(Option<Provider>),
+    Settings,
+}
+
+/// Enter by itself was pressed: it sends, where Shift+Enter makes a new line.
+pub(crate) fn plain_enter(i: &egui::InputState) -> bool {
+    i.events.iter().any(|e| {
+        matches!(
+            e,
+            egui::Event::Key {
+                key: Key::Enter,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.any()
+        )
+    })
+}
+
 /// What a press on a suggestion does: on an empty canvas it is a beginning to be filled in
 /// (its topic, whose minutes), else it says all there is to say.
 fn idea_act(text: &str, empty_canvas: bool) -> Act {
@@ -355,13 +377,24 @@ impl App {
 
     /// The AIs that can answer.
     fn assist_ai_menu(&mut self, ui: &mut egui::Ui) {
+        match self.ai_menu(ui, self.config.assist.provider) {
+            Some(AiPick::Ai(to)) => {
+                self.config.assist.provider = to;
+                self.mark_dirty();
+            }
+            Some(AiPick::Settings) => self.open_ai_settings(),
+            None => {}
+        }
+    }
+
+    /// The AIs to choose from, `picked` marked (None: the app's own); closes when one is.
+    pub(crate) fn ai_menu(&self, ui: &mut egui::Ui, picked: Option<Provider>) -> Option<AiPick> {
         let lang = self.config.lang;
         ui.set_min_width(230.0);
         let own = t(lang, "앱 설정과 같게 ({ai})").replace("{ai}", self.config.provider.short());
-        let picked = self.config.assist.provider;
         let mut to = None;
         if ui.selectable_label(picked.is_none(), own).clicked() {
-            to = Some(None);
+            to = Some(AiPick::Ai(None));
         }
         ui.separator();
         for p in Provider::ALL.into_iter().filter(|p| *p != Provider::Mock) {
@@ -383,19 +416,17 @@ impl App {
                 ))
                 .clicked()
             {
-                to = Some(Some(p));
+                to = Some(AiPick::Ai(Some(p)));
             }
         }
         ui.separator();
         if ui.button(t(lang, "AI·모델·키 설정…")).clicked() {
-            self.open_ai_settings();
+            to = Some(AiPick::Settings);
+        }
+        if to.is_some() {
             ui.close();
         }
-        if let Some(to) = to {
-            self.config.assist.provider = to;
-            self.mark_dirty();
-            ui.close();
-        }
+        to
     }
 
     fn assist_switches(&mut self, ui: &mut egui::Ui, pal: &Palette) {
@@ -1081,20 +1112,7 @@ impl App {
                     }
                     ui.ctx().request_repaint();
                 }
-                let enter = resp.has_focus()
-                    && ui.input(|i| {
-                        i.events.iter().any(|e| {
-                            matches!(
-                                e,
-                                egui::Event::Key {
-                                    key: Key::Enter,
-                                    pressed: true,
-                                    modifiers,
-                                    ..
-                                } if !modifiers.any()
-                            )
-                        })
-                    });
+                let enter = resp.has_focus() && ui.input(plain_enter);
                 if enter && !busy {
                     self.assist.send_due = true;
                     ui.ctx().request_repaint();
@@ -1230,12 +1248,12 @@ impl App {
 
 /// The accent as a line or a small picture on the widget: a gradient's own is a fill, and
 /// was hard to see as either.
-fn line(pal: &Palette) -> Color32 {
+pub(crate) fn line(pal: &Palette) -> Color32 {
     crate::gradient::Lines::on(pal.accent, &[pal.window]).accent
 }
 
 /// An arc going round: something is on its way.
-fn turning(p: &egui::Painter, c: egui::Pos2, r: f32, spent: Duration, ink: Color32) {
+pub(crate) fn turning(p: &egui::Painter, c: egui::Pos2, r: f32, spent: Duration, ink: Color32) {
     let from = spent.as_secs_f32() * 4.2;
     let pts: Vec<egui::Pos2> = (0..=18)
         .map(|i| {
@@ -1295,7 +1313,7 @@ fn panel(ui: &mut egui::Ui, fill: Color32, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// A small icon and a wrapped line in its colour.
-fn mark_line(ui: &mut egui::Ui, icon: Icon, ink: Color32, text: &str) {
+pub(crate) fn mark_line(ui: &mut egui::Ui, icon: Icon, ink: Color32, text: &str) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let (r, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
@@ -1379,7 +1397,7 @@ fn small_icon(ui: &mut egui::Ui, pal: &Palette, icon: Icon, label: &str) -> egui
 }
 
 /// The round send (or stop) button in the message box.
-fn send_button(
+pub(crate) fn send_button(
     ui: &mut egui::Ui,
     pal: &Palette,
     icon: Icon,

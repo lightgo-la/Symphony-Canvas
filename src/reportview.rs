@@ -626,7 +626,16 @@ fn inner_table(ui: &mut egui::Ui, look: &Look, rows: &[Vec<String>]) {
                 head_label(ui, look, &plain(h), look.strong);
             }
         });
+        // Words picked across rows are copied from the rows drawn: all of them then.
+        let picked = ui
+            .ctx()
+            .plugin::<egui::text_selection::LabelSelectionState>();
+        let whole = picked.lock().has_selection();
         for (n, r) in rest.iter().enumerate() {
+            let key = row_key(ui, look, &widths, r);
+            if !whole && skipped(ui, &widths, key) {
+                continue;
+            }
             let base = if n % 2 == 0 { look.plain } else { look.stripe };
             let fills: Vec<Color32> = (0..widths.len())
                 .map(|i| match r.get(i) {
@@ -634,7 +643,7 @@ fn inner_table(ui: &mut egui::Ui, look: &Look, rows: &[Vec<String>]) {
                     _ => base,
                 })
                 .collect();
-            row(ui, look, &widths, &fills, |i, ui| {
+            let drawn = row(ui, look, &widths, &fills, |i, ui| {
                 let Some(c) = r.get(i) else {
                     return;
                 };
@@ -646,8 +655,46 @@ fn inner_table(ui: &mut egui::Ui, look: &Look, rows: &[Vec<String>]) {
                     text_label(ui, look, c);
                 }
             });
+            ROW_HEIGHTS.with_borrow_mut(|h| {
+                if h.len() > 50_000 {
+                    h.clear();
+                }
+                h.insert(key, drawn.height());
+            });
         }
     });
+}
+
+thread_local! {
+    /// How high table rows came out, by what is in them (see `row_key`).
+    static ROW_HEIGHTS: std::cell::RefCell<std::collections::HashMap<u64, f32>> =
+        Default::default();
+}
+
+/// What a row's height comes from: its words, its columns' widths and the size of the text.
+fn row_key(ui: &egui::Ui, look: &Look, widths: &[f32], cells: &[String]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::hash::DefaultHasher::new();
+    cells.hash(&mut h);
+    widths.iter().for_each(|w| w.to_bits().hash(&mut h));
+    look.size.to_bits().hash(&mut h);
+    ui.pixels_per_point().to_bits().hash(&mut h);
+    h.finish()
+}
+
+/// Leaves the room of a row that is out of sight, when its height is known: a table of 500
+/// rows laid out every one of them every frame (7.5 ms).
+fn skipped(ui: &mut egui::Ui, widths: &[f32], key: u64) -> bool {
+    let Some(height) = ROW_HEIGHTS.with_borrow(|h| h.get(&key).copied()) else {
+        return false;
+    };
+    let full = Rect::from_min_size(ui.cursor().min, egui::vec2(widths.iter().sum(), height));
+    let seen = ui.clip_rect().y_range();
+    if full.bottom() >= seen.min && full.top() <= seen.max {
+        return false;
+    }
+    ui.advance_cursor_after_rect(full);
+    true
 }
 
 /// The sources: number, title (a link when it has an address), date, address.
@@ -1554,6 +1601,43 @@ pub(crate) fn report_pdf(r: &WordReport) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C8: the rows of a long table that are out of sight take their room and nothing else,
+    /// and the table is as high as with all of them drawn.
+    #[test]
+    fn rows_out_of_sight_are_not_laid_out_again() {
+        let rows: Vec<String> = (0..400)
+            .map(|i| format!("| 행 {i} | {} |", "긴 글 ".repeat(i % 40)))
+            .collect();
+        let text = format!("| a | b |\n|---|---|\n{}\n", rows.join("\n"));
+        let blocks = crate::filegen::blocks(&text);
+        let pal = crate::theme::palette(crate::theme::Theme::default());
+        let ctx = egui::Context::default();
+        // How high it comes out, and how many texts are laid out.
+        let frame = || {
+            let mut high = 0.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    words(ui, &pal, 14.0, &blocks);
+                    high = ui.min_rect().height();
+                });
+            });
+            out.textures_delta.clear();
+            (high, ctx.fonts(|f| f.num_galleys_in_cache()))
+        };
+        let (first, all) = frame();
+        let (_, _) = frame();
+        let (later, some) = frame();
+        assert_eq!(first, later);
+        assert!(all > 400 && some < 100, "{all} then {some}");
+    }
 
     /// A10 (2026-11-25): the English verdict is a warning too, "다름" only as a verdict.
     #[test]

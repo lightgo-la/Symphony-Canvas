@@ -440,7 +440,12 @@ pub(crate) fn marked_text(xml: &str, marks: &WordMarks) -> String {
         let whole = tag.get(0).expect("the whole match");
         if older > 0 || (&tag[2] == "Fallback" && twice.last() == Some(&true)) {
             if &tag[2] == "Fallback" && &tag[3] != "/" {
-                older = if &tag[1] == "/" { older - 1 } else { older + 1 };
+                // One that closes and was never opened: under zero, the rest was left out.
+                older = if &tag[1] == "/" {
+                    older.saturating_sub(1)
+                } else {
+                    older + 1
+                };
             }
             at = whole.end();
             continue;
@@ -598,6 +603,12 @@ mod tests {
             words("옛 상자")
         );
         assert!(xml_text(&older).contains("옛 상자"));
+        // B19: a closing one with no start left out all that came after it.
+        let odd = format!(
+            "<mc:AlternateContent><mc:Choice/></mc:Fallback></mc:AlternateContent>{}",
+            words("그 뒤 글")
+        );
+        assert!(xml_text(&odd).contains("그 뒤 글"));
     }
 
     /// R1 (OFFICE_FORMS 12-20): a Word table read as one line per cell; nobody could tell

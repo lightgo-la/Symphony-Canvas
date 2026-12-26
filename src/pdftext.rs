@@ -97,7 +97,6 @@ fn read_text(path: &Path) -> Result<String, String> {
 
 /// Runs `exe --pdf-text <path>` and takes its text; ends it after `wait`.
 fn in_child(exe: &Path, path: &Path, wait: Duration) -> Result<String, String> {
-    use std::io::Read as _;
     use std::process::{Command, Stdio};
     use std::time::Instant;
     let mut cmd = Command::new(exe);
@@ -114,24 +113,20 @@ fn in_child(exe: &Path, path: &Path, wait: Duration) -> Result<String, String> {
     let (mut child, _tree) =
         crate::proctree::spawn_in_tree_limited(&mut cmd, flags, Some(CHILD_MEMORY))
             .map_err(|e| e.to_string())?;
-    let mut stdout = child.stdout.take().expect("piped");
-    let mut stderr = child.stderr.take().expect("piped");
+    let stdout = child.stdout.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
     // Both pipes are read to their end (past the cut into nothing), so a child with a lot
     // to say is never stuck on a full pipe.
-    let out = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut stdout)
-            .take(MAX_TEXT_BYTES as u64)
-            .read_to_end(&mut buf);
-        let _ = std::io::copy(&mut stdout, &mut std::io::sink());
-        buf
-    });
-    let err = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut stderr).take(4096).read_to_end(&mut buf);
-        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let reader = |name: &str| std::thread::Builder::new().name(name.to_string());
+    let out = reader("pdf-out")
+        .spawn(move || crate::aside::read_first(stdout, MAX_TEXT_BYTES))
+        .map_err(|e| e.to_string())?;
+    let err = reader("pdf-err")
+        .spawn(move || {
+            let said = crate::aside::read_first(stderr, 4096);
+            String::from_utf8_lossy(&said).into_owned()
+        })
+        .map_err(|e| e.to_string())?;
     let start = Instant::now();
     let status = loop {
         match child.try_wait().map_err(|e| e.to_string())? {

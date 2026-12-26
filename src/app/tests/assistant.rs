@@ -4306,3 +4306,21 @@ fn a_place_of_their_own_is_shown_on_the_card() {
         assert_eq!(b.app.canvas != view, moves, "{dx} {dy}");
     }
 }
+
+/// 12-26, C11: "delete" pressed after an answer that changed a setting too: taking the answer
+/// back brings the cards and the setting back.
+#[test]
+fn taking_back_after_a_delete_brings_the_setting_back() {
+    let mut b = Bench::three();
+    let was = b.app.config.reuse_unchanged;
+    let id = b.answer(&format!(
+        r#"{{"answer":"a","settings":[{{"name":"reuse_unchanged","value":"{}"}}],"delete":[3]}}"#,
+        !was
+    ));
+    assert_eq!(b.app.config.reuse_unchanged, !was, "setup");
+    b.app.assist_delete(id, true);
+    assert_eq!(b.app.nodes.len(), 2);
+    b.app.assist_take_back(id);
+    assert_eq!(b.app.nodes.len(), 3);
+    assert_eq!(b.app.config.reuse_unchanged, was);
+}

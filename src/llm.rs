@@ -24,6 +24,52 @@ impl ContextBlock {
     }
 }
 
+/// A video for the model, and the part of it to look at (seconds).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoInput {
+    pub from: VideoFrom,
+    pub start: Option<u32>,
+    pub end: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum VideoFrom {
+    /// A public YouTube video, by its address.
+    Link(String),
+    /// A file uploaded to Gemini before.
+    File { media_type: String, uri: String },
+    /// A file in the request itself (base64).
+    Bytes { media_type: String, data: String },
+}
+
+impl VideoInput {
+    /// Its part of a Gemini message.
+    fn gemini_part(&self) -> serde_json::Value {
+        let mut part = match &self.from {
+            VideoFrom::Link(url) => serde_json::json!({"fileData": {"fileUri": url}}),
+            VideoFrom::File { media_type, uri } => {
+                serde_json::json!({"fileData": {"mimeType": media_type, "fileUri": uri}})
+            }
+            VideoFrom::Bytes { media_type, data } => {
+                serde_json::json!({"inlineData": {"mimeType": media_type, "data": data}})
+            }
+        };
+        let mut meta = serde_json::Map::new();
+        for (key, at) in [("startOffset", self.start), ("endOffset", self.end)] {
+            if let Some(at) = at {
+                meta.insert(key.to_string(), format!("{at}s").into());
+            }
+        }
+        if !meta.is_empty() {
+            part["videoMetadata"] = meta.into();
+            // The newest models choose how to look at a video by themselves, and that way
+            // takes no part of one.
+            part["mediaProcessing"] = "STATIC".into();
+        }
+        part
+    }
+}
+
 /// Generation request.
 #[derive(Clone, Debug)]
 pub struct LlmRequest {
@@ -43,6 +89,9 @@ pub struct LlmRequest {
     pub images: Vec<ImageInput>,
     /// Documents the provider reads itself (Claude and Gemini), sent before the images.
     pub documents: Vec<DocumentInput>,
+    /// A video the model watches, sent before everything else. Gemini's alone: the others
+    /// take none, and are not given one (`webvideo`).
+    pub video: Option<VideoInput>,
     /// Lets the provider search the web itself (Claude web search tool, Gemini Google
     /// Search grounding); the answer gets the sources it cites.
     pub web_search: bool,
@@ -66,6 +115,7 @@ impl LlmRequest {
             effort: None,
             images: Vec::new(),
             documents: Vec::new(),
+            video: None,
             web_search: false,
             lang: crate::i18n::Lang::Ko,
             keep_system: false,
@@ -400,6 +450,8 @@ pub struct ImageInput {
     pub media_type: String,
     /// Standard base64 of the file bytes.
     pub data: String,
+    /// Said right before it, when there are several to tell apart. Empty: nothing.
+    pub label: String,
 }
 
 /// One document sent with the prompt.
@@ -458,7 +510,18 @@ impl ImageInput {
         Ok(Self {
             media_type: media_type.to_string(),
             data: base64(&bytes),
+            label: String::new(),
         })
+    }
+
+    /// Its parts in a message: its label, when it has one, and the picture.
+    fn parts(
+        &self,
+        text: impl FnOnce(&str) -> serde_json::Value,
+        picture: serde_json::Value,
+    ) -> impl Iterator<Item = serde_json::Value> {
+        let label = (!self.label.is_empty()).then(|| text(&self.label));
+        label.into_iter().chain([picture])
     }
 }
 
@@ -496,13 +559,13 @@ fn attach_chat_images(messages: &mut [serde_json::Value], images: &[ImageInput])
     }
     if let Some(user) = messages.last_mut() {
         let text = user["content"].clone();
+        let words = |text: &str| serde_json::json!({"type": "text", "text": text});
         let mut parts: Vec<serde_json::Value> = images
             .iter()
-            .map(|img| {
-                serde_json::json!({
-                    "type": "image_url",
-                    "image_url": {"url": format!("data:{};base64,{}", img.media_type, img.data)},
-                })
+            .flat_map(|img| {
+                let url = format!("data:{};base64,{}", img.media_type, img.data);
+                let picture = serde_json::json!({"type": "image_url", "image_url": {"url": url}});
+                img.parts(words, picture)
             })
             .collect();
         parts.push(serde_json::json!({"type": "text", "text": text}));
@@ -511,9 +574,45 @@ fn attach_chat_images(messages: &mut [serde_json::Value], images: &[ImageInput])
 }
 
 /// Whether a chat/completions model takes images: DeepSeek documents them for
-/// `deepseek-flash` (not `deepseek-v4-pro`); Meta Muse's support is unconfirmed.
+/// `deepseek-flash` (not `deepseek-v4-pro`), Meta for every Muse Spark.
 fn chat_model_sees_images(model: &str) -> bool {
-    model.starts_with("deepseek-flash")
+    ["deepseek-flash", "muse-spark"]
+        .iter()
+        .any(|m| model.starts_with(m))
+}
+
+/// The DeepSeek model that takes images, for its others.
+pub(crate) const DEEPSEEK_EYES: &str = "deepseek-flash";
+
+/// Whether `model` of `provider` takes images. A model on this PC is known by its name.
+pub(crate) fn sees_images(provider: crate::store::Provider, model: &str) -> bool {
+    use crate::store::Provider as P;
+    match provider {
+        P::Claude | P::Gemini | P::OpenAi => true,
+        P::DeepSeek | P::Meta => chat_model_sees_images(model.trim()),
+        P::Local => {
+            let name = model.trim().to_ascii_lowercase();
+            // The smallest two of Gemma 3 read text only.
+            let small = ["gemma3:1b", "gemma3:270m"];
+            const SEE: &[&str] = &[
+                "llava",
+                "vision",
+                "-vl",
+                "vl:",
+                "moondream",
+                "minicpm-v",
+                "gemma3",
+                "gemma4",
+                "medgemma",
+                "llama4",
+                "mistral-small3",
+                "pixtral",
+                "internvl",
+            ];
+            !small.iter().any(|s| name.contains(s)) && SEE.iter().any(|s| name.contains(s))
+        }
+        P::Mock | P::Gnani => false,
+    }
 }
 
 /// Trait every LLM backend implements. Called from worker threads, hence `Send + Sync`.
@@ -581,17 +680,46 @@ fn stream_broke() -> LlmError {
     LlmError::Transport("응답 스트림이 끝나기 전에 끊겼습니다".to_string())
 }
 
+/// The most one line of a streamed answer may be. A server that sent one line without end
+/// filled the memory.
+const LINE_MOST: u64 = 32 * 1024 * 1024;
+
+/// The next line of a streamed answer into `line`; 0 at its end.
+fn next_line(reader: &mut impl std::io::BufRead, line: &mut String) -> Result<usize, LlmError> {
+    use std::io::{BufRead, Read};
+    line.clear();
+    let n = reader
+        .by_ref()
+        .take(LINE_MOST)
+        .read_line(line)
+        .map_err(read_error)?;
+    if n as u64 == LINE_MOST {
+        return Err(LlmError::BadResponse(format!(
+            "응답 한 줄이 너무 깁니다 ({}MB 넘음)",
+            LINE_MOST / (1024 * 1024)
+        )));
+    }
+    Ok(n)
+}
+
+/// The JSON of an answer. A body that broke off on its way is the network's failure, tried
+/// again and handed to the fallback as one: read as "not JSON", it ended the node for good.
+fn read_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::blocking::Response,
+) -> Result<T, LlmError> {
+    let body = resp.bytes().map_err(send_error)?;
+    serde_json::from_slice(&body).map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))
+}
+
 pub(crate) fn read_sse(
     resp: reqwest::blocking::Response,
     mut on_data: impl FnMut(&str) -> Result<bool, LlmError>,
 ) -> Result<bool, LlmError> {
-    use std::io::BufRead;
     let mut reader = std::io::BufReader::new(resp);
     let mut data = String::new();
     let mut line = String::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(read_error)?;
+        let n = next_line(&mut reader, &mut line)?;
         let l = line.trim_end_matches(['\r', '\n']);
         if n == 0 || l.is_empty() {
             if !data.is_empty() {
@@ -626,7 +754,7 @@ fn read_error(e: std::io::Error) -> LlmError {
     if read_timed_out(&e) {
         LlmError::Timeout
     } else {
-        LlmError::Transport(trim_error(&e.to_string()))
+        LlmError::Transport(crate::http::why_read(&e))
     }
 }
 
@@ -664,7 +792,7 @@ fn send_error(e: reqwest::Error) -> LlmError {
     if e.is_timeout() {
         LlmError::Timeout
     } else {
-        LlmError::Transport(trim_error(&e.to_string()))
+        LlmError::Transport(crate::http::why(&e))
     }
 }
 
@@ -678,6 +806,7 @@ fn check_status(
     let status = resp.status().as_u16();
     let wait = retry_after(resp.headers());
     let raw = resp.text().unwrap_or_default();
+    let wait = wait.or_else(|| crate::retry::wait_in_body(&raw));
     let mut body = trim_error(&raw);
     // A machine-readable code past the cut (Anthropic's `error.details.error_code`).
     if let Some(code) = serde_json::from_str::<serde_json::Value>(&raw)
@@ -697,19 +826,21 @@ fn check_status(
     })
 }
 
-/// Seconds a `Retry-After` header asks for: a number, or an HTTP date from now.
+/// Seconds a `Retry-After` header asks for: a number, or an HTTP date from now. At most a day
+/// (a number near the largest one overflowed the time it was added to, which ends the app).
 pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let value = headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
         .ok()?
         .trim();
+    const DAY: u64 = 24 * 3600;
     if let Ok(secs) = value.parse::<u64>() {
-        return Some(secs);
+        return Some(secs.min(DAY));
     }
     let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
     let left = at.signed_duration_since(chrono::Utc::now()).num_seconds();
-    Some(left.max(0) as u64)
+    Some((left.max(0) as u64).min(DAY))
 }
 
 /// The message of an `error` object inside a stream.
@@ -1084,7 +1215,7 @@ impl MetaClient {
 }
 
 /// Entered key first, else the provider's environment variable.
-fn resolve_key(entered: Option<&str>, env: &str) -> Result<String, LlmError> {
+pub(crate) fn resolve_key(entered: Option<&str>, env: &str) -> Result<String, LlmError> {
     if let Some(key) = entered.map(str::trim).filter(|k| !k.is_empty()) {
         return Ok(key.to_string());
     }
@@ -1353,9 +1484,7 @@ impl LlmClient for MetaClient {
             .json(&body)
             .send()
             .map_err(send_error)?;
-        let v: serde_json::Value = check_status(resp)?
-            .json()
-            .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+        let v: serde_json::Value = read_json(check_status(resp)?)?;
         let msg = v["choices"][0]["message"].clone();
         if !msg.is_object() {
             return Err(LlmError::BadResponse("choices가 비어 있습니다".to_string()));
@@ -1393,10 +1522,7 @@ impl LlmClient for MetaClient {
     }
 
     fn generate_full(&self, req: &LlmRequest) -> Result<LlmOutput, LlmError> {
-        let parsed: ChatResponse = self
-            .send(req, false)?
-            .json()
-            .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+        let parsed: ChatResponse = read_json(self.send(req, false)?)?;
         let usage = parsed.usage.as_ref().map(ChatUsage::to_usage);
         Ok(LlmOutput {
             text: parse_chat_content(&parsed, req.json_schema.is_some())
@@ -1413,9 +1539,7 @@ impl LlmClient for MetaClient {
     ) -> Result<LlmOutput, LlmError> {
         let resp = self.send(req, true)?;
         if !is_event_stream(&resp) {
-            let parsed: ChatResponse = resp
-                .json()
-                .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+            let parsed: ChatResponse = read_json(resp)?;
             let usage = parsed.usage.as_ref().map(ChatUsage::to_usage);
             let text = parse_chat_content(&parsed, req.json_schema.is_some())
                 .map_err(|e| self.spent(e, usage))?;
@@ -1657,10 +1781,7 @@ impl LlmClient for OllamaClient {
     }
 
     fn generate_full(&self, req: &LlmRequest) -> Result<LlmOutput, LlmError> {
-        let v: serde_json::Value = self
-            .send(req, false)?
-            .json()
-            .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+        let v: serde_json::Value = read_json(self.send(req, false)?)?;
         if let Some(e) = ollama_error(&v) {
             return Err(e);
         }
@@ -1693,8 +1814,9 @@ impl LlmClient for OllamaClient {
         let mut reason: Option<String> = None;
         let mut ended = false;
         let mut thought = false;
-        for line in std::io::BufRead::lines(std::io::BufReader::new(resp)) {
-            let line = line.map_err(read_error)?;
+        let mut reader = std::io::BufReader::new(resp);
+        let mut line = String::new();
+        while next_line(&mut reader, &mut line)? > 0 {
             if line.trim().is_empty() {
                 continue;
             }
@@ -1770,15 +1892,17 @@ impl OpenAiClient {
             .into_iter()
             .map(|text| serde_json::json!({"role": "developer", "content": text}))
             .collect();
+        let words = |text: &str| serde_json::json!({"type": "input_text", "text": text});
         let mut parts: Vec<serde_json::Value> = req
             .images
             .iter()
-            .map(|i| {
-                serde_json::json!({
+            .flat_map(|i| {
+                let picture = serde_json::json!({
                     "type": "input_image",
                     "image_url": format!("data:{};base64,{}", i.media_type, i.data),
                     "detail": "auto",
-                })
+                });
+                i.parts(words, picture)
             })
             .collect();
         parts.push(serde_json::json!({"type": "input_text", "text": user}));
@@ -1834,6 +1958,7 @@ impl OpenAiClient {
             // from the whole body: a long message pushed it past where errors are cut.
             let wait = retry_after(resp.headers());
             let text = resp.text().unwrap_or_default();
+            let wait = wait.or_else(|| crate::retry::wait_in_body(&text));
             let body = trim_error(&text);
             return Err(if OPENAI_SPENT.iter().any(|c| text.contains(c)) {
                 LlmError::Api(402, body)
@@ -1941,10 +2066,7 @@ impl LlmClient for OpenAiClient {
     }
 
     fn generate_full(&self, req: &LlmRequest) -> Result<LlmOutput, LlmError> {
-        let v: serde_json::Value = self
-            .send(req, false)?
-            .json()
-            .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+        let v: serde_json::Value = read_json(self.send(req, false)?)?;
         if let Some(e) = stream_error(&v) {
             return Err(e);
         }
@@ -1964,9 +2086,7 @@ impl LlmClient for OpenAiClient {
     ) -> Result<LlmOutput, LlmError> {
         let resp = self.send(req, true)?;
         if !is_event_stream(&resp) {
-            let v: serde_json::Value = resp
-                .json()
-                .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+            let v: serde_json::Value = read_json(resp)?;
             if let Some(e) = stream_error(&v) {
                 return Err(e);
             }
@@ -2227,11 +2347,15 @@ fn claude_body(req: &LlmRequest) -> (serde_json::Value, bool) {
                 })
             })
             .collect();
-        parts.extend(req.images.iter().map(|img| {
-            serde_json::json!({
+        parts.extend(req.images.iter().flat_map(|img| {
+            let picture = serde_json::json!({
                 "type": "image",
                 "source": {"type": "base64", "media_type": img.media_type, "data": img.data},
-            })
+            });
+            img.parts(
+                |text| serde_json::json!({"type": "text", "text": text}),
+                picture,
+            )
         }));
         parts.push(serde_json::json!({"type": "text", "text": body["messages"][0]["content"]}));
         body["messages"][0]["content"] = parts.into();
@@ -2645,10 +2769,7 @@ impl ClaudeClient {
             // A failure here comes after turns that were billed (12-22, R17).
             let v: serde_json::Value = self
                 .send_body(&key, &client, &body, fallbacks)
-                .and_then(|r| {
-                    r.json()
-                        .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))
-                })
+                .and_then(read_json)
                 .map_err(|e| e.with_usage(usage))?;
             let before_this = usage;
             if let Ok(u) = serde_json::from_value::<ClaudeUsage>(v["usage"].clone()) {
@@ -2698,8 +2819,7 @@ impl ClaudeClient {
         turn: &dyn Fn(&ToolStep) -> serde_json::Value,
     ) -> Result<serde_json::Value, LlmError> {
         let read = |r: reqwest::blocking::Response| -> Result<serde_json::Value, LlmError> {
-            r.json()
-                .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))
+            read_json(r)
         };
         let betas = [THREAD_BETA];
         let (off, id, sent) = {
@@ -3024,9 +3144,7 @@ impl LlmClient for ClaudeClient {
                 .json(&ask)
                 .send()
                 .map_err(send_error)?;
-            let v: serde_json::Value = check_status(resp)?
-                .json()
-                .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+            let v: serde_json::Value = read_json(check_status(resp)?)?;
             v["input_tokens"]
                 .as_u64()
                 .ok_or_else(|| LlmError::BadResponse("input_tokens가 없습니다".to_string()))
@@ -3084,9 +3202,7 @@ impl LlmClient for ClaudeClient {
         let v = if self.threads {
             self.thread_turn(&key, &client, body, fallbacks, steps, &turn)?
         } else {
-            self.send_body(&key, &client, &body, fallbacks)?
-                .json()
-                .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?
+            read_json(self.send_body(&key, &client, &body, fallbacks)?)?
         };
         let usage = serde_json::from_value::<ClaudeUsage>(v["usage"].clone())
             .ok()
@@ -3130,10 +3246,7 @@ impl LlmClient for ClaudeClient {
         if req.web_search {
             return self.search_full(req);
         }
-        let parsed: ClaudeResponse = self
-            .send(req, false)?
-            .json()
-            .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+        let parsed: ClaudeResponse = read_json(self.send(req, false)?)?;
         Ok(LlmOutput {
             text: parse_claude(&parsed, req.json_schema.is_some(), req.lang)?,
             usage: parsed.usage.as_ref().map(ClaudeUsage::to_usage),
@@ -3158,9 +3271,7 @@ impl LlmClient for ClaudeClient {
         }
         let resp = self.send(req, true)?;
         if !is_event_stream(&resp) {
-            let parsed: ClaudeResponse = resp
-                .json()
-                .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+            let parsed: ClaudeResponse = read_json(resp)?;
             let used = parsed.usage.as_ref().map(ClaudeUsage::to_usage);
             let text = parse_claude(&parsed, req.json_schema.is_some(), req.lang)
                 .map_err(|e| e.with_usage(used))?;
@@ -3334,10 +3445,7 @@ impl ClaudeClient {
                     fallbacks,
                     &[CODE_EXECUTION_BETA, SKILLS_BETA],
                 )
-                .and_then(|r| {
-                    r.json()
-                        .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))
-                })
+                .and_then(read_json)
                 // The turns before it were billed (12-22, R17).
                 .map_err(|e| e.with_usage(usage))?;
             if v["stop_reason"] == "refusal" {
@@ -3411,10 +3519,7 @@ impl ClaudeClient {
                 "파일 id가 이상합니다: {file_id}"
             )));
         }
-        let meta: serde_json::Value = self
-            .files_get(&format!("/files/{file_id}"))?
-            .json()
-            .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+        let meta: serde_json::Value = read_json(self.files_get(&format!("/files/{file_id}"))?)?;
         let name = meta["filename"].as_str().unwrap_or(file_id).to_string();
         let bytes = self
             .files_get(&format!("/files/{file_id}/content"))?
@@ -3453,7 +3558,7 @@ impl ClaudeClient {
             Some(id) => format!("{}/skills/{id}/versions", self.api_base()),
             None => format!("{}/skills", self.api_base()),
         };
-        let v: serde_json::Value = check_status(
+        let v: serde_json::Value = read_json(check_status(
             client
                 .post(url)
                 .header("x-api-key", key)
@@ -3466,9 +3571,7 @@ impl ClaudeClient {
                 .body(body)
                 .send()
                 .map_err(send_error)?,
-        )?
-        .json()
-        .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+        )?)?;
         // A new version answers with its own id; the skill keeps its id.
         let id = existing
             .map(str::to_string)
@@ -3556,17 +3659,23 @@ fn gemini_body(req: &LlmRequest, level: &str) -> serde_json::Value {
         "contents": [{"role": "user", "parts": [{"text": user}]}],
         "store": false,
     });
-    if !req.images.is_empty() || !req.documents.is_empty() {
+    if !req.images.is_empty() || !req.documents.is_empty() || req.video.is_some() {
         let inline = |media_type: &str, data: &str| serde_json::json!({"inlineData": {"mimeType": media_type, "data": data}});
         let mut parts: Vec<serde_json::Value> = req
-            .documents
+            .video
             .iter()
-            .map(|doc| inline(&doc.media_type, &doc.data))
+            .map(VideoInput::gemini_part)
             .chain(
-                req.images
+                req.documents
                     .iter()
-                    .map(|img| inline(&img.media_type, &img.data)),
+                    .map(|doc| inline(&doc.media_type, &doc.data)),
             )
+            .chain(req.images.iter().flat_map(|img| {
+                img.parts(
+                    |text| serde_json::json!({"text": text}),
+                    inline(&img.media_type, &img.data),
+                )
+            }))
             .collect();
         parts.push(body["contents"][0]["parts"][0].clone());
         body["contents"][0]["parts"] = parts.into();
@@ -3917,10 +4026,7 @@ impl LlmClient for GeminiClient {
                 });
             }
         }
-        let v: serde_json::Value = self
-            .send_body(req, &url, &body)?
-            .json()
-            .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+        let v: serde_json::Value = read_json(self.send_body(req, &url, &body)?)?;
         let usage = serde_json::from_value::<GeminiUsage>(v["usageMetadata"].clone())
             .ok()
             .map(|u| u.to_usage());
@@ -3980,10 +4086,7 @@ impl LlmClient for GeminiClient {
 
     fn generate_full(&self, req: &LlmRequest) -> Result<LlmOutput, LlmError> {
         let url = gemini_url(&self.endpoint, &req.model)?;
-        let parsed: GeminiResponse = self
-            .send(req, &url)?
-            .json()
-            .map_err(|e| LlmError::BadResponse(trim_error(&e.to_string())))?;
+        let parsed: GeminiResponse = read_json(self.send(req, &url)?)?;
         // Grounding searches are billed per query, apart from the tokens.
         let searches = parsed
             .candidates
@@ -4272,6 +4375,7 @@ mod tests {
             .with_images(vec![ImageInput {
                 media_type: "image/png".to_string(),
                 data: "QUJD".to_string(),
+                label: String::new(),
             }]);
         req.documents.push(DocumentInput {
             name: "보고서.pdf".to_string(),
@@ -4695,6 +4799,7 @@ mod tests {
         let img = ImageInput {
             media_type: "image/png".to_string(),
             data: "QUJD".to_string(),
+            label: String::new(),
         };
         let req = LlmRequest::new(
             "무엇이 보이나요".to_string(),
@@ -4736,9 +4841,68 @@ mod tests {
                 .to_string()
                 .contains("이미지")
         );
+        // Several to tell apart: each after what is said of it, in every shape.
+        let mut scenes = req.clone();
+        scenes.images = ["Scene 1 at 0:01:", "Scene 2 at 0:05:"]
+            .iter()
+            .map(|label| ImageInput {
+                label: label.to_string(),
+                ..img.clone()
+            })
+            .collect();
+        let (body, _) = claude_body(&scenes);
+        let mut shapes = vec![
+            ("claude", body["messages"][0]["content"].clone()),
+            (
+                "gemini",
+                gemini_body(&scenes, "")["contents"][0]["parts"].clone(),
+            ),
+            (
+                "openai",
+                OpenAiClient::body(&scenes, false)["input"][0]["content"].clone(),
+            ),
+        ];
+        let mut turn = vec![serde_json::json!({"role": "user", "content": "무엇이 보이나요"})];
+        attach_chat_images(&mut turn, &scenes.images);
+        shapes.push(("chat", turn[0]["content"].clone()));
+        for (who, parts) in shapes {
+            let parts = parts.as_array().unwrap();
+            assert_eq!(parts.len(), 5, "{who}: {parts:?}");
+            assert_eq!(parts[0]["text"], "Scene 1 at 0:01:", "{who}");
+            assert!(parts[1].to_string().contains("QUJD"), "{who}");
+            assert_eq!(parts[2]["text"], "Scene 2 at 0:05:", "{who}");
+            assert_eq!(parts[4]["text"], "무엇이 보이나요", "{who}");
+        }
         // Without images the user turn stays plain text.
         let (plain, _) = claude_body(&LlmRequest::new("q".to_string(), vec![], "m".to_string()));
         assert!(plain["messages"][0]["content"].is_string());
+    }
+
+    /// Which models take pictures: a video's scenes go to those only.
+    #[test]
+    fn models_that_take_pictures_are_known() {
+        use crate::store::Provider as P;
+        let see = [
+            (P::Claude, "claude-haiku-5-5"),
+            (P::OpenAi, "gpt-6-luna"),
+            (P::Gemini, "gemini-3.8-flash"),
+            (P::Meta, "muse-spark-1.3"),
+            (P::DeepSeek, "deepseek-flash"),
+            (P::Local, "gemma4:e4b"),
+            (P::Local, "Qwen3-VL:8b"),
+            (P::Local, "llama3.2-vision"),
+        ];
+        let blind = [
+            (P::DeepSeek, "deepseek-v4-pro"),
+            (P::Gnani, "evon"),
+            (P::Mock, "mock"),
+            (P::Local, "gemma3:1b"),
+            (P::Local, "qwen3:8b"),
+        ];
+        assert!(see.iter().all(|(p, m)| sees_images(*p, m)));
+        for (p, m) in blind {
+            assert!(!sees_images(p, m), "{m}");
+        }
     }
 
     /// Effort reaches Claude as `output_config.effort` next to a schema, Gemini as its
@@ -5296,6 +5460,7 @@ mod tests {
         let picture = ImageInput {
             media_type: "image/png".into(),
             data: "AA==".into(),
+            label: String::new(),
         };
         let alone = LlmRequest::new("질문".to_string(), Vec::new(), model);
         let body = sent(true, "plain", &alone.clone().with_images(vec![picture]));
@@ -5828,6 +5993,7 @@ mod tests {
             .map(|_| ImageInput {
                 media_type: "image/png".to_string(),
                 data: String::new(),
+                label: String::new(),
             })
             .collect();
         assert!(ollama_num_ctx(&seeing) >= ollama_num_ctx(&text) + 4 * 1_600 - 512);
@@ -6470,6 +6636,7 @@ mod tests {
         req.images = vec![ImageInput {
             media_type: "image/png".to_string(),
             data: "AAAA".to_string(),
+            label: String::new(),
         }];
         let out = client.generate_full(&req).unwrap();
         assert_eq!(out.text, "안녕");

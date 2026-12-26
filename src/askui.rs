@@ -8,6 +8,7 @@ use std::sync::mpsc;
 
 use eframe::egui;
 
+use crate::gui::OwnUndo as _;
 use crate::i18n::t;
 use crate::mcp::{InputAnswer, InputAsk};
 use crate::node::NodeMode;
@@ -322,7 +323,7 @@ impl App {
                                     .map(str::to_string)
                                     .unwrap_or_else(|| if entry.is_null() { String::new() } else { entry.to_string() });
                                 if ui
-                                    .add(egui::TextEdit::singleline(&mut text).desired_width(220.0))
+                                    .add(egui::TextEdit::singleline(&mut text).desired_width(220.0)).own_undo()
                                     .changed()
                                 {
                                     *entry = serde_json::Value::String(text);

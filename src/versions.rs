@@ -87,6 +87,13 @@ pub struct DocExtras {
     /// Selections kept under a number (Ctrl+1 to 9): the number and its node ids.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slots: Vec<(u8, Vec<usize>)>,
+    /// The lowest number no note has had yet (0: none was made since this is kept).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub next_note: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 pub fn new_doc_id() -> String {
@@ -105,6 +112,10 @@ pub struct Version {
     /// 2026-12-12 left them out: a link there may have been one.
     #[serde(default)]
     pub error_paths: bool,
+    /// The notes its cards link are still the ones with those numbers. Versions saved before
+    /// 2026-12-26 come from when a deleted note's number was used again.
+    #[serde(default)]
+    pub note_ids: bool,
 }
 
 impl Version {
@@ -123,6 +134,13 @@ impl Version {
                         .filter(|src| c.inputs.contains(src))
                         .collect();
                 }
+            }
+        }
+        if !self.note_ids {
+            for c in cards.iter_mut() {
+                let still = now.iter().find(|n| n.id == c.id);
+                c.note_inputs
+                    .retain(|id| still.is_some_and(|n| n.note_inputs.contains(id)));
             }
         }
         cards
@@ -197,6 +215,7 @@ pub fn of(nodes: &[PromptNode], vars: &[RunVar]) -> Version {
             })
             .collect(),
         error_paths: true,
+        note_ids: true,
     }
 }
 
@@ -528,6 +547,22 @@ fn copy_tree(src: &std::path::Path, dst: &std::path::Path, depth: u32) {
     }
 }
 
+type Read = std::collections::HashMap<
+    std::path::PathBuf,
+    (u64, std::time::SystemTime, std::sync::Arc<Version>),
+>;
+/// The version files read so far (see `list`).
+static READ: std::sync::LazyLock<std::sync::Mutex<Read>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Lets go of the versions `list` keeps.
+pub(crate) fn forget_read() {
+    // Being read right now: they go at the next close.
+    if let Ok(mut read) = READ.try_lock() {
+        *read = Read::default();
+    }
+}
+
 /// The document's versions, newest first.
 pub fn list(doc_id: &str) -> Vec<std::sync::Arc<Version>> {
     let Some(dir) = dir(doc_id) else {
@@ -539,15 +574,7 @@ pub fn list(doc_id: &str) -> Vec<std::sync::Arc<Version>> {
     // Versions are written once and never changed: each file is read once and kept while
     // its size and time stay the same. Read again every two seconds while the window was
     // open, 100 versions of a 5,000-card canvas were 500 MB to parse each time.
-    type Seen = std::collections::HashMap<
-        std::path::PathBuf,
-        (u64, std::time::SystemTime, std::sync::Arc<Version>),
-    >;
-    static READ: std::sync::OnceLock<std::sync::Mutex<Seen>> = std::sync::OnceLock::new();
-    let mut read = READ
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<std::sync::Arc<Version>> = Vec::new();
     let mut present = std::collections::HashSet::new();
     for e in entries.flatten() {

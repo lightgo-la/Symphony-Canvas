@@ -36,6 +36,8 @@ pub(crate) struct Package {
 pub(crate) struct Ready {
     exe: PathBuf,
     sha256: String,
+    /// What it is: a later look can find a newer one while this one waits.
+    version: String,
 }
 
 #[derive(Default)]
@@ -137,6 +139,7 @@ fn fetch(package: &Package, exe: &Path) -> Result<Ready, String> {
     Ok(Ready {
         exe: exe.to_path_buf(),
         sha256,
+        version: String::new(),
     })
 }
 
@@ -209,7 +212,17 @@ pub(crate) fn wait_for_the_old_one(args: &[String]) {
     }
 }
 
+/// Why the new exe could not be put in, for the next start to say: the window was gone.
+fn failed_mark() -> Option<PathBuf> {
+    crate::store::store_path().map(|p| p.with_file_name("update-failed.txt"))
+}
+
 impl App {
+    /// Whether a new version fetched is to go in: the switch is on, or its button was pressed.
+    fn update_wanted(&self) -> bool {
+        self.config.auto_update || self.update_asked || self.update_restart
+    }
+
     /// The exe to change. A test names one of its own; the test program is never touched.
     fn own_exe(&self) -> Option<PathBuf> {
         #[cfg(test)]
@@ -233,6 +246,13 @@ impl App {
             self.status = t(self.config.lang, "새 판 {v}(으)로 바꿨습니다.")
                 .replace("{v}", env!("CARGO_PKG_VERSION"));
         }
+        if let Some(mark) = failed_mark()
+            && let Ok(why) = std::fs::read_to_string(&mark)
+        {
+            let _ = std::fs::remove_file(&mark);
+            self.status = failed_text(self.config.lang, &why);
+            self.update = Update::Failed(why);
+        }
     }
 
     /// Fetches the newer version found, when there is one for this PC.
@@ -246,11 +266,12 @@ impl App {
         let (Some(package), Some(exe)) = (found.package.clone(), self.own_exe()) else {
             return;
         };
+        let version = found.version.clone();
         let (tx, rx) = mpsc::channel();
         let started = std::thread::Builder::new()
             .name("new-version".into())
             .spawn(move || {
-                let _ = tx.send(fetch(&package, &exe));
+                let _ = tx.send(fetch(&package, &exe).map(|r| Ready { version, ..r }));
             });
         self.update = match started {
             Ok(_) => Update::Getting(rx),
@@ -268,11 +289,14 @@ impl App {
             return;
         };
         self.update = match rx.try_recv() {
+            // Switched off while it came.
+            Ok(Ok(ready)) if !self.update_wanted() => {
+                let _ = std::fs::remove_file(beside(&ready.exe, "new"));
+                Update::None
+            }
             Ok(Ok(ready)) => {
-                if let Look::Newer(found) = &self.newer {
-                    self.status = t(lang, "새 판 {v}을 받았습니다. 앱을 닫으면 적용됩니다.")
-                        .replace("{v}", &found.version);
-                }
+                self.status = t(lang, "새 판 {v}을 받았습니다. 앱을 닫으면 적용됩니다.")
+                    .replace("{v}", &ready.version);
                 Update::Ready(ready)
             }
             Ok(Err(why)) => Update::Failed(why),
@@ -293,12 +317,23 @@ impl App {
         let Some(exe) = self.own_exe().filter(|_| arch().is_some()) else {
             return;
         };
-        let Update::Ready(ready) = std::mem::take(&mut self.update) else {
-            // This version ran to its end: the one before it is not needed any more.
-            let _ = std::fs::remove_file(beside(&exe, "old"));
-            return;
+        let wanted = self.update_wanted();
+        let ready = match std::mem::take(&mut self.update) {
+            Update::Ready(ready) if wanted => ready,
+            other => {
+                if matches!(other, Update::Ready(_)) {
+                    let _ = std::fs::remove_file(beside(&exe, "new"));
+                }
+                // This version ran to its end: the one before it is not needed any more.
+                let _ = std::fs::remove_file(beside(&exe, "old"));
+                return;
+            }
         };
-        let _swapped = swap(&ready);
+        if let Err(why) = swap(&ready)
+            && let Some(mark) = failed_mark()
+        {
+            let _ = std::fs::write(mark, why);
+        }
         #[cfg(not(test))]
         if self.update_restart {
             // On a failure too: it is the app the person asked to have back.
@@ -336,8 +371,8 @@ impl App {
                 .to_string(),
                 false,
             ),
-            Update::Ready(_) => (
-                named("지금 다시 시작해 새 판 {v} 쓰기"),
+            Update::Ready(ready) => (
+                t(lang, "지금 다시 시작해 새 판 {v} 쓰기").replace("{v}", &ready.version),
                 t(
                     lang,
                     "앱을 닫으면 적용됩니다. 저장한 캔버스와 설정은 그대로 남습니다.",
@@ -353,7 +388,10 @@ impl App {
     pub(crate) fn press_update(&mut self, ctx: &egui::Context) {
         let lang = self.config.lang;
         match &self.update {
-            Update::None => self.take_update(),
+            Update::None => {
+                self.update_asked = true;
+                self.take_update();
+            }
             Update::Getting(_) => {}
             Update::Ready(_) => {
                 if self.batch.is_active() || !self.pending.is_empty() {
@@ -396,6 +434,11 @@ impl App {
                 if !matches!(self.newer, Look::Newer(_)) {
                     self.config.looked_for_new = 0;
                 }
+            } else if !self.update_wanted()
+                && let Update::Ready(ready) = &self.update
+            {
+                let _ = std::fs::remove_file(beside(&ready.exe, "new"));
+                self.update = Update::None;
             }
             self.mark_dirty();
         }
@@ -611,10 +654,79 @@ mod tests {
         app.update = Update::Ready(Ready {
             exe: place.exe(),
             sha256: sha256_hex(&new),
+            version: "9.0.0".into(),
         });
         app.finish_update();
         assert_eq!(std::fs::read(place.exe()).unwrap(), new);
         assert_eq!(place.files(), [EXE]);
+        // Nobody saw it: the next start says so, once.
+        app.status.clear();
+        app.after_update();
+        assert_eq!(app.status, failed_text(app.config.lang, NOT_SAME));
+        app.status.clear();
+        app.after_update();
+        assert!(app.status.is_empty(), "{}", app.status);
+    }
+
+    /// Switched off after the download: nothing is changed.
+    #[test]
+    fn r26_17_switched_off_means_off() {
+        let ctx = egui::Context::default();
+        let place = Place::new("off");
+        let new = program(machine());
+        let (mut app, _frame) = headless_app(&ctx);
+        app.update_exe = Some(place.exe());
+        app.config.auto_update = true;
+        std::fs::write(beside(&place.exe(), "new"), &new).unwrap();
+        let ready = || {
+            Update::Ready(Ready {
+                exe: place.exe(),
+                sha256: sha256_hex(&new),
+                version: "9.0.0".into(),
+            })
+        };
+        app.update = ready();
+        app.config.auto_update = false;
+        app.poll_update(&ctx);
+        app.finish_update();
+        assert_eq!(std::fs::read(place.exe()).unwrap(), b"old");
+        assert_eq!(place.files(), [EXE], "what was fetched goes");
+        // Asked for with the button, it goes in with the switch off.
+        std::fs::write(beside(&place.exe(), "new"), &new).unwrap();
+        app.update = ready();
+        app.update_asked = true;
+        app.finish_update();
+        assert_eq!(std::fs::read(place.exe()).unwrap(), new);
+    }
+
+    /// The row names what is there to be put in, not what was found since.
+    #[test]
+    fn r26_18_the_row_names_the_version_it_puts_in() {
+        let ctx = egui::Context::default();
+        let place = Place::new("named");
+        let (mut app, _frame) = headless_app(&ctx);
+        let r = |v: &str| Release {
+            version: v.into(),
+            page: String::new(),
+            package: Some(Package {
+                url: String::new(),
+                sha256: String::new(),
+            }),
+        };
+        app.newer = Look::Newer(r("9.0.0"));
+        app.update = Update::Ready(Ready {
+            exe: place.exe(),
+            sha256: String::new(),
+            version: "9.0.0".into(),
+        });
+        app.newer = Look::Newer(r("9.1.0"));
+        app.config.auto_update = true;
+        app.poll_update(&ctx);
+        let words = app.update_words().unwrap().0;
+        assert!(
+            words.contains("9.0.0") && !words.contains("9.1.0"),
+            "{words}, but 9.0.0 is what was fetched"
+        );
     }
 
     /// A restart waits for the run: it would be cut off.
@@ -626,6 +738,7 @@ mod tests {
         app.update = Update::Ready(Ready {
             exe: place.exe(),
             sha256: String::new(),
+            version: String::new(),
         });
         app.batch = crate::state::BatchState::Running {
             queue: vec![1],

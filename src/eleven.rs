@@ -675,7 +675,7 @@ fn heard(v: &Value, known: Option<f64>, terms: bool) -> Heard {
             ..Usage::default()
         }),
         cost: seconds.map(|s| hearing_usd(s, terms)),
-        cut: false,
+        ..Heard::default()
     }
 }
 
