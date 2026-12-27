@@ -3537,6 +3537,7 @@ are for Windows or macOS only).
 * zbus v5.19.0
   License: MIT
   Source:  https://github.com/z-galaxy/zbus/
+  Changed: one fix of 6.9.0 is added (vendor/zbus/CHANGES.md in the source of this app)
   Notice:  Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
 * zbus-lockstep v0.5.2

@@ -11,7 +11,8 @@ on:
 jobs:
   # Known vulnerabilities in the packages of Cargo.lock (https://rustsec.org) fail this.
   # Packages that nobody keeps up any more are only listed: chrono, and four that eframe and
-  # zbus bring in.
+  # zbus bring in. zbus itself is a patched copy (vendor/zbus/CHANGES.md), which this does not
+  # look up.
   audit:
     runs-on: ubuntu-latest
     steps:

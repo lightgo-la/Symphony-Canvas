@@ -84,6 +84,11 @@ security-framework = "3"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 zbus = "5"
 
+# Linux only: zbus 5 with the fix of RUSTSEC-2026-0724, which was made for 6.9 alone, while
+# accesskit_unix takes 5. See vendor/zbus/CHANGES.md, also for when it can go.
+[patch.crates-io]
+zbus = { path = "vendor/zbus" }
+
 [build-dependencies]
 winresource = "0.1.34"
 # build.rs packs the locale files with what the app unpacks them with.

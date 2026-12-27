@@ -500,4 +500,36 @@ mod tests {
         assert_eq!(made, again, "kept, not made anew");
         assert_ne!(keyring::key(&format!("{service} 2")), Some(made));
     }
+
+    /// A header field of a kind D-Bus may get later is ignored: such a message, from any
+    /// program of the session, ended the connection to the keyring and the screen reader
+    /// (RUSTSEC-2026-0724). Code 0 is no field at all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unknown_header_field_does_not_end_the_bus() {
+        use zbus::zvariant::{NATIVE_ENDIAN, serialized};
+        let sent = zbus::Message::signal("/a", "b.c", "D")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let with_field = |code: u8| {
+            // The fields: their length at byte 12, each at a multiple of 8 from byte 16.
+            let mut bytes = sent.data().bytes().to_vec();
+            assert_eq!(bytes.len() % 8, 0);
+            bytes.extend([code, 1, b'u', 0]);
+            bytes.extend(7u32.to_ne_bytes());
+            let len = bytes.len() as u32 - 16;
+            bytes[12..16].copy_from_slice(&len.to_ne_bytes());
+            let context = serialized::Context::new_dbus(NATIVE_ENDIAN, 0);
+            // SAFETY: only its header is read, which this checks.
+            unsafe { zbus::Message::from_bytes(serialized::Data::new(bytes, context)) }
+        };
+        for code in [10, 42, 255] {
+            let got = with_field(code).unwrap_or_else(|e| panic!("{code}: {e}"));
+            let header = got.header();
+            assert_eq!(header.member().map(|m| m.as_str()), Some("D"), "{code}");
+            assert_eq!(header.path().map(|p| p.as_str()), Some("/a"), "{code}");
+        }
+        assert!(with_field(0).is_err());
+    }
 }
