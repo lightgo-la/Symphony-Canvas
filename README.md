@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-dca282.svg?logo=rust)](https://www.rust-lang.org/)
 [![GUI](https://img.shields.io/badge/GUI-egui_%2F_eframe_0.37-007ec6.svg)](https://github.com/emilk/egui)
 [![MCP](https://img.shields.io/badge/MCP-2026--07--28_Client_%26_Server-6e56cf.svg)](https://modelcontextprotocol.io/)
-[![Tests](https://img.shields.io/badge/Tests-2%2C288_Passing_%2B_60k_QC-2ea043.svg)](#-8-development--quality-assurance)
+[![Tests](https://img.shields.io/badge/Tests-2%2C359_Passing_%2B_60k_QC-2ea043.svg)](#-8-development--quality-assurance)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 > **A zero-lag, local-first Rust desktop canvas for orchestrating multi-provider LLM pipelines, bidirectional MCP agents, local RAG knowledge bases, dataset evaluation suites, and native Office/HWPX/PDF report generation — engineered to scale smoothly to 5,000+ nodes.**
@@ -96,7 +96,7 @@ flowchart LR
 | Layer | Protection Mechanism |
 |---|---|
 | **Credential Storage (`secret.rs`, `store.rs`)** | Session API keys stay in volatile RAM by default. Optional on-disk persistence encrypts keys and tokens for the signed-in user: with **DPAPI** on Windows, and on macOS and Linux with AES-256-GCM under a random key held in the login **Keychain** or the desktop's **keyring** (GNOME Keyring, KWallet). Canvas exports (`for_sharing`) strip all credentials and tokens automatically. |
-| **Taint Tracking & Side-Effect Gates (`run.rs`, `sysout.rs`)** | Imported canvases start untrusted, and data fetched from web pages, webhooks, or external files is marked tainted. Tainted data cannot trigger `Http`, `Notify`, `FileWrite`, `SystemWrite`, or `Python` side effects without explicit human approval showing the exact destination/payload. |
+| **Taint Tracking & Side-Effect Gates (`run.rs`, `sysout.rs`)** | Imported canvases start untrusted, and data fetched from web pages, webhooks, or external files is marked tainted. Tainted data cannot trigger `Http`, `Notify`, `FileWrite`, `SystemWrite`, or `Python` side effects without explicit human approval showing the exact destination/payload. A canvas file that is not trusted yet does not act as a sub-canvas either. |
 | **AI Assistant (`assist.rs`)** | The assistant can only fill in a fixed set of fields, and each change is checked against the canvas as it is when the answer comes. It never deletes or runs by itself. An answer that read outside text (web pages, tool output, a canvas from somebody else) changes nothing until you have seen the list, and values that look like keys are masked before anything is sent. |
 | **Skill Integrity (`skills.rs`)** | `SKILL.md` approvals are cryptographically bound to the SHA-256 digest and byte size of every file in the skill folder. Bundled scripts never execute silently on the host PC. |
 | **Network & SSRF Hardening (`web.rs`, `http.rs`, `mcpserve.rs`)** | Custom DNS resolution blocks loopback, private, link-local, and reserved IPs across redirects (preventing DNS rebinding). Keyed search requests only preserve headers on same-origin redirects. The crawler obeys `robots.txt`. |
@@ -139,7 +139,7 @@ flowchart LR
   | AI | A video file (`.mp4`…, or a page with one) | YouTube |
   |---|---|---|
   | **Gemini** | The video itself (up to 500 MB), deleted from its Files API after the answer | The public link itself |
-  | **Claude, OpenAI, Meta, DeepSeek Flash, Ollama models that take pictures** | Up to 32 pictures of its scenes and its speech written down with times (Windows takes both out of the file on this PC) | The transcript you pasted, or a record of the video that Gemini writes for them |
+  | **Claude, OpenAI, Meta, DeepSeek Flash, Ollama models that take pictures** | Up to 32 pictures of its scenes and its speech written down with times (Windows takes both out of the file on this PC; on macOS and Linux it gets a record that Gemini writes, or the transcript you pasted) | The transcript you pasted, or a record of the video that Gemini writes for them |
   | **Models that read text only** | The speech written down, or Gemini's record | The same |
 
   Writing down the speech needs a speech-to-text key; Gemini's record needs a Gemini key, is kept for an hour for further questions, and its cost is added to the node's. An **Ollama** node sends no sound out of this PC. For Vimeo and pages without a video file, the AI reads the page's title and description only. **TED** does not allow its content to be used with AI, so its talks can only be watched; **Dailymotion** does not allow programs to read its pages, so only a transcript you paste is analyzed. What was not seen or heard is said at the start of the answer, and a node that has nothing to go by stops with a message before anything is spent.
@@ -186,12 +186,12 @@ cargo run --release
 ```
 
 ### Option B — Prebuilt Release for Windows
-Download `SymphonyCanvas-v0.7.0-windows-x64.zip` (Intel/AMD) or `SymphonyCanvas-v0.7.0-windows-arm64.zip` (Arm, such as Snapdragon) from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), unzip it and run `SymphonyCanvas.exe` (Windows 10/11, 64-bit; nothing to install). The exe is not code-signed, so Windows SmartScreen may warn about an unknown publisher on first start; compare the zip's SHA-256 with the one in the release notes before running it.
+Download `SymphonyCanvas-v0.7.1-windows-x64.zip` (Intel/AMD) or `SymphonyCanvas-v0.7.1-windows-arm64.zip` (Arm, such as Snapdragon) from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), unzip it and run `SymphonyCanvas.exe` (Windows 10/11, 64-bit; nothing to install). The exe is not code-signed, so Windows SmartScreen may warn about an unknown publisher on first start; compare the zip's SHA-256 with the one in the release notes before running it.
 
 Releases after v0.3.0 also have a setup program (`SymphonyCanvas-v<version>-windows-x64-setup.exe` or `-arm64-setup.exe`). It installs for your account only (no administrator rights), adds a Start menu entry and can be removed from **Settings → Apps**. Your canvases, settings and saved keys in `%APPDATA%\PromptCanvas` stay where they are when you install, update or remove it. It is not code-signed either.
 
 ### Option C — Prebuilt Release for macOS
-Download `SymphonyCanvas-v0.7.0-macos-universal.dmg` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), open it and drag **Symphony Canvas** to **Applications** (macOS 11 or later, Apple silicon and Intel).
+Download `SymphonyCanvas-v0.7.1-macos-universal.dmg` from [**GitHub Releases**](https://github.com/lightgo-la/Symphony-Canvas/releases), open it and drag **Symphony Canvas** to **Applications** (macOS 11 or later, Apple silicon and Intel).
 
 The app is **not notarized by Apple**, so macOS blocks its first start. Compare the SHA-256 with the one in the release notes (`shasum -a 256 <file>`), then try to open the app once and choose **System Settings → Privacy & Security → Open Anyway**. On macOS 14 and earlier, Control-click the app and choose **Open**.
 
@@ -205,11 +205,11 @@ For 64-bit Intel/AMD PCs. Download the package for your system from [**GitHub Re
 
 | System | File | Install | Remove |
 |---|---|---|---|
-| Ubuntu 22.04 or later | `SymphonyCanvas-v0.7.0-ubuntu-amd64.deb` | `sudo apt install ./SymphonyCanvas-v0.7.0-ubuntu-amd64.deb` | `sudo apt remove symphony-canvas` |
-| RHEL 9 or later (Rocky Linux, AlmaLinux) | `SymphonyCanvas-v0.7.0-rhel-x86_64.rpm` | `sudo dnf install ./SymphonyCanvas-v0.7.0-rhel-x86_64.rpm` | `sudo dnf remove symphony-canvas` |
-| Fedora 44 or later | `SymphonyCanvas-v0.7.0-fedora-x86_64.rpm` | `sudo dnf install ./SymphonyCanvas-v0.7.0-fedora-x86_64.rpm` | `sudo dnf remove symphony-canvas` |
-| Alpine Linux 3.22 or later | `SymphonyCanvas-v0.7.0-alpine-x86_64.apk` | `sudo apk add --allow-untrusted ./SymphonyCanvas-v0.7.0-alpine-x86_64.apk` | `sudo apk del symphony-canvas` |
-| Arch Linux | `SymphonyCanvas-v0.7.0-arch-x86_64.pkg.tar.zst` | `sudo pacman -U ./SymphonyCanvas-v0.7.0-arch-x86_64.pkg.tar.zst` | `sudo pacman -R symphony-canvas` |
+| Ubuntu 22.04 or later | `SymphonyCanvas-v0.7.1-ubuntu-amd64.deb` | `sudo apt install ./SymphonyCanvas-v0.7.1-ubuntu-amd64.deb` | `sudo apt remove symphony-canvas` |
+| RHEL 9 or later (Rocky Linux, AlmaLinux) | `SymphonyCanvas-v0.7.1-rhel-x86_64.rpm` | `sudo dnf install ./SymphonyCanvas-v0.7.1-rhel-x86_64.rpm` | `sudo dnf remove symphony-canvas` |
+| Fedora 44 or later | `SymphonyCanvas-v0.7.1-fedora-x86_64.rpm` | `sudo dnf install ./SymphonyCanvas-v0.7.1-fedora-x86_64.rpm` | `sudo dnf remove symphony-canvas` |
+| Alpine Linux 3.22 or later | `SymphonyCanvas-v0.7.1-alpine-x86_64.apk` | `sudo apk add --allow-untrusted ./SymphonyCanvas-v0.7.1-alpine-x86_64.apk` | `sudo apk del symphony-canvas` |
+| Arch Linux | `SymphonyCanvas-v0.7.1-arch-x86_64.pkg.tar.zst` | `sudo pacman -U ./SymphonyCanvas-v0.7.1-arch-x86_64.pkg.tar.zst` | `sudo pacman -R symphony-canvas` |
 
 Start **Symphony Canvas** from the app menu or with `symphony-canvas`.
 
@@ -293,6 +293,7 @@ src/
 ├── instance.rs      One running copy per save file (named mutex on Windows, file lock elsewhere)
 ├── newer.rs         Whether a newer version was released (asked only when you want it)
 ├── selfupdate.rs   Taking a new version in as the app closes (Windows, off at first)
+├── winkeep.rs       The window's size and place from one start to the next
 ├── app.rs           Frame update loop (background logic + UI pass), shortcuts, save hooks
 ├── frame.rs         One frame's UI pass: the panels, the canvas and the windows over it
 ├── state.rs         Application state, undo/redo stack, modal/overlay management
@@ -404,11 +405,11 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **2,288 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **2,359 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (2,288 unit + usability + QC tests)
+cargo t                                  # Full test suite (2,359 unit + usability + QC tests)
 cargo t -- qc_                           # Run 40k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
