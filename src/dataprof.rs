@@ -764,27 +764,52 @@ pub(crate) fn by_value(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     }
 }
 
-/// A minus as accounts write it: `△1,000`, `−1,000` (U+2212), `(1,000)`. The amount without
-/// it. Brackets only round an amount with a comma or a currency: `(1)` numbers an item and
-/// `(2025)` is a year. `▲` is no minus here: a rise is written so as often as a loss.
-pub(crate) fn accounting_minus(t: &str) -> Option<&str> {
-    const MONEY: [char; 5] = ['₩', '$', '€', '£', '¥'];
-    let amount = |s: &str| s.starts_with(|c: char| c.is_ascii_digit() || MONEY.contains(&c));
-    if let Some(rest) = t.strip_prefix(['△', '\u{2212}']) {
-        return Some(rest.trim_start()).filter(|s| amount(s));
+const MONEY: [char; 5] = ['₩', '$', '€', '£', '¥'];
+/// The minus signs other than `-`: a typed one, one of a Korean or Japanese keyboard, and △.
+const MINUS: [char; 3] = ['\u{2212}', '\u{ff0d}', '△'];
+
+/// A minus as accounts write it: `△1,000`, `−1,000` (U+2212), `(1,000)`, `1,000-`, each with
+/// its currency before the sign too (`$(1,000)`, `₩−1,000`: left out of a sum without a word,
+/// 12-27, A10). The currency before the sign, and the amount without either. Brackets and a
+/// sign at the end only go with an amount with a comma or a currency: `(1)` numbers an item
+/// and `(2025)` is a year. `▲` is no minus here: a rise is written so as often as a loss.
+pub(crate) fn accounting_minus(t: &str) -> Option<(&str, &str)> {
+    let money = t.chars().next().filter(|c| MONEY.contains(c));
+    let (money, t) = t.split_at(money.map_or(0, char::len_utf8));
+    let t = t.trim_start();
+    let amount = |s: &str| {
+        let own = s.strip_prefix(MONEY).filter(|_| money.is_empty());
+        own.unwrap_or(s).starts_with(|c: char| c.is_ascii_digit())
+    };
+    if let Some(rest) = t.strip_prefix(MINUS) {
+        return Some((money, rest.trim_start())).filter(|(_, s)| amount(s));
     }
-    let inside = t.strip_prefix('(')?.strip_suffix(')')?.trim();
-    let marked = inside.contains(',') || inside.starts_with(MONEY) || inside.ends_with('원');
-    (marked && amount(inside)).then_some(inside)
+    let inside = bracketed(t).or_else(|| sign_last(t))?;
+    let marked = !money.is_empty()
+        || inside.contains(',')
+        || inside.starts_with(MONEY)
+        || inside.ends_with('원');
+    (marked && amount(inside)).then_some((money, inside))
 }
 
-/// A cell that may be a minus or not: `▲1,000`, `▼3`, `(500)`. A sum with one of them left
+fn bracketed(t: &str) -> Option<&str> {
+    let inside = t.strip_prefix(['(', '（'])?.strip_suffix([')', '）'])?;
+    Some(inside.trim())
+}
+
+fn sign_last(t: &str) -> Option<&str> {
+    t.strip_suffix(['-', '\u{2212}', '\u{ff0d}'])
+        .map(str::trim_end)
+}
+
+/// A cell that may be a minus or not: `▲1,000`, `▼3`, `(500)`, `500-`. A sum with one of them left
 /// out, or read the wrong way, is a wrong sum.
 pub(crate) fn unsure_sign(cell: &str) -> bool {
     let t = cell.trim();
     let bare = t
         .strip_prefix(['▲', '▼', '▽', '△'])
-        .or_else(|| t.strip_prefix('(').and_then(|s| s.strip_suffix(')')));
+        .or_else(|| bracketed(t))
+        .or_else(|| sign_last(t));
     number(t).is_none() && bare.is_some_and(|s| number(s).is_some())
 }
 
@@ -794,7 +819,7 @@ pub fn number(s: &str) -> Option<f64> {
     static THOUSANDS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$").unwrap());
     let t = s.trim();
-    if let Some(loss) = accounting_minus(t) {
+    if let Some((_, loss)) = accounting_minus(t) {
         return number(loss).filter(|v| *v >= 0.0).map(|v| -v);
     }
     if dialled(t) || names_something(t) {

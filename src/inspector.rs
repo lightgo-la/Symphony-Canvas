@@ -265,9 +265,13 @@ pub(crate) fn mode_fields(
                 "최고 점수가 이보다 낮으면 입력 노드를 평가 의견과 함께 다시 실행합니다. 0이면 끔",
             ));
             ui.label(t(lang, "재시도:"));
+            // Only what the person sets: shown, a number past the limit was changed by
+            // looking at it (12-27, B15).
             let mut r = node.retries;
-            ui.add(egui::DragValue::new(&mut r).range(0.0..=5.0));
-            node.retries = r.min(5);
+            let rounds = egui::DragValue::new(&mut r).range(0.0..=5.0);
+            if ui.add(rounds.clamp_existing_to_range(false)).changed() {
+                node.retries = r.min(5);
+            }
         });
         ui.checkbox(&mut node.escalate, t(lang, "점수가 낮으면 더 강한 모델로"))
             .on_hover_text(t(
@@ -1130,11 +1134,11 @@ impl App {
                     .selected_text(t(lang, "바꿀 AI 선택"))
                     .show_ui(ui, |ui| {
                         if ui.selectable_label(false, follow).clicked() {
-                            self.edit_selected(|n| n.provider = None);
+                            self.edit_selected(|n| n.set_provider(None, global));
                         }
                         for p in crate::store::Provider::ALL {
                             if ui.selectable_label(false, p.label(lang)).clicked() {
-                                self.edit_selected(|n| n.provider = Some(p));
+                                self.edit_selected(|n| n.set_provider(Some(p), global));
                             }
                         }
                     });

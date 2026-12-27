@@ -696,8 +696,10 @@ pub(crate) mod tests {
             content,
         };
         let off = tool_body(&span(None)).to_string();
-        assert!(!off.contains("7788") && off.contains("tool_error"), "{off}");
+        // With the word before it: the random ids in a span can hold the digits.
+        let words = "번호 7788";
+        assert!(!off.contains(words) && off.contains("tool_error"), "{off}");
         let on = tool_body(&span(Some(("{}".into(), "x".into())))).to_string();
-        assert!(on.contains("7788"), "{on}");
+        assert!(on.contains(words), "{on}");
     }
 }

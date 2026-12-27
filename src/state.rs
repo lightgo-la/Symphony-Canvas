@@ -190,6 +190,8 @@ pub(crate) struct BlueprintPreview {
     /// The instructions and skills it was planned under (a revision asks under the same).
     pub(crate) system: String,
     pub(crate) skills: Vec<String>,
+    /// It came from a file, or changes one that did: somebody else may have written it.
+    pub(crate) foreign: bool,
 }
 
 /// How often the autosave writes while a batch runs.
@@ -216,10 +218,12 @@ type DocWritten = Result<Option<std::path::PathBuf>, String>;
 /// A document file being written, and what to put back should it fail.
 pub(crate) struct DocSave {
     path: std::path::PathBuf,
-    /// The file and the id the document had before.
+    /// The file the document had before.
     before: String,
-    old_id: String,
-    forked: bool,
+    /// The id the document goes on under once it is written. Taken on before, the
+    /// conversation was looked for under it while the file was being written, and a version
+    /// kept meanwhile left the history behind (12-27, A7).
+    new_id: Option<String>,
     /// All of it is this app's own (see `writes_back_held_files`).
     own: bool,
     /// The app's copy had changes to write too.
@@ -679,6 +683,9 @@ pub struct App {
     /// The app's own copy lacks something that is no change to the canvas: where the view
     /// is, which file it is in, the words of an open edit window.
     pub(crate) copy_behind: bool,
+    /// The app's own copy could not be written, though the document's file has all of the
+    /// canvas: tried again, and asked about before the app closes.
+    pub(crate) copy_owed: bool,
     /// The document file being written aside, and the one this session wrote last (as it
     /// was then: nobody else's words are in it).
     doc_save: Option<DocSave>,
@@ -1044,6 +1051,10 @@ pub struct App {
     pub(crate) skills_loaded: bool,
     /// Extra blueprint instructions for the next plan (spreading a skill into nodes).
     pub(crate) blueprint_extra: String,
+    /// The plan being asked for changes one that came from a file.
+    pub(crate) blueprint_foreign: bool,
+    /// The window's size and place as last written down (`winkeep`).
+    pub(crate) window_kept: Option<String>,
     /// Skill A/B comparisons running: (judge, without-skill node, with-skill node, skill).
     pub(crate) skill_ab: Vec<(usize, usize, usize, String)>,
     /// A background skill job (draft, trigger evaluation, upload) and what it is.
@@ -1064,11 +1075,15 @@ pub struct App {
     /// That release on its way in, and whether the app starts again once it is.
     pub(crate) update: crate::selfupdate::Update,
     pub(crate) update_restart: bool,
+    /// It was, and the close it came with waits for an answer.
+    pub(crate) restart_held: bool,
     /// The person pressed "get it": it goes in though the switch is off.
     pub(crate) update_asked: bool,
     /// A suite with very many paid calls, or a skill's trigger check, asked for once: a
     /// second press starts it.
     pub(crate) suite_armed: Option<(usize, std::time::Instant)>,
+    /// A saved plan whose "delete" was pressed once: a second press does it.
+    pub(crate) plan_armed: Option<(String, std::time::Instant)>,
     pub(crate) trigger_armed: Option<(String, std::time::Instant)>,
     /// The exe a test lets it change.
     #[cfg(test)]
@@ -1150,6 +1165,7 @@ impl App {
             save_gen: 0,
             last_cards: None,
             copy_behind: false,
+            copy_owed: false,
             doc_save: None,
             doc_wrote: None,
             close_failed: None,
@@ -1350,8 +1366,10 @@ impl App {
             newer: Default::default(),
             update: Default::default(),
             update_restart: false,
+            restart_held: false,
             update_asked: false,
             suite_armed: None,
+            plan_armed: None,
             trigger_armed: None,
             #[cfg(test)]
             update_exe: None,
@@ -1370,6 +1388,8 @@ impl App {
             skills_loaded: false,
             mcp_skills: Vec::new(),
             blueprint_extra: String::new(),
+            blueprint_foreign: false,
+            window_kept: crate::winkeep::last(cc.storage),
             skill_ab: Vec::new(),
             skill_job: None,
             write_on: Default::default(),
@@ -1413,6 +1433,8 @@ impl App {
                 }
                 crate::versions::prune_old_documents(&current);
                 crate::media::prune_free_speech(&sounds);
+                #[cfg(not(test))]
+                crate::media::prune_left_videos();
             }
         });
         // A run the app went away during (closed or crashed) is offered again.
@@ -1655,7 +1677,7 @@ impl App {
         // Never touches the disk when clean.
         if let Some(Err(e)) = self.autosaver.finished() {
             self.status = t(lang, "자동 저장 실패: {e}").replace("{e}", &e);
-            self.dirty = true;
+            self.copy_not_written();
         }
         if self.dirty {
             self.doc_dirty = true;
@@ -1684,7 +1706,7 @@ impl App {
         let took = self.autosaver.last_took();
         if self.batch.is_active() {
             (took * 8).clamp(AUTOSAVE_IN_RUN, AUTOSAVE_IN_RUN_MAX)
-        } else if self.dirty {
+        } else if self.dirty || self.copy_owed {
             (took * 8).clamp(AUTOSAVE_EDIT, AUTOSAVE_EDIT_MAX)
         } else {
             (took * 20).clamp(AUTOSAVE_VIEW, AUTOSAVE_IN_RUN_MAX)
@@ -1730,7 +1752,7 @@ impl App {
                 ..doc
             });
             self.dirty = false;
-            self.copy_behind = false;
+            (self.copy_behind, self.copy_owed) = (false, false);
             self.touched.clear();
             // Updates the timestamp even on failure so retries never hammer the disk every frame.
             self.last_save = Instant::now();
@@ -1745,6 +1767,16 @@ impl App {
         let cards = SnapNodes::of(&mut self.nodes, prev);
         self.last_cards = Some(cards.clone());
         cards
+    }
+
+    /// The app's own copy could not be written. What the canvas has is then in no file, or in
+    /// the document's alone: that one is not behind for it (12-27, B23).
+    pub(crate) fn copy_not_written(&mut self) {
+        if self.has_unsaved_work() {
+            self.dirty = true;
+        } else {
+            (self.copy_behind, self.copy_owed) = (true, true);
+        }
     }
 
     /// Only the view moved (a pan, a zoom): worth keeping, not worth writing the whole
@@ -2041,7 +2073,7 @@ impl App {
             Ok(()) => {
                 self.last_save = Instant::now();
                 self.dirty = false;
-                self.copy_behind = false;
+                (self.copy_behind, self.copy_owed) = (false, false);
                 self.touched.clear();
                 self.status = t(lang, "저장했습니다.").to_string();
                 true
@@ -2176,7 +2208,7 @@ impl App {
     pub(crate) fn save_document_to(&mut self, path: &std::path::Path) -> bool {
         self.settle_doc_save();
         let save = self.begin_doc_save(path);
-        let written = self.doc_writer(path)();
+        let written = self.doc_writer(path, save.new_id.as_deref())();
         self.end_doc_save(save, written, false)
     }
 
@@ -2189,7 +2221,7 @@ impl App {
         }
         self.settle_doc_save();
         let mut save = self.begin_doc_save(path);
-        let write = self.doc_writer(path);
+        let write = self.doc_writer(path, save.new_id.as_deref());
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("save".to_string())
@@ -2197,7 +2229,7 @@ impl App {
                 let _ = tx.send(write());
             });
         if spawned.is_err() {
-            let written = self.doc_writer(path)();
+            let written = self.doc_writer(path, save.new_id.as_deref())();
             self.end_doc_save(save, written, false);
             return;
         }
@@ -2242,8 +2274,9 @@ impl App {
     }
 
     /// Waits for a document file being written aside: another is about to be written, or
-    /// another canvas to take this one's place.
-    pub(crate) fn settle_doc_save(&mut self) {
+    /// another canvas to take this one's place. False when it could not be written: the
+    /// status says why.
+    pub(crate) fn settle_doc_save(&mut self) -> bool {
         if let Some(mut save) = self.doc_save.take()
             && let Some(rx) = save.done.take()
         {
@@ -2252,18 +2285,25 @@ impl App {
             let saved = self.end_doc_save(save, written, true);
             // What the second press asked for is not left out.
             if again && saved && (self.dirty || self.doc_dirty) {
-                self.save_document_to(&path);
+                return self.save_document_to(&path);
             }
+            return saved;
         }
+        true
     }
 
-    /// Writes the document as it is now to `path`, wherever it is called.
+    /// Writes the document as it is now to `path`, wherever it is called; under `id` when it
+    /// becomes a document of its own.
     fn doc_writer(
         &mut self,
         path: &std::path::Path,
-    ) -> impl FnOnce() -> DocWritten + Send + 'static {
+        id: Option<&str>,
+    ) -> impl FnOnce() -> DocWritten + Send + use<> {
         let cards = self.share_cards();
-        let doc = self.snapshot_without_nodes();
+        let mut doc = self.snapshot_without_nodes();
+        if let Some(id) = id {
+            doc.extras.doc_id = id.to_string();
+        }
         let held = self.config.doc_held.clone();
         let lang = self.config.lang;
         // The file as this session wrote it has nothing this build does not know.
@@ -2293,18 +2333,13 @@ impl App {
         // "Save as" to another file makes a second document: it gets an id of its own, so
         // the two do not share (and prune) one version and evaluation history. The new
         // one starts with a copy of the history so far.
-        let old_id = self.extras.doc_id.clone();
         let forked = !before.is_empty() && std::path::Path::new(&before) != path;
-        if forked {
-            self.extras.doc_id = crate::versions::new_doc_id();
-        }
         // A picture or form opening dropped goes back into the file as it was: such a file
         // is not all this app's own.
         DocSave {
             path: path.to_path_buf(),
             before,
-            old_id,
-            forked,
+            new_id: forked.then(crate::versions::new_doc_id),
             own: !self.writes_back_held_files(),
             was_dirty: self.dirty,
             done: None,
@@ -2319,8 +2354,7 @@ impl App {
         let DocSave {
             path,
             before,
-            old_id,
-            forked,
+            new_id,
             own,
             was_dirty,
             ..
@@ -2328,9 +2362,12 @@ impl App {
         let path = path.as_path();
         match written {
             Ok(kept) => {
-                if forked && !old_id.is_empty() {
-                    crate::versions::fork_history(&old_id, &self.extras.doc_id);
-                    self.assist.renamed(&old_id, &self.extras.doc_id);
+                if let Some(new_id) = new_id {
+                    let old_id = std::mem::replace(&mut self.extras.doc_id, new_id);
+                    if !old_id.is_empty() {
+                        crate::versions::fork_history(&old_id, &self.extras.doc_id);
+                        self.assist.renamed(&old_id, &self.extras.doc_id);
+                    }
                 }
                 crate::versions::note_file(&self.extras.doc_id, path);
                 self.config.doc_stamp = Self::file_stamp(path);
@@ -2376,15 +2413,15 @@ impl App {
                     // The document is written; the app's own copy is not (it keeps the file
                     // to come back to): say both, and let the autosave try again.
                     self.status = format!("{saved} · {}", self.status);
-                    self.mark_dirty();
+                    if !aside {
+                        self.dirty = false;
+                    }
+                    self.copy_not_written();
                 }
                 true
             }
             Err(e) => {
                 self.config.doc_path = before;
-                if forked {
-                    self.extras.doc_id = old_id;
-                }
                 if aside {
                     self.doc_dirty = true;
                     self.dirty |= was_dirty;
@@ -2473,7 +2510,11 @@ impl App {
         path: &std::path::Path,
         read: Result<crate::store::Loaded, String>,
     ) -> bool {
-        self.settle_doc_save();
+        // The canvas could not be saved: that is said, and it stays (12-27, A8). Asked for
+        // once more, the file opens.
+        if !self.settle_doc_save() {
+            return false;
+        }
         // A file this app wrote and nobody changed since: the person's own document.
         let own = self.is_own_doc(path);
         match read {
@@ -2693,6 +2734,9 @@ impl App {
     /// Keeps one pre-reset snapshot so undo can restore it.
     pub(crate) fn reset_workspace(&mut self) {
         let lang = self.config.lang;
+        if !self.settle_doc_save() {
+            return;
+        }
         self.keep_replaced_canvas();
         self.reset_ui_memory = true;
         self.push_undo();
@@ -3125,9 +3169,8 @@ impl App {
         }
         if let Some(snap) = self.undo.pop() {
             self.undo_serial += 1;
-            if snap.doc_swap {
-                self.settle_doc_save();
-            }
+            // The document this one takes the place of could not be saved: said after.
+            let unsaved = (snap.doc_swap && !self.settle_doc_save()).then(|| self.status.clone());
             let extras = if snap.doc_swap {
                 self.extras_with_answers()
             } else {
@@ -3179,7 +3222,7 @@ impl App {
             // What came back is not a change made from the keyboard: with a widget focused
             // it became a step of its own and took the redo steps away (12-23, u2).
             self.key_fields = None;
-            self.status = t(lang, "되돌렸습니다.").to_string();
+            self.status = unsaved.unwrap_or_else(|| t(lang, "되돌렸습니다.").to_string());
             self.mark_dirty();
         }
     }
@@ -3189,9 +3232,7 @@ impl App {
         self.focus_snap = None;
         if let Some(snap) = self.redo.pop() {
             self.undo_serial += 1;
-            if snap.doc_swap {
-                self.settle_doc_save();
-            }
+            let unsaved = (snap.doc_swap && !self.settle_doc_save()).then(|| self.status.clone());
             let nodes = self.share_cards();
             let extras = if snap.doc_swap {
                 self.extras_with_answers()
@@ -3239,7 +3280,7 @@ impl App {
             self.untrusted = snap.untrusted;
             self.keep_live_jobs();
             self.key_fields = None;
-            self.status = t(lang, "다시 적용했습니다.").to_string();
+            self.status = unsaved.unwrap_or_else(|| t(lang, "다시 적용했습니다.").to_string());
             self.mark_dirty();
         }
     }
@@ -5471,8 +5512,10 @@ mod tests {
             follow: Some(crate::liveai::Follow {
                 earlier: "앞 답".to_string(),
                 question: "왜?".to_string(),
+                outside: false,
             }),
             here: false,
+            by: None,
             before: None,
             cites: Default::default(),
         };

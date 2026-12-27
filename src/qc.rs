@@ -23,18 +23,26 @@ use crate::blueprint::{
 use crate::node::{NodeMode, PromptNode, creates_cycle, is_mutual_only};
 use crate::state::App;
 
+/// Another ten thousand: `QC_SEED` is where the seeds start.
+pub(crate) fn base() -> u64 {
+    std::env::var("QC_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
 /// xorshift64.
-struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Rng(seed
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .wrapping_add(0xA5A5_1234)
             | 1)
     }
 
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 7;
@@ -43,7 +51,7 @@ impl Rng {
         x
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         if n == 0 {
             0
         } else {
@@ -51,15 +59,15 @@ impl Rng {
         }
     }
 
-    fn coin(&mut self) -> bool {
+    pub(crate) fn coin(&mut self) -> bool {
         self.next() & 1 == 1
     }
 
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+    pub(crate) fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
         &items[self.below(items.len())]
     }
 
-    fn f(&mut self, lo: f32, hi: f32) -> f32 {
+    pub(crate) fn f(&mut self, lo: f32, hi: f32) -> f32 {
         lo + (self.next() % 10_000) as f32 / 10_000.0 * (hi - lo)
     }
 }
@@ -362,7 +370,7 @@ fn eval_plan(seed: u64) -> Vec<String> {
 }
 
 /// A headless app with a deterministic start state and the offline Mock provider.
-fn test_app(ctx: &egui::Context) -> (App, eframe::Frame) {
+pub(crate) fn test_app(ctx: &egui::Context) -> (App, eframe::Frame) {
     let cc = eframe::CreationContext::_new_kittest(ctx.clone());
     let mut app = App::new(&cc);
     app.nodes.clear();
@@ -382,7 +390,7 @@ fn test_app(ctx: &egui::Context) -> (App, eframe::Frame) {
 }
 
 /// What must hold on the canvas at all times.
-fn app_fails(tag: &str, app: &App) -> Vec<String> {
+pub(crate) fn app_fails(tag: &str, app: &App) -> Vec<String> {
     let mut out = Vec::new();
     let ids: HashSet<usize> = app.nodes.iter().map(|n| n.id).collect();
     if ids.len() != app.nodes.len() {
@@ -616,7 +624,7 @@ fn seam_holes(out: egui::FullOutput, ctx: &egui::Context, app: &App) -> Vec<egui
 }
 
 /// One UI session of `frames` frames from `seed`; returns broken checks.
-fn ui_session(seed: u64, frames: usize) -> Vec<String> {
+pub(crate) fn ui_session(seed: u64, frames: usize) -> Vec<String> {
     let mut rng = Rng::new(seed ^ 0xC0FFEE);
     let ctx = egui::Context::default();
     let (mut app, mut frame) = test_app(&ctx);
@@ -944,7 +952,7 @@ fn report(name: &str, fails: Vec<String>) {
 #[test]
 fn qc_blueprint_ten_thousand_plans() {
     let mut fails = Vec::new();
-    for seed in 0..10_000_u64 {
+    for seed in base()..base() + 10_000 {
         fails.extend(eval_plan(seed));
         if fails.len() > 50 {
             break;
@@ -959,7 +967,7 @@ fn qc_blueprint_ten_thousand_placements() {
     let ctx = egui::Context::default();
     let (mut app, _frame) = test_app(&ctx);
     let mut fails = Vec::new();
-    for seed in 0..10_000_u64 {
+    for seed in base()..base() + 10_000 {
         fails.extend(eval_apply(seed, &mut app));
         if fails.len() > 50 {
             break;
@@ -980,7 +988,7 @@ fn qc_ui_ten_thousand_frames() {
     // other tests of a shard. Each session has a context, an app and a seed of its own.
     let lane = |lane: u64| {
         let mut fails = Vec::new();
-        for seed in (lane..20).step_by(LANES as usize) {
+        for seed in (base() + lane..base() + 20).step_by(LANES as usize) {
             fails.extend(ui_session(seed, 500));
             if fails.len() > 20 {
                 break;
@@ -1028,7 +1036,7 @@ fn qc_layout_keeps_columns() {
 // ---- Canvas items (12-20): text boxes, tables, picture notes and the canvas picture ----
 
 /// What must hold for every table on the canvas, and for a picture of the canvas.
-fn item_fails(tag: &str, app: &App) -> Vec<String> {
+pub(crate) fn item_fails(tag: &str, app: &App) -> Vec<String> {
     use crate::node::{
         NOTE_HEAD, TABLE_CELL_MAX, TABLE_COL_MIN, TABLE_MAX_COLS, TABLE_MAX_ROWS, TABLE_PAD,
         TABLE_ROW_H,
@@ -1256,7 +1264,7 @@ fn qc_canvas_items_ten_thousand_ops() {
         let _ = crate::theme::test_pass(&ctx, input, |ctx| App::update(app, ctx, frame));
     };
     draw(&mut app, &mut frame);
-    let mut rng = Rng::new(0x7AB1E5);
+    let mut rng = Rng::new(0x7AB1E5 ^ base());
     let mut fails = Vec::new();
     let mut seen = [0usize; 16];
     for step in 0..10_000 {

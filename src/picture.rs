@@ -447,10 +447,16 @@ impl PictureJob {
     /// The reference pictures, read. Too large together is an error: cut down, the picture
     /// asked about would silently be another one.
     fn reference_images(&self) -> Result<Vec<ImageInput>, JobError> {
+        // Too many as well: the ninth was left out without a word (12-27, D7).
+        if self.references.len() > MAX_REFERENCES {
+            return Err(JobError::Other(format!(
+                "이미지는 한 노드에 {MAX_IMAGES}장까지 보낼 수 있습니다",
+                MAX_IMAGES = MAX_REFERENCES
+            )));
+        }
         let mut total = 0;
         self.references
             .iter()
-            .take(MAX_REFERENCES)
             .map(|p| {
                 let path = Path::new(p);
                 total += std::fs::metadata(path).map_or(0, |m| m.len());
@@ -958,7 +964,18 @@ mod tests {
         let mut j = job(ImageEngine::OpenAi, &fake.base, "oa2");
         j.references = vec![dir.file("a.png", &png())];
         let _ = std::fs::remove_file(paid(go(j)).0);
+        // More than go along are said, not left out: nothing is asked for (12-27, D7).
+        let mut many = job(ImageEngine::OpenAi, &fake.base, "oa3");
+        many.references = vec![dir.file("a.png", &png()); 9];
+        match go(many) {
+            JobResult::Error(e) => {
+                let said = e.display(crate::i18n::Lang::En);
+                assert_eq!(said, "A node can send up to 8 images");
+            }
+            _ => panic!("a picture without the ninth"),
+        }
         let r = fake.requests();
+        assert_eq!(r.len(), 2);
         assert_eq!(r[0].path, "/v1/images/generations");
         assert_eq!(r[0].header("authorization"), Some("Bearer OPENAI-K"));
         assert_eq!(r[0].json()["size"], "auto");

@@ -1266,6 +1266,17 @@ pub(crate) fn keep_only(plan: &BlueprintPlan, keep: &[bool]) -> BlueprintPlan {
     let mut resolved: Vec<Vec<usize>> = vec![Vec::new(); n];
     // The branch a left-out node ran on (its own, or one passed on to it).
     let mut carried: Vec<Option<String>> = vec![None; n];
+    // The canvas's nodes a left-out node read (its own, or passed on to it), and those it
+    // fed: whoever stands for it does (12-27, B14).
+    let mut read: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut fed: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let add = |to: &mut Vec<usize>, more: &[usize]| {
+        for id in more {
+            if !to.contains(id) {
+                to.push(*id);
+            }
+        }
+    };
     for i in 0..n {
         if kept(i) {
             resolved[i] = vec![i];
@@ -1279,6 +1290,14 @@ pub(crate) fn keep_only(plan: &BlueprintPlan, keep: &[bool]) -> BlueprintPlan {
                     srcs.push(r);
                 }
             }
+        }
+        read[i] = node.existing_inputs.clone();
+        for &s in node.inputs.iter().filter(|s| **s < i && !kept(**s)) {
+            let above = read[s].clone();
+            add(&mut read[i], &above);
+        }
+        for &r in &srcs {
+            add(&mut fed[r], &node.feeds);
         }
         resolved[i] = srcs;
         carried[i] = node.branch.clone().or_else(|| {
@@ -1324,6 +1343,12 @@ pub(crate) fn keep_only(plan: &BlueprintPlan, keep: &[bool]) -> BlueprintPlan {
                 }
             }
         }
+        for &s in node.inputs.iter().filter(|s| **s < i && !kept(**s)) {
+            add(&mut node.existing_inputs, &read[s]);
+        }
+        add(&mut node.feeds, &fed[i]);
+        // Read and fed at once would be a loop.
+        node.feeds.retain(|id| !node.existing_inputs.contains(id));
         node.inputs = srcs.into_iter().filter_map(|s| new_index[s]).collect();
         // What it was to read is left out.
         if node.prompt.is_empty() && node.needs_prompt() {
@@ -1372,6 +1397,9 @@ pub(crate) struct SavedBlueprint {
     pub(crate) name: String,
     /// Plan JSON (`plan_to_json`).
     pub(crate) plan: String,
+    /// It came from a file: its nodes ask before they act.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) foreign: bool,
 }
 
 /// Where saved plans live: next to the canvas save file (`<save>.blueprints.json`, so each
@@ -1386,12 +1414,16 @@ pub(crate) fn load_library() -> Vec<SavedBlueprint> {
     let Some(path) = library_path() else {
         return Vec::new();
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+    // A file that is there and cannot be read, or holds a broken letter, is no empty library:
+    // the next save wrote over the plans in it (12-27, B20).
+    let read = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(_) => None,
+        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
     };
-    match serde_json::from_str(&text) {
-        Ok(lib) => lib,
-        Err(_) => {
+    match read {
+        Some(lib) => lib,
+        None => {
             let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
             let _ = std::fs::rename(
                 &path,

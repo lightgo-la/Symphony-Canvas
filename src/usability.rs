@@ -885,7 +885,7 @@ mod tests {
     fn usability_ten_thousand_scenarios() {
         let mut bad = 0_usize;
         let mut samples: Vec<String> = Vec::new();
-        for seed in 0..10_000_u64 {
+        for seed in crate::qc::base()..crate::qc::base() + 10_000 {
             for f in eval_one(seed) {
                 bad += 1;
                 if samples.len() < 20 {
@@ -927,7 +927,7 @@ mod tests {
         let mut samples: Vec<String> = Vec::new();
         let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
         for seed in seeds {
-            for f in eval_table(seed) {
+            for f in eval_table(crate::qc::base() + seed) {
                 bad += 1;
                 let kind = f.split_once(": ").map_or(f.as_str(), |(_, k)| k);
                 let kind: String = kind.chars().take_while(|c| !c.is_ascii_digit()).collect();

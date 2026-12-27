@@ -4008,6 +4008,7 @@ impl App {
         let lang = self.config.lang;
         // A node waiting to try again is still running, as far as a person is concerned.
         let was_waiting = self.runctl.retry.remove(&id).is_some();
+        self.no_wait_for_tools(id);
         self.runctl.attempts.remove(&id);
         self.runctl.stretched.remove(&id);
         let spent = self.runctl.carried.remove(&id);

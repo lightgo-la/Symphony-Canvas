@@ -924,6 +924,20 @@ impl PromptNode {
         self.mode.needs_prompt() && !(self.mode == NodeMode::Audio && !self.inputs.is_empty())
     }
 
+    /// Another AI for it; None: the one of the settings (`global`). A model belongs to its
+    /// provider, and goes with the last one: the new one was asked for a model it does not
+    /// have (12-27, D6).
+    pub fn set_provider(
+        &mut self,
+        to: Option<crate::store::Provider>,
+        global: crate::store::Provider,
+    ) {
+        if to.unwrap_or(global) != self.provider.unwrap_or(global) {
+            self.model = None;
+        }
+        self.provider = to;
+    }
+
     /// Model name for the actual call. Falls back to global when the node override is empty.
     pub fn effective_model(&self, global: &str) -> String {
         match self.model.as_deref().map(str::trim) {
@@ -3064,10 +3078,10 @@ impl NumberLook {
     fn of(cell: &str) -> Option<NumberLook> {
         let value = crate::dataprof::number(cell)?;
         let t = cell.trim();
-        let t = crate::dataprof::accounting_minus(t).unwrap_or(t);
+        let (money, t) = crate::dataprof::accounting_minus(t).unwrap_or(("", t));
         let prefix = ["₩", "$", "€", "£", "¥"]
             .into_iter()
-            .find(|p| t.trim_start_matches(['+', '-']).starts_with(p))
+            .find(|p| money == *p || t.trim_start_matches(['+', '-']).starts_with(p))
             .unwrap_or("");
         let suffix = ["원", "%"]
             .into_iter()

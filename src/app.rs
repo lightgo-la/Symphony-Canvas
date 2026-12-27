@@ -83,7 +83,8 @@ impl eframe::App for App {
     /// usual background autosave: a full save here waited for the writer, copied the canvas
     /// and flushed it on the UI thread, and put "saved" over the status line. The final
     /// flush is `on_exit`'s.
-    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        crate::winkeep::mend(storage, &mut self.window_kept);
         self.autosave(false);
     }
 
@@ -564,6 +565,7 @@ impl App {
 #[cfg(test)]
 pub(crate) mod tests {
     mod assistant;
+    mod bug1227;
     mod bugs1222;
     mod canvas_images;
     mod canvas_shot;
@@ -575,6 +577,7 @@ pub(crate) mod tests {
     mod notelinks;
     mod notesel;
     mod panels;
+    mod qc1227;
     mod repro1223;
     mod repro1224;
     mod repro1226;
@@ -21529,6 +21532,7 @@ for line in sys.stdin:
         app.nodes.clear();
         app.add_node("하위".to_string(), "x".to_string(), true);
         let mut runner = crate::subcanvas::SubRunner {
+            untrusted: false,
             cfg: app.job_config(),
             kbs: [("지금".to_string(), emb)].into_iter().collect(),
             ..crate::subcanvas::tests::runner()
@@ -22252,6 +22256,8 @@ for line in sys.stdin:
         app.runctl.record = Some(crate::runctl::RunRecord::default());
         app.save_run_record();
         assert!(!app.runctl.record_pending);
+        // How long the disk took is not asked here: on a busy PC it was more than the second.
+        app.runctl.record_written = Some(std::time::Instant::now());
         app.save_run_record_soon();
         assert!(app.runctl.record_pending, "written again at once");
         app.flush_run_record(false);

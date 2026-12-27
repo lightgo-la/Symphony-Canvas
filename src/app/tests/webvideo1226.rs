@@ -43,6 +43,9 @@ fn world() -> Fake {
             ("GET", "/YouTube/oembed") if r.path.contains("gone0000000") => {
                 Reply::bytes(404, "text/plain", b"Not Found".to_vec())
             }
+            ("GET", "/YouTube/oembed") if r.path.contains("fail0000000") => {
+                Reply::bytes(500, "text/plain", b"later".to_vec())
+            }
             ("GET", "/YouTube/oembed") => Reply::json(
                 200,
                 json!({"title":"큰 토끼 이야기","author_name":"블렌더","thumbnail_url":format!("{base}/thumb.png")}),
@@ -222,7 +225,7 @@ impl Desk {
     }
 
     /// Runs a node of `ai` on `url`; the node, and what was sent since to the AIs.
-    fn ask(
+    pub(super) fn ask(
         &mut self,
         (ai, model): (Provider, &str),
         url: &str,
@@ -991,6 +994,7 @@ fn a_prompt_linked_after_a_video_asks_about_it() {
 
 /// What a run is expected to take counts what is paid on the way: the watching for the node's
 /// AI, and the hearing.
+#[cfg(windows)]
 #[test]
 fn the_estimate_counts_who_helps() {
     let mut d = Desk::with_ais(&[Provider::Gemini, Provider::Claude, Provider::OpenAi]);

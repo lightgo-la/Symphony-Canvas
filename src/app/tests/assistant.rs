@@ -4324,3 +4324,43 @@ fn taking_back_after_a_delete_brings_the_setting_back() {
     assert_eq!(b.app.nodes.len(), 3);
     assert_eq!(b.app.config.reuse_unchanged, was);
 }
+
+#[test]
+fn b45_taking_an_answer_back_after_its_delete_takes_all_of_it_back() {
+    let mut b = Bench::three();
+    let id = b.answer(
+        r#"{"answer":"a","edits":[{"node":1,"field":"prompt","find":"","value":"바꾼 말"}],"delete":[3]}"#,
+    );
+    assert_eq!(b.node(1).prompt, "바꾼 말", "setup {:?}", b.turn(id));
+    b.app.assist_delete(id, true);
+    assert_eq!(b.app.nodes.len(), 2, "setup");
+    b.app.assist_take_back(id);
+    assert_eq!(b.app.nodes.len(), 3);
+    assert_eq!(
+        b.node(1).prompt,
+        "요약을 하세요.",
+        "only the delete came back"
+    );
+}
+
+#[test]
+fn b47_a_setting_that_did_not_go_back_is_not_said_to() {
+    let mut b = Bench::three();
+    no_network(&mut b.app);
+    b.app.config.provider = Provider::Claude;
+    b.app.session_key.clear();
+    let id = b.answer(r#"{"answer":"a","settings":[{"name":"provider","value":"mock"}]}"#);
+    assert_eq!(
+        b.app.config.provider,
+        Provider::Mock,
+        "setup {:?}",
+        b.turn(id)
+    );
+    b.app.assist_take_back(id);
+    let said = b.turn(id).notes.iter().any(|n| n.contains("되돌렸습니다"));
+    assert!(
+        b.app.config.provider == Provider::Claude || !said,
+        "still {:?}, and said to be back",
+        b.app.config.provider
+    );
+}

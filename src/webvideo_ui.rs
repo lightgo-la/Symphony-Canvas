@@ -234,6 +234,7 @@ impl Panel<'_> {
             None => t(self.lang, "영상 링크 붙여넣기 (유튜브·비메오·TED·mp4…)").to_string(),
         };
         let id = self.id("video-link", node.id);
+        let before = webvideo::link(&node.video.url);
         let field = ui.add(
             egui::TextEdit::singleline(&mut node.video.url)
                 .id(id)
@@ -247,15 +248,25 @@ impl Panel<'_> {
         out.armed = field.gained_focus();
         if field.changed() {
             out.typed = true;
-            // What was said about the last link is not said of this one.
-            node.video.forget();
-            if node.image_path.as_deref().is_some_and(webvideo::is_picture) {
-                node.image_path = None;
+            let now = webvideo::link(&node.video.url);
+            let was_at = before.as_ref().and_then(|l| l.at);
+            let same = before
+                .zip(now.as_ref())
+                .is_some_and(|(a, b)| a.same_video(b));
+            // What was said about the last link is not said of this one. The same video by
+            // another address keeps it, with the transcript pasted for it (12-27, C5).
+            if !same {
+                node.video.forget();
+                if node.image_path.as_deref().is_some_and(webvideo::is_picture) {
+                    node.image_path = None;
+                }
             }
             self.videos.failed.remove(&node.id);
-            match webvideo::link(&node.video.url) {
+            match now {
                 Some(l) => {
-                    node.video.start = l.at;
+                    if !same || l.at != was_at {
+                        node.video.start = l.at;
+                    }
                     self.videos.due.insert(node.id, Instant::now() + TYPED_FOR);
                 }
                 None => {
@@ -435,11 +446,18 @@ fn analysis_prompt(lang: Lang) -> String {
 }
 
 impl App {
-    /// What can help the AI of a video node here.
+    /// What can help the AI of a video node here, for the cards of a frame: not asked for a
+    /// canvas without one.
     pub(crate) fn video_aids(&self) -> Aids {
         if !self.nodes.iter().any(|n| n.mode == NodeMode::WebVideo) {
             return Aids::default();
         }
+        self.aids_for_video()
+    }
+
+    /// `video_aids` for a node that may be in another canvas: a sub-canvas's video was left
+    /// out of the estimate (12-27, B4).
+    pub(crate) fn aids_for_video(&self) -> Aids {
         Aids {
             gemini: self.provider_ready(Provider::Gemini),
             ears: self.video_ears().is_some(),
@@ -766,6 +784,10 @@ impl App {
         };
         let unknown = node.video.title.is_empty() && !self.videos.asks(id);
         let mut video = node.video.clone();
+        // Named in the prompt, its own start never came to the box.
+        if video.url.trim().is_empty() {
+            video.start = video.start.or(link.at);
+        }
         video.url = link.url.to_string();
         let Some(show) = webvideo::show(&video).filter(|_| crate::player::IN_APP) else {
             self.open_video_outside(&link.address());
@@ -914,6 +936,11 @@ impl App {
             self.videos.player.close();
             return;
         };
+        // The one before it lay over the question, playing on (12-27, C2).
+        if playing.youtube && !self.config.video_terms {
+            self.videos.player.close();
+            return;
+        }
         let (Some(place), Some(window)) = (playing.place, window) else {
             return;
         };

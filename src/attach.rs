@@ -518,7 +518,9 @@ pub(crate) fn excel_table(bytes: &[u8]) -> Result<(Vec<Vec<String>>, usize), Str
         }
     }
     let mut room = Budget::new(MAX_OFFICE_TEXT);
-    let (rows, _) = sheet_cells(&xml, &shared, &dates, Some(&shapes), base_1904, &mut room);
+    // With the empty rows in it, which part one table from the next: left out, two tables on
+    // a sheet were added up as one (12-27, A11).
+    let (rows, _) = sheet_lines(&xml, &shared, &dates, Some(&shapes), base_1904, &mut room);
     let mut rows: Vec<Vec<String>> = rows
         .into_iter()
         .map(|row| {
@@ -1091,8 +1093,24 @@ fn sheet_cells(
     base_1904: bool,
     room: &mut Budget,
 ) -> (Vec<Vec<String>>, bool) {
+    let (mut rows, all) = sheet_lines(xml, shared, dates, shapes, base_1904, room);
+    rows.retain(|r| !r.is_empty());
+    (rows, all)
+}
+
+/// `sheet_cells` with the empty rows between them: as many as there are, up to two (two part
+/// tables where one may only space them, see `dataprof::tables_of`).
+fn sheet_lines(
+    xml: &str,
+    shared: &[String],
+    dates: &[Shown],
+    shapes: Option<&[Option<NumShape>]>,
+    base_1904: bool,
+    room: &mut Budget,
+) -> (Vec<Vec<String>>, bool) {
     static ROW: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?s)<row\b[^>]*?>(.*?)</row>").unwrap());
+        LazyLock::new(|| Regex::new(r"(?s)<row\b([^>]*?)(?:/>|>(.*?)</row>)").unwrap());
+    static PLACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\br="(\d+)""#).unwrap());
     static CELL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?s)<c\b([^>]*?)(?:/>|>(.*?)</c>)").unwrap());
     static REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\br="([A-Z]+)"#).unwrap());
@@ -1101,9 +1119,14 @@ fn sheet_cells(
     static VALUE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?s)<v\b[^>]*>(.*?)</v>").unwrap());
     let mut out: Vec<Vec<String>> = Vec::new();
+    // The number of the last row with something in it, and of the row being read.
+    let (mut last, mut at) = (0_u64, 0_u64);
     for row in ROW.captures_iter(xml) {
+        let place = PLACE.captures(&row[1]).and_then(|p| p[1].parse().ok());
+        at = place.unwrap_or(at + 1);
+        let cells = row.get(2).map_or("", |m| m.as_str());
         let mut line: Vec<String> = Vec::new();
-        for cell in CELL.captures_iter(&row[1]) {
+        for cell in CELL.captures_iter(cells) {
             let attrs = &cell[1];
             let body = cell.get(2).map_or("", |m| m.as_str());
             let raw = VALUE.captures(body).map(|v| unescape(&v[1]));
@@ -1163,6 +1186,11 @@ fn sheet_cells(
             line.push(value);
         }
         if line.iter().any(|c| !c.is_empty()) {
+            if !out.is_empty() {
+                let empty = at.saturating_sub(last + 1).min(2);
+                out.extend((0..empty).map(|_| Vec::new()));
+            }
+            last = at;
             out.push(line);
         }
     }

@@ -3782,6 +3782,7 @@ mod repro1223 {
             before: None,
             cites: Default::default(),
             here: false,
+            by: None,
         };
         let table = node::NoteTable {
             rows: vec![vec!["가".into(), "1".into()], vec!["나".into(), "2".into()]],
@@ -3951,6 +3952,7 @@ mod repro1223 {
         answer.follow = Some(crate::liveai::Follow {
             earlier: format!("[Saved] {inside}"),
             question: format!("{inside} 는?"),
+            outside: false,
         });
         let doc = StoredDoc {
             nodes: vec![node],

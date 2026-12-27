@@ -189,6 +189,18 @@ fn is_number(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// The number of the video in the steps of a Vimeo address, and what comes after it. A
+/// showcase, a group or an event has a number of its own, which is no video's: a video in it
+/// is named after that (12-27, B10).
+fn vimeo(steps: &[&str]) -> Option<usize> {
+    let number = |i: &usize| steps.get(*i).is_some_and(|s| is_number(s));
+    let named = steps.iter().position(|s| matches!(*s, "video" | "videos"));
+    named.map(|i| i + 1).filter(number).or_else(|| {
+        let many = matches!(steps.first()?, &("showcase" | "album" | "groups" | "event"));
+        (!many).then(|| steps.iter().position(|s| is_number(s)))?
+    })
+}
+
 /// What `text` leads to when it is one web address and nothing else.
 pub fn link(text: &str) -> Option<Link> {
     let text = text.trim();
@@ -230,14 +242,11 @@ pub fn link(text: &str) -> Option<Link> {
             _ => None,
         },
         "youtu.be" => youtube(steps.first().map(|id| id.to_string())),
-        "vimeo.com" | "player.vimeo.com" => {
-            let at = steps.iter().position(|s| is_number(s));
-            at.map(|i| {
-                let key = steps.get(i + 1).map(|k| k.to_string());
-                let key = query("h").or(key).filter(|k| is_slug(k));
-                Site::Vimeo(steps[i].to_string(), key)
-            })
-        }
+        "vimeo.com" | "player.vimeo.com" => vimeo(&steps).map(|i| {
+            let key = steps.get(i + 1).map(|k| k.to_string());
+            let key = query("h").or(key).filter(|k| is_slug(k));
+            Site::Vimeo(steps[i].to_string(), key)
+        }),
         "dailymotion.com" | "geo.dailymotion.com" => match steps.as_slice() {
             ["video", id, ..] => Some(id.to_string()),
             _ => query("video"),
@@ -264,7 +273,16 @@ pub fn link(text: &str) -> Option<Link> {
         let at = url.fragment()?.strip_prefix("t=")?;
         at.split(',').next().map(str::to_string)
     };
-    let at = query("t").or_else(|| query("start")).or_else(mark);
+    // Each site has a name of its own for it. In the address of a file or a page `t` and
+    // `start` are something else: a time stamp, the number of a list's first line (B11).
+    let at = match &site {
+        Site::YouTube(_) => query("t").or_else(|| query("start")).or_else(mark),
+        Site::Vimeo(..) => query("t").or_else(mark),
+        Site::Dailymotion(_) => query("start"),
+        Site::Ted(_) => query("t"),
+        Site::File => mark(),
+        Site::Page => None,
+    };
     let at = at.and_then(|t| clock(&t)).filter(|s| *s > 0);
     Some(Link { site, url, at })
 }
@@ -301,6 +319,20 @@ impl Link {
     /// Whether its site tells about it, and what it told is to be asked anew one day.
     pub(crate) fn told_by_site(&self) -> bool {
         self.about_url().is_some()
+    }
+
+    /// Whether both lead to one video, however each is written.
+    pub(crate) fn same_video(&self, other: &Link) -> bool {
+        let bare = |l: &Link| {
+            let mut url = l.url.clone();
+            url.set_fragment(None);
+            url
+        };
+        match (&self.site, &other.site) {
+            (Site::Vimeo(a, _), Site::Vimeo(b, _)) => a == b,
+            (Site::File, Site::File) | (Site::Page, Site::Page) => bare(self) == bare(other),
+            (a, b) => a == b,
+        }
     }
 
     /// Known to be a video from its address alone.
@@ -449,6 +481,15 @@ fn escaped(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// What the terms leave of a video: those of its link's site, and of the site it was found
+/// at (12-27, B3).
+fn terms_of(link: &Link, found: Option<&Link>) -> Terms {
+    match link.terms() {
+        Terms::Usual => found.map_or(Terms::Usual, Link::terms),
+        own => own,
+    }
+}
+
 /// The video that is shown: the link's own, or the one found in its page.
 fn shown(video: &WebVideo) -> Option<Link> {
     let page = link(&video.url)?;
@@ -467,7 +508,10 @@ pub(crate) fn plays_youtube(video: &WebVideo) -> bool {
 pub fn show(video: &WebVideo) -> Option<Show> {
     let link = shown(video)?;
     let (start, end) = video.part();
-    let start = start.or(link.at);
+    // The link's own start was put in the box: emptied, it plays from the start (C6). One
+    // in a page starts where the page starts it.
+    let own = matches!(self::link(&video.url), Some(l) if l.site != Site::Page);
+    let start = start.or(link.at.filter(|_| !own));
     let after = |mark: &str| start.map(|s| format!("{mark}{s}")).unwrap_or_default();
     let player = match &link.site {
         Site::YouTube(id) => {
@@ -583,6 +627,7 @@ pub struct Info {
 
 /// Asks the video's site about it. The error is for the person.
 pub fn look_up(link: &Link, asking: &Asking) -> Result<Info, String> {
+    // A page this one leads to is asked for what its site allows (`from_page`).
     if link.terms() == Terms::NotRead {
         return Ok(Info::default());
     }
@@ -597,7 +642,7 @@ pub fn look_up(link: &Link, asking: &Asking) -> Result<Info, String> {
             .map_err(|e| {
                 let gone = ["HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404"];
                 if gone.iter().any(|g| e.starts_with(g)) {
-                    format!("비공개이거나 없는 영상입니다 ({e})")
+                    format!("{GONE} ({e})")
                 } else {
                     e
                 }
@@ -696,6 +741,19 @@ fn forms(patterns: &[&str]) -> Vec<regex::Regex> {
 
 /// What a page says about its video: its JSON-LD, else its `og:` tags, else its title.
 fn from_page(html: &str, landed: &Url) -> Info {
+    // The link led to a site whose terms let nothing of it be read by a program or go to an
+    // AI: it is that site's video, and no word of it is taken (12-27, B3).
+    if let Some(there) = link(landed.as_str()).filter(|l| l.terms() != Terms::Usual) {
+        let title = match there.terms() {
+            Terms::NoAi => one_line(&crate::web::html_title(html)),
+            _ => String::new(),
+        };
+        return Info {
+            title,
+            inside: there.address(),
+            ..Info::default()
+        };
+    }
     static LD: LazyLock<Vec<regex::Regex>> =
         LazyLock::new(|| forms(&[r"(?is)<script[^>]+application/ld\+json[^>]*>(.*?)</script>"]));
     let whole = |address: &str| {
@@ -775,6 +833,7 @@ fn from_page(html: &str, landed: &Url) -> Info {
         .iter()
         .filter(|a| !a.trim().is_empty())
         .filter_map(|a| link(whole(a)?.as_str()))
+        .filter(|l| l.terms() == Terms::Usual)
         .find(|l| matches!(l.site, Site::File | Site::YouTube(_)))
         .map(|l| l.address())
         .unwrap_or_default();
@@ -890,11 +949,11 @@ fn ways(terms: Terms, site: Option<&Site>, eyes: &Eyes, script: bool) -> Vec<Get
     // said, and the file is not handed to Gemini unasked.
     let kept = file && eyes.sees && eyes.provider == Provider::Local;
     let all = [
-        (file && eyes.sees, Gets::Scenes),
+        (file && eyes.films && eyes.sees, Gets::Scenes),
         (script, Gets::Script),
         (there && eyes.gemini && !kept, Gets::Told(Eye::Gemini)),
-        (file && eyes.flash, Gets::Told(Eye::Flash)),
-        (file && eyes.hears, Gets::Speech),
+        (file && eyes.films && eyes.flash, Gets::Told(Eye::Flash)),
+        (file && eyes.films && eyes.hears, Gets::Speech),
         (!there && !script, Gets::Words),
     ];
     let mut out: Vec<Gets> = all
@@ -909,15 +968,17 @@ fn ways(terms: Terms, site: Option<&Site>, eyes: &Eyes, script: bool) -> Vec<Get
 }
 
 pub(crate) const BARRED: &str = "TED는 영상을 AI에 쓰는 것을 허락하지 않아 보기만 합니다.";
+/// How `look_up` says that the site knows of no such video, or shows it to some only.
+const GONE: &str = "비공개이거나 없는 영상입니다";
 
 /// What the node's AI gets of its video, as far as is known before it runs.
 pub(crate) fn gets(node: &PromptNode, eyes: &Eyes) -> Option<Gets> {
     let link = link_of(node)?;
-    let terms = link.terms();
     let found = match link.site {
         Site::Page => self::link(&node.video.inside),
-        _ => Some(link),
+        _ => Some(link.clone()),
     };
+    let terms = terms_of(&link, found.as_ref());
     let script = !node.video.script.trim().is_empty();
     ways(terms, found.as_ref().map(|l| &l.site), eyes, script)
         .first()
@@ -996,14 +1057,17 @@ impl Given {
         parts.join("\n\n")
     }
 
-    /// The end of the node's job: the answer as it is shown, and what was paid on the way.
-    pub fn finish(&self, out: JobResult) -> JobResult {
+    /// The end of the node's job: the answer of `asked` as it is shown, and what was paid on
+    /// the way.
+    pub fn finish(&self, out: JobResult, asked: &str) -> JobResult {
         let out = match out {
             JobResult::Llm { text, usage, model } => JobResult::Llm {
                 text: self.told(text),
                 usage,
                 model,
             },
+            // It failed: what was heard and told of the video before that is paid for.
+            JobResult::Error(e) => return JobResult::Error(self.paid.before(e, asked)),
             other => other,
         };
         self.paid.on(out)
@@ -1122,6 +1186,8 @@ impl Job {
         // site does not answer is watched all the same, and a transcript read.
         let told = look_up(link, &self.asking);
         let dead = told.is_err();
+        // It answered, and has no such video for everybody.
+        let gone = matches!(&told, Err(e) if e.starts_with(GONE));
         let info = match told {
             Ok(info) => info,
             Err(e) => {
@@ -1150,15 +1216,22 @@ impl Job {
             Site::Page => self::link(&info.inside),
             _ => Some(link.clone()),
         };
+        let terms = terms_of(link, found.as_ref());
+        if terms == Terms::NoAi {
+            return Err(self.other(BARRED));
+        }
         let mut ways = ways(
-            link.terms(),
+            terms,
             found.as_ref().map(|l| &l.site),
             &self.eyes,
             !script.is_empty(),
         );
-        // Not public, as it looks: its transcript was pasted for that.
-        if dead && !script.is_empty() {
+        // Not public: its transcript was pasted for that. A site that only was slow to
+        // answer is no reason not to watch it (12-27, B9).
+        if gone && !script.is_empty() {
             ways = vec![Gets::Script];
+        } else if dead && !script.is_empty() && !ways.contains(&Gets::Script) {
+            ways.push(Gets::Script);
         }
         let (start, end) = self.video.part();
         if ways != [Gets::Words] && (start.is_some() || end.is_some()) {
@@ -1526,7 +1599,10 @@ mod tests {
         use Gets::*;
         let tube = Site::YouTube("aqz-KE-bpKQ".into());
         let (tube, file) = (Some(&tube), Some(&Site::File));
-        let eyes = |p, model: &str, gemini, hears| Eyes::new(p, model, gemini, hears);
+        let eyes = |p, model: &str, gemini, hears| Eyes {
+            films: true,
+            ..Eyes::new(p, model, gemini, hears)
+        };
         let ways = |site, eyes: &Eyes, script| super::ways(Terms::Usual, site, eyes, script);
         let claude = eyes(Provider::Claude, "claude-haiku-5-5", true, true);
         assert_eq!(ways(tube, &claude, false), [Told(Eye::Gemini)]);
@@ -1569,6 +1645,44 @@ mod tests {
         let daily = Site::Dailymotion("x8jnn3r".into());
         let of = |script| super::ways(Terms::NotRead, Some(&daily), &gemini, script);
         assert_eq!((of(false), of(true)), (vec![NeedsScript], vec![Script]));
+        // Where a file cannot be taken apart nothing of it is promised (12-27, D4), and one
+        // for this PC's AI still goes nowhere else.
+        let bare = |eyes: &Eyes| Eyes {
+            films: false,
+            ..*eyes
+        };
+        assert_eq!(ways(file, &bare(&claude), false), [Told(Eye::Gemini)]);
+        assert_eq!(ways(file, &bare(&pro), false), [Nothing]);
+        assert_eq!(ways(file, &bare(&here), false), [Nothing]);
+        assert_eq!(ways(file, &bare(&gemini), false), [Video]);
+    }
+
+    #[test]
+    fn b16_what_ted_forbids_is_not_found_in_a_page_either() {
+        let at = |u: &str| Url::parse(u).unwrap();
+        let html = "<html><title>t</title><video src=\"https://download.ted.com/x.mp4\"></video><p>말</p></html>";
+        let inside = from_page(html, &at("https://blog.test/a")).inside;
+        assert_eq!(inside, "", "a video of TED's, to be fetched for an AI");
+    }
+
+    #[test]
+    fn b16b_a_link_that_leads_to_ted_brings_no_words() {
+        let at = |u: &str| Url::parse(u).unwrap();
+        let html = "<html><title>t</title><p>강연 글</p></html>";
+        let info = from_page(html, &at("https://www.ted.com/talks/some_talk"));
+        assert_eq!(info.text, "", "TED's words, for an AI");
+    }
+
+    #[test]
+    fn b09_a_video_for_this_pcs_ai_does_not_go_to_gemini() {
+        let here = Eyes {
+            films: true,
+            ..Eyes::new(Provider::Local, "gemma4:e4b", true, true)
+        };
+        assert_eq!(
+            super::ways(Terms::Usual, Some(&Site::File), &here, false),
+            [Gets::Scenes]
+        );
     }
 
     fn site(text: &str) -> Site {

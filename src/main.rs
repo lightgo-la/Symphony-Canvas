@@ -118,6 +118,7 @@ mod voice;
 mod web;
 mod webvideo;
 mod webvideo_ui;
+mod winkeep;
 mod winreg;
 mod writeon;
 mod zoom;
@@ -233,6 +234,14 @@ fn main() -> eframe::Result<()> {
             app.fonts_lang = Some(app.config.lang);
             app.note_font(&font_name);
             app.after_update();
+            if winkeep::opened_too_small(cc.storage) {
+                use eframe::egui::ViewportCommand;
+                let size = eframe::egui::vec2(1360.0, 840.0);
+                cc.egui_ctx
+                    .send_viewport_cmd(ViewportCommand::InnerSize(size));
+                cc.egui_ctx
+                    .send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
             Ok(Box::new(app))
         }),
     );

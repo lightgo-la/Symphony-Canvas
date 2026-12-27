@@ -83,6 +83,18 @@ impl Passing for JobError {
 pub(crate) fn again<T, E: Passing>(
     more: u32,
     going: &dyn Fn() -> bool,
+    call: impl FnMut() -> Result<T, E>,
+    lost: impl FnMut(&E),
+) -> Result<T, E> {
+    again_within(LONGEST_WAIT, more, going, call, lost)
+}
+
+/// `again`, for work that has nobody else to take it up later: a wait of up to `longest`
+/// seconds is sat out.
+pub(crate) fn again_within<T, E: Passing>(
+    longest: u64,
+    more: u32,
+    going: &dyn Fn() -> bool,
     mut call: impl FnMut() -> Result<T, E>,
     mut lost: impl FnMut(&E),
 ) -> Result<T, E> {
@@ -96,10 +108,12 @@ pub(crate) fn again<T, E: Passing>(
             return Err(e);
         };
         tries += 1;
-        if tries > more
-            || asked.is_some_and(|s| s > LONGEST_WAIT)
-            || !wait(wait_before(tries, asked), going)
-        {
+        if tries > more || asked.is_some_and(|s| s > longest) {
+            return Err(e);
+        }
+        // `wait_before` never waits longer than a node's own retry: the rest is added.
+        let rest = asked.unwrap_or(0).saturating_sub(LONGEST_WAIT);
+        if !wait(wait_before(tries, asked) + Duration::from_secs(rest), going) {
             return Err(e);
         }
         lost(&e);

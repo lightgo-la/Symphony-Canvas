@@ -392,9 +392,30 @@ impl App {
 
     /// Runs one card for the person who pressed its button.
     pub(crate) fn run_card(&mut self, id: usize) {
+        if self.waits_its_turn(id) {
+            self.status = t(
+                self.config.lang,
+                "실행 중인 일괄 작업이 끝난 뒤 다시 시도하세요.",
+            )
+            .to_string();
+            return;
+        }
         if !self.held_for_blanks(&[id]) && !self.run_after_videos(&[id]) {
             self.spawn_generate(id);
         }
+    }
+
+    /// The run that is going on comes to node `id` later. Started before that it read the
+    /// answers of the run before, and that stood for its turn (12-27, B18). Side by side no
+    /// card waits for another's answer.
+    fn waits_its_turn(&self, id: usize) -> bool {
+        self.batch.is_active()
+            && self.run_mode() != crate::store::RunMode::Parallel
+            && self.batch.queue().contains(&id)
+            && !self.batch.done().contains(&id)
+            && !self.pending.contains_key(&id)
+            && !self.runctl.retry.contains_key(&id)
+            && !self.runctl.held.contains_key(&id)
     }
 
     // ── Cost ────────────────────────────────────────────────────────
@@ -702,7 +723,7 @@ impl App {
             NodeMode::WebCrawl => u64::from(cfg.crawl_max_pages) * PAGE,
             NodeMode::WebVideo => {
                 use crate::webvideo::Gets;
-                let eyes = self.eyes_of(node, self.video_aids());
+                let eyes = self.eyes_of(node, self.aids_for_video());
                 let script = rough_tokens(&node.video.script);
                 match crate::webvideo::gets(node, &eyes) {
                     Some(Gets::Video) => node.video.tokens() + script,
@@ -748,7 +769,7 @@ impl App {
         if node.mode != NodeMode::WebVideo {
             return out;
         }
-        let eyes = self.eyes_of(node, self.video_aids());
+        let eyes = self.eyes_of(node, self.aids_for_video());
         let gets = crate::webvideo::gets(node, &eyes);
         let guess = NodeGuess {
             id: node.id,

@@ -68,6 +68,9 @@ pub(crate) struct Eyes {
     pub flash: bool,
     /// What is said can be taken down.
     pub hears: bool,
+    /// This PC can take a file apart, into its scenes and its sound: Windows does it. The
+    /// card promised both where neither could be had (12-27, D4).
+    pub films: bool,
 }
 
 impl Eyes {
@@ -81,6 +84,7 @@ impl Eyes {
             // An AI on this PC is chosen to keep things here: the sound of a file is sent to
             // no service for it.
             hears: hears && provider.bills(),
+            films: cfg!(windows),
         }
     }
 
@@ -136,6 +140,7 @@ impl Paid {
             return out;
         }
         match out {
+            JobResult::Error(e) => JobResult::Error(self.before(e, "")),
             JobResult::Llm { text, usage, model } => {
                 self.add(usage.map(|used| priced(used, &model)));
                 let (usage, cost) = match self.0 {
@@ -177,6 +182,28 @@ fn keep(key: String, text: &str) {
         store.push_front((key, Instant::now(), text.to_string()));
         store.truncate(KEPT);
     }
+}
+
+/// Keeps the lines of the first `done` of a sound's `all` pieces: each was paid for, and the
+/// next time goes on after them (12-27, D2).
+fn keep_begun(key: &str, all: usize, done: usize, lines: &[String]) {
+    if done > 0 {
+        keep(
+            format!("begun {all} {key}"),
+            &format!("{done}\n{}", lines.join("\n")),
+        );
+    }
+}
+
+/// What `keep_begun` kept: how many pieces, and their lines.
+fn begun(key: &str, all: usize) -> (usize, Vec<String>) {
+    let text = kept(&format!("begun {all} {key}"));
+    let parts = text.as_deref().and_then(|t| t.split_once('\n'));
+    let found = parts.and_then(|(done, lines)| Some((done.parse().ok()?, lines)));
+    found.map_or((0, Vec::new()), |(done, lines): (usize, &str)| {
+        let lines = (!lines.is_empty()).then(|| lines.to_string());
+        (done, lines.into_iter().collect())
+    })
 }
 
 // ── What is said in it ─────────────────────────────────────────────
@@ -270,8 +297,8 @@ pub(crate) fn speech(
     let mut file = std::fs::File::open(sound.path()).map_err(io)?;
     let cut = pieces(&mut file, &info).map_err(io)?;
     let mut out = Speech::default();
-    let mut lines = Vec::new();
-    for (i, &(start, len)) in cut.iter().enumerate() {
+    let (done, mut lines) = begun(&key, cut.len());
+    for (i, &(start, len)) in cut.iter().enumerate().skip(done) {
         crate::retry::news();
         say(t(lang, "말소리를 받아 적는 중… {n}/{all}")
             .replace("{n}", &(i + 1).to_string())
@@ -297,9 +324,13 @@ pub(crate) fn speech(
                 lines.push(format!("[{}] {}", clock_text(at), text.trim()));
             }
             JobResult::Error(e) => match paid.take(e, "") {
-                JobError::Cancelled => return Err(JobError::Cancelled),
+                JobError::Cancelled => {
+                    keep_begun(&key, cut.len(), i, &lines);
+                    return Err(JobError::Cancelled);
+                }
                 JobError::Other(said) if said == crate::transcribe::NOTHING_SAID => {}
                 e => {
+                    keep_begun(&key, cut.len(), i, &lines);
                     out.why = Some(e.display(lang));
                     break;
                 }
@@ -369,9 +400,11 @@ pub(crate) fn record(
             if text.trim().is_empty() {
                 return Err(JobError::NoAnswer(helper.model.clone(), None));
             }
-            if usage.is_some_and(|u| u.cut > 0) {
-                return Ok(format!("{text}\n\n[…]"));
-            }
+            // Cut at its limit it was paid for all the same, and is cut again the next time.
+            let text = match usage {
+                Some(u) if u.cut > 0 => format!("{text}\n\n[…]"),
+                _ => text,
+            };
             if let Some(name) = name {
                 keep(format!("record {} {name}", helper.model), &text);
             }
@@ -385,6 +418,58 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn d02_the_pieces_taken_down_are_not_bought_again() {
+        let key = "speech d02 https://a.test/a.mp4 (None, None)";
+        assert_eq!(begun(key, 4), (0, vec![]));
+        keep_begun(key, 4, 0, &[]);
+        assert_eq!(begun(key, 4), (0, vec![]), "nothing was");
+        // Nobody spoke in the first.
+        keep_begun(key, 4, 1, &[]);
+        assert_eq!(begun(key, 4), (1, vec![]));
+        let lines = ["[1:00] 하나".to_string(), "[2:00] 둘".to_string()];
+        keep_begun(key, 4, 3, &lines);
+        assert_eq!(begun(key, 4), (3, vec![lines.join("\n")]));
+        // Another part of it, cut otherwise.
+        assert_eq!(begun(key, 5), (0, vec![]));
+    }
+
+    #[test]
+    fn d02_a_cut_record_is_kept_too() {
+        struct Short(std::sync::atomic::AtomicUsize);
+        impl LlmClient for Short {
+            fn name(&self) -> &str {
+                "short"
+            }
+            fn generate_full(
+                &self,
+                _: &LlmRequest,
+            ) -> Result<crate::llm::LlmOutput, crate::llm::LlmError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let usage = Usage {
+                    input: 10,
+                    calls: 1,
+                    cut: 1,
+                    ..Usage::default()
+                };
+                Ok(crate::llm::LlmOutput {
+                    text: "벌이 난다".into(),
+                    usage: Some(usage),
+                })
+            }
+        }
+        let helper = Helper {
+            client: Arc::new(Short(Default::default())),
+            model: "d02-model".into(),
+        };
+        let name = "https://a.test/d02.mp4";
+        let ask = LlmRequest::new("기록".into(), Vec::new(), helper.model.clone());
+        let mut paid = Paid::default();
+        let told = record(&helper, Some(name), &ask, &|| true, &mut paid).unwrap();
+        assert!(told.ends_with("[…]"), "{told}");
+        assert_eq!(recall(&helper, name), Some(told), "paid for: asked again?");
+    }
 
     /// A tone of `seconds` at 1,000 samples a second, silent at the given seconds.
     fn sound(

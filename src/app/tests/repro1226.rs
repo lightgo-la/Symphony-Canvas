@@ -766,7 +766,8 @@ fn r26_32_the_span_sent_leaves_the_output_out() {
         tx.send(crate::run::JobResult::Error(e)).unwrap();
         a.poll_jobs();
         let said = sent.recv_timeout(Duration::from_secs(10)).expect("a span");
-        assert_eq!(said.contains("7788"), shown, "{said}");
+        // With the word before it: the random ids in a span can hold the digits.
+        assert_eq!(said.contains("번호 7788"), shown, "{said}");
     }
 }
 

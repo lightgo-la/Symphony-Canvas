@@ -3311,15 +3311,17 @@ fn load_talk(doc_id: &str) -> Vec<Turn> {
     let Some(path) = talk_path(doc_id) else {
         return Vec::new();
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+    let read = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(_) => None,
+        Ok(bytes) => serde_json::from_slice::<Vec<Value>>(&bytes).ok(),
     };
-    match serde_json::from_str::<Vec<Value>>(&text) {
-        Ok(turns) => turns
+    match read {
+        Some(turns) => turns
             .into_iter()
             .filter_map(|t| serde_json::from_value(t).ok())
             .collect(),
-        Err(_) => {
+        None => {
             crate::store::quarantine(&path);
             Vec::new()
         }
@@ -3399,6 +3401,9 @@ impl App {
             calls: 1,
             ..Usage::default()
         };
+        if let Some(why) = self.past_tokens(expected.input + expected.output) {
+            return Some(why);
+        }
         let cost = crate::pricing::cost(&req.model, &expected, chrono::Utc::now())?;
         let budget = self.config.budget_usd;
         crate::liveai::over_budget(cost, budget).then(|| {
@@ -3408,6 +3413,20 @@ impl App {
             )
             .replace("{cost}", &format!("{cost:.3}"))
             .replace("{budget}", &format!("{budget:.2}"))
+        })
+    }
+
+    /// Why a request of about `tokens` is not sent: one run may not take so many. A model
+    /// with no known price is held by this limit alone (12-27, A13).
+    pub(crate) fn past_tokens(&self, tokens: u64) -> Option<String> {
+        let cap = self.config.budget_tokens;
+        (cap > 0 && tokens > cap).then(|| {
+            t(
+                self.config.lang,
+                "예상 토큰(약 {tokens})이 실행당 토큰 상한({cap})을 넘어 시작하지 않았습니다.",
+            )
+            .replace("{tokens}", &tokens.to_string())
+            .replace("{cap}", &cap.to_string())
         })
     }
 
@@ -3512,7 +3531,7 @@ impl App {
         self.assist.to_end = true;
     }
 
-    fn save_talk(&mut self) {
+    pub(crate) fn save_talk(&mut self) {
         let extra = self.assist.turns.len().saturating_sub(KEEP);
         let gone: Vec<u64> = self.assist.turns.drain(..extra).map(|t| t.id).collect();
         for id in gone {
@@ -5685,15 +5704,32 @@ impl App {
         if back.serial.is_some() {
             self.undo();
         }
+        let mut stuck: Vec<String> = Vec::new();
         for (name, before) in back.settings.iter().rev() {
-            let _ = self.set_setting(name, before);
+            match (name.as_str(), parse_provider(before)) {
+                // As it was, a key there or not: it was in use so (12-27, B16).
+                ("provider", Some(to)) => self.switch_provider(to),
+                ("model", _) => self.config.model = before.clone(),
+                _ => {
+                    if let Err(why) = self.set_setting(name, before) {
+                        stuck.push(why);
+                    }
+                }
+            }
+            self.mark_dirty();
+        }
+        self.status = match stuck.as_slice() {
+            [] => t(lang, "AI 어시스트가 바꾼 것을 되돌렸습니다.").to_string(),
+            why => why.join(" "),
+        };
+        if stuck.is_empty() {
+            stuck.push(t(lang, "되돌렸습니다.").to_string());
         }
         if let Some(turn) = self.assist.turn_mut(id) {
-            turn.notes.push(t(lang, "되돌렸습니다.").to_string());
+            turn.notes.append(&mut stuck);
             turn.run.clear();
             turn.delete.clear();
         }
-        self.status = t(lang, "AI 어시스트가 바꾼 것을 되돌렸습니다.").to_string();
         self.save_talk();
     }
 
@@ -5841,7 +5877,15 @@ impl App {
             .filter(|n| ids.contains(&n.id))
             .map(|n| n.title.clone())
             .collect();
+        // Right after what else the answer changed, it is one step with it: its button took
+        // the delete back and left the rest changed (12-27, B16).
+        let last = self.undo_serial;
+        let turn = self.assist.turn_mut(id);
+        let own = turn.and_then(|t| t.back.as_ref()?.serial) == Some(last);
         self.delete_nodes(&ids);
+        if own {
+            self.merge_steps_since(last.saturating_sub(1));
+        }
         let serial = self.undo_serial;
         if let Some(turn) = self.assist.turn_mut(id) {
             turn.did.push(Did {
@@ -6549,6 +6593,27 @@ fn talk_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A conversation with a broken letter in its file is put aside, not written over
+    /// (12-27, B20).
+    #[test]
+    fn b20_a_talk_that_cannot_be_read_is_put_aside() {
+        let id = crate::versions::new_doc_id();
+        let path = talk_path(&id).unwrap();
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&path, b"[{\"ask\":\"\xff\xfe\"}]").unwrap();
+        assert!(load_talk(&id).is_empty());
+        let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+        let kept = std::fs::read_dir(dir).unwrap().flatten().find(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            name.starts_with(&stem) && name.contains("unreadable")
+        });
+        let _ = std::fs::remove_file(&path);
+        let kept = kept.expect("what was in it is gone").path();
+        assert!(std::fs::read(&kept).unwrap().contains(&0xff));
+        let _ = std::fs::remove_file(kept);
+    }
 
     /// The person sees no numbers: a node is called by its title, once. The first is what
     /// Claude Haiku 5.5 wrote (12-24).

@@ -62,6 +62,10 @@ pub struct SubRunner {
     /// What the canvas is given holds text from outside (the web, HTTP, an agent): its
     /// sending and code nodes do not run with it, as nobody is there to approve.
     pub outside: bool,
+    /// An AI wrote some of what the canvas is given: the files made of it say so.
+    pub ai: bool,
+    /// The file is of a canvas nobody here trusts yet: what acts in it does not run.
+    pub untrusted: bool,
     /// Nodes run at once (1: one at a time, as saved in sequential mode).
     pub limit: usize,
     /// Saved in sequential mode with separate groups side by side: one node at a time in
@@ -190,6 +194,9 @@ pub fn file_memory(items: &[crate::memory::MemoryItem]) -> Vec<crate::memory::Me
 /// Why a sending or code node of a sub-canvas did not run.
 pub const OUTSIDE_REFUSED: &str = "외부 글(웹·HTTP·에이전트)이 섞인 입력이라 하위 캔버스의 이 노드를 실행하지 않았습니다. 이 노드를 바깥 캔버스로 옮겨 승인을 거치게 하세요. 바깥에서 들어온 글이면 바깥 하위 캔버스 노드의 '외부 글이 와도 실행'을 켜도 됩니다";
 
+/// Why a node that acts did not run: opened by itself, its canvas would have asked first.
+pub const UNTRUSTED_REFUSED: &str = "아직 믿지 않은 캔버스 파일이라 이 노드를 실행하지 않았습니다. 그 파일을 열어 내용을 확인하고, 메뉴 → 실행의 '이 캔버스 믿기'를 누른 뒤 저장하세요";
+
 /// The finished run: output text and the tokens all its model calls used.
 #[derive(Debug)]
 pub struct SubResult {
@@ -291,6 +298,8 @@ struct Given {
     references: Vec<String>,
     /// Text from outside is somewhere above it.
     outside: bool,
+    /// So is an AI's.
+    ai: bool,
 }
 
 /// Sleeps `wait`, or returns false as soon as `cancel` is raised.
@@ -839,6 +848,11 @@ impl<'env> Run<'env> {
             references: node.picture_references(&self.nodes),
             outside: self.runner.outside
                 || crate::runctl::outside_source(&self.nodes, node.id).is_some(),
+            ai: self.runner.ai || {
+                let asks = |n: &PromptNode| n.provider.unwrap_or(self.runner.default_provider);
+                let of = |id: &usize| crate::run::ai_wrote_in(&self.nodes, *id, &asks);
+                node.inputs.iter().any(of)
+            },
         }
     }
 
@@ -930,6 +944,10 @@ impl<'env> Run<'env> {
             let rules = crate::runctl::fill_vars(&n.prompt, &self.runner.vars)
                 .unwrap_or_else(|_| n.prompt.clone());
             n.branch_taken = crate::exec::choose_branch(&rules, &text).ok();
+        }
+        // Whose the text in the file was says nothing of this one's.
+        if n.mode.calls_provider() {
+            n.made_by = None;
         }
         // A picture it made is there to be seen by the nodes after it.
         if n.mode == NodeMode::Image {
@@ -1148,7 +1166,13 @@ fn prepare(
         }
     }
     let feeds_from_parent = !node.inputs.iter().any(|src| ids.contains(src));
-    // No window to ask in: outside text does not reach a sending or code node.
+    // No window to ask in: a canvas marked as not trusted does not act (12-27, A2).
+    if runner.untrusted && node.needs_trust() {
+        set_output(nodes, id, format!("[오류] {UNTRUSTED_REFUSED}"));
+        failed.push(id);
+        return None;
+    }
+    // Nor does outside text reach a sending or code node.
     if node.is_taint_sink()
         && !node.trust_inputs
         && runner.cfg.outside_text_gate
@@ -1477,6 +1501,7 @@ fn run_node(
     match node.mode.traits().work {
         Work::Here | Work::Clock | Work::Request => {
             let mut ctx = crate::run::LocalCtx::of(cfg, timeout);
+            ctx.ai = given.ai;
             if node.fills_places() {
                 ctx.vars = runner.vars.clone();
             }
@@ -1532,7 +1557,7 @@ fn run_node(
             runner,
             node,
             &crate::exec::joined(&given.direct),
-            given.outside,
+            (given.outside, given.ai),
             cancel,
         ),
         Work::Engine => make_media(runner, node, given, timeout, cancel),
@@ -1675,13 +1700,16 @@ fn ask_model(
                     crate::exec::MAP_MAX_ITEMS
                 )));
             }
-            let system = runner.skills_of(node, provider)?.system(system);
+            let prep = runner.skills_of(node, provider)?;
+            // A `/skill` at its start is the skill's name, not words for the AI.
+            let asked = prep.prompt.as_deref().unwrap_or(&node.prompt);
+            let system = prep.system(system);
             let reqs: Vec<LlmRequest> = items
                 .iter()
                 .enumerate()
                 .map(|(i, item)| {
                     LlmRequest::new(
-                        crate::exec::item_prompt(&node.prompt, item, i + 1),
+                        crate::exec::item_prompt(asked, item, i + 1),
                         node.context.clone(),
                         model.clone(),
                     )
@@ -1928,7 +1956,7 @@ fn nested(
     runner: &SubRunner,
     node: &PromptNode,
     input: &str,
-    outside: bool,
+    (outside, ai): (bool, bool),
     cancel: &AtomicBool,
 ) -> Result<Answer, JobError> {
     if runner.stack.len() >= MAX_DEPTH {
@@ -1958,6 +1986,8 @@ fn nested(
         vars: crate::runctl::merged_vars(&doc.vars, &runner.vars),
         stack,
         outside: outside && !node.trust_inputs,
+        ai,
+        untrusted: runner.untrusted || doc.untrusted,
         limit: limit_for(&doc.config, runner.limit as u32),
         one_per_group: one_per_group(&doc.config),
         memory: file_memory(&doc.extras.memory),
@@ -1995,6 +2025,8 @@ pub(crate) mod tests {
             vars: Vec::new(),
             stack: Vec::new(),
             outside: false,
+            ai: false,
+            untrusted: false,
             limit: 1,
             one_per_group: false,
             kbs: HashMap::new(),

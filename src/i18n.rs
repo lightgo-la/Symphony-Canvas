@@ -6950,8 +6950,16 @@ const EN_TABLE: &[(&str, &str)] = &[
         "This PC's keyring cannot be used, so keys are not saved and last for this run only. Install or unlock GNOME Keyring (gnome-keyring), then open the app again.",
     ),
     (
-        "알람 토큰은 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인, Linux 키링)해 보관합니다. 주소·번호는 평문입니다.",
-        "Alarm tokens are kept encrypted for this PC's user account (Windows DPAPI, macOS Keychain, Linux keyring). Addresses and numbers are plain text.",
+        "알람 토큰과 디스코드 웹훅 주소는 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인, Linux 키링)해 보관합니다. 채팅 ID와 번호는 평문입니다.",
+        "Alarm tokens and the Discord webhook address are kept encrypted for this PC's user account (Windows DPAPI, macOS Keychain, Linux keyring). Chat IDs and numbers are plain text.",
+    ),
+    (
+        "아직 믿지 않은 캔버스 파일이라 이 노드를 실행하지 않았습니다. 그 파일을 열어 내용을 확인하고, 메뉴 → 실행의 '이 캔버스 믿기'를 누른 뒤 저장하세요",
+        "This node was not run: its canvas file is not trusted yet. Open that file, check what is in it, press 'Trust this canvas' under Menu → Run, then save it",
+    ),
+    (
+        "예상 토큰(약 {tokens})이 실행당 토큰 상한({cap})을 넘어 시작하지 않았습니다.",
+        "Not started: the estimated tokens (about {tokens}) are over the token limit per run ({cap}).",
     ),
     ("▶ 할인 실행 −50%", "▶ Discount run −50%"),
     ("기록·평가 ▼", "History and evals ▼"),

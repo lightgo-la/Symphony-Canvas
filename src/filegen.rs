@@ -1193,7 +1193,11 @@ pub(crate) fn written_number(t: &str) -> Option<Written<'_>> {
     });
     // `△1,000`, `(1,000)`: words in the sheet, its total was short of them (12-26, A8).
     let loss = crate::dataprof::accounting_minus(t);
-    let t = loss.unwrap_or(t);
+    let (money, t) = loss.unwrap_or(("", t));
+    // Before the sign: only the two the formats of the workbook have.
+    if !matches!(money, "" | "₩" | "$") {
+        return None;
+    }
     let caps = NUMBER.captures(t)?;
     let (sign_a, sign_b) = (&caps[1], &caps[3]);
     if (!sign_a.is_empty() && !sign_b.is_empty()) || crate::dataprof::dialled(t) {
@@ -1225,7 +1229,9 @@ pub(crate) fn written_number(t: &str) -> Option<Written<'_>> {
     }
     Some(Written {
         value,
-        prefix: caps.get(2).map(|m| m.as_str()),
+        prefix: Some(money)
+            .filter(|m| !m.is_empty())
+            .or(caps.get(2).map(|m| m.as_str())),
         suffix,
         int,
         frac,

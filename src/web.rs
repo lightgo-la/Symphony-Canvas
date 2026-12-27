@@ -1206,8 +1206,9 @@ pub(crate) fn save_file(
     Ok((size, ctype))
 }
 
-/// The most time a file may take to come.
-const FILE_TIME: Duration = Duration::from_secs(1800);
+/// The most time a file's server may say nothing: each read of it waits so long, however long
+/// all of it takes. A cancel is seen between two of them, and it was half an hour (12-27, D5).
+const FILE_TIME: Duration = Duration::from_secs(60);
 
 /// One page as text, whether it is HTML, and where it was read. Keeps to robots.txt.
 fn page_raw(

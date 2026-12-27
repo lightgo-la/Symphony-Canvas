@@ -26,13 +26,7 @@ pub(crate) fn marked(ext: &str, mut file: Vec<u8>) -> Vec<u8> {
         "docx" | "xlsx" | "pptx" => office(&file),
         "hwpx" => hanword(&file),
         "pdf" => pdf(&file),
-        "html" | "htm" => after(
-            &file,
-            "<meta charset=\"utf-8\">",
-            &format!(
-                "<meta name=\"keywords\" content=\"{MARK}\"><meta name=\"description\" content=\"{NOTE}\">"
-            ),
-        ),
+        "html" | "htm" => page(&file),
         "rtf" => after(
             &file,
             "{\\fonttbl{\\f0 Malgun Gothic;}}",
@@ -59,6 +53,43 @@ fn rfind(all: &[u8], part: &[u8]) -> Option<usize> {
 
 fn put(file: &[u8], at: usize, more: &[u8]) -> Vec<u8> {
     [&file[..at], more, &file[at..]].concat()
+}
+
+/// A web page says it after what tells its letters, or where its head starts; a piece of a
+/// page, as an AI writes one, before its first word (12-27, B2).
+fn page(file: &[u8]) -> Option<Vec<u8>> {
+    let said = format!("<meta name=\"keywords\" content=\"{MARK}\">");
+    // Near the start or not at all: further on it is the document's own words. Lower case
+    // of ASCII only, so every place is the same in the file.
+    let head = file[..file.len().min(1024)].to_ascii_lowercase();
+    if find(file, said.as_bytes()).is_some() {
+        return None;
+    }
+    let end_of = |tag: &str, whole: bool| {
+        let mut from = 0;
+        while let Some(at) = find(&head[from..], tag.as_bytes()) {
+            let next = from + at + tag.len();
+            // `<head>`, not `<header>`.
+            let is = whole || head.get(next).is_some_and(|c| !c.is_ascii_alphanumeric());
+            if is {
+                return find(&head[next..], b">").map(|end| next + end + 1);
+            }
+            from = next;
+        }
+        None
+    };
+    let start = if head.starts_with(b"\xef\xbb\xbf") {
+        3
+    } else {
+        0
+    };
+    let at = end_of("<meta charset=", true)
+        .or_else(|| end_of("<head", false))
+        .or_else(|| end_of("<html", false))
+        .or_else(|| end_of("<!doctype", false))
+        .unwrap_or(start);
+    let more = format!("{said}<meta name=\"description\" content=\"{NOTE}\">");
+    Some(put(file, at, more.as_bytes()))
 }
 
 fn after(file: &[u8], mark: &str, more: &str) -> Option<Vec<u8>> {
@@ -415,11 +446,38 @@ pub(crate) mod tests {
         }
         // Words further on that look like the place are not it.
         let far = format!("{}<meta charset=\"utf-8\">", " ".repeat(2000)).into_bytes();
-        assert_eq!(marked("html", far.clone()), far);
+        let file = marked("html", far.clone());
+        assert!(says("", &file) && file.ends_with(&far));
+        // Said once.
+        assert_eq!(marked("html", file.clone()), file);
         // No place in these.
         for name in ["a.txt", "a.md", "a.csv", "a.json", "a.py"] {
             assert_eq!(marked(&name[2..], made(name)), made(name), "{name}");
         }
+    }
+
+    /// B2 (12-27): the pages an AI writes have their own ways to start.
+    #[test]
+    fn any_page_says_it() {
+        let after = |page: &str, start: &str| {
+            let file = marked("html", page.as_bytes().to_vec());
+            let text = String::from_utf8(file).unwrap();
+            let rest = text.strip_prefix(start).unwrap_or_else(|| panic!("{text}"));
+            assert!(rest.starts_with("<meta name=\"keywords\""), "{text}");
+            assert!(rest.ends_with(&page[start.len()..]), "{text}");
+        };
+        after("<h1>제목</h1>", "");
+        after("\u{feff}<p>x</p>", "\u{feff}");
+        after("<header>x</header>", "");
+        after(
+            "<!DOCTYPE html>\n<html lang=\"ko\">\n<head>\n<title>t</title>",
+            "<!DOCTYPE html>\n<html lang=\"ko\">\n<head>",
+        );
+        after(
+            "<!doctype html><html><HEAD><META CHARSET=UTF-8><title>t</title>",
+            "<!doctype html><html><HEAD><META CHARSET=UTF-8>",
+        );
+        after("<!DOCTYPE html><p>x", "<!DOCTYPE html>");
     }
 
     /// A PDF as Chrome's printer writes it, in short.

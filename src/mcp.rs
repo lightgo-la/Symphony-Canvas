@@ -985,7 +985,7 @@ impl McpClient {
             match resp["result"]["resultType"].as_str() {
                 Some("input_required") => {
                     let result = &resp["result"];
-                    let answers = self.gather(&result["inputRequests"])?;
+                    let answers = self.gather(&result["inputRequests"], going)?;
                     if let Some(map) = params.as_object_mut() {
                         map.remove("inputResponses");
                         map.remove("requestState");
@@ -1013,6 +1013,7 @@ impl McpClient {
     fn gather(
         &self,
         requests: &serde_json::Value,
+        going: &dyn Fn() -> bool,
     ) -> Result<serde_json::Map<String, serde_json::Value>, McpError> {
         let mut out = serde_json::Map::new();
         let Some(map) = requests.as_object() else {
@@ -1026,14 +1027,19 @@ impl McpClient {
                     req["method"].as_str().unwrap_or("?")
                 )));
             }
-            let answer = self.ask(&req["params"])?;
+            let answer = self.ask(&req["params"], going)?;
             out.insert(key.clone(), answer.to_json());
         }
         Ok(out)
     }
 
-    /// Puts one question in front of the person and waits for the answer.
-    fn ask(&self, params: &serde_json::Value) -> Result<InputAnswer, McpError> {
+    /// Puts one question in front of the person and waits for the answer. Given up with the
+    /// run: answered after a cancel, it set the tool going (12-27, D9).
+    fn ask(
+        &self,
+        params: &serde_json::Value,
+        going: &dyn Fn() -> bool,
+    ) -> Result<InputAnswer, McpError> {
         let tx = self
             .asker
             .lock()
@@ -1054,7 +1060,18 @@ impl McpClient {
             waiting: std::sync::Arc::downgrade(&waiting),
         })
         .map_err(|_| McpError::Protocol("앱이 질문을 받지 못했습니다".to_string()))?;
-        answer.recv_timeout(ASK_WAIT).map_err(|_| McpError::Timeout)
+        let until = Instant::now() + ASK_WAIT;
+        loop {
+            let got = answer.recv_timeout(LOOK);
+            if !going() {
+                return Err(McpError::Protocol("취소됨".to_string()));
+            }
+            match got {
+                Ok(answer) => return Ok(answer),
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < until => {}
+                Err(_) => return Err(McpError::Timeout),
+            }
+        }
     }
 
     /// Follows a task a tool call turned into: polls `tasks/get` at the server's pace,
@@ -1131,7 +1148,7 @@ impl McpClient {
                     if !fresh.is_empty() {
                         // The person's time is not the task's.
                         let asked = Instant::now();
-                        let answers = self.gather(&serde_json::Value::Object(fresh))?;
+                        let answers = self.gather(&serde_json::Value::Object(fresh), going)?;
                         deadline += asked.elapsed();
                         answered.extend(answers.keys().cloned());
                         let resp = self.call_raw(
@@ -2089,6 +2106,44 @@ mod tests {
     }
 
     const DISCOVER: &str = r#"{"jsonrpc":"2.0","id":"ID","result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{},"extensions":{"io.modelcontextprotocol/tasks":{}}},"ttlMs":0,"cacheScope":"public"}}"#;
+
+    /// Stopped while its question stands, a call ends, and the answer given after that is
+    /// sent to nobody (12-27, D9).
+    #[test]
+    fn d09_an_answer_after_the_run_was_stopped_starts_nothing() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let reply = move |method: &str, _: &serde_json::Value| match method {
+            "server/discover" => (200, DISCOVER.to_string()),
+            _ => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let ask = r#"{"jsonrpc":"2.0","id":"ID","result":{"resultType":"input_required","inputRequests":{"who":{"method":"elicitation/create","params":{"mode":"form","message":"?","requestedSchema":{"type":"object","properties":{}}}}}}}"#;
+                (200, ask.to_string())
+            }
+        };
+        let (url, _seen) = scripted(3, reply);
+        let client = McpClient::connect(&remote(url), Duration::from_secs(10)).unwrap();
+        let (tx, rx) = mpsc::channel::<InputAsk>();
+        client.set_asker(tx);
+        let going = Arc::new(AtomicBool::new(true));
+        let stop = going.clone();
+        let person = std::thread::spawn(move || {
+            let ask = rx.recv().unwrap();
+            stop.store(false, Ordering::SeqCst);
+            let _ = ask.reply.send(InputAnswer::Accept(serde_json::json!({})));
+        });
+        let begun = Instant::now();
+        let got = client.call_while(
+            "tools/call",
+            serde_json::json!({"name": "x", "arguments": {}}),
+            Duration::from_secs(10),
+            &|| going.load(Ordering::SeqCst),
+        );
+        person.join().unwrap();
+        assert!(got.is_err(), "{got:?}");
+        assert!(begun.elapsed() < Duration::from_secs(5));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the tool was started");
+    }
 
     /// Answers every question with `answer`, counting them.
     fn answering(client: &McpClient, answer: InputAnswer) -> Arc<std::sync::atomic::AtomicUsize> {

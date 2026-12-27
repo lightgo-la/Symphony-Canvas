@@ -499,6 +499,9 @@ pub(crate) fn load_images(paths: &[String]) -> Result<Vec<crate::llm::ImageInput
         .collect()
 }
 
+/// What `add_attachments` says of a file that is too long.
+const CUT_NOTE: &str = "첨부 '{name}'이(가) 길어 앞 {kept}자만 보냈습니다 (전체 {total}자)";
+
 /// On the worker thread: reads the node's files into the request, and reports on the status
 /// line any that went only in part (a shortened analysis must not pass for a whole one).
 fn add_attachments(
@@ -818,19 +821,72 @@ pub(crate) fn log_slow_frame(nodes: usize, pending: usize) {
 /// The line a Python node's code starts with: upstream outputs as `INPUTS` (a list of
 /// `{"title", "text"}`) and `INPUT` (all texts joined), read from the JSON file named by
 /// `SYMPHONY_INPUTS`. One line, so tracebacks are off by just one.
-const PY_PRELUDE: &str = r#"import json as _sc_j, os as _sc_o; INPUTS = _sc_j.load(open(_sc_o.environ["SYMPHONY_INPUTS"], encoding="utf-8")) if _sc_o.environ.get("SYMPHONY_INPUTS") else []; INPUT = "\n\n".join(i["text"] for i in INPUTS)"#;
+pub(crate) const PY_PRELUDE: &str = r#"import json as _sc_j, os as _sc_o; INPUTS = _sc_j.load(open(_sc_o.environ["SYMPHONY_INPUTS"], encoding="utf-8")) if _sc_o.environ.get("SYMPHONY_INPUTS") else []; INPUT = "\n\n".join(i["text"] for i in INPUTS)"#;
 
-/// `code` with the prelude line inserted after any leading comments, blank lines and
-/// `from __future__` imports (those must stay first).
+/// Where the text that describes a script ends, when `lines[at]` starts it: the line after
+/// it. None: the line is something else.
+fn docstring_end(lines: &[&str], at: usize) -> Option<usize> {
+    let first = lines[at].trim_start();
+    let body = first.strip_prefix(['r', 'R', 'u', 'U']).unwrap_or(first);
+    let marks = ["\"\"\"", "'''", "\"", "'"];
+    let mark = marks.into_iter().find(|m| body.starts_with(m))?;
+    let close = |text: &str| {
+        let mut chars = text.char_indices();
+        while let Some((i, c)) = chars.next() {
+            if c == '\\' {
+                chars.next();
+            } else if text[i..].starts_with(mark) {
+                return Some(i + mark.len());
+            }
+        }
+        None
+    };
+    let mut rest = &body[mark.len()..];
+    let mut end = at + 1;
+    loop {
+        if let Some(i) = close(rest) {
+            let after = rest[i..].trim_start();
+            return (after.is_empty() || after.starts_with('#')).then_some(end);
+        }
+        if mark.len() == 1 {
+            return None;
+        }
+        rest = lines.get(end)?;
+        end += 1;
+    }
+}
+
+/// How many lines have to stay first in a script: comments, the text that describes it and
+/// `from __future__` imports, over as many lines as they take (12-27, B12).
+fn py_head(lines: &[&str]) -> usize {
+    let mut at = 0;
+    while let Some(line) = lines.get(at) {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            at += 1;
+        } else if t.starts_with("from __future__") {
+            let mut open = false;
+            loop {
+                let code = lines[at].split('#').next().unwrap_or_default().trim_end();
+                open = (open || code.contains('(')) && !code.contains(')');
+                at += 1;
+                if at >= lines.len() || !(open || code.ends_with('\\')) {
+                    break;
+                }
+            }
+        } else if let Some(end) = docstring_end(lines, at) {
+            at = end;
+        } else {
+            break;
+        }
+    }
+    at
+}
+
+/// `code` with the prelude line inserted after what must stay first (`py_head`).
 pub(crate) fn with_py_prelude(code: &str) -> String {
     let lines: Vec<&str> = code.lines().collect();
-    let at = lines
-        .iter()
-        .take_while(|l| {
-            let t = l.trim();
-            t.is_empty() || t.starts_with('#') || t.starts_with("from __future__")
-        })
-        .count();
+    let at = py_head(&lines);
     let mut out: Vec<&str> = lines[..at].to_vec();
     out.push(PY_PRELUDE);
     out.extend_from_slice(&lines[at..]);
@@ -1190,7 +1246,8 @@ fn map_item(
     let going = || !cancel.load(Ordering::Relaxed);
     // What the tries before were billed.
     let mut before: Option<crate::llm::Usage> = None;
-    let out = crate::retry::again(
+    let out = crate::retry::again_within(
+        MAP_LONGEST_WAIT,
         MAP_ITEM_TRIES,
         &going,
         || client.generate_full(req).map_err(JobError::from),
@@ -1215,6 +1272,11 @@ fn map_item(
         Err(e) => Err(e.after(before)),
     }
 }
+
+/// The longest a server may ask an item to wait. Past the wait inside other calls: no other
+/// try of the node takes up only the items that are left, and each of them failed at once
+/// (12-27, A12).
+const MAP_LONGEST_WAIT: u64 = 600;
 
 /// The map worker: `MAP_WORKERS` threads take items in turn until all are done or `cancel`
 /// is raised. Failed items stay in the output as errors; only all failing fails the node.
@@ -1395,6 +1457,41 @@ pub(crate) struct LocalCtx {
     pub(crate) lang: Lang,
     /// A file node's company form and the report design for the tables it gets.
     pub(crate) form: Option<(String, crate::reportdesign::Design)>,
+    /// An AI wrote some of what the step is given: a file made of it says so.
+    pub(crate) ai: bool,
+}
+
+/// Whether an AI wrote any of what reaches node `id`: its own answer, or one on the way to
+/// it. `asks`: the AI a node asks.
+pub(crate) fn ai_wrote_in(
+    nodes: &[PromptNode],
+    id: usize,
+    asks: &dyn Fn(&PromptNode) -> Provider,
+) -> bool {
+    let mut seen = HashSet::new();
+    let mut open = vec![id];
+    while let Some(id) = open.pop() {
+        let node = nodes.iter().find(|n| n.id == id);
+        let Some(node) = node.filter(|_| seen.insert(id)) else {
+            continue;
+        };
+        let asked = node.mode.calls_provider() || node.made_by.is_some();
+        let by = node.made_by.unwrap_or_else(|| asks(node));
+        // The demo's lines are no AI's.
+        let ai = (asked && by != Provider::Mock) || node.mode == NodeMode::Image;
+        if ai && !node.output.trim().is_empty() {
+            return true;
+        }
+        open.extend(&node.inputs);
+    }
+    false
+}
+
+/// The extension of a file's name, for the mark in it.
+fn ext_of(name: &str) -> String {
+    let ext = std::path::Path::new(name.trim()).extension();
+    ext.map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 impl LocalCtx {
@@ -1407,6 +1504,7 @@ impl LocalCtx {
             vars: Vec::new(),
             lang: cfg.lang,
             form: None,
+            ai: false,
         }
     }
 }
@@ -1463,6 +1561,10 @@ pub(crate) fn run_local(
                     Err(format!(
                         "양식({ext})에 맞는 저장 파일이 없습니다. 저장할 파일 이름을 {ext}로 쓰세요"
                     ))
+                }
+                None if ctx.ai => {
+                    let file = crate::aimark::marked(&ext_of(rel), content.into_bytes());
+                    crate::exec::write_bytes(&ctx.file_dir, rel, &file)
                 }
                 None => crate::exec::write_file(&ctx.file_dir, rel, &content),
             };
@@ -2073,8 +2175,10 @@ impl App {
                 n.system = system;
             }
             // Judge feedback is for one run: the next run starts clean, started or not
-            // (held for a person, it waits with it).
-            if !self.runctl.held.contains_key(&node_id) {
+            // (held for a person, or for the tools it uses, it waits with it: 12-27, B17).
+            let waits = self.runctl.held.contains_key(&node_id)
+                || self.runctl.tool_waits.contains(&node_id);
+            if !waits {
                 n.feedback = None;
             }
         }
@@ -2250,10 +2354,7 @@ impl App {
         // Its card has no picture and no name yet (a plan's, one from a shared file).
         let untold = video.is_some() && node.video.title.is_empty() && provider != Provider::Mock;
         // The rest of an answer is joined to what was said over it already.
-        let cut_note = t(
-            lang,
-            "첨부 '{name}'이(가) 길어 앞 {kept}자만 보냈습니다 (전체 {total}자)",
-        );
+        let cut_note = t(lang, CUT_NOTE);
         self.note_model(model_name);
         // The answer streams into `live` for the card; cancel drops the connection.
         let live = Arc::new(std::sync::Mutex::new(String::new()));
@@ -2296,7 +2397,7 @@ impl App {
                 && let Some((text, model)) = given.done()
             {
                 let usage = None;
-                return given.finish(JobResult::Llm { text, usage, model });
+                return given.finish(JobResult::Llm { text, usage, model }, &req.model);
             }
             let mut on_delta = |piece: &str| {
                 if worker_cancel.load(Ordering::Relaxed) {
@@ -2314,7 +2415,7 @@ impl App {
             });
             let out = JobResult::from_llm(out, &req.model);
             if let Some(given) = &given {
-                return given.finish(out);
+                return given.finish(out, &req.model);
             }
             match out {
                 // The answer must be the JSON object, whatever the provider wrapped it in.
@@ -2451,9 +2552,12 @@ impl App {
         // into the file folder while the retry ran the same work again.
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
+        // A file that went only in part is said here too (12-27, D8).
+        let cut_note = t(lang, CUT_NOTE);
+        let (ptx, prx) = mpsc::channel();
         let rx = spawn_job(format!("job-hosted-{node_id}"), move || {
-            if let Err(e) = crate::attach::add_to(&mut req, &files) {
-                return JobResult::Error(JobError::Other(e));
+            if let Err(e) = add_attachments(&mut req, &files, cut_note, &ptx) {
+                return JobResult::Error(e);
             }
             if let Err(e) = add_data_analysis(lang, &mut req, &data, &files) {
                 return JobResult::Error(e);
@@ -2477,7 +2581,10 @@ impl App {
                         client
                             .download_file(&id)
                             .map_err(|e| e.to_string())
-                            .and_then(|(name, bytes)| crate::exec::write_bytes(&dir, &name, &bytes))
+                            .and_then(|(name, bytes)| {
+                                let bytes = crate::aimark::marked(&ext_of(&name), bytes);
+                                crate::exec::write_bytes(&dir, &name, &bytes)
+                            })
                     };
                     match saved {
                         Ok(path) => text.push_str(&format!("\n- {path}")),
@@ -2495,7 +2602,7 @@ impl App {
             node_id,
             PendingJob {
                 rx,
-                progress: None,
+                progress: Some(prx),
                 started: Instant::now(),
                 // Container work runs longer than a plain answer.
                 timeout: self.node_timeout(&node).saturating_mul(4),
@@ -2820,6 +2927,8 @@ impl App {
             copy.title = format!("{} · {}", src.title, p.short());
             copy.provider = Some(*p);
             copy.enabled = true;
+            // Failing, it is told so: another AI's answer stood under its name (12-27, B8).
+            copy.fallbacks.clear();
             // A model name belongs to one provider.
             if *p != src_provider {
                 copy.model = None;
@@ -3252,23 +3361,7 @@ impl App {
     /// Whether an AI wrote any of what reaches node `id`: its own answer, or one on the way
     /// to it.
     pub(crate) fn ai_wrote(&self, id: usize) -> bool {
-        let mut seen = HashSet::new();
-        let mut open = vec![id];
-        while let Some(id) = open.pop() {
-            let node = self.nodes.iter().find(|n| n.id == id);
-            let Some(node) = node.filter(|_| seen.insert(id)) else {
-                continue;
-            };
-            let asked = node.mode.calls_provider() || node.made_by.is_some();
-            let by = node.made_by.unwrap_or_else(|| self.node_provider(node));
-            // The demo's lines are no AI's.
-            let ai = (asked && by != Provider::Mock) || node.mode == NodeMode::Image;
-            if ai && !node.output.trim().is_empty() {
-                return true;
-            }
-            open.extend(&node.inputs);
-        }
-        false
+        ai_wrote_in(&self.nodes, id, &|n| self.node_provider(n))
     }
 
     /// A person's answer to an approval node: the (edited) text goes on, or a rejection
@@ -3371,6 +3464,8 @@ impl App {
             outside: self.config.outside_text_gate
                 && !node.trust_inputs
                 && crate::runctl::outside_source(&self.nodes, node_id).is_some(),
+            ai: node.inputs.iter().any(|id| self.ai_wrote(*id)),
+            untrusted: false,
             limit: 1,
             one_per_group: false,
             kbs: self
@@ -3438,6 +3533,7 @@ impl App {
             runner.vars = crate::runctl::merged_vars(&doc.vars, &active_vars);
             runner.limit = crate::subcanvas::limit_for(&doc.config, app_limit);
             runner.one_per_group = crate::subcanvas::one_per_group(&doc.config);
+            runner.untrusted = doc.untrusted;
             runner.memory = crate::subcanvas::file_memory(&doc.extras.memory);
             // A node's time for each node it runs, kept here now that only this thread
             // knows how many there are.
@@ -3546,13 +3642,15 @@ impl App {
         };
         self.note_model(model_name.clone());
         let system = prep.system(node.system.clone());
+        // A `/skill` at its start is the skill's name, not words for the AI (12-27, B6).
+        let asked = prep.prompt.clone().unwrap_or_else(|| node.prompt.clone());
         self.record_skill_uses(node_id, prep.uses);
         let reqs: Vec<LlmRequest> = items
             .iter()
             .enumerate()
             .map(|(i, item)| {
                 LlmRequest::new(
-                    crate::exec::item_prompt(&node.prompt, item, i + 1),
+                    crate::exec::item_prompt(&asked, item, i + 1),
                     node.context.clone(),
                     model_name.clone(),
                 )
@@ -3595,7 +3693,10 @@ impl App {
                 rx,
                 progress: Some(prx),
                 started: Instant::now(),
-                timeout: self.node_timeout(&node).saturating_mul(waves + 1),
+                // Each call keeps to the node's limit by itself; what a server asked to wait
+                // is on top.
+                timeout: self.node_timeout(&node).saturating_mul(waves + 1)
+                    + Duration::from_secs(MAP_LONGEST_WAIT * u64::from(MAP_ITEM_TRIES)),
                 kind: JobKind::Generate,
                 cancel: Some(cancel),
             },
@@ -3660,10 +3761,11 @@ impl App {
                 if node.fills_places() {
                     ctx.vars = self.active_vars();
                 }
-                if mode == NodeMode::FileWrite
-                    && let Some(form) = &node.form_file
-                {
-                    ctx.form = Some((form.clone(), self.file_design()));
+                if mode == NodeMode::FileWrite {
+                    ctx.ai = self.ai_wrote(node_id);
+                    if let Some(form) = &node.form_file {
+                        ctx.form = Some((form.clone(), self.file_design()));
+                    }
                 }
                 let files = node.attachments.clone();
                 Box::new(move || run_local(mode, &spec, &inputs, &files, &ctx, &worker_cancel))
@@ -5604,6 +5706,16 @@ impl App {
         true
     }
 
+    /// Node `id` does not start after all: it waits for no tools, and the feedback it held
+    /// was for that start.
+    pub(crate) fn no_wait_for_tools(&mut self, id: usize) {
+        if self.runctl.tool_waits.remove(&id)
+            && let Some(n) = self.nodes.iter_mut().find(|n| n.id == id)
+        {
+            n.feedback = None;
+        }
+    }
+
     /// Starts the nodes whose retry wait is over. One that cannot start ends its step as
     /// failed.
     pub(crate) fn fire_due_retries(&mut self) {
@@ -5634,6 +5746,16 @@ impl App {
                 self.runctl.attempts.remove(&id);
                 self.runctl.stretched.remove(&id);
                 self.runctl.carried.remove(&id);
+                continue;
+            }
+            // The rest of the run spent its budget while this one waited (12-27, A13).
+            let step = self.batch.queue().contains(&id);
+            if let Some(why) = step.then(|| self.over_budget(id)).flatten() {
+                self.no_wait_for_tools(id);
+                self.end_attempts(id, false);
+                self.fail_node(id, why);
+                self.settle_carried(id);
+                self.settle_judge_waits(id);
                 continue;
             }
             self.spawn_generate(id);
@@ -5726,11 +5848,20 @@ impl App {
     /// can change on its own.
     pub(crate) fn node_fingerprint(&self, id: usize) -> Option<String> {
         let node = self.nodes.iter().find(|n| n.id == id)?;
-        (node.mode.reusable() && node.feedback.is_none()).then(|| self.given_to(node))
+        (node.mode.reusable() && node.feedback.is_none()).then(|| self.given_to(node, false))
     }
 
-    /// The hash itself, of any node.
-    fn given_to(&self, node: &PromptNode) -> String {
+    /// A picture as an answer depends on it: another one under the same name is another
+    /// picture. `before`: as it was noted until 12-27, by its name alone (B5).
+    fn picture_key(path: &str, before: bool) -> String {
+        if before {
+            return path.to_string();
+        }
+        crate::runctl::FileStamp::of(std::path::Path::new(path)).key()
+    }
+
+    /// The hash itself, of any node. `before`: as it was made until 12-27.
+    fn given_to(&self, node: &PromptNode, before: bool) -> String {
         let vars = self.active_vars();
         let fill = |s: &str| crate::runctl::fill_vars(s, &vars).unwrap_or_else(|_| s.to_string());
         let direct: Vec<(String, String)> = crate::node::direct_inputs(node, &self.nodes)
@@ -5748,11 +5879,14 @@ impl App {
             .iter()
             .map(|p| crate::runctl::FileStamp::of(std::path::Path::new(p)).key())
             .collect();
+        // The one its prompt calls (`/name …`) is one of them.
+        let called = crate::skills::slash(&fill(&node.prompt)).filter(|_| !before);
+        let called = called.map(|(name, _)| name);
         let skills: Vec<String> = self
             .config
             .skill_approvals
             .iter()
-            .filter(|a| node.skills.contains(&a.name))
+            .filter(|a| node.skills.contains(&a.name) || called.as_ref() == Some(&a.name))
             .map(|a| format!("{}|{}", a.name, a.hash))
             .collect();
         let images: Vec<Option<String>> = std::iter::once(node)
@@ -5761,7 +5895,7 @@ impl App {
                     .iter()
                     .filter_map(|i| self.nodes.iter().find(|n| n.id == *i)),
             )
-            .map(|n| n.image_path.clone())
+            .map(|n| Some(Self::picture_key(n.image_path.as_ref()?, before)))
             .collect();
         let mut value = serde_json::json!({
             "v": 1,
@@ -5786,7 +5920,9 @@ impl App {
         });
         // Only when there are some: answers kept from before are not asked again.
         if !node.note_pictures().is_empty() {
-            value["note_images"] = serde_json::json!(node.note_pictures());
+            let notes = node.note_pictures();
+            let notes = notes.iter().map(|p| Self::picture_key(p, before));
+            value["note_images"] = serde_json::json!(notes.collect::<Vec<_>>());
         }
         // The instructions a mode adds follow the screen's language, and so does the answer
         // (12-22, R13). Korean has none here: answers kept from before are not asked again.
@@ -5990,12 +6126,14 @@ impl App {
         self.replay_keys(id).map(|(now, _)| now)
     }
 
-    /// `replay_key`, and the key a record from before 12-24 has for the same node: that one
-    /// did not know the knowledge base, the steps, the tools or the sub-canvas's file, and a
-    /// changed one was answered with the recorded text (C6).
-    fn replay_keys(&self, id: usize) -> Option<(String, String)> {
+    /// `replay_key`, and the keys records of before have for the same node. One from before
+    /// 12-24 did not know the knowledge base, the steps, the tools or the sub-canvas's file,
+    /// and a changed one was answered with the recorded text (C6); one from before 12-27
+    /// knew a picture by its name alone (B5).
+    fn replay_keys(&self, id: usize) -> Option<(String, Vec<String>)> {
         if let Some(fp) = self.node_fingerprint(id) {
-            return Some((fp.clone(), fp));
+            let node = self.nodes.iter().find(|n| n.id == id)?;
+            return Some((fp, vec![self.given_to(node, true)]));
         }
         let node = self.nodes.iter().find(|n| n.id == id)?;
         let vars = self.active_vars();
@@ -6079,19 +6217,31 @@ impl App {
         // An answer of the web had the reuse key until 12-24 (A6): looked for under another,
         // the replay searched, and paid, again.
         let before = if node.mode == NodeMode::WebAnswer && node.feedback.is_none() {
-            self.given_to(node)
+            self.given_to(node, true)
         } else {
             crate::runctl::fingerprint(&value)
         };
-        value["more"] = self.replay_more(node, &vars);
-        let now = format!("{REPLAY_KEY}{}", crate::runctl::fingerprint(&value));
-        Some((now, before))
+        let mut with = |more: serde_json::Value| {
+            value["more"] = more;
+            format!("{REPLAY_KEY}{}", crate::runctl::fingerprint(&value))
+        };
+        let last = with(self.replay_more(node, &vars, true));
+        let now = with(self.replay_more(node, &vars, false));
+        Some((now, vec![last, before]))
     }
 
     /// What else the answer of a node without a fingerprint depends on. Not the canvas's
     /// memory: a run writes in it, and a replay of that run would match nothing.
-    fn replay_more(&self, node: &PromptNode, vars: &[crate::store::RunVar]) -> serde_json::Value {
+    fn replay_more(
+        &self,
+        node: &PromptNode,
+        vars: &[crate::store::RunVar],
+        before: bool,
+    ) -> serde_json::Value {
         use serde_json::json;
+        let filled = crate::runctl::fill_vars(&node.prompt, vars);
+        let called = crate::skills::slash(filled.as_ref().unwrap_or(&node.prompt));
+        let called = called.filter(|_| !before).map(|(name, _)| name);
         let t = node.traits();
         let mut more = json!({});
         if t.scope {
@@ -6118,24 +6268,28 @@ impl App {
         if node.mode.asks_model() {
             more["asked"] = json!({
                 "effort": node.effort.map(|e| e.key()),
-                "skills": approved(&|name| node.skills.iter().any(|s| s == name)),
+                "skills": approved(&|name| {
+                    node.skills.iter().any(|s| s == name) || called.as_deref() == Some(name)
+                }),
                 "sandbox": node.sandbox_skills(),
                 "thinking": [self.config.deepseek_thinking, self.config.gemini_thinking],
             });
         }
         if t.pictures && node.see_images {
-            let shown: Vec<Option<&String>> = std::iter::once(node)
+            let shown: Vec<Option<String>> = std::iter::once(node)
                 .chain(
                     node.inputs
                         .iter()
                         .filter_map(|i| self.nodes.iter().find(|n| n.id == *i)),
                 )
-                .map(|n| n.image_path.as_ref())
+                .map(|n| Some(Self::picture_key(n.image_path.as_ref()?, before)))
                 .collect();
             more["pictures"] = json!(shown);
         }
         if t.pictures && !node.note_pictures().is_empty() {
-            more["note_pictures"] = json!(node.note_pictures());
+            let notes = node.note_pictures();
+            let notes = notes.iter().map(|p| Self::picture_key(p, before));
+            more["note_pictures"] = json!(notes.collect::<Vec<_>>());
         }
         match node.mode {
             NodeMode::Judge => more["pass"] = json!(node.pass_score),
@@ -6242,13 +6396,13 @@ impl App {
         let lang = self.config.lang;
         let replay = self.runctl.replay.as_ref()?;
         let key = self.runctl.keys.get(&id)?;
-        // A record from before 12-24 is asked with the key it was made with.
+        // A record from before is asked with the key it was made with.
         let older = |r: &crate::runctl::RunNode| {
-            r.key.as_ref().is_some_and(|k| {
-                key.starts_with(REPLAY_KEY)
-                    && !k.starts_with(REPLAY_KEY)
-                    && self.replay_keys(id).is_some_and(|(_, before)| before == *k)
-            })
+            let keys = r
+                .key
+                .as_ref()
+                .and_then(|k| Some((k, self.replay_keys(id)?.1)));
+            keys.is_some_and(|(k, before)| before.contains(k))
         };
         // Asked for in another language than the screen's now, it is another answer.
         let spoken = replay.record.lang.is_none_or(|l| l == lang);
@@ -6319,9 +6473,18 @@ impl App {
             && node.mode.is_plain_call()
             && !node.in_sandbox()
             && node.skills.is_empty()
+            && !self.calls_skill(node)
             && node.attachments.is_empty()
             && !node.see_images
             && node.note_pictures().is_empty()
+    }
+
+    /// Its prompt starts with a skill's name (`/name …`): the skill goes with it, and not the
+    /// words as they are typed (12-27, B6).
+    fn calls_skill(&self, node: &PromptNode) -> bool {
+        crate::skills::slash(&node.prompt)
+            .and_then(|(name, _)| self.skill_named(&name))
+            .is_some_and(|s| s.user_invocable)
     }
 
     /// Queues a node for the discount batch handed in at the end of this pass. It waits like
@@ -8754,6 +8917,7 @@ impl App {
         let lang = self.config.lang;
         // Taken first: a plan that does not start must not leave it for the next one.
         let extra = std::mem::take(&mut self.blueprint_extra);
+        self.blueprint_foreign = false;
         if let Some(why) = self.blueprint_blocked() {
             self.blueprint_status = why.to_string();
             return;
@@ -8838,6 +9002,7 @@ impl App {
         };
         let plan = crate::blueprint::keep_only(&preview.plan, &preview.keep);
         let desc = preview.desc.clone();
+        self.blueprint_foreign = preview.foreign;
         let (env, system, skills) = (
             preview.env.clone(),
             preview.system.clone(),
@@ -9000,7 +9165,11 @@ impl App {
         };
         match crate::blueprint::parse_plan_with(text, &req.env) {
             Ok(plan) => {
-                self.show_blueprint_preview(req.desc, plan, req.env, req.system, req.skills)
+                self.show_blueprint_preview(req.desc, plan, req.env, req.system, req.skills);
+                let foreign = std::mem::take(&mut self.blueprint_foreign);
+                if let Some(preview) = &mut self.blueprint_preview {
+                    preview.foreign = foreign;
+                }
             }
             Err(e) => {
                 self.blueprint_last = Some(req);
@@ -9081,6 +9250,7 @@ impl App {
             env,
             system,
             skills,
+            foreign: false,
         });
         self.blueprint_open = true;
     }
@@ -9097,6 +9267,11 @@ impl App {
         };
         let plan = crate::blueprint::keep_only(&preview.plan, &preview.keep);
         let (n, skipped) = self.apply_blueprint_counting(plan);
+        // As cards pasted from elsewhere: Python in a plan somebody else wrote ran without
+        // anyone being asked (12-27, A3).
+        if n > 0 && preview.foreign {
+            self.untrusted = true;
+        }
         self.blueprint_status =
             t(lang, "{n}개 노드를 만들었습니다.").replace("{n}", &n.to_string());
         if skipped > 0 {
@@ -9208,7 +9383,8 @@ impl App {
                 node.pass_score = pass;
             }
             if let Some(tries) = spec.retries {
-                node.retries = tries;
+                // No more than the card's own box takes (12-27, B15).
+                node.retries = tries.min(5);
             }
             // A planned canvas runs first with no memory: a read of nothing goes on.
             node.memory_optional = spec.mode == NodeMode::MemoryRead;
@@ -9259,6 +9435,11 @@ impl App {
     /// model, so it works offline and with Mock too. Not while a request runs (its answer
     /// would replace what was loaded).
     pub(crate) fn load_blueprint_json(&mut self, name: &str, json: &str) {
+        self.load_plan(name, json, false);
+    }
+
+    /// `load_blueprint_json`; `foreign`: somebody else may have written it.
+    pub(crate) fn load_plan(&mut self, name: &str, json: &str, foreign: bool) {
         let lang = self.config.lang;
         if self.blueprint_job.is_some() {
             self.blueprint_status = t(lang, "이미 생성 중입니다.").to_string();
@@ -9268,7 +9449,10 @@ impl App {
         match crate::blueprint::parse_plan_with(json, &env) {
             Ok(plan) => {
                 let (system, skills) = self.blueprint_system(&env, "");
-                self.show_blueprint_preview(name.to_string(), plan, env, system, skills)
+                self.show_blueprint_preview(name.to_string(), plan, env, system, skills);
+                if let Some(preview) = &mut self.blueprint_preview {
+                    preview.foreign = foreign;
+                }
             }
             Err(e) => {
                 self.blueprint_status = t(lang, "불러오지 못했습니다: {e}").replace("{e}", &e);
@@ -9313,11 +9497,13 @@ impl App {
             n => n.to_string(),
         };
         let json = crate::blueprint::plan_to_json(&plan);
+        let foreign = self.blueprint_preview.as_ref().is_some_and(|p| p.foreign);
         let lib = self.blueprint_library();
         lib.retain(|s| s.name != name);
         lib.push(crate::blueprint::SavedBlueprint {
             name: name.clone(),
             plan: json,
+            foreign,
         });
         let result = crate::blueprint::save_library(lib);
         self.blueprint_status = match result {
@@ -9377,7 +9563,7 @@ impl App {
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
-                self.load_blueprint_json(&name, &text);
+                self.load_plan(&name, &text, true);
             }
             Err(e) => {
                 self.blueprint_status =
@@ -10466,6 +10652,7 @@ mod tests {
             vars: Vec::new(),
             lang: Lang::Ko,
             form: None,
+            ai: false,
         };
         let got = run_local(
             NodeMode::Http,
@@ -10499,6 +10686,7 @@ mod tests {
             vars: Vec::new(),
             lang,
             form: None,
+            ai: false,
         };
         let input = [crate::exec::InputDoc {
             title: "a".into(),

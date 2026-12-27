@@ -1430,6 +1430,79 @@ mod tests {
     }
 
     #[test]
+    fn b48_a_skill_written_anew_is_a_new_request() {
+        let (mut app, root) = app_with_skill("---\nname: brief\ndescription: d\n---\n본문 하나");
+        app.approve_skill("brief");
+        app.add_node("n".to_string(), "/brief sales".to_string(), true);
+        let before = app.node_fingerprint(1);
+        for a in &mut app.config.skill_approvals {
+            a.hash = "another".into();
+        }
+        let after = app.node_fingerprint(1);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(before.is_some(), "setup");
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn b06_a_map_sends_the_skill_and_not_its_name() {
+        use crate::speech::fake::{Fake, Reply};
+        let web = Fake::start(|_| {
+            let text = serde_json::json!([{"type": "text", "text": "답"}]);
+            let usage = serde_json::json!({"input_tokens": 1, "output_tokens": 1});
+            Reply::json(
+                200,
+                serde_json::json!({"id": "m", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "content": text, "stop_reason": "end_turn", "usage": usage}),
+            )
+        });
+        let (mut app, root) =
+            app_with_skill("---\nname: brief\ndescription: d\n---\n본문 $ARGUMENTS");
+        app.approve_skill("brief");
+        app.config.profiles.push(crate::store::ProviderProfile {
+            provider: Provider::Claude,
+            endpoint: format!("{}/v1/messages", web.base),
+            model: "claude-haiku-5-5".to_string(),
+            saved_key: "test-key".to_string(),
+        });
+        app.add_node("목록".to_string(), "p".to_string(), true);
+        app.nodes[0].output = "사과\n배".to_string();
+        app.add_node("n".to_string(), "/brief {{item}}".to_string(), true);
+        app.nodes[1].mode = NodeMode::Map;
+        app.nodes[1].provider = Some(Provider::Claude);
+        app.nodes[1].inputs = vec![1];
+        app.spawn_map(2);
+        let job = app
+            .pending
+            .remove(&2)
+            .unwrap_or_else(|| panic!("{}", app.status));
+        let _ = job.rx.recv_timeout(std::time::Duration::from_secs(30));
+        let _ = std::fs::remove_dir_all(&root);
+        let sent: Vec<String> = web
+            .requests()
+            .iter()
+            .map(|r| r.json().to_string())
+            .collect();
+        assert_eq!(sent.len(), 2);
+        for (item, s) in ["사과", "배"].iter().zip(&sent) {
+            assert!(s.contains("본문") && !s.contains("/brief"), "{item}: {s}");
+        }
+    }
+
+    #[test]
+    fn b34_a_slash_command_is_no_discount_batch() {
+        let (mut app, root) =
+            app_with_skill("---\nname: brief\ndescription: d\n---\n본문 $ARGUMENTS");
+        app.approve_skill("brief");
+        app.add_node("n".to_string(), "/brief sales".to_string(), true);
+        app.nodes[0].provider = Some(crate::store::Provider::Claude);
+        let node = app.nodes[0].clone();
+        assert!(app.prepare_skills(&node).unwrap().prompt.is_some(), "setup");
+        let sent_as_typed = app.batchable(&node);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!sent_as_typed);
+    }
+
+    #[test]
     fn script_and_other_product_skills_stay_off_nodes() {
         let (mut app, root) = app_with_skill(
             "---\nname: brief\ndescription: d\ncompatibility: Claude Code with the Chrome extension\n---\nx",

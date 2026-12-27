@@ -197,6 +197,10 @@ impl App {
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        // Closed later, it is closed: a restart for an update that was called off with this
+        // close came at that one (12-27, B22). It is still wanted when the question is
+        // answered with going on.
+        self.restart_held |= std::mem::take(&mut self.update_restart);
         // Closed from the taskbar while minimized: there is a question to answer.
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -208,14 +212,22 @@ impl App {
     /// something would be lost (where the view was is not worth asking about).
     pub(crate) fn save_for_close(&mut self) -> bool {
         self.settle_doc_save();
+        // The words of an open edit window, kept with their card a moment ago but on no disk
+        // yet, are worth asking about as well (12-27, B21).
+        let words = self.copy_behind && self.edit_win.as_ref().is_some_and(|w| w.changed());
         self.keep_open_edit();
+        // Of the last frame: no autosave has said yet that the document's file is older
+        // (12-27, B24).
+        if self.dirty {
+            self.doc_dirty = true;
+        }
         if let Some(Err(_)) = self.autosaver.wait() {
-            self.dirty = true;
+            self.copy_not_written();
         }
         if !self.dirty && !self.copy_behind {
             return true;
         }
-        let worth_asking = self.dirty;
+        let worth_asking = self.dirty || self.copy_owed || words;
         self.save_now() || !worth_asking
     }
 
@@ -345,13 +357,18 @@ impl App {
             Some(0) => self.ask_save_as(),
             Some(1) => {
                 self.close_failed = None;
+                self.update_restart = std::mem::take(&mut self.restart_held);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Some(_) => {
                 self.close_anyway = true;
+                self.update_restart = std::mem::take(&mut self.restart_held);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            None if !open => self.close_failed = None,
+            None if !open => {
+                self.close_failed = None;
+                self.restart_held = false;
+            }
             None => {}
         }
     }

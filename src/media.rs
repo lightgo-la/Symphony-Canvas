@@ -429,6 +429,44 @@ pub(crate) fn prune_free_speech(in_use: &std::collections::HashSet<std::path::Pa
     prune_free_in(&passing_dir(), in_use, FREE_VOICE_MAX, 24 * 3600);
 }
 
+/// Takes away the videos and the sounds of videos that the app left in the temp folder when
+/// it was ended in the middle of a job: up to 500 MB each, and nothing did (12-27, D3).
+/// Another copy of the app may be at work with one: only those half a day old.
+#[cfg(not(test))]
+pub(crate) fn prune_left_videos() {
+    prune_left_in(&passing_dir(), &std::env::temp_dir(), 12 * 3600);
+}
+
+fn prune_left_in(films: &std::path::Path, sounds: &std::path::Path, young_secs: u64) {
+    // `<start><process>_…`, as the app names them.
+    let left = |e: &std::fs::DirEntry, start: &str| {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let ours = name.strip_prefix(start).and_then(|n| n.split_once('_'));
+        let age = e
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok()?.elapsed().ok());
+        ours.is_some_and(|(id, _)| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+            && age.is_some_and(|a| a.as_secs() >= young_secs)
+    };
+    let all = |dir: &std::path::Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    for e in all(films).filter(|e| left(e, "watch_")) {
+        if e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    for e in all(sounds).filter(|e| left(e, "symphony_sound_")) {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            for wav in all(&e.path()).filter(|f| f.path().extension().is_some_and(|x| x == "wav")) {
+                let _ = std::fs::remove_file(wav.path());
+            }
+            // Only an empty one goes: what else is in it is not the app's.
+            let _ = std::fs::remove_dir(e.path());
+        }
+    }
+}
+
 fn prune_free_in(
     dir: &std::path::Path,
     in_use: &std::collections::HashSet<std::path::PathBuf>,
@@ -611,6 +649,37 @@ pub(crate) fn save_media_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn d03_what_a_killed_app_left_of_videos_goes() {
+        let dir = crate::store::TestDir::new("sc_d03_left");
+        let at = |name: &str| dir.path().join(name);
+        let sound = |name: &str| {
+            std::fs::create_dir_all(at(name)).unwrap();
+            std::fs::write(at(name).join("a.mp4.wav"), b"w").unwrap();
+        };
+        for name in ["watch_4242_1.mp4", "watch_mine.mp4", "voice_1.wav", "a.png"] {
+            std::fs::write(at(name), b"v").unwrap();
+        }
+        sound("symphony_sound_4242_v1");
+        sound("symphony_sound_mine");
+        sound("symphony_sound_4242_v2");
+        std::fs::write(at("symphony_sound_4242_v2").join("note.txt"), b"t").unwrap();
+        // At work yet, as far as anyone can tell.
+        prune_left_in(dir.path(), dir.path(), 3600);
+        assert!(at("watch_4242_1.mp4").exists() && at("symphony_sound_4242_v1").exists());
+        prune_left_in(dir.path(), dir.path(), 0);
+        assert!(!at("watch_4242_1.mp4").exists() && !at("symphony_sound_4242_v1").exists());
+        for name in [
+            "watch_mine.mp4",
+            "voice_1.wav",
+            "a.png",
+            "symphony_sound_mine",
+        ] {
+            assert!(at(name).exists(), "{name}");
+        }
+        assert!(at("symphony_sound_4242_v2").join("note.txt").exists());
+    }
 
     /// The /etc/os-release of each Linux the packages are for, cut to the lines read.
     #[test]

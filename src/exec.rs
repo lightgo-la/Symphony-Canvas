@@ -633,11 +633,21 @@ pub fn render_http_vars(
     inputs: &[InputDoc],
     vars: &[crate::store::RunVar],
 ) -> Result<String, String> {
-    let (head, body) = match spec
-        .split_once("\n\n")
-        .or_else(|| spec.split_once("\r\n\r\n"))
-    {
-        Some((h, b)) => (h, Some(b)),
+    // As `parse_http` reads it: empty lines before the request are none, and a line of
+    // spaces ends the headers too. The body after such a line was filled as headers are, and
+    // a quote in an answer broke its JSON (12-27, B13).
+    let spec = spec.trim_start();
+    let mut at = 0;
+    let gap = spec.split_inclusive('\n').find_map(|line| {
+        let from = at;
+        at += line.len();
+        line.trim().is_empty().then_some((from, at))
+    });
+    let (head, body) = match gap {
+        Some((end, from)) => (
+            spec[..end].trim_end_matches(['\r', '\n']),
+            Some(&spec[from..]),
+        ),
         None => (spec, None),
     };
     let one_line = |s: &str| s.replace(['\r', '\n'], " ");
@@ -788,9 +798,13 @@ pub const MAP_MAX_ITEMS: usize = 100;
 /// (each was a paid model call that answered a heading).
 pub fn split_items(text: &str) -> Vec<String> {
     let t = text.trim();
-    if t.starts_with('[')
-        && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(t)
-    {
+    let list = |t: &str| match serde_json::from_str::<Value>(t) {
+        Ok(Value::Array(items)) if t.starts_with('[') => Some(items),
+        _ => None,
+    };
+    // Asked for JSON, an AI writes it in a code block as often as not: its lines were the
+    // items, brackets and all (12-27, B7).
+    if let Some(items) = list(t).or_else(|| list(only_block(t)?.trim())) {
         return items
             .iter()
             .map(|v| match v {
@@ -813,6 +827,22 @@ pub fn split_items(text: &str) -> Vec<String> {
         .map(|l| marker.replace(l, "").trim().to_string())
         .filter(|l| !l.is_empty())
         .collect()
+}
+
+/// What is in the one code block of `text`; none when there are more.
+fn only_block(text: &str) -> Option<&str> {
+    let mut marks = Vec::new();
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+            marks.push((at, at + line.len()));
+        }
+        at += line.len();
+    }
+    match marks.as_slice() {
+        [(_, from), (to, _)] => Some(&text[*from..*to]),
+        _ => None,
+    }
 }
 
 /// One item's prompt: `{{item}}` and `{{index}}` (1-based) filled; a template without

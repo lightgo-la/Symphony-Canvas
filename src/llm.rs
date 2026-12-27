@@ -787,9 +787,10 @@ fn is_event_stream(resp: &reqwest::blocking::Response) -> bool {
         .is_some_and(|v| v.starts_with("text/event-stream"))
 }
 
-/// Maps a send failure (timeout vs. anything else).
-fn send_error(e: reqwest::Error) -> LlmError {
-    if e.is_timeout() {
+/// Maps a send failure (timeout vs. anything else). An address that nobody answered at in
+/// time was sent nothing: no answer of it was lost, and none is paid for (12-27, B25).
+pub(crate) fn send_error(e: reqwest::Error) -> LlmError {
+    if e.is_timeout() && !e.is_connect() {
         LlmError::Timeout
     } else {
         LlmError::Transport(crate::http::why(&e))

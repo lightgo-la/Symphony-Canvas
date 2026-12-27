@@ -1752,7 +1752,7 @@ impl App {
         });
         ui.label(subtle(t(
             lang,
-            "알람 토큰은 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인, Linux 키링)해 보관합니다. 주소·번호는 평문입니다.",
+            "알람 토큰과 디스코드 웹훅 주소는 이 PC의 사용자 계정으로 암호화(Windows DPAPI, macOS 키체인, Linux 키링)해 보관합니다. 채팅 ID와 번호는 평문입니다.",
         )));
         ui.horizontal(|ui| {
             if theme_button(
@@ -2401,124 +2401,129 @@ impl App {
         {
             kept = keep.iter().filter(|k| **k).count();
             let total = plan.nodes.len();
-            ui.horizontal(|ui| {
-                ui.label(section_title(t(lang, "계획 미리보기")));
-                ui.label(subtle(
-                    t(lang, "{kept}/{total}개 사용")
-                        .replace("{kept}", &kept.to_string())
-                        .replace("{total}", &plan.nodes.len().to_string()),
-                ));
-            });
-            ui.horizontal(|ui| {
-                ui.label(t(lang, "이름:"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut plan.title)
-                        .id_salt(("plan-title", *serial))
-                        .desired_width(240.0)
-                        .hint_text(t(lang, "그룹 제목이 됩니다")),
-                )
-                .own_undo();
-            });
-            if !plan.warnings.is_empty() {
-                egui::CollapsingHeader::new(
-                    egui::RichText::new(
-                        t(lang, "확인할 점 {n}개").replace("{n}", &plan.warnings.len().to_string()),
-                    )
-                    .color(amber),
-                )
-                .id_salt("blueprint-warnings")
-                .default_open(true)
-                .show(ui, |ui| {
-                    for w in &plan.warnings {
-                        let w = crate::i18n::translated(lang, w);
-                        ui.label(egui::RichText::new(format!("• {w}")).color(amber));
-                    }
+            // A plan that is being changed on request comes back whole, in place of this one:
+            // what was written in it meanwhile was gone (12-27, D11).
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(section_title(t(lang, "계획 미리보기")));
+                    ui.label(subtle(
+                        t(lang, "{kept}/{total}개 사용")
+                            .replace("{kept}", &kept.to_string())
+                            .replace("{total}", &plan.nodes.len().to_string()),
+                    ));
                 });
-            }
-            // With nodes left out, the plan that would be added is checked again (numbers as
-            // it would be added).
-            if kept < total {
-                let rest = crate::blueprint::keep_only(plan, keep);
-                let mut notes = rest.warnings.clone();
-                notes.extend(crate::blueprint::check_plan(&rest, env));
-                if !notes.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(t(lang, "이름:"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut plan.title)
+                            .id_salt(("plan-title", *serial))
+                            .desired_width(240.0)
+                            .hint_text(t(lang, "그룹 제목이 됩니다")),
+                    )
+                    .own_undo();
+                });
+                if !plan.warnings.is_empty() {
                     egui::CollapsingHeader::new(
                         egui::RichText::new(
-                            t(lang, "뺀 노드를 반영하면 확인할 점 {n}개")
-                                .replace("{n}", &notes.len().to_string()),
+                            t(lang, "확인할 점 {n}개")
+                                .replace("{n}", &plan.warnings.len().to_string()),
                         )
                         .color(amber),
                     )
-                    .id_salt("blueprint-kept-warnings")
+                    .id_salt("blueprint-warnings")
                     .default_open(true)
                     .show(ui, |ui| {
-                        for w in &notes {
+                        for w in &plan.warnings {
                             let w = crate::i18n::translated(lang, w);
                             ui.label(egui::RichText::new(format!("• {w}")).color(amber));
                         }
                     });
                 }
-            }
-            // Rows out of sight with a known height take their space only: a plan of
-            // hundreds of nodes laid out every row's fields every frame.
-            let view = ui.clip_rect().expand(200.0);
-            let heights = &mut self.blueprint_row_heights;
-            for (i, node) in plan.nodes.iter_mut().enumerate() {
-                let top = ui.cursor().min.y;
-                if let Some(h) = heights.get(&i).copied()
-                    && (top + h < view.min.y || top > view.max.y)
-                {
-                    // Measured with the gap after it, which the space gets again.
-                    let gap = ui.spacing().item_spacing.y;
-                    ui.allocate_space(egui::vec2(ui.available_width(), (h - gap).max(0.0)));
-                    continue;
+                // With nodes left out, the plan that would be added is checked again (numbers as
+                // it would be added).
+                if kept < total {
+                    let rest = crate::blueprint::keep_only(plan, keep);
+                    let mut notes = rest.warnings.clone();
+                    notes.extend(crate::blueprint::check_plan(&rest, env));
+                    if !notes.is_empty() {
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(
+                                t(lang, "뺀 노드를 반영하면 확인할 점 {n}개")
+                                    .replace("{n}", &notes.len().to_string()),
+                            )
+                            .color(amber),
+                        )
+                        .id_salt("blueprint-kept-warnings")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for w in &notes {
+                                let w = crate::i18n::translated(lang, w);
+                                ui.label(egui::RichText::new(format!("• {w}")).color(amber));
+                            }
+                        });
+                    }
                 }
-                ui.horizontal(|ui| {
-                    if let Some(k) = keep.get_mut(i) {
-                        ui.checkbox(k, "")
-                            .on_hover_text(t(lang, "끄면 이 노드를 빼고 앞뒤를 이어 줍니다"));
+                // Rows out of sight with a known height take their space only: a plan of
+                // hundreds of nodes laid out every row's fields every frame.
+                let view = ui.clip_rect().expand(200.0);
+                let heights = &mut self.blueprint_row_heights;
+                for (i, node) in plan.nodes.iter_mut().enumerate() {
+                    let top = ui.cursor().min.y;
+                    if let Some(h) = heights.get(&i).copied()
+                        && (top + h < view.min.y || top > view.max.y)
+                    {
+                        // Measured with the gap after it, which the space gets again.
+                        let gap = ui.spacing().item_spacing.y;
+                        ui.allocate_space(egui::vec2(ui.available_width(), (h - gap).max(0.0)));
+                        continue;
                     }
-                    ui.label(egui::RichText::new(format!("{}.", i + 1)).strong());
-                    ui.add(
-                        egui::TextEdit::singleline(&mut node.title)
-                            .id_salt(("plan-node", *serial, i))
-                            .desired_width(150.0),
-                    )
-                    .own_undo();
-                    ui.label(subtle(t(lang, node.mode.label())));
-                    if !node.inputs.is_empty() {
-                        let from: Vec<String> =
-                            node.inputs.iter().map(|s| (s + 1).to_string()).collect();
-                        ui.label(subtle(format!("← {}", from.join(", "))));
-                    }
-                    if !node.existing_inputs.is_empty() || !node.feeds.is_empty() {
-                        ui.label(subtle(t(lang, "캔버스 연결")))
-                            .on_hover_text(format!(
-                                "← {:?} · → {:?}",
-                                node.existing_inputs, node.feeds
-                            ));
-                    }
-                });
-                egui::CollapsingHeader::new(t(lang, "프롬프트·메모"))
-                    .id_salt(("blueprint-node", i))
-                    .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(k) = keep.get_mut(i) {
+                            ui.checkbox(k, "")
+                                .on_hover_text(t(lang, "끄면 이 노드를 빼고 앞뒤를 이어 줍니다"));
+                        }
+                        ui.label(egui::RichText::new(format!("{}.", i + 1)).strong());
                         ui.add(
-                            egui::TextEdit::multiline(&mut node.prompt)
-                                .id_salt(("plan-prompt", *serial, i))
-                                .desired_rows(3)
-                                .desired_width(f32::INFINITY),
+                            egui::TextEdit::singleline(&mut node.title)
+                                .id_salt(("plan-node", *serial, i))
+                                .desired_width(150.0),
                         )
                         .own_undo();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut node.memo)
-                                .id_salt(("plan-memo", *serial, i))
-                                .desired_width(f32::INFINITY)
-                                .hint_text(t(lang, "메모:")),
-                        )
-                        .own_undo();
+                        ui.label(subtle(t(lang, node.mode.label())));
+                        if !node.inputs.is_empty() {
+                            let from: Vec<String> =
+                                node.inputs.iter().map(|s| (s + 1).to_string()).collect();
+                            ui.label(subtle(format!("← {}", from.join(", "))));
+                        }
+                        if !node.existing_inputs.is_empty() || !node.feeds.is_empty() {
+                            ui.label(subtle(t(lang, "캔버스 연결")))
+                                .on_hover_text(format!(
+                                    "← {:?} · → {:?}",
+                                    node.existing_inputs, node.feeds
+                                ));
+                        }
                     });
-                heights.insert(i, ui.cursor().min.y - top);
-            }
+                    egui::CollapsingHeader::new(t(lang, "프롬프트·메모"))
+                        .id_salt(("blueprint-node", i))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut node.prompt)
+                                    .id_salt(("plan-prompt", *serial, i))
+                                    .desired_rows(3)
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .own_undo();
+                            ui.add(
+                                egui::TextEdit::singleline(&mut node.memo)
+                                    .id_salt(("plan-memo", *serial, i))
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(t(lang, "메모:")),
+                            )
+                            .own_undo();
+                        });
+                    heights.insert(i, ui.cursor().min.y - top);
+                }
+            });
         }
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.blueprint_group, t(lang, "그룹으로 묶기"));
@@ -2584,7 +2589,7 @@ impl App {
         let lang = self.config.lang;
         enum Pick {
             Sample(usize),
-            Load(String, String),
+            Load(usize),
             Delete(String),
             Save,
             Export,
@@ -2592,6 +2597,11 @@ impl App {
         }
         let mut pick = None;
         let saved = self.blueprint_library().clone();
+        // Gone, a plan is on no undo list: it takes two presses (12-27, D10).
+        let sure_for = std::time::Duration::from_secs(4);
+        let armed = self.plan_armed.as_ref();
+        let armed = armed.filter(|(_, at)| at.elapsed() < sure_for);
+        let armed = armed.map(|(name, _)| name.clone());
         let has_preview = self.blueprint_preview.is_some();
         // A request's answer would replace what is loaded now.
         let idle = self.blueprint_job.is_none();
@@ -2641,7 +2651,9 @@ impl App {
                         let right = egui::Layout::right_to_left(egui::Align::Center);
                         let size = egui::vec2(ui.available_width(), 32.0);
                         ui.allocate_ui_with_layout(size, right, |ui| {
-                            if ui.small_button(t(lang, "삭제")).clicked() {
+                            let sure = armed.as_ref() == Some(&s.name);
+                            let label = t(lang, if sure { "정말 지우기" } else { "삭제" });
+                            if ui.small_button(label).clicked() {
                                 pick = Some(Pick::Delete(s.name.clone()));
                             }
                             let left = egui::Layout::top_down(egui::Align::Min);
@@ -2650,7 +2662,7 @@ impl App {
                                     ui.add(egui::Label::new(&s.name).truncate());
                                 });
                                 if row.clicked() {
-                                    pick = Some(Pick::Load(s.name.clone(), s.plan.clone()));
+                                    pick = Some(Pick::Load(i));
                                 }
                             });
                         });
@@ -2683,8 +2695,21 @@ impl App {
         }
         match pick {
             Some(Pick::Sample(i)) => self.load_sample(i),
-            Some(Pick::Load(name, json)) => self.load_blueprint_json(&name, &json),
-            Some(Pick::Delete(name)) => self.delete_saved_blueprint(&name),
+            Some(Pick::Load(i)) => {
+                if let Some(s) = saved.get(i) {
+                    self.load_plan(&s.name, &s.plan, s.foreign);
+                }
+            }
+            Some(Pick::Delete(name)) if armed.as_ref() == Some(&name) => {
+                self.plan_armed = None;
+                self.blueprint_status.clear();
+                self.delete_saved_blueprint(&name);
+            }
+            Some(Pick::Delete(name)) => {
+                self.plan_armed = Some((name, std::time::Instant::now()));
+                self.blueprint_status = t(lang, "한 번 더 누르면 삭제됩니다.").to_string();
+                ui.ctx().request_repaint_after(sure_for);
+            }
             Some(Pick::Save) => self.save_blueprint_preview(),
             Some(Pick::Export) => self.export_blueprint_preview(),
             Some(Pick::Import) => self.import_blueprint_file(),

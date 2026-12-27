@@ -2714,6 +2714,7 @@ mod tests {
             vars: Vec::new(),
             lang,
             form: Some((form_name.clone(), design())),
+            ai: false,
         };
         let input = [crate::exec::InputDoc {
             title: "추출".to_string(),
@@ -3176,5 +3177,18 @@ mod tests {
         assert!(sheet.contains("한빛") && !sheet.contains("{{"), "{sheet}");
         assert!(!sheet.contains('\u{1}'), "{sheet:?}");
         well_formed(&sheet).unwrap();
+    }
+
+    #[test]
+    fn b46_long_words_in_a_formula() {
+        let (Ok(form), Ok(out)) = (std::env::var("B46_FORM"), std::env::var("B46_OUT")) else {
+            return;
+        };
+        let form = std::fs::read(form).unwrap();
+        for n in [100, 300] {
+            let text = format!("{{\"요약\":\"{}\"}}", "가".repeat(n));
+            let made = fill("a.xlsx", &form, &text, &design()).unwrap();
+            std::fs::write(format!("{out}/form{n}.xlsx"), made).unwrap();
+        }
     }
 }

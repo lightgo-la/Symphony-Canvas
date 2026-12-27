@@ -129,7 +129,11 @@ impl Place<'_> {
         let global = self.cfg.provider;
         prop_row(ui, t(lang, "AI"), |ui| {
             let salt = (self.at, self.id);
-            did.changed |= provider_combo(ui, lang, salt, &mut node.provider, global);
+            let mut to = node.provider;
+            if provider_combo(ui, lang, salt, &mut to, global) {
+                node.set_provider(to, global);
+                did.changed = true;
+            }
         });
         // A sub-canvas hands on its AI alone, to the cards in it that pick none.
         if !node.mode.asks_model() {

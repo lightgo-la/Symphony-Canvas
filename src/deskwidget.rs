@@ -76,7 +76,7 @@ pub(crate) enum End {
 /// A question asked in the widget, and what came of it.
 #[derive(Clone, Debug)]
 pub(crate) struct Talk {
-    id: u64,
+    pub(crate) id: u64,
     pub(crate) ask: String,
     pub(crate) answer: String,
     pub(crate) end: End,
@@ -144,6 +144,9 @@ pub(crate) struct Widget {
     focus: u8,
     /// The answer on show, taken apart: once for each text.
     read: Option<(u64, Vec<Block>)>,
+    /// The card last typed in here, and the undo step those letters went into: its number,
+    /// and how many there were with it.
+    typed: Option<(usize, u64, usize)>,
     /// Enter was pressed; it is sent a frame later, with what the input method still held.
     due: bool,
     /// The run asks something in the big window: that is brought back.
@@ -183,9 +186,62 @@ fn sized(size: Option<[f32; 2]>) -> [f32; 2] {
     ]
 }
 
-/// The top right of a screen of `monitor` points.
-fn corner_of(monitor: egui::Vec2, size: [f32; 2]) -> [f32; 2] {
-    [(monitor.x - size[0] - 24.0).max(0.0), 72.0]
+/// The top right of a screen. One to the left of the main one, or over it, has negative
+/// places (12-27, D1).
+fn corner_of(screen: Rect, size: [f32; 2]) -> [f32; 2] {
+    [
+        (screen.max.x - size[0] - 24.0).max(screen.min.x),
+        screen.min.y + 72.0,
+    ]
+}
+
+/// The screen the big window is on, in points; none while nothing is known of it.
+fn screen_of(ctx: &egui::Context) -> Option<Rect> {
+    let points = ctx.pixels_per_point();
+    let (window, monitor) = ctx.input(|i| {
+        let v = i.viewport();
+        (v.outer_rect, v.monitor_size)
+    });
+    let first = monitor.map(|m| Rect::from_min_size(egui::Pos2::ZERO, m));
+    let Some(window) = window else {
+        return first;
+    };
+    let at = window.center();
+    // Where a screen starts is not known everywhere: the window itself is on one.
+    work_area([at.x, at.y], points)
+        .or(first.filter(|s| s.contains(at)))
+        .or(Some(window))
+}
+
+/// The screen at a point without its taskbar; the main one for a point on none.
+#[cfg(windows)]
+fn work_area(at: [f32; 2], points: f32) -> Option<Rect> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    };
+    let point = POINT {
+        x: (at[0] * points) as i32,
+        y: (at[1] * points) as i32,
+    };
+    // SAFETY: a plain struct of numbers, for which zeros are valid.
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    // SAFETY: `info` is there for the call and says its own size.
+    let known = unsafe {
+        GetMonitorInfoW(
+            MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY),
+            &raw mut info,
+        )
+    };
+    let r = info.rcWork;
+    let at = |x: i32, y: i32| egui::pos2(x as f32 / points, y as f32 / points);
+    (known != 0).then(|| Rect::from_min_max(at(r.left, r.top), at(r.right, r.bottom)))
+}
+
+#[cfg(not(windows))]
+fn work_area(_: [f32; 2], _: f32) -> Option<Rect> {
+    None
 }
 
 #[cfg(windows)]
@@ -526,7 +582,7 @@ impl App {
     }
 
     /// Puts a question and its answer on the canvas as a card.
-    fn keep_widget_talk(&mut self, id: u64) {
+    pub(crate) fn keep_widget_talk(&mut self, id: u64) {
         let Some(talk) = self.widget.talks.iter_mut().find(|w| w.id == id) else {
             return;
         };
@@ -537,6 +593,10 @@ impl App {
         let own = self.config.provider;
         if let Some(n) = self.nodes.last_mut() {
             n.output = talk.answer;
+            // Its answer is what the card is for (it was one with the answer hidden), and
+            // who wrote it decides where it may go (12-27, A5, C3).
+            n.set_view(crate::node::CardView::Whole);
+            n.made_by = Some(talk.provider);
             n.provider = (talk.provider != own).then_some(talk.provider);
             n.last_usage = talk.usage;
             n.last_cost = talk.cost;
@@ -561,9 +621,8 @@ impl App {
             let points = ctx.pixels_per_point();
             let left = self.config.widget.at;
             let left = left.filter(|at| reachable(*at, size, |p| on_a_screen(p, points)));
-            let monitor = ctx.input(|i| i.viewport().monitor_size);
             Start {
-                at: left.or(monitor.map(|m| corner_of(m, size))),
+                at: left.or_else(|| Some(corner_of(screen_of(ctx)?, size))),
                 size,
                 active: called,
             }
@@ -605,7 +664,8 @@ impl App {
                     vctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     vctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
-                if vctx.input(|i| i.viewport().close_requested()) {
+                let closed = vctx.input(|i| i.viewport().close_requested());
+                if closed || self.widget_key(vctx) {
                     acts.push(Act::Close);
                 }
             }
@@ -616,6 +676,29 @@ impl App {
                 put_big_away(vctx, false);
             }
         });
+    }
+
+    /// Whether its own key was pressed in its window. Keys go to the window that has them,
+    /// and the big one's commands never saw it: F9 opened it and did not close it (12-27,
+    /// C1).
+    pub(crate) fn widget_key(&mut self, ctx: &egui::Context) -> bool {
+        self.keys.map.follow(&self.config.keymap);
+        let map = &self.keys.map;
+        let is_it = |e: &egui::Event| match e {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } => {
+                let chord = crate::commands::Chord::pressed(*key, *modifiers);
+                let spec = map.command_of(chord).filter(|_| !chord.is_plain());
+                spec.is_some_and(|s| s.cmd == crate::commands::Cmd::Widget)
+            }
+            _ => false,
+        };
+        ctx.input(|i| i.events.iter().any(is_it))
     }
 
     /// It has no frame of the system's: its border is taken hold of here.
@@ -878,6 +961,7 @@ impl App {
             })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let before = at.map(|at| self.nodes[at].prompt.clone());
                 let text = match at {
                     Some(at) => &mut self.nodes[at].prompt,
                     None => &mut self.widget.draft,
@@ -907,11 +991,23 @@ impl App {
                     resp.request_focus();
                     ui.ctx().request_repaint();
                 }
-                if at.is_some() {
+                if let (Some(at), Some(before)) = (at, before) {
                     // What is typed in a card's prompt is one step to undo. Asked after the focus
                     // is given: a frame later it is no longer new.
+                    let armed = self.focus_snap.is_some() || resp.gained_focus();
                     self.settle_text_undo(resp.gained_focus(), resp.changed());
                     if resp.changed() {
+                        let id = self.nodes[at].id;
+                        let here = |app: &App| Some((id, app.undo_serial, app.undo.len()));
+                        // The box keeps its cursor while the canvas in the other window makes
+                        // a step: what is typed after that is one of its own (12-27, C4).
+                        if !armed && self.widget.typed != here(self) {
+                            let now = std::mem::replace(&mut self.nodes[at].prompt, before);
+                            let snap = self.snap_here();
+                            self.nodes[at].prompt = now;
+                            self.push_snap(snap);
+                        }
+                        self.widget.typed = here(self);
                         self.mark_dirty();
                     }
                 }
@@ -1144,8 +1240,29 @@ mod tests {
         assert!(!reachable([100.0, -200.0], size, one_screen));
         assert!(!reachable([2400.0, 100.0], size, one_screen));
         assert!(!reachable([f32::NAN, 0.0], size, |_| true));
-        assert_eq!(corner_of(vec2(1920.0, 1080.0), size), [1536.0, 72.0]);
-        assert_eq!(corner_of(vec2(300.0, 200.0), size), [0.0, 72.0]);
+        let screen = |x: f32, y: f32, w: f32, h: f32| {
+            Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+        };
+        let main = screen(0.0, 0.0, 1920.0, 1080.0);
+        assert_eq!(corner_of(main, size), [1536.0, 72.0]);
+        assert_eq!(corner_of(screen(0.0, 0.0, 300.0, 200.0), size), [0.0, 72.0]);
+        // On the screen the big window is on, wherever that is (12-27, D1).
+        let left = screen(-2560.0, -200.0, 2560.0, 1440.0);
+        assert_eq!(corner_of(left, size), [-384.0, -128.0]);
+        let ctx = egui::Context::default();
+        let on = |window: Option<Rect>| {
+            let mut input = egui::RawInput::default();
+            let v = input.viewports.entry(ViewportId::ROOT).or_default();
+            v.monitor_size = Some(main.size());
+            v.outer_rect = window;
+            let mut got = None;
+            crate::theme::test_pass(&ctx, input, |c| got = screen_of(c));
+            got.expect("a screen")
+        };
+        assert_eq!(on(None), main);
+        // One that is on no screen here still gets a place a screen has.
+        let far = on(Some(screen(-90_000.0, 0.0, 800.0, 600.0)));
+        assert!(far.width() > 0.0 && far.height() > 0.0);
         assert_eq!(sized(None), SIZE);
         assert_eq!(sized(Some([10.0, 1e9])), [MIN[0], MOST[1]]);
         assert_eq!(sized(Some([f32::INFINITY, 400.0])), SIZE);
