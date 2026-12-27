@@ -438,6 +438,27 @@ impl NodeMode {
         self.traits().outside
     }
 
+    /// Its answer can rest on facts of today, so its AI may ask for a web search
+    /// (`autoweb`). Not one that works on the text it is given, nor one with a search or a
+    /// form of its own.
+    pub(crate) fn may_look_up(self) -> bool {
+        matches!(
+            self,
+            Self::Normal
+                | Self::Bullets
+                | Self::Table
+                | Self::Expand
+                | Self::Critique
+                | Self::Questions
+                | Self::WriteCode
+                | Self::Email
+                | Self::Sns
+                | Self::Plan
+                | Self::ProsCons
+                | Self::Eli5
+        )
+    }
+
     /// Takes a run slot: work that goes out (a model, the web, a process), not a local step
     /// or a person. HTTP and notify go out too: 500 of them in parallel were 500 requests
     /// (or messages) at once.

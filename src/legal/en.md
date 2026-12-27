@@ -46,6 +46,7 @@ These notes say what to know when you use the app. They are not legal advice. Th
 ## Searching and reading the web
 
 - The app follows a site's robots.txt when it reads pages. When you publish what was read, name the source and keep to the site's terms.
+- With a search API that has a key, search words written by the AI go to that company by themselves when an answer needs current facts, also when the AI runs on this PC (Ollama). You can turn this off in Settings → Web and files.
 - DuckDuckGo searches read its results page; there is no official API. For work or many searches, use a search API with a key.
 - Brave's terms do not allow storing its search results or using them to train AI models. What a "Web search" node finds is saved with the canvas, so use another search for results you keep.
 - Serper is not affiliated with Google; it collects Google's search results and sends them. The rights in what is found belong to those sites.

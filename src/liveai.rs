@@ -1341,7 +1341,7 @@ pub(crate) fn best_passages(page: &str, terms: &HashSet<(char, char)>, k: usize)
 }
 
 /// The sources as the model reads them.
-fn sources_block(sources: &[Source]) -> String {
+pub(crate) fn sources_block(sources: &[Source]) -> String {
     sources
         .iter()
         .enumerate()
@@ -1384,6 +1384,25 @@ const NARROW: Limits = Limits {
     sources: CLAIM_SOURCES,
     pages: 1,
 };
+/// A question on a card or in the widget (`autoweb`).
+const ASKED: Limits = Limits {
+    sources: 6,
+    pages: 3,
+};
+
+/// What the settings' search API finds for `queries`, with the best pages read.
+pub(crate) fn sources_for(
+    cfg: &crate::store::AppConfig,
+    queries: Vec<String>,
+    cancel: &AtomicBool,
+) -> Result<Vec<Source>, String> {
+    let block = ground::parse_domains(&cfg.live_ai_block);
+    let web = Web {
+        search: &|q| search_web(cfg, q),
+        fetch: &|url| fetch_page(url, &block),
+    };
+    gather(&web, &outgoing_queries(queries, ""), &block, ASKED, cancel)
+}
 
 /// Searches, keeps the hits the policy allows, reads the best pages and keeps their best
 /// passages.

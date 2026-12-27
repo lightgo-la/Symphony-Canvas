@@ -23,7 +23,7 @@ impl Desk {
         d
     }
 
-    fn names(&mut self) -> Vec<String> {
+    pub(super) fn names(&mut self) -> Vec<String> {
         let names = std::cell::RefCell::new(Vec::new());
         all_widgets(&mut self.app, &mut self.frame, &self.ctx, |n| {
             let name = n.label().or(n.value()).unwrap_or_default();
@@ -33,15 +33,15 @@ impl Desk {
         names.into_inner()
     }
 
-    fn events(&mut self, events: Vec<egui::Event>) {
+    pub(super) fn events(&mut self, events: Vec<egui::Event>) {
         run_frame(&mut self.app, &mut self.frame, &self.ctx, events);
     }
 
-    fn write(&mut self, text: &str) {
+    pub(super) fn write(&mut self, text: &str) {
         self.events(vec![egui::Event::Text(text.into())]);
     }
 
-    fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+    pub(super) fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
         let press = |pressed| egui::Event::Key {
             key,
             physical_key: None,
@@ -53,12 +53,12 @@ impl Desk {
     }
 
     /// Enter: it is sent a frame later.
-    fn enter(&mut self) {
+    pub(super) fn enter(&mut self) {
         self.key(egui::Key::Enter, egui::Modifiers::NONE);
         self.events(vec![]);
     }
 
-    fn until(&mut self, what: &str, done: impl Fn(&App) -> bool) {
+    pub(super) fn until(&mut self, what: &str, done: impl Fn(&App) -> bool) {
         let end = std::time::Instant::now() + Duration::from_secs(20);
         while !done(&self.app) {
             assert!(std::time::Instant::now() < end, "never {what}");
@@ -68,7 +68,7 @@ impl Desk {
         self.idle();
     }
 
-    fn asked(&mut self, text: &str) {
+    pub(super) fn asked(&mut self, text: &str) {
         self.write(text);
         self.enter();
         assert!(self.app.widget_asks(), "{}", self.app.widget.note);

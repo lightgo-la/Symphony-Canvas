@@ -3392,11 +3392,18 @@ impl App {
     /// Why a request is not sent: with an answer of `answer` tokens it would take more than
     /// one run may.
     pub(crate) fn past_budget(&self, req: &LlmRequest, answer: u64) -> Option<String> {
-        let rough = crate::estimate::rough_tokens;
+        self.past_budget_with(req, 0, answer)
+    }
+
+    /// `past_budget`, with `more` tokens sent beside the request's own.
+    pub(crate) fn past_budget_with(
+        &self,
+        req: &LlmRequest,
+        more: u64,
+        answer: u64,
+    ) -> Option<String> {
         let expected = Usage {
-            input: rough(&req.system)
-                + rough(&req.prompt)
-                + req.context.iter().map(|b| rough(&b.text)).sum::<u64>(),
+            input: crate::estimate::rough_input(req) + more,
             output: answer,
             calls: 1,
             ..Usage::default()

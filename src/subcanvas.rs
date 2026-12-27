@@ -283,6 +283,8 @@ struct Answer {
     cost: Option<f64>,
     /// An agent whose tools may have changed something (`agent::AgentResult::acted`).
     acted: bool,
+    /// It stands on pages of the web its AI had searched (`autoweb`).
+    searched: bool,
 }
 
 /// What a node is given when it starts, read off the canvas by the loop that runs it: its
@@ -879,6 +881,12 @@ impl<'env> Run<'env> {
                     self.acted.insert(id);
                 }
                 self.put(id, answer.text);
+                // A step after it that runs code or sends it out looks at this.
+                if node.mode.calls_provider()
+                    && let Some(n) = self.nodes.iter_mut().find(|n| n.id == id)
+                {
+                    n.outside_output = answer.searched;
+                }
                 if let Some(rounds) = self.judging(id) {
                     rounds.better = true;
                 }
@@ -1481,6 +1489,7 @@ fn answered(result: JobResult) -> Result<Answer, JobError> {
             model,
             cost,
             acted: false,
+            searched: false,
         }),
         JobResult::Error(e) => Err(e),
     }
@@ -1654,8 +1663,8 @@ fn ask_model(
     let mut context = given.context.clone();
     let direct = &given.direct;
     // An answer lost to thinking is asked for once more, as on the canvas.
-    let call = |req: &LlmRequest| -> Result<Answer, JobError> {
-        let out = crate::llm::full_retrying(&*client, req).map_err(JobError::from)?;
+    let ask = |client: &dyn LlmClient, req: &LlmRequest| -> Result<Answer, JobError> {
+        let out = crate::llm::full_retrying(client, req).map_err(JobError::from)?;
         Ok(Answer {
             text: out.text,
             usage: out.usage,
@@ -1663,6 +1672,7 @@ fn ask_model(
             ..Answer::default()
         })
     };
+    let call = |req: &LlmRequest| ask(&*client, req);
     match node.mode {
         NodeMode::KnowledgeAnswer => {
             let prep = runner.skills_of(node, provider)?;
@@ -1818,6 +1828,19 @@ fn ask_model(
             if let Some(video) = video {
                 return watched(&video, req, call, cancel);
             }
+            if mode.may_look_up() && crate::autoweb::is_on(cfg, provider) {
+                let found = AtomicBool::new(false);
+                let searching = crate::autoweb::Searching {
+                    inner: &*client,
+                    cfg,
+                    stop: cancel,
+                    found: &found,
+                    say: &|_| {},
+                };
+                let mut answer = ask(&searching, &req)?;
+                answer.searched = found.load(Ordering::Relaxed);
+                return Ok(answer);
+            }
             let mut answer = call(&req)?;
             if extract {
                 answer.text = crate::exec::json_answer(&answer.text)
@@ -1844,6 +1867,7 @@ fn watched(
             model,
             cost: None,
             acted: false,
+            searched: false,
         },
         None => call(&req).map_err(|e| given.paid.before(e, &req.model))?,
     };
@@ -1944,6 +1968,7 @@ fn run_agent(
                 model: req.model.clone(),
                 cost: None,
                 acted: done.acted,
+                searched: false,
             })
         }
         Err(e) => Err(JobError::from_agent(*e)),
@@ -2000,6 +2025,7 @@ fn nested(
             model: out.model,
             cost: out.cost,
             acted: false,
+            searched: false,
         }),
         Err(e) => Err(e.into_job_error()),
     }
@@ -3144,6 +3170,54 @@ pub(crate) mod tests {
             .err()
             .unwrap();
         assert!(!e.contains("외부 글"), "{e}");
+    }
+
+    /// A node of a sub-canvas has the web searched as one of the canvas does, and what comes
+    /// of it is outside text there: the step after it that sends it out does not run.
+    #[test]
+    fn a_node_of_a_sub_canvas_is_searched_for() {
+        struct Asks(Mutex<usize>);
+        impl LlmClient for Asks {
+            fn name(&self) -> &str {
+                "asks"
+            }
+            fn generate(&self, req: &LlmRequest) -> Result<String, crate::llm::LlmError> {
+                *self.0.lock().unwrap() += 1;
+                let looked = req.context.iter().any(|b| b.source == "web:search");
+                Ok(match looked {
+                    true => "1,480원 [1]",
+                    false if req.system.contains("<<WEB_SEARCH:") => "<<WEB_SEARCH: 환율>>",
+                    false => "모름",
+                }
+                .to_string())
+            }
+        }
+        let ai = Arc::new(Asks(Mutex::default()));
+        let client: Arc<dyn LlmClient> = ai.clone();
+        let mut r = runner();
+        r.default_provider = Provider::Claude;
+        r.clients.insert(Provider::Claude, client);
+        r.cfg.search_provider = crate::web::SearchProvider::Tavily;
+        r.cfg.tavily_key = "k".into();
+        let ask = || node(1, NodeMode::Normal, "환율은?", &[]);
+        let run = |r: &SubRunner, nodes| run_sub(r, nodes, "", &AtomicBool::new(false), &|_, _| {});
+        let out = run(&r, vec![ask()]).unwrap().text;
+        assert!(out.starts_with("1,480원 [1]\n\n출처:\n1. "), "{out}");
+        assert_eq!(*ai.0.lock().unwrap(), 2);
+        let post = node(
+            2,
+            NodeMode::Http,
+            "POST http://127.0.0.1:9/x\n\n{{1}}",
+            &[1],
+        );
+        let e = run(&r, vec![ask(), post.clone()]).err().unwrap();
+        assert!(e.contains("외부 글"), "{e}");
+        r.cfg.auto_web = false;
+        assert_eq!(run(&r, vec![ask()]).unwrap().text, "모름");
+        let mut post = post;
+        post.auto_retries = Some(0);
+        let e = run(&r, vec![ask(), post]).err().unwrap();
+        assert!(!e.contains("외부 글"), "control: {e}");
     }
 
     /// R15: a sub-canvas that fails after a paid call still says what that call used and

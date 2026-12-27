@@ -21,6 +21,17 @@ pub fn rough_tokens(text: &str) -> u64 {
     ascii.div_ceil(4) + other
 }
 
+/// Tokens a request will roughly be sent as.
+pub fn rough_input(req: &crate::llm::LlmRequest) -> u64 {
+    rough_tokens(&req.system)
+        + rough_tokens(&req.prompt)
+        + req
+            .context
+            .iter()
+            .map(|b| rough_tokens(&b.text))
+            .sum::<u64>()
+}
+
 /// Characters a token of `rough_tokens` stands for in these texts.
 pub fn chars_a_token<'a>(texts: impl Iterator<Item = &'a str>) -> f64 {
     let (chars, tokens) = texts.fold((0, 0), |(chars, tokens), text| {

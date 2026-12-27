@@ -15,6 +15,7 @@ mod askui;
 mod assist;
 mod assistui;
 mod attach;
+mod autoweb;
 mod blueprint;
 #[cfg(test)]
 mod bugs1222;

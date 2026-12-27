@@ -15,7 +15,7 @@ use crate::assistui::{line, mark_line, send_button, turning};
 use crate::filegen::Block;
 use crate::gui::{Icon, icon_button, paint_icon};
 use crate::i18n::t;
-use crate::llm::{LlmError, LlmOutput, LlmRequest, Usage};
+use crate::llm::{LlmClient, LlmError, LlmOutput, LlmRequest, Usage};
 use crate::node::NodeMode;
 use crate::state::App;
 use crate::store::Provider;
@@ -86,6 +86,8 @@ pub(crate) struct Talk {
     pub(crate) cost: Option<f64>,
     /// What it used is reckoned, not told by the service (it was stopped).
     estimated: bool,
+    /// It stands on pages of the web (`autoweb`).
+    searched: bool,
     /// It is a card of the canvas already.
     kept: bool,
 }
@@ -95,6 +97,7 @@ struct Answered {
     out: Result<LlmOutput, LlmError>,
     usage: Option<Usage>,
     estimated: bool,
+    searched: bool,
 }
 
 struct Job {
@@ -107,6 +110,8 @@ struct Job {
     started: Instant,
     timeout: Duration,
     heard: Arc<crate::retry::Heard>,
+    /// The web is being searched for it right now.
+    looking: Arc<AtomicBool>,
 }
 
 impl Drop for Job {
@@ -307,6 +312,22 @@ fn put_big_away(ctx: &egui::Context, away: bool) {
     }
 }
 
+/// Ctrl+Enter (or Cmd+Enter), held down or not: it runs what is in the box once.
+fn ctrl_enter(i: &egui::InputState) -> bool {
+    i.events.iter().any(|e| {
+        matches!(
+            e,
+            egui::Event::Key {
+                key: Key::Enter,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if modifiers.command && !modifiers.shift && !modifiers.alt
+        )
+    })
+}
+
 fn hash_of(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -432,16 +453,38 @@ impl App {
         }
         let limit = crate::llm::with_retry_room(&req, self.timeout());
         let client = self.client_for(provider);
+        let web = self.auto_web(provider, &req);
         let partial = Arc::new(Mutex::new(String::new()));
         let cancel = Arc::new(AtomicBool::new(false));
+        let looking = Arc::new(AtomicBool::new(false));
         let heard = crate::retry::Heard::new();
         let (tx, rx) = mpsc::channel();
         let (live, stop, news) = (partial.clone(), cancel.clone(), Arc::clone(&heard));
+        let looks = Arc::clone(&looking);
         let work = move || {
             crate::retry::listen(&news);
             let (mut usage, mut estimated) = (None, false);
+            let found = AtomicBool::new(false);
+            let on_search = |begins: bool| {
+                looks.store(begins, Ordering::Relaxed);
+                // What it said before it asked for a search is no part of the answer.
+                if let Ok(mut text) = live.lock() {
+                    text.clear();
+                }
+            };
+            let searching = web.as_ref().map(|cfg| crate::autoweb::Searching {
+                inner: client.as_ref(),
+                cfg,
+                stop: &stop,
+                found: &found,
+                say: &on_search,
+            });
+            let client: &dyn LlmClient = match &searching {
+                Some(searching) => searching,
+                None => client.as_ref(),
+            };
             let out = crate::liveai::stream_or_why(
-                client.as_ref(),
+                client,
                 &req,
                 Some(&live),
                 &stop,
@@ -452,6 +495,7 @@ impl App {
                 out,
                 usage,
                 estimated,
+                searched: found.load(Ordering::Relaxed),
             });
         };
         let thread = std::thread::Builder::new().name("job-widget".to_string());
@@ -470,6 +514,7 @@ impl App {
             usage: None,
             cost: None,
             estimated: false,
+            searched: false,
             kept: false,
         });
         let past = self.widget.talks.len().saturating_sub(KEPT);
@@ -483,6 +528,7 @@ impl App {
             started: Instant::now(),
             timeout: limit,
             heard,
+            looking,
         });
     }
 
@@ -558,6 +604,7 @@ impl App {
                 out: Err(LlmError::Transport("작업이 중단됨".to_string())),
                 usage: None,
                 estimated: false,
+                searched: false,
             },
         };
         self.bill_widget(job.talk, &answered);
@@ -565,6 +612,7 @@ impl App {
         let Some(talk) = self.widget.talks.iter_mut().find(|w| w.id == job.talk) else {
             return;
         };
+        talk.searched = answered.searched;
         match answered.out {
             Ok(out) => {
                 talk.answer = crate::liveai::with_cut_note(out, lang);
@@ -597,6 +645,7 @@ impl App {
             // who wrote it decides where it may go (12-27, A5, C3).
             n.set_view(crate::node::CardView::Whole);
             n.made_by = Some(talk.provider);
+            n.outside_output = talk.searched;
             n.provider = (talk.provider != own).then_some(talk.provider);
             n.last_usage = talk.usage;
             n.last_cost = talk.cost;
@@ -1012,6 +1061,12 @@ impl App {
                     }
                 }
                 let enter = resp.has_focus() && ui.input(crate::assistui::plain_enter);
+                // Ctrl+Enter runs it from anywhere in its window. Inside the big one those
+                // keys are the canvas's.
+                let own_window = !ui.ctx().embed_viewports();
+                let from_here =
+                    resp.has_focus() || (own_window && !egui::Popup::is_any_open(ui.ctx()));
+                let enter = enter || (from_here && ui.input(ctrl_enter));
                 if enter && !busy {
                     self.widget.due = true;
                     ui.ctx().request_repaint();
@@ -1029,7 +1084,15 @@ impl App {
                     acts.push(Act::Go);
                 }
                 ui.horizontal(|ui| {
-                    let keys = subtle(t(lang, "Enter 실행 · Shift+Enter 줄 바꿈"));
+                    // Its own keys, put in here: named in the text, they were shown as what the
+                    // person made of the canvas's keys of that name.
+                    let shown = |keys| crate::commands::Chord::parse(keys).map(|c| c.shown());
+                    let ctrl = shown("Ctrl+Enter").unwrap_or_default();
+                    let shift = shown("Shift+Enter").unwrap_or_default();
+                    let keys = t(lang, "{run} 실행 · {line} 줄 바꿈")
+                        .replace("{run}", &format!("Enter·{ctrl}"))
+                        .replace("{line}", &shift);
+                    let keys = subtle(keys);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if busy {
                             if send_button(ui, pal, Icon::Stop, t(lang, "중지"), true).clicked() {
@@ -1064,6 +1127,8 @@ impl App {
             Some(id) => self.pending.get(&id).map(|job| job.started),
             None => self.widget.job.as_ref().map(|job| job.started),
         };
+        let job = self.widget.job.as_ref().filter(|_| card.is_none());
+        let looking = job.is_some_and(|job| job.looking.load(Ordering::Relaxed));
         let shown = self.widget.shown.min(self.widget.talks.len().max(1) - 1);
         let talk = self.widget.talks.get(shown).filter(|_| card.is_none());
         let node = card.and_then(|id| self.nodes.iter().find(|n| n.id == id));
@@ -1120,7 +1185,12 @@ impl App {
                         let spent = since.map(|s| s.elapsed()).unwrap_or_default();
                         turning(ui.painter(), r.center(), 6.0, spent, line(pal));
                         let secs = format!("{}{}", spent.as_secs(), t(lang, "초"));
-                        ui.label(subtle(format!("{} · {secs}", t(lang, "실행 중"))));
+                        let what = if looking {
+                            t(lang, "웹에서 근거를 찾는 중…")
+                        } else {
+                            t(lang, "실행 중")
+                        };
+                        ui.label(subtle(format!("{what} · {secs}")));
                     });
                 } else {
                     match talk.as_ref().map(|talk| &talk.end) {
@@ -1266,6 +1336,53 @@ mod tests {
         assert_eq!(sized(None), SIZE);
         assert_eq!(sized(Some([10.0, 1e9])), [MIN[0], MOST[1]]);
         assert_eq!(sized(Some([f32::INFINITY, 400.0])), SIZE);
+    }
+
+    /// In its own window Ctrl+Enter runs what is written with the keyboard nowhere in it (an
+    /// answer was just clicked); Enter needs the box. Inside the big window it is not taken
+    /// from the canvas, and a menu that is open keeps its keys.
+    #[test]
+    fn ctrl_enter_works_anywhere_in_its_own_window() {
+        let goes = |embedded: bool, modifiers: egui::Modifiers, menu: bool| {
+            let ctx = egui::Context::default();
+            let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+            app.config.provider = Provider::Mock;
+            app.widget.draft = "물음".into();
+            ctx.set_embed_viewports(embedded);
+            let key = |repeat| egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat,
+                modifiers,
+            };
+            let mut runs = 0;
+            // Pressed and held down: once.
+            for events in [vec![], vec![key(false)], vec![key(true)], vec![], vec![]] {
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(SIZE[0], SIZE[1]));
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    if menu {
+                        egui::Popup::open_id(ui.ctx(), egui::Id::unique("a menu"));
+                    }
+                    let mut acts = Vec::new();
+                    app.widget_body(ui, &palette(app.config.theme), &mut acts);
+                    runs += acts.iter().filter(|a| matches!(a, Act::Go)).count();
+                });
+                out.textures_delta.clear();
+            }
+            runs
+        };
+        let (ctrl, none) = (egui::Modifiers::COMMAND, egui::Modifiers::NONE);
+        assert_eq!(goes(false, ctrl, false), 1);
+        assert_eq!(goes(false, none, false), 0, "Enter by itself");
+        assert_eq!(goes(false, ctrl | egui::Modifiers::ALT, false), 0);
+        assert_eq!(goes(true, ctrl, false), 0, "in the big window");
+        assert_eq!(goes(false, ctrl, true), 0, "a menu is open");
     }
 
     #[test]

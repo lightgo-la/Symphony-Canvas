@@ -565,6 +565,7 @@ impl App {
 #[cfg(test)]
 pub(crate) mod tests {
     mod assistant;
+    mod autoweb1227;
     mod bug1227;
     mod bugs1222;
     mod canvas_images;

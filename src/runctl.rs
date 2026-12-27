@@ -218,6 +218,8 @@ pub(crate) struct RunCtl {
     pub(crate) tool_waits: HashSet<usize>,
     /// When a running node's answer last said anything (see `retry::out_of_time`).
     pub(crate) heard: HashMap<usize, std::sync::Arc<crate::retry::Heard>>,
+    /// Nodes whose AI may have the web searched, and whether it did (`autoweb`).
+    pub(crate) searched: HashMap<usize, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// What the node's earlier tries of its current run used (a failed agent's steps, an
     /// answer lost to thinking): added to the try that ends it. Set on the card by the
     /// try that ended it alone, a retry or a fallback took the cost of the others out of

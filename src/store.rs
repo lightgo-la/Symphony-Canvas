@@ -585,6 +585,10 @@ pub struct AppConfig {
     /// The live results' AI (summary, insight, remark, report) searches the web for sources.
     #[serde(default = "default_true")]
     pub live_ai_web: bool,
+    /// An AI asked on a card or in the widget has the web searched when its answer needs it.
+    /// Only with a search API that has a key (`autoweb::is_on`).
+    #[serde(default = "default_true")]
+    pub auto_web: bool,
     /// Claude and Gemini search the web themselves for it instead of the app.
     #[serde(default)]
     pub live_ai_native: bool,
@@ -777,6 +781,12 @@ impl AppConfig {
         }
     }
 
+    /// Whether the search API's key is there: typed, saved, or in its environment variable.
+    pub fn has_search_key(&self) -> bool {
+        !self.search_key().trim().is_empty()
+            || std::env::var(self.search_provider.key_env()).is_ok_and(|k| !k.trim().is_empty())
+    }
+
     pub fn search_key_mut(&mut self) -> Option<&mut String> {
         match self.search_provider {
             crate::web::SearchProvider::DuckDuckGo => None,
@@ -891,6 +901,7 @@ impl Default for AppConfig {
             crawl_max_pages: default_crawl_pages(),
             crawl_allow_private: false,
             live_ai_web: true,
+            auto_web: true,
             live_ai_native: false,
             live_ai_auto: false,
             live_ai_block: String::new(),
@@ -3476,6 +3487,7 @@ mod tests {
             "crawl_depth",
             "crawl_max_pages",
             "live_ai_web",
+            "auto_web",
             "live_ai_native",
             "live_ai_auto",
             "live_ai_block",

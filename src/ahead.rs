@@ -166,10 +166,7 @@ impl App {
         match need {
             Need::Ai(p) => self.provider_ready(p),
             Need::Speech(e) => self.stt_ready(e),
-            Need::Search(s) => {
-                !self.config.search_key().trim().is_empty()
-                    || std::env::var(s.key_env()).is_ok_and(|k| !k.trim().is_empty())
-            }
+            Need::Search(_) => self.config.has_search_key(),
         }
     }
 

@@ -2336,6 +2336,14 @@ impl App {
         }
         // The rest of a cut answer: the same request, what was written so far with it.
         let from = (self.write_on_for.take() == Some(node_id)).then(|| node.output.clone());
+        // A caller's values are not searched for unseen (see `hold_reason`).
+        let callers = self.config.outside_text_gate
+            && !node.trust_inputs
+            && (self.runctl.caller_filled == Some(node_id)
+                || self.uses_caller_vars(&node.prompt, &node.system));
+        let web = (node.mode.may_look_up() && from.is_none() && !callers)
+            .then(|| self.auto_web(self.node_provider(node), &req))
+            .flatten();
         if let Some(from) = &from {
             let kept = crate::writeon::kept_part(from);
             req.prompt.push_str(&crate::writeon::request(kept));
@@ -2345,7 +2353,9 @@ impl App {
         let title = node.title.clone();
         let limit = self.node_timeout(node);
         let strict = node.timeout_secs.is_some();
-        let client_name = client.name().to_string();
+        let writing = t(lang, "노드 '{title}' 생성 중…({client_name})")
+            .replace("{title}", &title)
+            .replace("{client_name}", client.name());
         let files = node.attachments.clone();
         let data = data_job(node, &self.nodes);
         let provider = self.node_provider(node);
@@ -2369,6 +2379,15 @@ impl App {
         // the answer is still coming.
         let heard = (!strict).then(crate::retry::Heard::new);
         let news = heard.clone();
+        let searched = Arc::new(AtomicBool::new(false));
+        match &web {
+            Some(_) => self.runctl.searched.insert(node_id, Arc::clone(&searched)),
+            None => self.runctl.searched.remove(&node_id),
+        };
+        let status = (
+            t(lang, "노드 '{title}' 웹 검색 중…").replace("{title}", &title),
+            writing.clone(),
+        );
         let rx = spawn_job(format!("job-generate-{node_id}"), move || {
             if let Some(news) = &news {
                 crate::retry::listen(news);
@@ -2409,8 +2428,26 @@ impl App {
                 }
                 true
             };
+            let on_search = |begins: bool| {
+                // What it said before it asked for a search is no part of the answer.
+                if let Ok(mut text) = live.lock() {
+                    text.clear();
+                }
+                say(if begins { &status.0 } else { &status.1 }.clone());
+            };
+            let searching = web.as_ref().map(|cfg| crate::autoweb::Searching {
+                inner: client.as_ref(),
+                cfg,
+                stop: &worker_cancel,
+                found: &searched,
+                say: &on_search,
+            });
+            let client: &dyn LlmClient = match &searching {
+                Some(searching) => searching,
+                None => client.as_ref(),
+            };
             let first = client.generate_stream(&req, &mut on_delta);
-            let out = crate::llm::ask_again(client.as_ref(), &req, first, |r| {
+            let out = crate::llm::ask_again(client, &req, first, |r| {
                 client.generate_stream(r, &mut on_delta)
             });
             let out = JobResult::from_llm(out, &req.model);
@@ -2453,9 +2490,7 @@ impl App {
             self.runctl.heard.insert(node_id, heard);
         }
         self.record_skill_uses(node_id, prep.uses);
-        self.status = t(lang, "노드 '{title}' 생성 중…({client_name})")
-            .replace("{title}", &title)
-            .replace("{client_name}", &client_name);
+        self.status = writing;
         if untold {
             self.look_up_video(node_id);
         }
@@ -7789,6 +7824,8 @@ impl App {
         elapsed: f32,
     ) -> bool {
         let lang = self.config.lang;
+        let searched = self.runctl.searched.remove(&id);
+        let searched = searched.is_some_and(|s| s.load(Ordering::Relaxed));
         // A model answer is handled as text; its usage is priced and kept on the node (a
         // discount batch at half the price).
         let half = self.runctl.batched.remove(&id);
@@ -7892,6 +7929,13 @@ impl App {
                     // A map with a failed item is not an answer to reuse: with its
                     // fingerprint kept, "reuse unchanged" kept the error text for good.
                     if node.mode == NodeMode::Map && crate::exec::map_has_failed_item(&text) {
+                        node.last_fingerprint = None;
+                    }
+                    // Pages of the web are outside text, and tomorrow's answer is another.
+                    if node.mode.calls_provider() {
+                        node.outside_output = searched;
+                    }
+                    if searched {
                         node.last_fingerprint = None;
                     }
                     Self::stash_output(node);

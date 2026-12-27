@@ -20,7 +20,8 @@
 - **다중 AI 공급자 동시 라우팅:** 노드별로 **Claude, OpenAI, Gemini, DeepSeek, Meta Muse, Gnani.ai, 로컬 Ollama, 오프라인 Mock**을 혼합 배치하고 실행 전 토큰 비용 예측, 예산 상한 차단, 할인 배치(Batch API), 실패/점수 미달 시 상위 모델 계단식 재시도를 지원합니다.
 - **녹음 → 문서 자동화:** 캔버스 우클릭 → "음성·동영상 파일 추가"로 녹음이나 동영상을 분석 프롬프트와 연결해 넣을 수 있습니다(동영상은 말소리만 받아 적습니다). 녹음 파일을 창에 놓으면 받아쓰기 엔진(리턴제로·네이버 CLOVA Speech·OpenAI·Gemini·ElevenLabs·Gnani)이 녹취록으로 바꾸고, 이어지는 노드가 회의록을 쓰고 Word 문서로 저장합니다("녹음으로 문서 만들기" 템플릿).
 - **웹 영상 보기와 분석:** 유튜브·Vimeo·Dailymotion·TED·영상 파일(mp4 등)·영상이 있는 페이지의 링크를 붙여 넣으면 영상 노드가 됩니다. ▶로 앱 안에서 보고(Windows), "+ 분석"을 누르면 이어진 프롬프트 노드에서 Claude·OpenAI·Gemini·DeepSeek·Meta·Ollama 등 어떤 AI로든 물어볼 수 있습니다. Gemini는 영상을 직접 보고, 다른 AI는 영상 파일의 장면 그림과 받아 적은 말소리로 답합니다. 유튜브는 Gemini 키가 있으면 Gemini가 대신 보고 적은 기록으로, 없으면 붙여 넣은 대본으로 답합니다. TED는 약관이 AI 사용을 금지해 보기만 하고, Dailymotion은 브라우저로 열고 붙여 넣은 대본만 분석합니다. 볼 구간을 정할 수 있고, 보거나 듣지 못한 것은 답 맨 앞에 알립니다.
-- **바탕화면 위젯:** `F9`를 누르면 다른 프로그램 위에 떠 있는 작은 창이 열립니다. 바로 물어보거나 캔버스의 노드를 골라 실행하고 결과를 그 자리에서 봅니다. 큰 창은 내려놓아도 됩니다.
+- **바탕화면 위젯:** `F9`를 누르면 다른 프로그램 위에 떠 있는 작은 창이 열립니다. 바로 물어보거나 캔버스의 노드를 골라 `Enter`나 `Ctrl+Enter`로 실행하고 결과를 그 자리에서 봅니다. 큰 창은 내려놓아도 됩니다.
+- **필요하면 알아서 웹 검색:** 키가 있는 검색 API(Tavily·Brave·Serper·DeepSeek)를 설정해 두면, 환율·날씨·최신 버전처럼 지금의 정보가 필요한 질문은 AI가 검색어를 만들고 앱이 찾아 읽은 뒤 출처와 함께 답합니다. 검색이 필요 없는 질문은 그대로 한 번에 답합니다. 설정 → 웹·파일에서 끌 수 있습니다.
 - **말로 만드는 AI 어시스트:** 캔버스 위의 둥근 단추(`Ctrl+J`)를 눌러 AI와 대화하면 노드·프롬프트·연결·변수·설정을 만들고 고칩니다. "이 노드를 표로 답하게 해 줘", "실패한 까닭을 찾아 고쳐 줘"처럼 말하면 되고, 바뀐 것은 답 아래에 한 줄씩 보이며 한 번에 되돌릴 수 있습니다. 삭제와 실행은 사람이 눌러야 하고, 별도 창으로 떼어 다른 프로그램 위에 둘 수 있습니다.
 - **50가지 노드 실행 모드 & 블루프린트:** 자연어 한 문단으로 대규모 파이프라인을 자동 설계·배치하며, 조건 분기(`Branch`), 반복(`Map`), 심사(`Judge`), 사람 승인(`Approve`), 하위 캔버스(`SubCanvas`), 파이썬 실행, 데이터 통계 프로파일링을 제공합니다.
 - **양방향 MCP & 에이전트 스킬 (`SKILL.md`):** 로컬(`stdio`) 및 원격(`Streamable HTTP`) MCP 서버 호출뿐 아니라 **캔버스 자체를 로컬 MCP 서버 및 웹훅(`/hook`)으로 노출**해 Claude Code 등 외부 에이전트에서 캔버스를 제어할 수 있습니다. SHA-256 매니페스트 승인 기반 `SKILL.md`, 스킬 A/B 벤치마크, 초안 자동 생성을 지원합니다.
@@ -46,6 +47,7 @@
 - **🎙️ Recording → Transcript → Document:** Right-click the canvas → "Add audio or video file" for a recording with an analysis prompt linked to it (or the file alone, to link into your own prompt). Of a video only the speech is transcribed, not the picture; on Windows its sound is taken out on this PC first, so only the sound is uploaded. Drop a recording on the window (it goes to the `Transcribe` node that waits for one, or to a new one) and pick a speech-to-text engine (**RTZR**, **NAVER CLOVA Speech**, **OpenAI**, **Gemini**, **ElevenLabs**, or **Gnani**); the nodes after it turn the transcript into minutes and save a Word file. The **"Document from a recording"** template builds that chain in one click.
 - **📺 Web Videos, Watched and Asked:** Paste a link from YouTube, Vimeo, Dailymotion, TED, a video file (`.mp4`…) or a page with a video in it, and it becomes a video node. ▶ plays it inside the app (Windows; elsewhere in your browser), and **+ Ask** links a prompt node that asks about it with any AI (Claude, OpenAI, Gemini, DeepSeek, Meta, Ollama…). Gemini watches the video itself; the others work from the scenes and the speech of a video file, or, for YouTube, from Gemini's record of the video or the transcript you paste. Pick the part to look at. What was not seen or heard is said at the start of the answer. TED's talks can only be watched (its terms rule out AI), and Dailymotion's open in your browser.
 - **🪟 A Desktop Widget:** `F9` opens a small window that stays above other programs. Ask a question or run a node of the canvas, and read the result there, with the main window out of the way ([how to use it](#the-desktop-widget)).
+- **🌐 Searches the Web When the Answer Needs It:** With a search API that has a key (Tavily, Brave, Serper or DeepSeek), a prompt about today (a rate, the weather, the newest version) is searched by itself: the AI writes the search words, the app searches and reads the best pages, and the answer comes with its sources. A prompt that needs no search is answered in one call, as before ([how it works](#automatic-web-search)).
 - **🧩 50 Selectable Node Modes + 3 Batch Engines:** Run graphs in `Parallel`, `Sequential`, or topological `Chain` order across 50 specialized node types — including control flow (`Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`), local data science (`DataProfile`, `DataAnswer`), and deterministic transforms (`Template`, `Merge`, `Regex`, `Extract`).
 - **🔌 Bidirectional MCP (2026-07-28 Stateless & Legacy):**
   - **MCP Client:** Connects to local `stdio` subprocesses and remote `Streamable HTTP` servers with support for stateless `_meta` requests, `initialize` fallback, server-initiated user elicitation (`askui`), and long-running MCP Tasks.
@@ -256,10 +258,19 @@ Press the round button at the bottom right of the canvas or `Ctrl+J`, and write 
 ### The Desktop Widget
 Press `F9` (or **View → Desktop widget** in the left menu). A small window opens at the top right of the screen and stays above other programs.
 
-- **Quick question:** type and press `Enter` (`Shift+Enter` for a new line). The answer streams in below, with its cost. The last 30 answers of the session can be paged through, copied, or put on the canvas as a node. The AI is picked at the top and does not change the AI your nodes use.
-- **A node of the canvas:** pick it at the top left. Its prompt is shown and can be changed (`Ctrl+Z` on the canvas takes that back), and `Enter` runs it. The result, picture and cost appear in the widget. A node that waits for approval says so; approve it on the canvas.
+- **Quick question:** type and press `Enter` or `Ctrl+Enter` (`Shift+Enter` for a new line). `Ctrl+Enter` works anywhere in the widget, with the cursor out of the box too. The answer streams in below, with its cost. The last 30 answers of the session can be paged through, copied, or put on the canvas as a node. The AI is picked at the top and does not change the AI your nodes use.
+- **A node of the canvas:** pick it at the top left. Its prompt is shown and can be changed (`Ctrl+Z` on the canvas takes that back), and `Enter` or `Ctrl+Enter` runs it. The result, picture and cost appear in the widget. A node that waits for approval says so; approve it on the canvas.
 - **The buttons at the top** keep the widget above other windows or not, put the main window away or bring it back, and close the widget. Drag the top row to move it, its edges to resize it; its place, size and AI are kept for the next start.
 - The widget is a part of the app: closing the main window closes it too. Minimize the main window to keep only the widget.
+
+### Automatic Web Search
+Pick a search API with a key in **Settings → Web and files** (Tavily, Brave, Serper, or DeepSeek with its AI key). From then on a node or a widget question that needs current facts is searched without picking a mode for it.
+
+- **Who decides:** the AI that answers. It is told today's date and may ask for up to two searches in place of an answer. The app then searches, reads up to three pages and asks it once more, so a searched answer is two AI calls and an answer without a search is one.
+- **Where it works:** in the widget, and in the modes that write something new (Normal, Table, Bullets, Email, Plan, Write code and the like), inside sub-canvases too. Modes that only work on the text they are given (Summarize, Translate, Polish, Title…), Repeat, agents and discount runs do not search.
+- **What goes out:** only the search words, to the search service you picked. E-mail addresses, phone numbers and keys are taken out of them. This holds for **Ollama** too: with the switch on, the search words of a local model leave your PC.
+- **What comes back** counts as outside text: a step after it that sends something or runs code asks you first.
+- Turn it off with **Search the web by itself when an answer needs current facts**. Blocked domains of the AI analysis are never used here either.
 
 ---
 
@@ -285,7 +296,7 @@ Press **`F1`** anytime in the app to open the complete shortcut reference, where
 
 ---
 
-## 📁 7. Project Structure (103 Modules)
+## 📁 7. Project Structure (115 Modules)
 
 ```text
 src/
@@ -304,6 +315,7 @@ src/
 ├── nodeopts.rs      A node's options, drawn the same on the card and in the inspector
 ├── assist.rs        AI assistant: what the model is told, and its changes checked & applied
 ├── assistui.rs      The assistant's button, conversation widget and window
+├── autoweb.rs       The web searched by itself when an answer needs it
 ├── tables.rs        Table notes: rows & columns, picked cells, joins, sort & filter, totals, files
 ├── tableview.rs     A table note on the canvas: its cells drawn, picked & typed in, edges, menu
 ├── notelink.rs      Notes linked into nodes: tables, texts & pictures sent with the prompt
@@ -405,11 +417,11 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **2,359 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **2,381 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (2,359 unit + usability + QC tests)
+cargo t                                  # Full test suite (2,381 unit + usability + QC tests)
 cargo t -- qc_                           # Run 40k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check

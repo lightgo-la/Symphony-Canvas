@@ -3145,8 +3145,8 @@ const EN_TABLE: &[(&str, &str)] = &[
         "Nobody speaks in this video. Pick an AI that takes pictures.",
     ),
     (
-        "Enter 실행 · Shift+Enter 줄 바꿈",
-        "Enter runs · Shift+Enter new line",
+        "{run} 실행 · {line} 줄 바꿈",
+        "{run} runs · {line} new line",
     ),
     ("다른 창 위에 항상 두기", "Keep above other windows"),
     (
@@ -4721,6 +4721,18 @@ const EN_TABLE: &[(&str, &str)] = &[
         "0 = only the listed URLs · 1+ = follow same-site links that many hops",
     ),
     ("최대 페이지:", "Max pages:"),
+    (
+        "답에 최신 정보가 필요하면 자동으로 웹 검색",
+        "Search the web by itself when an answer needs current facts",
+    ),
+    (
+        "키가 있는 검색 API를 고르면 작동합니다. AI가 검색이 필요하다고 보면 검색어를 그 회사로 보내고, 찾은 글로 다시 답합니다. 이때는 AI를 한 번 더 부릅니다.",
+        "Works with a search API that has a key. When the AI finds that it needs a search, the search words go to that company and it answers again with what was found. That is one more AI call.",
+    ),
+    (
+        "웹 검색을 하지 못해 검색 없이 답했습니다: {why}",
+        "The web search failed, so this was answered without one: {why}",
+    ),
     (
         "내부망·localhost 크롤링 허용",
         "Allow intranet / localhost crawling",
@@ -8216,6 +8228,8 @@ mod tests {
                 || m.starts_with('<')
                 || m.starts_with("{XML_HEAD}")
                 || m.starts_with("[개별 출력]")
+                // What an AI is told of the web search, with a Korean example in it.
+                || m.starts_with("[Web search]\nToday is")
         };
         // Other branches' items (12-19): a transcript job's progress (voice) and the lines
         // of a version comparison (documents) are to go through `t` where they are made.

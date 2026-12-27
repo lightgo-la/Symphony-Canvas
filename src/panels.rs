@@ -98,6 +98,8 @@ pub(crate) const MADE_BY_AI: &str = "생성형 AI로 글, 그림, 목소리를 �
 pub(crate) const BRAVE_TERMS: &str = "Brave 약관은 검색 결과를 저장하거나 AI 모델을 학습시키는 데 쓰는 것을 금지합니다. '{mode}' 노드의 결과는 캔버스에 저장되니, 남겨 둘 결과에는 다른 검색을 쓰세요.";
 pub(crate) const SERPER_TERMS: &str = "Serper는 Google과 관계없는 회사이며 Google 검색 결과를 모아 보내 줍니다. 찾은 글과 그림의 권리는 그 사이트에 있습니다.";
 
+const AUTO_WEB_HINT: &str = "키가 있는 검색 API를 고르면 작동합니다. AI가 검색이 필요하다고 보면 검색어를 그 회사로 보내고, 찾은 글로 다시 답합니다. 이때는 AI를 한 번 더 부릅니다.";
+
 /// What to know about copyright, AI results and personal data, in Korean and English.
 pub(crate) const USE_NOTES: [&str; 2] = [include_str!("legal/ko.md"), include_str!("legal/en.md")];
 /// Its row in the About window, and its window's title.
@@ -1504,6 +1506,20 @@ impl App {
                 "DuckDuckGo는 키 없이 씁니다. 공식 API가 아니라 결과 페이지를 읽으므로 개인이 가볍게 쓸 때만 고르세요. 업무나 많은 검색에는 키가 있는 검색 API를 쓰세요.",
             )));
         }
+        let with_key = provider.needs_key();
+        if ui
+            .add_enabled(
+                with_key,
+                egui::Checkbox::new(
+                    &mut self.config.auto_web,
+                    t(lang, "답에 최신 정보가 필요하면 자동으로 웹 검색"),
+                ),
+            )
+            .changed()
+        {
+            self.mark_dirty();
+        }
+        ui.label(subtle(t(lang, AUTO_WEB_HINT)));
         ui.horizontal(|ui| {
             ui.label(t(lang, "크롤링 깊이:"));
             if ui

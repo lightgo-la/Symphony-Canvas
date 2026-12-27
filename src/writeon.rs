@@ -148,9 +148,11 @@ pub(crate) fn join(kept: &str, rest: &str) -> String {
 }
 
 impl App {
-    /// Whether a cut answer can be gone on with: what the card's button needs to know.
+    /// Whether a cut answer can be gone on with: what the card's button needs to know. Not one
+    /// that had the web searched: it ends in its sources, and the rest would be written
+    /// without them.
     pub(crate) fn can_write_on(node: &PromptNode) -> bool {
-        node.answer_cut() && node.traits().prose
+        node.answer_cut() && node.traits().prose && !node.outside_output
     }
 
     /// Asks the node's AI for the rest of its cut answer.
@@ -599,6 +601,10 @@ mod tests {
             ..Default::default()
         });
         assert!(shown(&app));
+        assert!(App::can_write_on(&app.nodes[0]));
+        app.nodes[0].outside_output = true;
+        assert!(!App::can_write_on(&app.nodes[0]), "it ends in its sources");
+        assert!(shown(&app), "it still says it was cut");
         app.nodes[0].output_edited = true;
         assert!(!shown(&app), "corrected by hand: the person's own");
     }
