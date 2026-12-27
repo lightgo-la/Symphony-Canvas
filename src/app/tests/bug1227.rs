@@ -1069,12 +1069,14 @@ fn b28_the_last_change_marks_the_document() {
     );
 }
 
-/// The system gives up on an address nobody answers at after 21 s, as with a company's proxy
-/// at home. (An address of the ones kept for documents.)
+/// An address nobody answers at, as with a company's proxy at home. (One of those kept for
+/// documents.) Windows gives up on it after 21 s and macOS after more than a minute: here the
+/// client does, which reads the same.
 #[test]
 fn b29_a_connection_that_timed_out_is_no_lost_answer() {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(2))
         .no_proxy()
         .build()
         .unwrap();

@@ -18307,6 +18307,9 @@ for line in sys.stdin:
             let ctx = egui::Context::default();
             let (mut app, _frame) = headless_app(&ctx);
             no_network(&mut app);
+            // Tests write a run's record in this loop, and wait for the disk: a busy one took
+            // more than the 20 s that tell a hang.
+            app.config.keep_runs = 0;
             // One slot too: a finished job must not hold it while the next node is chosen.
             let cap = 1 + rng.below(3) as usize;
             app.config.max_concurrent = cap as u32;
