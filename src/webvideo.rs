@@ -886,10 +886,13 @@ fn ways(terms: Terms, site: Option<&Site>, eyes: &Eyes, script: bool) -> Vec<Get
     if there && eyes.provider == Provider::Gemini {
         return vec![Gets::Video];
     }
+    // A file whose scenes an AI on this PC looks at stays here: when they cannot be had, that is
+    // said, and the file is not handed to Gemini unasked.
+    let kept = file && eyes.sees && eyes.provider == Provider::Local;
     let all = [
         (file && eyes.sees, Gets::Scenes),
         (script, Gets::Script),
-        (there && eyes.gemini, Gets::Told(Eye::Gemini)),
+        (there && eyes.gemini && !kept, Gets::Told(Eye::Gemini)),
         (file && eyes.flash, Gets::Told(Eye::Flash)),
         (file && eyes.hears, Gets::Speech),
         (!there && !script, Gets::Words),
@@ -1548,6 +1551,10 @@ mod tests {
         let here = eyes(Provider::Local, "gemma4:e4b", false, true);
         assert_eq!(ways(file, &here, false), [Scenes]);
         assert_eq!(here.scenes(), 8);
+        // Not to Gemini either, with a key for it there.
+        let here = eyes(Provider::Local, "gemma4:e4b", true, true);
+        assert_eq!(ways(file, &here, false), [Scenes]);
+        assert_eq!(ways(file, &here, true), [Scenes, Script]);
         let gemini = eyes(Provider::Gemini, "gemini-3.8-flash", true, true);
         assert_eq!(ways(tube, &gemini, true), [Video]);
         assert_eq!(ways(None, &gemini, false), [Words]);
