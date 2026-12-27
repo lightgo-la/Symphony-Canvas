@@ -256,7 +256,12 @@ fn r23_m2_cancelled_paid_picture_cost_lost() {
     a.nodes[0].mode = NodeMode::Image;
     a.nodes[0].image.engine = ImageEngine::Gemini;
     a.spawn_generate(1);
-    std::thread::sleep(Duration::from_millis(300));
+    // Cancelled once the server has the request: on a busy PC it had not left after 0.3 s, and
+    // what is cancelled before that is neither sent nor paid for.
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while fake.requests().is_empty() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     a.cancel_node(1);
     // The bill comes when the server has answered: later on a busy PC.
     let end = std::time::Instant::now() + Duration::from_secs(20);
