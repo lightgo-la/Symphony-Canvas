@@ -1051,9 +1051,11 @@ impl App {
         {
             if clear_armed {
                 self.push_undo();
+                let had = self.has_results();
                 for node in self.nodes.iter_mut() {
                     node.output.clear();
                 }
+                self.analysis_follows_results(had);
                 self.confirm_clear = None;
                 self.status = t(lang, "모든 출력을 지웠습니다.").to_string();
                 self.mark_dirty();

@@ -3104,5 +3104,14 @@
 "생성형 AI로 글, 그림, 목소리를 만드는 앱입니다. AI의 답은 틀릴 수 있으니 중요한 내용은 확인하세요.": "Această aplicație creează texte, imagini și voci cu IA generativă. Răspunsurile IA pot fi greșite: verificați ce este important.",
 "Brave 약관은 검색 결과를 저장하거나 AI 모델을 학습시키는 데 쓰는 것을 금지합니다. '{mode}' 노드의 결과는 캔버스에 저장되니, 남겨 둘 결과에는 다른 검색을 쓰세요.": "Condițiile Brave nu permit stocarea rezultatelor sau folosirea lor pentru antrenarea modelelor de IA. Ce găsește un nod „{mode}” se salvează odată cu pânza, așa că folosiți altă căutare pentru rezultatele pe care le păstrați.",
 "Serper는 Google과 관계없는 회사이며 Google 검색 결과를 모아 보내 줍니다. 찾은 글과 그림의 권리는 그 사이트에 있습니다.": "Serper nu este afiliat cu Google; colectează rezultatele căutării Google și le trimite. Drepturile asupra conținutului găsit aparțin site-urilor respective.",
-"ElevenLabs 무료 요금제로 만든 목소리는 상업적으로 쓸 수 없습니다.": "Vocile create cu planul gratuit ElevenLabs nu pot fi folosite în scop comercial."
+"ElevenLabs 무료 요금제로 만든 목소리는 상업적으로 쓸 수 없습니다.": "Vocile create cu planul gratuit ElevenLabs nu pot fi folosite în scop comercial.",
+"이전 AI 답 {n}개 다시 보기": "Afișează din nou {n} răspunsuri AI anterioare",
+"전체 실행을 새로 시작하거나 결과가 모두 없어지면 AI 답을 비웁니다. 고정한 답은 남고, 비운 답은 앱을 끌 때까지 다시 볼 수 있습니다.": "Răspunsurile AI se golesc când rulați totul din nou sau când nu mai rămâne niciun rezultat. Cele fixate rămân, iar cele golite pot fi afișate din nou până închideți aplicația.",
+"전체 삭제": "Șterge toate",
+"실행 기록 {n}개를 지웁니다. 되돌릴 수 없습니다. 지우려면 한 번 더 누르세요.": "{n} înregistrări ale rulărilor vor fi șterse definitiv. Apăsați din nou pentru a le șterge.",
+"실행 기록 {n}개를 지웠습니다.": "{n} înregistrări ale rulărilor șterse.",
+"{n}개는 지우지 못했습니다. 다른 프로그램이 그 파일을 쓰고 있을 수 있습니다.": "{n} nu au putut fi șterse. Este posibil ca alt program să folosească fișierele.",
+"{n}번째 줄": "Rândul {n}",
+"{a}~{b}번째 줄": "Rândurile {a}–{b}",
+"커서가 있는 줄이나 선택한 줄을 정렬합니다.": "Aliniază rândul cu cursorul sau rândurile selectate."
 }

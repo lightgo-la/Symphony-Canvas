@@ -920,12 +920,14 @@ fn overview_tile(
             if let Some(tex) = &cover {
                 paint_cover(p, r, tex.as_ref(), node, fill, bare);
                 // Under about 30 px wide the words would be far larger than the picture.
-                if bare && !node.symbol_text.is_empty() && r.width() >= 30.0 {
+                if bare && r.width() >= 30.0 {
                     let z = r.width() / node.bare_size()[0].max(1.0);
-                    let size = (SYMBOL_TEXT * z).max(9.0);
                     let width = r.width().max(150.0 * z);
-                    let at = r.center_bottom();
-                    paint_symbol_text(p, at, width, node, size, canvas.at(at));
+                    let (top, foot) = (r.center_top(), r.center_bottom());
+                    let size = (NAME_TEXT * z).max(9.0);
+                    paint_name(p, top, width, node, size, canvas.at(top));
+                    let size = (SYMBOL_TEXT * z).max(9.0);
+                    paint_symbol_text(p, foot, width, node, size, canvas.at(foot));
                 }
             }
             let title_color = if cover.is_some() {
@@ -1140,19 +1142,56 @@ fn cover_back(ctx: &egui::Context, node: &crate::node::PromptNode, behind: Color
 /// Font size of the words under a symbol, at 100%.
 const SYMBOL_TEXT: f32 = 15.0;
 
-/// The words a person put under a node's picture, centered below `top` on a patch of the
-/// canvas's color (links and the grid run there). Returns where they end.
+/// Font size of the name over a picture without a card, at 100%.
+const NAME_TEXT: f32 = 14.0;
+
+/// The words a person put under a node's picture, centered below `foot`.
 fn paint_symbol_text(
+    p: &egui::Painter,
+    foot: egui::Pos2,
+    width: f32,
+    node: &crate::node::PromptNode,
+    size: f32,
+    canvas: Color32,
+) {
+    let (galley, ink) = loose_words(p, &node.symbol_text, width, node.enabled, size, canvas);
+    paint_loose(
+        p,
+        foot + egui::vec2(0.0, size * 0.3),
+        galley,
+        size,
+        canvas,
+        ink,
+    );
+}
+
+/// The node's name over its picture, centered, its last line just above `top`. It showed
+/// under the picture, and only while that was pointed at or picked.
+fn paint_name(
     p: &egui::Painter,
     top: egui::Pos2,
     width: f32,
     node: &crate::node::PromptNode,
     size: f32,
     canvas: Color32,
-) -> f32 {
-    let ink = on_fill(canvas).gamma_multiply(if node.enabled { 1.0 } else { 0.5 });
+) {
+    let (galley, ink) = loose_words(p, &node.title, width, node.enabled, size, canvas);
+    let up = size * 0.3 + galley.size().y;
+    paint_loose(p, top - egui::vec2(0.0, up), galley, size, canvas, ink);
+}
+
+/// Words beside a picture without a card, centered, two lines of them at most, and their ink.
+fn loose_words(
+    p: &egui::Painter,
+    words: &str,
+    width: f32,
+    enabled: bool,
+    size: f32,
+    canvas: Color32,
+) -> (std::sync::Arc<egui::Galley>, Color32) {
+    let ink = on_fill(canvas).gamma_multiply(if enabled { 1.0 } else { 0.5 });
     let mut job = egui::text::LayoutJob::simple(
-        node.symbol_text.clone(),
+        words.trim().to_string(),
         egui::FontId::proportional(size),
         ink,
         width,
@@ -1160,15 +1199,29 @@ fn paint_symbol_text(
     job.halign = egui::Align::Center;
     job.wrap.max_rows = 2;
     job.wrap.overflow_character = Some('…');
-    let galley = p.layout_job(job);
-    let at = top + egui::vec2(0.0, size * 0.3);
+    (p.layout_job(job), ink)
+}
+
+/// Paints `loose_words` from `at` (the middle of their top) on a patch of the canvas's color:
+/// links and the grid run there.
+fn paint_loose(
+    p: &egui::Painter,
+    at: egui::Pos2,
+    galley: std::sync::Arc<egui::Galley>,
+    size: f32,
+    canvas: Color32,
+    ink: Color32,
+) {
+    // A galley of no words still has a line's height: its patch showed as a white sliver.
+    if galley.text().is_empty() {
+        return;
+    }
     let around = galley
         .rect
         .translate(at.to_vec2())
         .expand2(egui::vec2(size * 0.3, size * 0.1));
     p.rect_filled(around, size * 0.3, canvas.gamma_multiply(0.85));
     p.galley(at, galley, ink);
-    around.bottom()
 }
 
 /// The picture of a node: its own image, whole and in its shape, or its symbol. `bare`: with
@@ -1211,17 +1264,8 @@ fn paint_cover(
     }
 }
 
-/// On a picture without a card: how the last run ended when it did not end well, and under
-/// it (from `under` down) the node's name while it is pointed at or picked.
-fn bare_marks(
-    p: &egui::Painter,
-    r: egui::Rect,
-    under: f32,
-    node: &crate::node::PromptNode,
-    named: bool,
-    z: f32,
-    lang: Lang,
-) {
+/// On a picture without a card: how the last run ended when it did not end well.
+fn bare_mark(p: &egui::Painter, r: egui::Rect, node: &crate::node::PromptNode, z: f32, lang: Lang) {
     let ended = match outcome(lang, &node.output) {
         Outcome::Error => Some(crate::theme::err_ink()),
         Outcome::NotRun(_) => Some(WAIT_AMBER),
@@ -1242,24 +1286,6 @@ fn bare_marks(
             egui::FontId::proportional(11.0 * z),
             on_fill(color),
         );
-    }
-    if named {
-        let mut job = egui::text::LayoutJob::simple(
-            node.title.clone(),
-            egui::FontId::proportional(13.0 * z),
-            Color32::WHITE,
-            r.width().max(140.0 * z),
-        );
-        job.wrap.max_rows = 1;
-        job.wrap.break_anywhere = true;
-        job.wrap.overflow_character = Some('…');
-        let galley = p.layout_job(job);
-        let at = egui::Rect::from_center_size(
-            egui::pos2(r.center().x, under + 8.0 * z + galley.size().y / 2.0 + 2.0),
-            galley.size() + egui::vec2(12.0, 4.0) * z,
-        );
-        p.rect_filled(at, 6.0 * z, CAPTION_BACK);
-        p.galley(at.center() - galley.size() / 2.0, galley, Color32::WHITE);
     }
 }
 
@@ -1931,8 +1957,11 @@ fn node_menu_ui(
 const MEMO_LINES: usize = 3;
 const MEMO_CHARS: usize = 200;
 
-/// First lines of a memo for the card face, with "…" when there is more.
-fn memo_preview(memo: &str) -> (String, bool) {
+/// First lines of a memo for the card face, with "…" when there is more, and how many empty
+/// lines above them are left out.
+fn memo_preview(memo: &str) -> (String, bool, usize) {
+    let above = memo.len() - memo.trim_start().len();
+    let above = memo[..above].matches('\n').count();
     let memo = memo.trim();
     let mut lines = memo.lines();
     let mut shown = lines
@@ -1948,7 +1977,7 @@ fn memo_preview(memo: &str) -> (String, bool) {
     if cut {
         shown.push('…');
     }
-    (shown, cut)
+    (shown, cut, above)
 }
 
 /// Lines of a memo being edited on the card face before it scrolls.
@@ -1970,7 +1999,7 @@ fn memo_frame() -> egui::Frame {
 fn memo_editor(
     ui: &mut egui::Ui,
     memo: &mut String,
-    style: &crate::node::MemoStyle,
+    style: &mut crate::node::MemoStyle,
     font: egui::FontId,
     width: f32,
     field: Id,
@@ -1980,10 +2009,11 @@ fn memo_editor(
     let row = ui.fonts_mut(|f| f.row_height(&font));
     let format = crate::memofont::memo_format_on(style, font.clone(), INK, MEMO_PAPER);
     let ink = format.color;
+    let was = style.text_before(memo);
     memo_frame()
         .show(ui, |ui| {
             ui.visuals_mut().text_cursor.stroke.color = ink;
-            crate::memofont::compose_on_side(ui.visuals_mut(), style.align);
+            crate::memofont::compose_on_side(ui.visuals_mut(), style);
             ui.set_width((width - 12.0).max(10.0));
             let scroll = egui::ScrollArea::vertical()
                 .id_salt((field, "scroll"))
@@ -1992,14 +2022,12 @@ fn memo_editor(
                 .show(ui, |ui| {
                     let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
                         let (text, format) = (text.as_str(), format.clone());
-                        let job =
-                            crate::memofont::aligned_job(text, format, wrap, style.align, true);
-                        ui.fonts_mut(|f| f.layout_job(job))
+                        crate::memofont::layout(ui, text, format, wrap, style, &was, true)
                     };
                     let output = egui::TextEdit::multiline(memo)
                         .id(field)
                         .frame(egui::Frame::NONE)
-                        .align(crate::memofont::side(style.align))
+                        .align(crate::memofont::box_side(style))
                         .font(font)
                         .text_color(ink)
                         .layouter(&mut layouter)
@@ -2017,6 +2045,9 @@ fn memo_editor(
                     }
                     output.response.response
                 });
+            if scroll.inner.changed() {
+                style.follow(&was, memo);
+            }
             let overflow = (scroll.content_size.y > scroll.inner_rect.height() + 0.5)
                 .then_some(scroll.inner_rect);
             (scroll.inner, overflow)
@@ -2034,23 +2065,24 @@ fn memo_note(
     width: f32,
     tip: &str,
 ) -> egui::Rect {
-    let (shown, cut) = memo_preview(memo);
+    let (shown, cut, above) = memo_preview(memo);
     let px = font.size;
     let format = crate::memofont::memo_format_on(style, font, INK, MEMO_PAPER);
+    let mut style = style.clone();
+    style.lines.drain(..above.min(style.lines.len()));
     let note = memo_frame()
         .show(ui, |ui| {
             ui.set_width((width - 12.0).max(10.0));
             let wrap = ui.available_width();
-            let job = crate::memofont::aligned_job(&shown, format, wrap, style.align, false);
-            let side = crate::memofont::side(style.align);
+            let galley = crate::memofont::layout(ui, &shown, format, wrap, &style, &shown, false);
+            let side = crate::memofont::box_side(&style);
             // A label takes its side from the layout it is in.
             let label = ui
                 .with_layout(egui::Layout::top_down(side.x()), |ui| {
-                    ui.add(egui::Label::new(job.clone()).wrap())
+                    ui.add(egui::Label::new(galley.clone()))
                 })
                 .inner;
             if style.bold {
-                let galley = ui.fonts_mut(|f| f.layout_job(job));
                 let at = side.pos_in_rect(&label.rect);
                 crate::memofont::paint_bold(ui.painter(), at, galley, px);
             }
@@ -3132,12 +3164,15 @@ impl App {
             if head_resp.left_dragged() && self.linking.is_none() {
                 moves.push((id, head_resp.drag_delta()));
             }
-            let align = self.notes[idx].style.align;
+            let whole = {
+                let style = &self.notes[idx].style;
+                style.lines.is_empty().then_some(style.align)
+            };
             let align_row = |ui: &mut egui::Ui, acts: &mut Vec<NoteAct>| {
                 ui.horizontal(|ui| {
-                    ui.label(t(lang, "정렬"));
-                    let mut to = align;
-                    if crate::memofont::align_buttons(ui, lang, &mut to) {
+                    let what = t(lang, "정렬");
+                    ui.label(what);
+                    if let Some(to) = crate::memofont::align_buttons(ui, lang, what, whole, "") {
                         acts.push(NoteAct::Align(id, to));
                         ui.close();
                     }
@@ -3311,15 +3346,14 @@ impl App {
                     crate::memofont::memo_format_on(&style, font.clone(), INK, fill)
                 };
                 let ink = format.color;
-                let align = style.align;
                 let in_words = ui.memory(|m| m.has_focus(Id::unique(("note-text", id))));
+                let was = style.text_before(&self.notes[idx].text);
                 let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
                     let (text, format) = (text.as_str(), format.clone());
-                    let job = crate::memofont::aligned_job(text, format, wrap, align, in_words);
-                    ui.fonts_mut(|f| f.layout_job(job))
+                    crate::memofont::layout(ui, text, format, wrap, &style, &was, in_words)
                 };
                 child.visuals_mut().text_cursor.stroke.color = ink;
-                crate::memofont::compose_on_side(child.visuals_mut(), align);
+                crate::memofont::compose_on_side(child.visuals_mut(), &style);
                 let note_text = &mut self.notes[idx].text;
                 let scroll = egui::ScrollArea::vertical()
                     .id_salt(("note-scroll", id))
@@ -3331,7 +3365,7 @@ impl App {
                             // 0.37 drops the default padding with an explicit frame; without it
                             // the text touched the note's edge and wrapped 8 px wider.
                             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2)))
-                            .align(crate::memofont::side(align))
+                            .align(crate::memofont::box_side(&style))
                             .font(font)
                             .text_color(ink)
                             .layouter(&mut layouter)
@@ -3370,8 +3404,11 @@ impl App {
                 let armed = edit.gained_focus() && !self.notes[idx].text.is_empty();
                 self.settle_text_undo(armed, edit.changed());
                 if edit.changed() {
+                    let n = &mut self.notes[idx];
+                    n.style.follow(&was, &n.text);
                     self.dirty = true;
                 }
+                crate::memofont::keep_selection(ui, crate::memofont::MemoTarget::Note(id), &edit);
                 if edit.has_focus() {
                     self.note_bar = Some(id);
                 }
@@ -3396,7 +3433,7 @@ impl App {
                     let side = if line.size().x > body.width() {
                         egui::Align2::LEFT_TOP
                     } else {
-                        crate::memofont::side(align)
+                        crate::memofont::side(self.notes[idx].style.line(0))
                     };
                     let at = side.align_size_within_rect(line.size(), body).min;
                     p.galley(at, line, ink);
@@ -3513,7 +3550,7 @@ impl App {
                 NoteAct::Align(id, align) => {
                     if let Some(n) = self.notes.iter().find(|n| n.id == id) {
                         let mut style = n.style.clone();
-                        style.align = align;
+                        style.align_all(align);
                         let target = crate::memofont::MemoTarget::Note(id);
                         self.apply_memo_style(ui.ctx(), target, style);
                     }
@@ -6285,8 +6322,8 @@ impl App {
                         // Title input etc. are drawn later, so they take priority.
                         // Without click_and_drag, clicks and double-clicks never register
                         // (selection, title editing, and link completion would all die).
-                        // Without a card the picture is the bar; a bar shows under it only
-                        // while the title is edited.
+                        // Without a card the picture is the bar; a bar shows over it, where
+                        // its name stands, only while the title is edited.
                         let editing = self.editing_title == Some(node_id);
                         let (bar_rect, bar) = if bare {
                             let [w, h] = node.bare_size();
@@ -6294,11 +6331,11 @@ impl App {
                                 egui::vec2(w * zoom, h * zoom),
                                 Sense::click_and_drag(),
                             );
-                            let under = egui::Rect::from_min_size(
-                                r.left_bottom() + egui::vec2(0.0, 6.0 * z_ui),
+                            let over = egui::Rect::from_min_size(
+                                r.left_top() - egui::vec2(0.0, 38.0 * z_ui),
                                 egui::vec2(300.0 * z_ui, 32.0 * z_ui),
                             );
-                            (under, pic)
+                            (over, pic)
                         } else {
                             // A folded card made higher is a higher bar. One shrunk by its
                             // height has no least height of its own.
@@ -6657,22 +6694,17 @@ impl App {
                             let at_hand =
                                 ui.rect_contains_pointer(r) || self.selected.contains(&node_id);
                             if bare {
+                                let p = ui.painter();
+                                let width = r.width().max(150.0 * z_ui);
+                                let (top, foot) = (r.center_top(), r.center_bottom());
                                 // The title's box comes there while it is edited.
-                                let under = if words && !editing {
-                                    let foot = r.center_bottom();
-                                    paint_symbol_text(
-                                        ui.painter(),
-                                        foot,
-                                        r.width().max(150.0 * z_ui),
-                                        node,
-                                        SYMBOL_TEXT * z_ui,
-                                        canvas_fill.at(foot),
-                                    )
-                                } else {
-                                    r.bottom()
-                                };
-                                let named = at_hand && !editing;
-                                bare_marks(ui.painter(), r, under, node, named, z_ui, lang);
+                                if !editing {
+                                    let (size, back) = (NAME_TEXT * z_ui, canvas_fill.at(top));
+                                    paint_name(p, top, width, node, size, back);
+                                }
+                                let (size, back) = (SYMBOL_TEXT * z_ui, canvas_fill.at(foot));
+                                paint_symbol_text(p, foot, width, node, size, back);
+                                bare_mark(p, r, node, z_ui, lang);
                                 // Its title bar, where the wait shows, is not drawn.
                                 if let Some(wait) = self.runctl.retry.get(&node_id) {
                                     let left = wait
@@ -7071,12 +7103,14 @@ impl App {
                                     let (resp, overflow) = memo_editor(
                                         ui,
                                         &mut node.memo,
-                                        &node.memo_style,
+                                        &mut node.memo_style,
                                         font,
                                         card_w - pad,
                                         memo_field,
                                         t(lang, "나만 보는 메모 (모델에 보내지 않음)"),
                                     );
+                                    let memo = crate::memofont::MemoTarget::Card(node_id);
+                                    crate::memofont::keep_selection(ui, memo, &resp);
                                     if memo_wanted || held_on_bar {
                                         resp.request_focus();
                                         self.memo_focus = None;
@@ -8270,16 +8304,16 @@ mod tests {
     fn short_memo_shows_whole() {
         assert_eq!(
             memo_preview("  출처 확인  "),
-            ("출처 확인".to_string(), false)
+            ("출처 확인".to_string(), false, 0)
         );
     }
 
     #[test]
     fn long_memo_shows_first_lines() {
-        let (shown, cut) = memo_preview("1\n2\n3\n4\n5");
+        let (shown, cut, _) = memo_preview("1\n2\n3\n4\n5");
         assert_eq!(shown, "1\n2\n3…");
         assert!(cut);
-        let (shown, cut) = memo_preview(&"가".repeat(300));
+        let (shown, cut, _) = memo_preview(&"가".repeat(300));
         assert_eq!(shown.chars().count(), 201);
         assert!(shown.ends_with('…') && cut);
     }

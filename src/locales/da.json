@@ -3104,5 +3104,14 @@
 "생성형 AI로 글, 그림, 목소리를 만드는 앱입니다. AI의 답은 틀릴 수 있으니 중요한 내용은 확인하세요.": "Denne app laver tekst, billeder og stemmer med generativ AI. AI-svar kan være forkerte: Kontrollér det, der er vigtigt.",
 "Brave 약관은 검색 결과를 저장하거나 AI 모델을 학습시키는 데 쓰는 것을 금지합니다. '{mode}' 노드의 결과는 캔버스에 저장되니, 남겨 둘 결과에는 다른 검색을 쓰세요.": "Braves vilkår tillader ikke, at resultaterne gemmes eller bruges til at træne AI-modeller. Det, en '{mode}'-node finder, gemmes med lærredet, så brug en anden søgning til resultater, du beholder.",
 "Serper는 Google과 관계없는 회사이며 Google 검색 결과를 모아 보내 줍니다. 찾은 글과 그림의 권리는 그 사이트에 있습니다.": "Serper er ikke tilknyttet Google; tjenesten indsamler Googles søgeresultater og sender dem. Rettighederne til det fundne tilhører de pågældende websteder.",
-"ElevenLabs 무료 요금제로 만든 목소리는 상업적으로 쓸 수 없습니다.": "Stemmer lavet med ElevenLabs' gratis abonnement må ikke bruges kommercielt."
+"ElevenLabs 무료 요금제로 만든 목소리는 상업적으로 쓸 수 없습니다.": "Stemmer lavet med ElevenLabs' gratis abonnement må ikke bruges kommercielt.",
+"이전 AI 답 {n}개 다시 보기": "Vis {n} tidligere AI-svar igen",
+"전체 실행을 새로 시작하거나 결과가 모두 없어지면 AI 답을 비웁니다. 고정한 답은 남고, 비운 답은 앱을 끌 때까지 다시 볼 수 있습니다.": "AI-svar ryddes, når du kører alt forfra, eller når der ikke er flere resultater. Fastgjorte svar bliver, og ryddede kan vises igen, indtil du lukker appen.",
+"전체 삭제": "Slet alle",
+"실행 기록 {n}개를 지웁니다. 되돌릴 수 없습니다. 지우려면 한 번 더 누르세요.": "{n} kørselsoptegnelser slettes permanent. Tryk igen for at slette dem.",
+"실행 기록 {n}개를 지웠습니다.": "{n} kørselsoptegnelser slettet.",
+"{n}개는 지우지 못했습니다. 다른 프로그램이 그 파일을 쓰고 있을 수 있습니다.": "{n} kunne ikke slettes. Et andet program bruger muligvis filerne.",
+"{n}번째 줄": "Linje {n}",
+"{a}~{b}번째 줄": "Linje {a}–{b}",
+"커서가 있는 줄이나 선택한 줄을 정렬합니다.": "Justerer linjen med markøren eller de markerede linjer."
 }

@@ -4699,6 +4699,11 @@ impl App {
             }
         }
         self.runctl.blocked = None;
+        // Everything anew, by a person: the analysis of the results before goes with them.
+        // Not a run on a schedule or a caller's: nobody is there to miss its answers.
+        if by_hand && scope == BatchScope::All && !targets.is_empty() {
+            self.live_ai.start_over(false);
+        }
         self.runctl.notes.clear();
         self.runctl.hand_stopped = false;
         self.runctl.extra_usd = 0.0;

@@ -3104,5 +3104,14 @@
 "생성형 AI로 글, 그림, 목소리를 만드는 앱입니다. AI의 답은 틀릴 수 있으니 중요한 내용은 확인하세요.": "Cette application crée des textes, des images et des voix avec l'IA générative. Les réponses de l'IA peuvent être fausses : vérifiez ce qui compte.",
 "Brave 약관은 검색 결과를 저장하거나 AI 모델을 학습시키는 데 쓰는 것을 금지합니다. '{mode}' 노드의 결과는 캔버스에 저장되니, 남겨 둘 결과에는 다른 검색을 쓰세요.": "Les conditions de Brave n'autorisent ni à conserver ses résultats ni à les utiliser pour entraîner des modèles d'IA. Ce que trouve un nœud « {mode} » est enregistré avec le canevas : utilisez une autre recherche pour les résultats à conserver.",
 "Serper는 Google과 관계없는 회사이며 Google 검색 결과를 모아 보내 줍니다. 찾은 글과 그림의 권리는 그 사이트에 있습니다.": "Serper n'est pas affilié à Google ; il collecte les résultats de recherche de Google et les transmet. Les droits sur ce qui est trouvé appartiennent aux sites concernés.",
-"ElevenLabs 무료 요금제로 만든 목소리는 상업적으로 쓸 수 없습니다.": "Les voix créées avec l'offre gratuite d'ElevenLabs ne peuvent pas être utilisées à des fins commerciales."
+"ElevenLabs 무료 요금제로 만든 목소리는 상업적으로 쓸 수 없습니다.": "Les voix créées avec l'offre gratuite d'ElevenLabs ne peuvent pas être utilisées à des fins commerciales.",
+"이전 AI 답 {n}개 다시 보기": "Réafficher {n} réponses IA précédentes",
+"전체 실행을 새로 시작하거나 결과가 모두 없어지면 AI 답을 비웁니다. 고정한 답은 남고, 비운 답은 앱을 끌 때까지 다시 볼 수 있습니다.": "Les réponses IA sont effacées quand vous relancez tout ou quand il ne reste aucun résultat. Les réponses épinglées restent, et les autres peuvent être réaffichées jusqu'à la fermeture de l'application.",
+"전체 삭제": "Tout supprimer",
+"실행 기록 {n}개를 지웁니다. 되돌릴 수 없습니다. 지우려면 한 번 더 누르세요.": "{n} historiques d'exécution seront supprimés définitivement. Appuyez de nouveau pour les supprimer.",
+"실행 기록 {n}개를 지웠습니다.": "{n} historiques d'exécution supprimés.",
+"{n}개는 지우지 못했습니다. 다른 프로그램이 그 파일을 쓰고 있을 수 있습니다.": "{n} n'ont pas pu être supprimés. Un autre programme utilise peut-être les fichiers.",
+"{n}번째 줄": "Ligne {n}",
+"{a}~{b}번째 줄": "Lignes {a}–{b}",
+"커서가 있는 줄이나 선택한 줄을 정렬합니다.": "Aligne la ligne du curseur ou les lignes sélectionnées."
 }

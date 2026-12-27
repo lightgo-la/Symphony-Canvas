@@ -604,6 +604,14 @@ impl PromptNode {
             .unwrap_or_else(|| canvas_size(self.last_rect, zoom))
     }
 
+    /// Where it is on the canvas and how large, with the name that stands over a picture
+    /// without a card.
+    pub fn spot(&self, zoom: f32) -> ([f32; 2], [f32; 2]) {
+        let [w, h] = self.canvas_size(zoom);
+        let over = if self.is_bare() { NAME_ROOM } else { 0.0 };
+        ([self.pos[0], self.pos[1] - over], [w, h + over])
+    }
+
     /// Canvas size when drawn without being laid out. A card folded from its tile, or never
     /// laid out since it was loaded, has no measurement of the folded height.
     pub fn estimated_size(&self) -> [f32; 2] {
@@ -1193,6 +1201,8 @@ const VIDEO_H: f32 = 206.0;
 /// Canvas width of a picture without a card at 100%, and the least it is made.
 pub(crate) const BARE_W: f32 = 160.0;
 const MIN_BARE_W: f32 = BARE_W * MIN_SCALE;
+/// Canvas height a line of the name takes over a picture without a card.
+const NAME_ROOM: f32 = 24.0;
 /// Height of the picture on a picture card at 100%.
 pub(crate) const PICTURE_H: f32 = 190.0;
 /// What one unit of `height_scale` adds to a full card: four rows of the prompt, and the
@@ -3322,6 +3332,13 @@ pub struct MemoStyle {
         deserialize_with = "crate::store::lenient"
     )]
     pub align: TextAlign,
+    /// Lines on a side of their own: line `i` (a line ends at Enter, not where it wraps) is on
+    /// `lines[i]`, those past its end on `align`. Empty when all are on one side.
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::store::lenient_each"
+    )]
+    pub lines: Vec<TextAlign>,
 }
 
 /// Where a memo's lines sit between its edges.
@@ -3353,6 +3370,88 @@ impl From<TextAlign> for CellAlign {
 impl MemoStyle {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// The side line `i` is on.
+    pub fn line(&self, i: usize) -> TextAlign {
+        self.lines.get(i).copied().unwrap_or(self.align)
+    }
+
+    /// The side lines `at` (first and last) are all on, if it is one.
+    pub fn side_of(&self, at: [usize; 2]) -> Option<TextAlign> {
+        let side = self.line(at[0]);
+        (at[0]..=at[1])
+            .all(|i| self.line(i) == side)
+            .then_some(side)
+    }
+
+    /// Puts lines `at` (first and last) of a memo of `count` lines on a side.
+    pub fn align_lines(&mut self, at: [usize; 2], count: usize, to: TextAlign) {
+        let side = |i| {
+            if (at[0]..=at[1]).contains(&i) {
+                to
+            } else {
+                self.line(i)
+            }
+        };
+        self.set_lines((0..count).map(side).collect());
+    }
+
+    /// Puts the whole memo on a side.
+    pub fn align_all(&mut self, to: TextAlign) {
+        self.align = to;
+        self.lines.clear();
+    }
+
+    fn set_lines(&mut self, mut all: Vec<TextAlign>) {
+        if let Some(&side) = all.first()
+            && all.iter().all(|a| *a == side)
+        {
+            self.align = side;
+        }
+        while all.last() == Some(&self.align) {
+            all.pop();
+        }
+        self.lines = all;
+    }
+
+    /// Keeps every line on its side as the words change from `before` to `after`: a line
+    /// made with Enter is on the side of the one it came from, a line pasted in on that of
+    /// the one above.
+    pub fn follow(&mut self, before: &str, after: &str) {
+        if self.lines.is_empty() || before == after {
+            return;
+        }
+        let old: Vec<&str> = before.split('\n').collect();
+        let new: Vec<&str> = after.split('\n').collect();
+        let top = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        let end = (old[top..].iter().rev())
+            .zip(new[top..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let changed = old.len() - end - top;
+        let side = |i: usize| {
+            self.line(if i < top {
+                i
+            } else if i + end >= new.len() {
+                i + old.len() - new.len()
+            } else if changed > 0 {
+                top + (i - top).min(changed - 1)
+            } else {
+                top.saturating_sub(1)
+            })
+        };
+        self.set_lines((0..new.len()).map(side).collect());
+    }
+
+    /// `text` before a text box changes it, for `follow`: nothing when no line has a side
+    /// of its own.
+    pub fn text_before(&self, text: &str) -> String {
+        if self.lines.is_empty() {
+            String::new()
+        } else {
+            text.to_string()
+        }
     }
 
     /// The size in range. A file can hold anything, and egui panics on a size it cannot use.

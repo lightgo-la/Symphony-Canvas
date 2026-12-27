@@ -461,6 +461,7 @@ pub(crate) fn details(
                     *memo_format = Some(crate::memofont::MemoTarget::Card(id));
                 }
             });
+            let was = node.memo_style.text_before(&node.memo);
             let (memo, zone) = long_text(
                 ui,
                 place.field("memo"),
@@ -468,6 +469,10 @@ pub(crate) fn details(
                 t(lang, "나만 보는 메모 (모델에 보내지 않음)"),
                 6,
             );
+            crate::memofont::keep_selection(ui, crate::memofont::MemoTarget::Card(id), &memo);
+            if memo.changed() {
+                node.memo_style.follow(&was, &node.memo);
+            }
             did.armed |= memo.gained_focus();
             did.typed |= memo.changed();
             did.changed |= memo.changed();

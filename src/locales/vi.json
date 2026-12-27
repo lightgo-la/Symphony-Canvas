@@ -3104,5 +3104,14 @@
 "생성형 AI로 글, 그림, 목소리를 만드는 앱입니다. AI의 답은 틀릴 수 있으니 중요한 내용은 확인하세요.": "Ứng dụng này tạo văn bản, hình ảnh và giọng nói bằng AI tạo sinh. Câu trả lời của AI có thể sai: hãy kiểm tra những điều quan trọng.",
 "Brave 약관은 검색 결과를 저장하거나 AI 모델을 학습시키는 데 쓰는 것을 금지합니다. '{mode}' 노드의 결과는 캔버스에 저장되니, 남겨 둘 결과에는 다른 검색을 쓰세요.": "Điều khoản của Brave không cho phép lưu trữ kết quả hoặc dùng chúng để huấn luyện mô hình AI. Những gì nút '{mode}' tìm thấy được lưu cùng canvas, vì vậy hãy dùng công cụ tìm kiếm khác cho kết quả bạn muốn giữ lại.",
 "Serper는 Google과 관계없는 회사이며 Google 검색 결과를 모아 보내 줍니다. 찾은 글과 그림의 권리는 그 사이트에 있습니다.": "Serper không liên kết với Google; dịch vụ này thu thập kết quả tìm kiếm của Google rồi gửi về. Quyền đối với nội dung tìm được thuộc về các trang web đó.",
-"ElevenLabs 무료 요금제로 만든 목소리는 상업적으로 쓸 수 없습니다.": "Giọng nói tạo bằng gói miễn phí của ElevenLabs không được dùng cho mục đích thương mại."
+"ElevenLabs 무료 요금제로 만든 목소리는 상업적으로 쓸 수 없습니다.": "Giọng nói tạo bằng gói miễn phí của ElevenLabs không được dùng cho mục đích thương mại.",
+"이전 AI 답 {n}개 다시 보기": "Hiện lại {n} câu trả lời AI trước đó",
+"전체 실행을 새로 시작하거나 결과가 모두 없어지면 AI 답을 비웁니다. 고정한 답은 남고, 비운 답은 앱을 끌 때까지 다시 볼 수 있습니다.": "Câu trả lời AI được xóa khi bạn chạy lại tất cả từ đầu hoặc khi không còn kết quả nào. Câu trả lời đã ghim vẫn còn, và những câu đã xóa có thể hiện lại cho đến khi bạn đóng ứng dụng.",
+"전체 삭제": "Xóa hết",
+"실행 기록 {n}개를 지웁니다. 되돌릴 수 없습니다. 지우려면 한 번 더 누르세요.": "{n} bản ghi lần chạy sẽ bị xóa vĩnh viễn. Nhấn lần nữa để xóa.",
+"실행 기록 {n}개를 지웠습니다.": "Đã xóa {n} bản ghi lần chạy.",
+"{n}개는 지우지 못했습니다. 다른 프로그램이 그 파일을 쓰고 있을 수 있습니다.": "Không xóa được {n} bản ghi. Có thể chương trình khác đang dùng các tệp đó.",
+"{n}번째 줄": "Dòng {n}",
+"{a}~{b}번째 줄": "Dòng {a}–{b}",
+"커서가 있는 줄이나 선택한 줄을 정렬합니다.": "Căn chỉnh dòng có con trỏ hoặc các dòng đã chọn."
 }

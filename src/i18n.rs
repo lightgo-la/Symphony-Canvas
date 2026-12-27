@@ -5024,6 +5024,30 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("노드를 격자로 가지런히 놓습니다", "Arrange nodes in a grid"),
     ("지우기 확인", "Confirm clear"),
     ("한 번 더 누르면 지워집니다.", "Press again to clear."),
+    (
+        "이전 AI 답 {n}개 다시 보기",
+        "Show {n} earlier AI answers again",
+    ),
+    (
+        "전체 실행을 새로 시작하거나 결과가 모두 없어지면 AI 답을 비웁니다. 고정한 답은 남고, 비운 답은 앱을 끌 때까지 다시 볼 수 있습니다.",
+        "AI answers are cleared when you start running everything anew, or when no result is left. Pinned answers stay, and cleared ones can be shown again until you close the app.",
+    ),
+    ("전체 삭제", "Delete all"),
+    (
+        "실행 기록 {n}개를 지웁니다. 되돌릴 수 없습니다. 지우려면 한 번 더 누르세요.",
+        "This deletes {n} run records for good. Press again to delete them.",
+    ),
+    ("실행 기록 {n}개를 지웠습니다.", "Deleted {n} run records."),
+    (
+        "{n}개는 지우지 못했습니다. 다른 프로그램이 그 파일을 쓰고 있을 수 있습니다.",
+        "{n} could not be deleted. Another program may be using the files.",
+    ),
+    ("{n}번째 줄", "Line {n}"),
+    ("{a}~{b}번째 줄", "Lines {a}–{b}"),
+    (
+        "커서가 있는 줄이나 선택한 줄을 정렬합니다.",
+        "Aligns the line with the cursor, or the selected lines.",
+    ),
     ("내보내기", "Export"),
     ("가져오기", "Import"),
     ("캔버스를 JSON 파일로 저장합니다", "Save canvas as JSON"),

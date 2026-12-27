@@ -273,6 +273,13 @@ pub(crate) struct RunCtl {
     pub(crate) history_job: Option<std::sync::mpsc::Receiver<Vec<std::sync::Arc<RunRecord>>>>,
     pub(crate) history_whole: Option<WholeRun>,
     pub(crate) history_open: bool,
+    /// The runs ticked in the list, by id.
+    pub(crate) history_marked: HashSet<String>,
+    /// "Delete" pressed once, for all of them or the ticked ones, and when: a second press
+    /// within a few seconds deletes them.
+    pub(crate) history_armed: Option<(bool, Instant)>,
+    /// Records being deleted: how many went and how many could not.
+    pub(crate) history_gone: Option<std::sync::mpsc::Receiver<(usize, usize)>>,
     /// Run variable editor window.
     pub(crate) vars_open: bool,
     /// The node `spawn_generate` filled with values an MCP caller passed: its prompt no
@@ -478,6 +485,8 @@ impl RunCtl {
         self.watch_spec.clear();
         self.watch_due.clear();
         self.history_pick = None;
+        self.history_marked.clear();
+        self.history_armed = None;
         self.blocked = None;
         self.estimate = None;
         self.estimate_job = None;
@@ -492,6 +501,31 @@ impl RunCtl {
     /// Adds a step to the record at `path`.
     pub(crate) fn write_step(&mut self, path: PathBuf, step: RunStep) {
         self.hand(RecordWrite::Step(path, step));
+    }
+
+    /// Deletes records from `dir`, after the writes handed in before: the ones named, or
+    /// (None) all but `keep`, the runs going on. The answer: how many went, and how many
+    /// could not.
+    pub(crate) fn delete(
+        &mut self,
+        dir: PathBuf,
+        ids: Option<Vec<String>>,
+        keep: Vec<String>,
+    ) -> std::sync::mpsc::Receiver<(usize, usize)> {
+        // A bill that comes late for the run just ended wrote its file again.
+        let gone = |id: &String| match &ids {
+            Some(ids) => ids.contains(id),
+            None => !keep.contains(id),
+        };
+        if self.finished.as_ref().is_some_and(|r| gone(&r.id)) {
+            self.finished = None;
+        }
+        if self.resume.as_ref().is_some_and(|r| gone(&r.id)) {
+            self.resume = None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.hand(RecordWrite::Delete { dir, ids, keep, tx });
+        rx
     }
 
     fn hand(&mut self, write: RecordWrite) {
@@ -537,6 +571,12 @@ impl RunCtl {
 enum RecordWrite {
     Whole(PathBuf, String),
     Step(PathBuf, RunStep),
+    Delete {
+        dir: PathBuf,
+        ids: Option<Vec<String>>,
+        keep: Vec<String>,
+        tx: std::sync::mpsc::Sender<(usize, usize)>,
+    },
 }
 
 impl RecordWrite {
@@ -555,8 +595,40 @@ impl RecordWrite {
                     .open(steps_path(&path))
                     .and_then(|mut f| f.write_all(format!("\n{line}\n").as_bytes()));
             }
+            Self::Delete { dir, ids, keep, tx } => {
+                let _ = tx.send(delete_records(&dir, ids.as_deref(), &keep));
+            }
         }
     }
+}
+
+/// Deletes the records of `ids` in `dir`, or (None) every one but `keep`, with their steps.
+/// How many went and how many could not (held open by another program).
+fn delete_records(dir: &Path, ids: Option<&[String]>, keep: &[String]) -> (usize, usize) {
+    let paths =
+        |ids: &[String]| -> Vec<PathBuf> { ids.iter().map(|id| record_path(dir, id)).collect() };
+    let files = match ids {
+        Some(ids) => paths(ids),
+        None => {
+            let keep = paths(keep);
+            let mut files = record_files(dir);
+            files.retain(|p| !keep.contains(p));
+            files
+        }
+    };
+    let (mut went, mut left) = (0, 0);
+    for file in files {
+        match std::fs::remove_file(&file) {
+            Ok(()) => went += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                left += 1;
+                continue;
+            }
+        }
+        let _ = std::fs::remove_file(steps_path(&file));
+    }
+    (went, left)
 }
 
 /// Writes a record whole; the steps after the one before it are in it.

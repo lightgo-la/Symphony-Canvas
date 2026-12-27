@@ -3104,5 +3104,14 @@
 "생성형 AI로 글, 그림, 목소리를 만드는 앱입니다. AI의 답은 틀릴 수 있으니 중요한 내용은 확인하세요.": "Ta aplikacja tworzy teksty, obrazy i głosy za pomocą generatywnej AI. Odpowiedzi AI mogą być błędne: sprawdzaj to, co ważne.",
 "Brave 약관은 검색 결과를 저장하거나 AI 모델을 학습시키는 데 쓰는 것을 금지합니다. '{mode}' 노드의 결과는 캔버스에 저장되니, 남겨 둘 결과에는 다른 검색을 쓰세요.": "Warunki Brave nie pozwalają przechowywać wyników ani używać ich do trenowania modeli AI. To, co znajdzie węzeł „{mode}”, zapisuje się z kanwą, więc do wyników, które chcesz zachować, użyj innej wyszukiwarki.",
 "Serper는 Google과 관계없는 회사이며 Google 검색 결과를 모아 보내 줍니다. 찾은 글과 그림의 권리는 그 사이트에 있습니다.": "Serper nie jest powiązany z Google; zbiera wyniki wyszukiwania Google i je przesyła. Prawa do znalezionych treści należą do tych witryn.",
-"ElevenLabs 무료 요금제로 만든 목소리는 상업적으로 쓸 수 없습니다.": "Głosów utworzonych w bezpłatnym planie ElevenLabs nie wolno używać komercyjnie."
+"ElevenLabs 무료 요금제로 만든 목소리는 상업적으로 쓸 수 없습니다.": "Głosów utworzonych w bezpłatnym planie ElevenLabs nie wolno używać komercyjnie.",
+"이전 AI 답 {n}개 다시 보기": "Pokaż ponownie wcześniejsze odpowiedzi AI: {n}",
+"전체 실행을 새로 시작하거나 결과가 모두 없어지면 AI 답을 비웁니다. 고정한 답은 남고, 비운 답은 앱을 끌 때까지 다시 볼 수 있습니다.": "Odpowiedzi AI są czyszczone, gdy uruchomisz wszystko od nowa lub gdy nie zostanie żaden wynik. Przypięte pozostają, a wyczyszczone można pokazać ponownie do zamknięcia aplikacji.",
+"전체 삭제": "Usuń wszystko",
+"실행 기록 {n}개를 지웁니다. 되돌릴 수 없습니다. 지우려면 한 번 더 누르세요.": "Zapisy uruchomień do trwałego usunięcia: {n}. Naciśnij ponownie, aby je usunąć.",
+"실행 기록 {n}개를 지웠습니다.": "Usunięte zapisy uruchomień: {n}.",
+"{n}개는 지우지 못했습니다. 다른 프로그램이 그 파일을 쓰고 있을 수 있습니다.": "Nie udało się usunąć: {n}. Pliki może używać inny program.",
+"{n}번째 줄": "Wiersz {n}",
+"{a}~{b}번째 줄": "Wiersze {a}–{b}",
+"커서가 있는 줄이나 선택한 줄을 정렬합니다.": "Wyrównuje wiersz z kursorem lub zaznaczone wiersze."
 }

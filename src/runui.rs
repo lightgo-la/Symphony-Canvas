@@ -11,6 +11,9 @@ use crate::runctl::{RunRecord, RunState};
 use crate::state::App;
 use crate::theme::*;
 
+/// How long the first press of "delete" in the run history holds.
+const DELETE_AGAIN: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// Local time of a unix second, for lists.
 fn when(secs: u64) -> String {
     chrono::DateTime::from_timestamp(secs as i64, 0)
@@ -711,6 +714,7 @@ impl App {
     /// Past runs: what each node answered and cost, and putting a run's answers back.
     fn render_history_window(&mut self, ctx: &egui::Context) {
         let lang = self.config.lang;
+        self.poll_deleted_records(ctx);
         if !self.runctl.history_open {
             return;
         }
@@ -727,6 +731,15 @@ impl App {
         let mut restore: Option<RunRecord> = None;
         let mut replay: Option<RunRecord> = None;
         let mut refresh = false;
+        let going = self.runs_going(&records);
+        let mut marked = std::mem::take(&mut self.runctl.history_marked);
+        marked.retain(|id| !going.contains(id) && records.iter().any(|r| r.id == *id));
+        let armed = self
+            .runctl
+            .history_armed
+            .filter(|(all, at)| at.elapsed() < DELETE_AGAIN && (*all || !marked.is_empty()))
+            .map(|(all, _)| all);
+        let mut delete: Option<bool> = None;
         let pal = crate::theme::palette(self.config.theme);
         crate::gui::Shell::new(
             "modal-history",
@@ -742,11 +755,45 @@ impl App {
                 if self.config.keep_runs == 0 {
                     ui.label(subtle(t(lang, "설정에서 실행 기록 보관이 꺼져 있습니다.")));
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(subtle(t(lang, "{n}개").replace("{n}", &records.len().to_string())));
                     if ui.small_button(t(lang, "새로 고침")).clicked() {
                         refresh = true;
                     }
+                    let free = || records.iter().filter(|r| !going.contains(&r.id));
+                    let count = free().count();
+                    if count == 0 {
+                        return;
+                    }
+                    ui.separator();
+                    let every = marked.len() == count;
+                    let tick = if every { "선택 해제" } else { "전체 선택" };
+                    if ui.small_button(t(lang, tick)).clicked() {
+                        marked.clear();
+                        if !every {
+                            marked.extend(free().map(|r| r.id.clone()));
+                        }
+                        // What a second press would delete is not what it was.
+                        self.runctl.history_armed = None;
+                    }
+                    let mut press = |all: bool, label: String, on: bool| {
+                        let label = if armed == Some(all) {
+                            t(lang, "정말 지우기").to_string()
+                        } else {
+                            label
+                        };
+                        let ink = if on { crate::theme::err_ink() } else { subtle_ink() };
+                        let button = egui::Button::new(egui::RichText::new(label).color(ink));
+                        if ui.add_enabled(on, button.small()).clicked() {
+                            delete = Some(all);
+                        }
+                    };
+                    let mut label = t(lang, "선택 삭제").to_string();
+                    if !marked.is_empty() {
+                        label = format!("{label} ({})", marked.len());
+                    }
+                    press(false, label, !marked.is_empty());
+                    press(true, t(lang, "전체 삭제").to_string(), true);
                 });
                 if reading {
                     ui.horizontal(|ui| {
@@ -786,9 +833,34 @@ impl App {
                                     line.push_str(&format!(" · {spent}"));
                                 }
                                 let on = pick.as_deref() == Some(rec.id.as_str());
-                                if crate::gui::list_row(ui, &pal, on, &title, &line).clicked() {
-                                    pick = Some(rec.id.clone());
-                                }
+                                ui.horizontal(|ui| {
+                                    let mut tick = marked.contains(&rec.id);
+                                    let free = !going.contains(&rec.id);
+                                    let tick_box = egui::Checkbox::without_text(&mut tick);
+                                    // Beside the title, the row's first line.
+                                    let resp = ui
+                                        .vertical(|ui| {
+                                            ui.add_space(5.0);
+                                            ui.add_enabled(free, tick_box)
+                                        })
+                                        .inner;
+                                    resp.widget_info(|| {
+                                        let role = egui::Role::CheckBox;
+                                        egui::WidgetInfo::selected(role, free, tick, &title)
+                                    });
+                                    if resp.changed() {
+                                        self.runctl.history_armed = None;
+                                        if tick {
+                                            marked.insert(rec.id.clone());
+                                        } else {
+                                            marked.remove(&rec.id);
+                                        }
+                                    }
+                                    if crate::gui::list_row(ui, &pal, on, &title, &line).clicked()
+                                    {
+                                        pick = Some(rec.id.clone());
+                                    }
+                                });
                                 ui.add_space(2.0);
                             }
                         });
@@ -927,6 +999,31 @@ impl App {
             });
         self.runctl.history = (!refresh && !reading).then_some(records);
         self.runctl.history_whole = whole.filter(|_| !refresh);
+        self.runctl.history_marked = marked;
+        if let Some(all) = delete {
+            if armed == Some(all) {
+                self.delete_records(all, going);
+                pick = pick.filter(|id| {
+                    let left = self.runctl.history.as_deref().unwrap_or_default();
+                    left.iter().any(|r| r.id == *id)
+                });
+            } else {
+                self.runctl.history_armed = Some((all, std::time::Instant::now()));
+                // The button takes its name back when the time is over.
+                ctx.request_repaint_after(DELETE_AGAIN);
+                let n = if all {
+                    let listed = self.runctl.history.as_deref().unwrap_or_default();
+                    listed.iter().filter(|r| !going.contains(&r.id)).count()
+                } else {
+                    self.runctl.history_marked.len()
+                };
+                self.status = t(
+                    lang,
+                    "실행 기록 {n}개를 지웁니다. 되돌릴 수 없습니다. 지우려면 한 번 더 누르세요.",
+                )
+                .replace("{n}", &n.to_string());
+            }
+        }
         if let Some(rec) = restore {
             self.restore_run_outputs(&rec);
         }
@@ -942,8 +1039,75 @@ impl App {
             self.runctl.history = None;
             self.runctl.history_job = None;
             self.runctl.history_whole = None;
+            self.runctl.history_marked.clear();
+            self.runctl.history_armed = None;
         }
         self.runctl.history_open = open;
+    }
+
+    /// The runs of `records` still going, here or in a second copy of the app: they write
+    /// their records as they go, so those are not deleted.
+    fn runs_going(&self, records: &[std::sync::Arc<RunRecord>]) -> Vec<String> {
+        let own = self.runctl.record.iter().map(|r| r.id.clone());
+        let others = records
+            .iter()
+            .filter(|r| r.state == RunState::Running && crate::instance::is_running_copy(r.pid))
+            .map(|r| r.id.clone());
+        own.chain(others).collect()
+    }
+
+    /// Deletes the runs ticked in the history, or `all` of them but the ones going on
+    /// (`keep`), and takes them off the list.
+    fn delete_records(&mut self, all: bool, keep: Vec<String>) {
+        self.runctl.history_armed = None;
+        let marked = std::mem::take(&mut self.runctl.history_marked);
+        let Some(dir) = crate::runctl::runs_dir() else {
+            return;
+        };
+        if let Some(list) = self.runctl.history.as_mut() {
+            list.retain(|r| {
+                if all {
+                    keep.contains(&r.id)
+                } else {
+                    !marked.contains(&r.id)
+                }
+            });
+        }
+        // The next one down is compared with another run now, or with none.
+        self.runctl.history_whole = None;
+        let ids = (!all).then(|| marked.into_iter().collect());
+        self.runctl.history_gone = Some(self.runctl.delete(dir, ids, keep));
+    }
+
+    /// Says what came of deleting records, once it is done.
+    fn poll_deleted_records(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.runctl.history_gone else {
+            return;
+        };
+        let (went, left) = match rx.try_recv() {
+            Ok(done) => done,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => (0, 0),
+        };
+        self.runctl.history_gone = None;
+        let lang = self.config.lang;
+        self.status = t(lang, "실행 기록 {n}개를 지웠습니다.").replace("{n}", &went.to_string());
+        if left > 0 {
+            // They are still there: listed again.
+            self.runctl.history = None;
+            self.status = format!(
+                "{} {}",
+                self.status,
+                t(
+                    lang,
+                    "{n}개는 지우지 못했습니다. 다른 프로그램이 그 파일을 쓰고 있을 수 있습니다.",
+                )
+                .replace("{n}", &left.to_string())
+            );
+        }
     }
 
     /// Reads what the history window shows, aside: the runs without their answers, then the

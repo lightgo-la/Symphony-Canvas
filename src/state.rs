@@ -3196,6 +3196,8 @@ impl App {
             } else {
                 // Restores only the structure, keeping just-received outputs.
                 restore_results(&live, &mut self.nodes);
+                let had = live.iter().any(|n| !n.output.trim().is_empty());
+                self.analysis_follows_results(had);
             }
             self.prune_stale_refs();
             // Never back within a document: a new card would inherit a removed card's id,
@@ -3256,6 +3258,8 @@ impl App {
                 self.forget_document_state();
             } else {
                 restore_results(&live, &mut self.nodes);
+                let had = live.iter().any(|n| !n.output.trim().is_empty());
+                self.analysis_follows_results(had);
             }
             self.prune_stale_refs();
             // Never back within a document: a new card would inherit a removed card's id,
@@ -4323,7 +4327,7 @@ impl App {
             .nodes
             .iter()
             .filter(|n| self.selected.contains(&n.id))
-            .map(|n| (n.pos, n.canvas_size(zoom)))
+            .map(|n| n.spot(zoom))
             .collect();
         let Some(rect) = crate::node::group_bounds(&cards) else {
             return false;
@@ -4651,6 +4655,7 @@ impl App {
             return;
         }
         self.push_undo();
+        let had_results = self.has_results();
         let mut removed_count = 0usize;
         let mut removed_title = String::new();
         let mut models: HashMap<usize, String> = gone
@@ -4735,6 +4740,7 @@ impl App {
         } else {
             t(lang, "{n}개 노드 삭제됨.").replace("{n}", &removed_count.to_string())
         };
+        self.analysis_follows_results(had_results);
         self.mark_dirty();
     }
 
@@ -5133,7 +5139,7 @@ impl App {
                     .nodes
                     .iter()
                     .filter(|n| ids.contains(&n.id))
-                    .map(|n| (n.pos, n.canvas_size(zoom)))
+                    .map(|n| n.spot(zoom))
                     .collect();
                 if let Some(r) = crate::node::group_bounds(&cards) {
                     g.rect = r;

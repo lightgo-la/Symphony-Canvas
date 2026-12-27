@@ -981,6 +981,7 @@ impl App {
                         self.live_ai.open_window();
                     }
                 }
+                self.render_away(ui);
                 let changes = self.nodes.iter().any(crate::liveground::may_have_changes);
                 let mut kinds = vec![
                     crate::liveai::Kind::Report,

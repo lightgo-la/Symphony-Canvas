@@ -5295,6 +5295,7 @@ impl App {
                     format!("{now}\n{added}")
                 };
                 let before = std::mem::replace(&mut card.memo, memo.clone());
+                card.memo_style.follow(&before, &memo);
                 Ok((before, memo))
             }
             Field::Mode => {

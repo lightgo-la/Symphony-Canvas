@@ -572,6 +572,7 @@ pub(crate) mod tests {
     mod canvas_shot;
     mod canvas_tables;
     mod eleven;
+    mod fresh1227;
     mod keys;
     mod legal1226;
     mod newnode1226;

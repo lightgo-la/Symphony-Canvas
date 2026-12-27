@@ -683,6 +683,11 @@ pub(crate) struct LiveAi {
     heights: std::collections::HashMap<(u64, bool, i32), f32>,
     /// What the AI analysis used this session.
     pub(crate) spent: Spent,
+    /// Answers a new start put away (`start_over`), the latest first: they may have cost, so
+    /// they can be looked at again until the app closes.
+    pub(crate) away: Vec<Answer>,
+    /// They went because no result was left: undoing that brings them back.
+    pub(crate) away_with_results: bool,
 }
 
 /// What the AI analysis used this session (answers, stopped ones and failed ones).
@@ -916,7 +921,74 @@ impl LiveAi {
             self.drain(&mut job);
         }
         self.answers.clear();
+        self.away.clear();
+        self.away_with_results = false;
+        self.let_go_of_marks();
         self.window = false;
+        self.raise = false;
+        self.design_open = false;
+    }
+
+    /// What was typed for, or pressed once on, an answer no longer listed.
+    fn let_go_of_marks(&mut self) {
+        let listed = |id: u64| self.answers.iter().any(|a| a.id == id);
+        if !self.follow_open.is_some_and(listed) {
+            self.follow_open = None;
+            self.follow_text.clear();
+        }
+        self.remove_armed = None;
+        self.unpriced_armed = None;
+    }
+
+    /// The analysis begins anew: the request in flight stops (what it reads is on its way
+    /// out) and the answers are put away. Pinned ones stay; a window that is open stays open
+    /// for the new answers. False: there was nothing to let go of.
+    pub(crate) fn start_over(&mut self, with_results: bool) -> bool {
+        let stopped = self
+            .job
+            .take()
+            .map(|mut job| self.drain(&mut job))
+            .is_some();
+        let (kept, old): (Vec<Answer>, Vec<Answer>) = std::mem::take(&mut self.answers)
+            .into_iter()
+            .partition(|a| a.pinned);
+        self.answers = kept;
+        if old.is_empty() {
+            return stopped;
+        }
+        self.let_go_of_marks();
+        // The last answers there were, a failed request's words apart: at most as many as
+        // are listed.
+        let mut away: Vec<Answer> = old.into_iter().filter(|a| a.error.is_none()).collect();
+        if !away.is_empty() {
+            away.append(&mut self.away);
+            away.truncate(KEEP);
+            self.away = away;
+            self.away_with_results = with_results;
+        }
+        true
+    }
+
+    /// Puts the answer there is to the request `fp` first, also one put away by a new start:
+    /// a run that came to the same results paid for the same summary again. False: none.
+    fn show_same(&mut self, fp: u64) -> bool {
+        // 0 is an answer from a file nobody here trusted: never this request's.
+        let same = |a: &Answer| a.fp == fp && a.fp != 0 && a.error.is_none();
+        let found = if let Some(i) = self.answers.iter().position(same) {
+            self.answers.remove(i)
+        } else if let Some(i) = self.away.iter().position(same) {
+            self.away.remove(i)
+        } else {
+            return false;
+        };
+        self.answers.insert(0, found);
+        true
+    }
+
+    /// Lists the answers put away again, under the ones made since.
+    pub(crate) fn take_back(&mut self) {
+        self.answers.append(&mut self.away);
+        self.away_with_results = false;
     }
 
     /// Opens the AI window, or brings it forward when it is open.
@@ -2836,16 +2908,8 @@ impl App {
             &self.config,
             ground_state,
         );
-        if !again
-            && let Some(i) = self
-                .live_ai
-                .answers
-                .iter()
-                // 0 is an answer from a file nobody here trusted: never this request's.
-                .position(|a| a.fp == fp && a.fp != 0 && a.error.is_none())
-        {
-            let a = self.live_ai.answers.remove(i);
-            self.live_ai.answers.insert(0, a);
+        if !again && self.live_ai.show_same(fp) {
+            self.mark_dirty();
             if to_window {
                 self.live_ai.open_window();
             }
@@ -3206,6 +3270,51 @@ impl App {
                 done.second.as_ref(),
                 done.estimated,
             );
+        }
+    }
+
+    /// After cards or outputs went, or an undo; `had`: whether there were results before it.
+    /// With the last result gone the answers speak of nothing on the canvas, and the next
+    /// results would be read beside them: they go too, and come back with the results.
+    pub(crate) fn analysis_follows_results(&mut self, had: bool) {
+        match (had, self.has_results()) {
+            (true, false) => {
+                if self.live_ai.start_over(true) {
+                    self.mark_dirty();
+                }
+            }
+            (false, true) if self.live_ai.away_with_results => {
+                self.live_ai.take_back();
+                self.mark_dirty();
+            }
+            _ => {}
+        }
+    }
+
+    /// A card holds a result.
+    pub(crate) fn has_results(&self) -> bool {
+        self.nodes.iter().any(|n| !n.output.trim().is_empty())
+    }
+
+    /// The button that lists the answers put away by a new start, while there are any.
+    pub(crate) fn render_away(&mut self, ui: &mut egui::Ui) {
+        let n = self.live_ai.away.len();
+        if n == 0 {
+            return;
+        }
+        let lang = self.config.lang;
+        let label = t(lang, "이전 AI 답 {n}개 다시 보기").replace("{n}", &n.to_string());
+        if ui
+            .small_button(label)
+            .on_hover_text(t(
+                lang,
+                "전체 실행을 새로 시작하거나 결과가 모두 없어지면 AI 답을 비웁니다. 고정한 답은 남고, 비운 답은 앱을 끌 때까지 다시 볼 수 있습니다.",
+            ))
+            .clicked()
+        {
+            self.live_ai.take_back();
+            self.ai_seen_upto = self.ai_newest();
+            self.mark_dirty();
         }
     }
 
@@ -3942,6 +4051,7 @@ impl App {
                 self.mark_dirty();
             }
         }
+        self.render_away(ui);
         if self.live_ai.job.is_none() && self.live_ai.answers.is_empty() {
             ui.label(subtle(t(
                 lang,

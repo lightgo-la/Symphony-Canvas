@@ -955,6 +955,7 @@ impl App {
                             self.memo_format = Some(crate::memofont::MemoTarget::Card(sel));
                         }
                     });
+                    let was = node.memo_style.text_before(&node.memo);
                     let (memo, _) = long_text(
                         ui,
                         Id::unique(("insp-memo", sel)),
@@ -962,8 +963,11 @@ impl App {
                         t(lang, "나만 보는 메모 (모델에 보내지 않음)"),
                         6,
                     );
+                    let target = crate::memofont::MemoTarget::Card(sel);
+                    crate::memofont::keep_selection(ui, target, &memo);
                     armed |= memo.gained_focus();
                     if memo.changed() {
+                        node.memo_style.follow(&was, &node.memo);
                         typed = true;
                         self.touched.insert(sel);
                         self.dirty = true;

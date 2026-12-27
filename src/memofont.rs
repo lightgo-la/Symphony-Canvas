@@ -49,6 +49,20 @@ pub enum MemoTarget {
     Card(usize),
 }
 
+impl MemoTarget {
+    fn selection_key(self) -> egui::Id {
+        match self {
+            Self::Note(id) => egui::Id::unique(("memo-selection", "note", id)),
+            Self::Card(id) => egui::Id::unique(("memo-selection", "card", id)),
+        }
+    }
+
+    /// The cursor or the selection it had when it was last typed in (`keep_selection`).
+    fn selection(self, ctx: &egui::Context) -> Option<egui::text::CCursorRange> {
+        ctx.data(|d| d.get_temp(self.selection_key()))
+    }
+}
+
 /// One installed font family.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontEntry {
@@ -242,14 +256,15 @@ impl MemoFonts {
         }
     }
 
-    /// `lines`: the memo has lines to put on a side (a table's cells have their own).
+    /// `lines`: how many lines the memo has to put on a side (None: a table, whose cells have
+    /// their own), and those the cursor or the selection is on.
     fn controls(
         &mut self,
         ui: &mut egui::Ui,
         lang: Lang,
         style: &mut MemoStyle,
         default: f32,
-        lines: bool,
+        lines: Option<(usize, Option<[usize; 2]>)>,
     ) {
         ui.horizontal(|ui| {
             let mut toggle = |on: &mut bool, label: egui::RichText, tip: &str| {
@@ -277,11 +292,34 @@ impl MemoFonts {
                 egui::RichText::new("S").strikethrough(),
                 t(lang, "취소선"),
             );
-            if lines {
+            if let Some((count, _)) = lines {
                 ui.separator();
-                align_buttons(ui, lang, &mut style.align);
+                let now = style.side_of([0, count.saturating_sub(1)]);
+                if let Some(to) = align_buttons(ui, lang, t(lang, "정렬"), now, "") {
+                    style.align_all(to);
+                }
             }
         });
+        // One line of several: which ones is said, as the cursor is not seen from here.
+        if let Some((count, Some(at))) = lines
+            && count > 1
+        {
+            let name = if at[0] == at[1] {
+                t(lang, "{n}번째 줄").replace("{n}", &(at[0] + 1).to_string())
+            } else {
+                t(lang, "{a}~{b}번째 줄")
+                    .replace("{a}", &(at[0] + 1).to_string())
+                    .replace("{b}", &(at[1] + 1).to_string())
+            };
+            ui.horizontal(|ui| {
+                ui.label(&name);
+                if let Some(to) =
+                    align_buttons(ui, lang, &name, style.side_of(at), t(lang, LINES_TIP))
+                {
+                    style.align_lines(at, count, to);
+                }
+            });
+        }
         ui.horizontal(|ui| {
             ui.label(t(lang, "크기"));
             let was = style.clean_size().unwrap_or(default);
@@ -491,21 +529,62 @@ impl MemoFonts {
     }
 }
 
-/// Left, center, right: where the memo's lines sit. True when one was clicked.
-pub(crate) fn align_buttons(ui: &mut egui::Ui, lang: Lang, align: &mut TextAlign) -> bool {
-    let mut used = false;
+/// Which lines the buttons on the bar put on a side.
+const LINES_TIP: &str = "커서가 있는 줄이나 선택한 줄을 정렬합니다.";
+
+/// Left, center, right: where `what` sits, on `now` (None: on several). The side clicked.
+pub(crate) fn align_buttons(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    what: &str,
+    now: Option<TextAlign>,
+    tip: &str,
+) -> Option<TextAlign> {
+    let mut used = None;
     for (name, side) in [
         ("왼쪽", TextAlign::Left),
         ("가운데", TextAlign::Center),
         ("오른쪽", TextAlign::Right),
     ] {
-        let name = format!("{}: {}", t(lang, "정렬"), t(lang, name));
-        if crate::tableview::side_button(ui, &name, side.into(), *align == side).clicked() {
-            *align = side;
-            used = true;
+        let name = format!("{what}: {}", t(lang, name));
+        let mut resp = crate::tableview::side_button(ui, &name, side.into(), now == Some(side));
+        if !tip.is_empty() {
+            resp = resp.on_hover_text(tip);
+        }
+        if resp.clicked() {
+            used = Some(side);
         }
     }
     used
+}
+
+/// How many lines a text has, by its line breaks.
+fn line_count(text: &str) -> usize {
+    text.matches('\n').count() + 1
+}
+
+/// The first and last line a cursor or a selection is on. One that ends right after a line
+/// break does not take in the next line.
+fn touched_lines(range: egui::text::CCursorRange, text: &str) -> [usize; 2] {
+    let range = range.as_sorted_char_range();
+    let (from, mut to) = (range.start.0, range.end.0);
+    if to > from && text.chars().nth(to - 1) == Some('\n') {
+        to -= 1;
+    }
+    let line = |at: usize| text.chars().take(at).filter(|c| *c == '\n').count();
+    [line(from), line(to)]
+}
+
+/// Keeps the cursor or the selection in a memo's text box while it has the keyboard. egui
+/// lets go of a selection once the keyboard is elsewhere, and a press on the bar or in the
+/// format window is: of the lines selected only the last was put on a side.
+pub(crate) fn keep_selection(ui: &egui::Ui, memo: MemoTarget, resp: &egui::Response) {
+    if resp.has_focus()
+        && let Some(state) = egui::TextEdit::load_state(ui.ctx(), resp.id)
+        && let Some(range) = state.cursor.char_range()
+    {
+        ui.data_mut(|d| d.insert_temp(memo.selection_key(), range));
+    }
 }
 
 /// The format of a memo's text. `default_color` is used when the memo has no color.
@@ -580,6 +659,76 @@ pub fn aligned_job(
     job
 }
 
+/// The side a memo's text box is on: with lines on sides of their own, the left, from which
+/// `layout` moves them.
+pub fn box_side(style: &MemoStyle) -> egui::Align2 {
+    side(if style.lines.is_empty() {
+        style.align
+    } else {
+        TextAlign::Left
+    })
+}
+
+/// A memo's text laid out `wrap` wide, every line on its side. `was`: the text the sides in
+/// `style` are of (`MemoStyle::text_before`), as a key just pressed changed it.
+pub fn layout(
+    ui: &egui::Ui,
+    text: &str,
+    format: TextFormat,
+    wrap: f32,
+    style: &MemoStyle,
+    was: &str,
+    typing: bool,
+) -> Arc<egui::Galley> {
+    if style.lines.is_empty() {
+        let job = aligned_job(text, format, wrap, style.align, typing);
+        return ui.fonts_mut(|f| f.layout_job(job));
+    }
+    let galley = ui.fonts_mut(|f| f.layout_job(memo_job(text, format, wrap)));
+    let mut style = style.clone();
+    style.follow(was, text);
+    on_own_sides(galley, wrap, &style, typing)
+}
+
+/// Moves every row of a text laid out on the left to the side of the line it is part of. The
+/// cursor, the selection and a click follow: they are found from the rows. Spaces at a row's
+/// end count as in `aligned_job`.
+fn on_own_sides(
+    galley: Arc<egui::Galley>,
+    width: f32,
+    style: &MemoStyle,
+    typing: bool,
+) -> Arc<egui::Galley> {
+    let mut galley = Arc::unwrap_or_clone(galley);
+    let scale = galley.pixels_per_point;
+    let mut mesh = egui::Rect::NOTHING;
+    let mut line = 0;
+    for row in &mut galley.rows {
+        let words = |g: &&egui::epaint::text::Glyph| !g.chr.is_whitespace();
+        let from = row.glyphs.iter().find(words).or(row.glyphs.first());
+        let to = if typing {
+            None
+        } else {
+            row.glyphs.iter().rfind(words)
+        };
+        let from = from.map_or(0.0, |g| g.pos.x);
+        let to = to.or(row.glyphs.last()).map_or(0.0, |g| g.max_x());
+        let x = match style.line(line) {
+            TextAlign::Left => row.pos.x,
+            TextAlign::Center => (width - from - to) / 2.0,
+            TextAlign::Right => width - to,
+        };
+        // On a whole pixel, as egui puts them: between two the letters blur.
+        row.pos.x = (x * scale).round() / scale;
+        mesh |= row.visuals.mesh_bounds.translate(row.pos.to_vec2());
+        line += usize::from(row.ends_with_newline);
+    }
+    galley.mesh_bounds = mesh;
+    galley.rect.min.x = 0.0;
+    galley.rect.max.x = galley.rect.max.x.max(width);
+    Arc::new(galley)
+}
+
 /// Where a text box painted its words. `galley_pos` is their left edge, while a galley on
 /// another side counts from its middle or its right.
 pub fn painted_at(output: &egui::text_edit::TextEditOutput) -> egui::Pos2 {
@@ -588,8 +737,8 @@ pub fn painted_at(output: &egui::text_edit::TextEditOutput) -> egui::Pos2 {
 
 /// egui draws the line under letters still being composed (macOS, Linux) as if the words
 /// were on the left; the older look, a highlight, follows them.
-pub fn compose_on_side(visuals: &mut egui::Visuals, align: TextAlign) {
-    visuals.ime_composition.legacy_visuals |= !align.is_left();
+pub fn compose_on_side(visuals: &mut egui::Visuals, style: &MemoStyle) {
+    visuals.ime_composition.legacy_visuals |= !style.align.is_left() || !style.lines.is_empty();
 }
 
 /// egui has no font weights and many Korean fonts have no bold face, so bold is the text drawn
@@ -884,6 +1033,9 @@ impl App {
         // Zoomed far out, by the note in the lens.
         let (_, r) = self.note_on_screen(note);
         let before = note.style.clone();
+        let count = line_count(&note.text);
+        let picked = MemoTarget::Note(id).selection(ctx);
+        let lines = picked.map_or([0, count - 1], |range| touched_lines(range, &note.text));
         let bar = egui::Id::unique("note-bar");
         let bar_rect = ctx.memory(|m| m.area_rect(bar));
         let pressed_away = ctx.input(|i| i.pointer.any_pressed())
@@ -934,7 +1086,11 @@ impl App {
                     ui.horizontal(|ui| {
                         used |= fonts.font_combo(ui, lang, &mut style);
                         used |= MemoFonts::size_row(ui, lang, &mut style);
-                        used |= align_buttons(ui, lang, &mut style.align);
+                        let (what, now) = (t(lang, "정렬"), style.side_of(lines));
+                        if let Some(to) = align_buttons(ui, lang, what, now, t(lang, LINES_TIP)) {
+                            style.align_lines(lines, count, to);
+                            used = true;
+                        }
                         full = ui
                             .small_button("Aa")
                             .on_hover_text(t(lang, "글자 서식"))
@@ -948,6 +1104,13 @@ impl App {
         }
         if used || full {
             let field = egui::Id::unique(("note-text", id));
+            // What was selected is selected again, for the next button.
+            if let Some(range) = picked
+                && let Some(mut state) = egui::TextEdit::load_state(ctx, field)
+            {
+                state.cursor.set_char_range(Some(range));
+                state.store(ctx, field);
+            }
             ctx.memory_mut(|m| m.request_focus(field));
         }
     }
@@ -967,10 +1130,18 @@ impl App {
                 MemoTarget::Note(_) => NOTE_TEXT_SIZE,
                 MemoTarget::Card(_) => ctx.global_style().text_styles[&egui::TextStyle::Body].size,
             };
-            let lines = match target {
-                MemoTarget::Note(id) => !self.notes.iter().any(|n| n.id == id && n.is_table()),
-                MemoTarget::Card(_) => true,
+            let text = match target {
+                MemoTarget::Note(id) => (self.notes.iter())
+                    .find(|n| n.id == id && !n.is_table())
+                    .map(|n| &n.text),
+                MemoTarget::Card(id) => self.nodes.iter().find(|n| n.id == id).map(|n| &n.memo),
             };
+            let lines = text.map(|text| {
+                let at = target
+                    .selection(ctx)
+                    .map(|range| touched_lines(range, text));
+                (line_count(text), at)
+            });
             let mut style = before;
             let mut open = true;
             let at = ctx.pointer_latest_pos().unwrap_or(egui::pos2(200.0, 120.0))
@@ -1144,6 +1315,7 @@ mod tests {
             underline: true,
             strike: true,
             align: TextAlign::Center,
+            lines: vec![TextAlign::Left, TextAlign::Right],
         };
         let back: CanvasNote =
             serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();

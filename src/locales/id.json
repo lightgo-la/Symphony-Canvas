@@ -3104,5 +3104,14 @@
 "생성형 AI로 글, 그림, 목소리를 만드는 앱입니다. AI의 답은 틀릴 수 있으니 중요한 내용은 확인하세요.": "Aplikasi ini membuat teks, gambar, dan suara dengan AI generatif. Jawaban AI bisa salah: periksa hal yang penting.",
 "Brave 약관은 검색 결과를 저장하거나 AI 모델을 학습시키는 데 쓰는 것을 금지합니다. '{mode}' 노드의 결과는 캔버스에 저장되니, 남겨 둘 결과에는 다른 검색을 쓰세요.": "Ketentuan Brave tidak mengizinkan hasilnya disimpan atau dipakai untuk melatih model AI. Temuan node '{mode}' disimpan bersama kanvas, jadi gunakan pencarian lain untuk hasil yang ingin Anda simpan.",
 "Serper는 Google과 관계없는 회사이며 Google 검색 결과를 모아 보내 줍니다. 찾은 글과 그림의 권리는 그 사이트에 있습니다.": "Serper tidak berafiliasi dengan Google; layanan ini mengumpulkan hasil pencarian Google dan mengirimkannya. Hak atas konten yang ditemukan dimiliki situs-situs tersebut.",
-"ElevenLabs 무료 요금제로 만든 목소리는 상업적으로 쓸 수 없습니다.": "Suara yang dibuat dengan paket gratis ElevenLabs tidak boleh dipakai secara komersial."
+"ElevenLabs 무료 요금제로 만든 목소리는 상업적으로 쓸 수 없습니다.": "Suara yang dibuat dengan paket gratis ElevenLabs tidak boleh dipakai secara komersial.",
+"이전 AI 답 {n}개 다시 보기": "Tampilkan lagi {n} jawaban AI sebelumnya",
+"전체 실행을 새로 시작하거나 결과가 모두 없어지면 AI 답을 비웁니다. 고정한 답은 남고, 비운 답은 앱을 끌 때까지 다시 볼 수 있습니다.": "Jawaban AI dibersihkan saat Anda menjalankan semuanya dari awal atau saat tidak ada hasil yang tersisa. Jawaban yang disematkan tetap ada, dan yang dibersihkan bisa ditampilkan lagi sampai aplikasi ditutup.",
+"전체 삭제": "Hapus semua",
+"실행 기록 {n}개를 지웁니다. 되돌릴 수 없습니다. 지우려면 한 번 더 누르세요.": "{n} catatan jalankan akan dihapus permanen. Tekan lagi untuk menghapus.",
+"실행 기록 {n}개를 지웠습니다.": "{n} catatan jalankan dihapus.",
+"{n}개는 지우지 못했습니다. 다른 프로그램이 그 파일을 쓰고 있을 수 있습니다.": "{n} tidak dapat dihapus. Program lain mungkin sedang memakai filenya.",
+"{n}번째 줄": "Baris {n}",
+"{a}~{b}번째 줄": "Baris {a}–{b}",
+"커서가 있는 줄이나 선택한 줄을 정렬합니다.": "Meratakan baris tempat kursor berada atau baris yang dipilih."
 }
