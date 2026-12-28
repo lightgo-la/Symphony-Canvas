@@ -1,4 +1,5 @@
-//! Blueprint: design and create multiple nodes from a one-paragraph description.
+//! Plans: many nodes designed at once from a description. The assistant asks for one when a
+//! person wants more nodes than an answer holds, and the window of samples opens saved ones.
 //!
 //! Flow: description → LLM (JSON plan) → parse, repair, check → preview → place on canvas.
 //! To rule out cyclic links at the source, inputs may only point at earlier nodes; a plan
@@ -91,12 +92,11 @@ const MODE_ALIASES: &[(&str, NodeMode)] = &[
     ("webvideo", NodeMode::WebVideo),
 ];
 
-/// What each mode does and what it needs, for the planner. Instruction presets are
-/// described together (`PRESET_GUIDE`).
+/// What each mode does and what it needs, for the planner.
 const MODE_GUIDE: &[(&str, &str)] = &[
     (
         "normal",
-        "the model answers the prompt; inputs arrive as reference text",
+        "the model answers the prompt; inputs arrive as reference text. Summaries, translations, e-mails, tables, lists, code, reviews: all of it, asked for in the prompt",
     ),
     (
         "agent",
@@ -177,15 +177,11 @@ const MODE_GUIDE: &[(&str, &str)] = &[
     ),
     (
         "web_answer",
-        "searches the web for its prompt as it is, then answers it from the results, citing sources: one short question (what it reads is not searched for)",
+        "like normal, and the web is searched before every answer, which cites its sources: for what needs current facts. The prompt says what to find out, and may go on about what it reads",
     ),
     (
         "web_crawl",
         "fetches the pages at the URLs in the prompt (one per line)",
-    ),
-    (
-        "ai_search",
-        "answers the prompt with the AI provider's built-in web search",
     ),
     (
         "web_video",
@@ -217,10 +213,16 @@ const MODE_GUIDE: &[(&str, &str)] = &[
     ),
 ];
 
-/// The instruction presets: the prompt is an extra instruction or the text itself.
-const PRESET_GUIDE: &str = "instruction presets for the model (the prompt adds what to work on): \
-     summarize, translate_en, translate_ko, polish, bullets, table, expand, critique, questions, \
-     explain_code, write_code, email, sns, title, keywords, plan, pros_cons, eli5";
+/// A plan and the assistant may give this mode to a node. The others that have a word are
+/// still read (saved plans, and models that remember them): `phrases::settle`.
+fn offered(mode: NodeMode) -> bool {
+    mode == NodeMode::WebAnswer || NodeMode::PICK.contains(&mode.picked_as())
+}
+
+/// A card's mode by the word a plan would use for it.
+pub(crate) fn mode_name_of(node: &crate::node::PromptNode) -> &'static str {
+    mode_name(node.told_mode())
+}
 
 /// A mode's wire name for outside readers (the canvas MCP server), records and messages.
 pub(crate) fn mode_name(mode: NodeMode) -> &'static str {
@@ -282,7 +284,7 @@ impl PlanEnv {
     fn allowed_keys(&self) -> Vec<&'static str> {
         MODE_KEYS
             .iter()
-            .filter(|(_, m)| self.unavailable_reason(*m).is_none())
+            .filter(|(_, m)| offered(*m) && self.unavailable_reason(*m).is_none())
             .map(|(k, _)| *k)
             .collect()
     }
@@ -318,12 +320,11 @@ impl PlanEnv {
 /// The modes a plan may use under `env`, one line each, and the line naming those the
 /// settings cannot run (empty: all can).
 pub(crate) fn mode_lines(env: &PlanEnv) -> (String, String) {
-    let mut modes: Vec<String> = MODE_GUIDE
+    let modes: Vec<String> = MODE_GUIDE
         .iter()
         .filter(|(k, _)| parse_mode_key(k).is_some_and(|m| env.unavailable_reason(m).is_none()))
         .map(|(k, what)| format!("  - {k}: {what}"))
         .collect();
-    modes.push(format!("  - {PRESET_GUIDE}"));
     let off: Vec<String> = env
         .unavailable
         .iter()
@@ -388,7 +389,7 @@ fn node_schema(
 /// mode). A provider compiles a schema the first time it sees it: one that changed with
 /// every card would be compiled for every message.
 pub(crate) fn any_node_schema() -> serde_json::Value {
-    let modes: Vec<&str> = MODE_KEYS.iter().map(|(k, _)| *k).collect();
+    let modes = PlanEnv::default().allowed_keys();
     let words = serde_json::json!({"type": "array", "items": {"type": "string"}});
     let ids = serde_json::json!({"type": "array", "items": {"type": "integer"}});
     let text = serde_json::json!({"type": "string"});
@@ -499,6 +500,9 @@ pub(crate) fn plan_system_prompt_for(env: &PlanEnv) -> String {
          Schema: {schema}\n\
          Rules:\n\
          - As many nodes as the job needs (no upper limit), unless the request gives a count.\n\
+         - Asked for one node per item (a chapter, a day, an era), each node is about one item: \
+         its title and its prompt name the item. No steps that would only list, split or \
+         collect the items, unless the request wants them.\n\
          - With more than {BATCH_NODES} nodes in the pipeline, keep each prompt under 600 chars.\n\
          - title (pipeline) <= 30 chars names the whole pipeline.\n\
          - inputs are 0-based indices this node reads; only SMALLER indices (first node: []).\n\
@@ -706,14 +710,6 @@ pub(crate) struct BlueprintBatch {
 }
 
 impl BlueprintBatch {
-    /// Parts in the whole plan and the 1-based number of the one in flight.
-    pub(crate) fn progress(&self) -> (usize, usize) {
-        (
-            self.total.div_ceil(BATCH_NODES),
-            self.done.len() / BATCH_NODES + 1,
-        )
-    }
-
     /// The finished plan, checked as a whole.
     pub(crate) fn finish(self) -> BlueprintPlan {
         let mut plan = BlueprintPlan {
@@ -1673,24 +1669,37 @@ mod tests {
         assert_eq!(parse_mode_key("없음"), None);
     }
 
-    /// Every mode is named for the planner, and every non-preset mode is explained.
+    /// Every mode has a word that is read. Those a card can be given are explained to the
+    /// planner and are the only ones its answer may hold; the others are not spoken of.
     #[test]
-    fn system_prompt_lists_all_modes() {
+    fn a_plan_may_use_the_modes_of_the_list() {
         let sys = plan_system_prompt();
+        let schema = plan_schema(&[], &PlanEnv::default());
+        let modes = &schema["properties"]["nodes"]["items"]["properties"]["mode"]["enum"];
+        let modes: Vec<&str> = modes
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m.as_str())
+            .collect();
+        assert_eq!(
+            any_node_schema()["properties"]["mode"]["enum"],
+            serde_json::json!(modes)
+        );
         // A person places a system output node; a plan cannot name one.
         for mode in NodeMode::ALL
             .into_iter()
             .filter(|m| *m != NodeMode::SystemWrite)
         {
             let key = mode_key(mode).unwrap_or_else(|| panic!("{mode:?} 키 누락"));
-            assert!(sys.contains(key), "{key} 누락");
-            if mode.system_preset().is_none() {
-                assert!(
-                    MODE_GUIDE.iter().any(|(k, _)| *k == key),
-                    "{key} has no guide line"
-                );
-            }
+            assert_eq!(parse_mode_key(key), Some(mode));
+            let old = crate::phrases::now(mode) != mode;
+            assert_eq!(modes.contains(&key), !old, "{key}");
+            assert_eq!(sys.contains(&format!("  - {key}: ")), !old, "{key}");
+            assert_eq!(MODE_GUIDE.iter().any(|(k, _)| *k == key), !old, "{key}");
         }
+        // The 27 of the list a plan may name, and those that answer from what was found.
+        assert_eq!(modes.len(), 27 + 3);
     }
 
     /// Modes the settings cannot run leave the schema and are named as off-limits; the

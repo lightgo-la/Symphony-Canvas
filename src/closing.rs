@@ -51,6 +51,10 @@ unsafe extern "system" fn session_proc(
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SendMessageW, WM_ENDSESSION, WM_PAINT, WM_QUERYENDSESSION,
     };
+    // The notification's icon speaks to this window too.
+    if crate::toast::heard(message, l) {
+        return 0;
+    }
     let what = match message {
         WM_QUERYENDSESSION => ASKED,
         WM_ENDSESSION if w != 0 => ENDING,

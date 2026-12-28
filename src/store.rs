@@ -525,9 +525,6 @@ pub struct AppConfig {
     /// Folders a person approved for system output nodes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub system_output_folders: Vec<String>,
-    /// Recent blueprint descriptions, newest first.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub blueprint_history: Vec<String>,
     /// MCP servers the person connected and has not disconnected: connected again by itself
     /// at the next start, and when one ended.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -868,7 +865,6 @@ impl Default for AppConfig {
             auto_approve_outside: AutoApprove::Ask,
             auto_approve_secs: default_auto_approve_secs(),
             system_output_folders: Vec::new(),
-            blueprint_history: Vec::new(),
             presets: Vec::new(),
             skill_approvals: Vec::new(),
             skill_dirs: Vec::new(),
@@ -1584,9 +1580,8 @@ impl StoredDoc {
         // only gave this PC's setup away.
         doc.config.speech = crate::speech::SpeechConfig::default();
         doc.config.image_models = Default::default();
-        // The person's own lists, not the canvas: what they asked blueprints for, their
-        // saved role instructions and report designs.
-        doc.config.blueprint_history.clear();
+        // The person's own lists, not the canvas: their saved instructions and report
+        // designs.
         doc.config.presets.clear();
         doc.config.report_designs.clear();
         doc.config.keymap.clear();
@@ -3365,7 +3360,6 @@ mod tests {
             auto_approve_outside: AutoApprove::After,
             auto_approve_secs: 9,
             system_output_folders: vec!["C:/me/out".into()],
-            blueprint_history: vec!["my private plan".into()],
             mcp_auto: vec!["files".to_string()],
             mcp_serve: true,
             mcp_serve_token: "t".into(),
@@ -3396,6 +3390,10 @@ mod tests {
             at: Some([10.0, 20.0]),
             size: Some([400.0, 500.0]),
             provider: Some(Provider::Local),
+            key: String::new(),
+            clip: false,
+            notify: false,
+            keep: false,
         };
         cfg.assist = crate::assist::Prefs {
             provider: Some(Provider::Local),
@@ -3521,7 +3519,6 @@ mod tests {
             "auto_approve_outside",
             "auto_approve_secs",
             "system_output_folders",
-            "blueprint_history",
             "mcp_auto",
             "mcp_serve",
             "mcp_serve_token",

@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use crate::autoweb::Way;
 use crate::estimate::{Estimate, NodeGuess, OUTPUT_GUESS, Past, rough_tokens};
 use crate::i18n::{Lang, t};
 use crate::llm::LlmRequest;
@@ -159,6 +160,14 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Who searches the web for `node` before each of its answers, if it is set so.
+    fn way_of(&self, node: &PromptNode) -> crate::autoweb::Way {
+        if !node.searches_always() {
+            return Way::None;
+        }
+        crate::autoweb::way(&self.config, self.node_provider(node))
     }
 
     /// Whether the key is there: typed, saved, or in its environment variable.
@@ -546,7 +555,7 @@ impl App {
         // changed" will reuse.
         self.runctl.reattach.contains_key(&node.id)
             || (self.config.reuse_unchanged
-                && node.mode.reusable()
+                && node.reusable()
                 && !node.output.trim().is_empty()
                 && !crate::node::is_failed_output(&node.output)
                 && node.last_fingerprint.is_some()
@@ -672,16 +681,23 @@ impl App {
             }
             _ => {
                 let given = own + sent.all;
-                let finds = traits.work == Work::LookUpModel || node.mode == NodeMode::AiSearch;
+                let finds = traits.work == Work::LookUpModel
+                    || node.mode == NodeMode::AiSearch
+                    || node.searches_always();
                 guess.input = match whole {
                     // What it found came to this last time.
                     Some((used, _)) if finds => {
                         guess.searches = used.searches;
                         used.prompt().max(given)
                     }
-                    _ if node.mode == NodeMode::AiSearch => {
+                    _ if node.mode == NodeMode::AiSearch || self.way_of(node) == Way::Own => {
                         guess.searches = 1;
                         given + OWN_SEARCH
+                    }
+                    // Asked first what to look for, then with what was found.
+                    _ if matches!(self.way_of(node), Way::Api | Way::Free) => {
+                        guess.calls = 2;
+                        given * 2 + crate::autoweb::SOURCES_TOKENS
                     }
                     _ => given + self.looks_up(node),
                 };
@@ -808,8 +824,8 @@ impl App {
     /// Whether the node asks a search service that bills by the search (its price is the
     /// person's plan: not known here).
     fn searches_paid(&self, node: &PromptNode) -> bool {
-        matches!(node.mode, NodeMode::WebSearch | NodeMode::WebAnswer)
-            && self.config.search_provider.needs_key()
+        let mode = matches!(node.mode, NodeMode::WebSearch | NodeMode::WebAnswer);
+        (mode && self.config.search_provider.needs_key()) || self.way_of(node) == Way::Api
     }
 
     /// The question a knowledge search sends to a paid embedding model.

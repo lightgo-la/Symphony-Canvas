@@ -440,6 +440,7 @@ impl App {
         }
         // Once, for the suite: every row ended with an alarm of its own.
         self.launch_alarm(line.clone());
+        self.tell(&line);
         self.status = line;
     }
 

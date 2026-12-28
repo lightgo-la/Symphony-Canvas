@@ -1712,8 +1712,8 @@ const EN_RUNTIME: &[(&str, &str)] = &[
     ),
     ("검색어가 비어 있습니다", "The search words are empty"),
     (
-        "{} API 키가 없습니다. 설정 > AI > 웹 검색에서 입력하거나 {} 환경 변수를 지정하세요",
-        "No {} API key. Enter it in Settings > AI > Web search or set {}",
+        "{} API 키가 없습니다. 설정 > 웹·파일에서 입력하거나 {} 환경 변수를 지정하세요",
+        "No {} API key. Enter it in Settings > Web and files or set {}",
     ),
     (
         "{} API 키가 없습니다. 설정 > AI에서 공급자 DeepSeek의 키를 입력하거나 {} 환경 변수를 지정하세요",
@@ -1874,6 +1874,116 @@ const EN_TABLE: &[(&str, &str)] = &[
         "그래도 실행하려면 한 번 더 누르세요.",
         "Press again to run it anyway.",
     ),
+    // 12-28: ready sentences, when the web is searched, samples and saved plans
+    ("필요하면", "When needed"),
+    ("항상", "Always"),
+    ("안 함", "Off"),
+    ("문구 넣기", "Insert a phrase"),
+    (
+        "지금 프롬프트를 내 프리셋으로 저장",
+        "Save this prompt as my preset",
+    ),
+    ("일반으로 바꾸기", "Change to Normal"),
+    ("AI로 답하기", "Answer with AI"),
+    (
+        "켜면 AI가 찾은 글이나 계산한 통계를 근거로 프롬프트에 답합니다. 끄면 찾은 것을 그대로 냅니다",
+        "On: the AI answers the prompt from what was found or computed. Off: that comes out as it is",
+    ),
+    (
+        "이 모드는 목록에서 빠졌지만 그대로 실행됩니다. 누르면 같은 일을 하는 일반 카드가 되고, 보이지 않던 지시문은 프롬프트에 들어갑니다",
+        "This mode left the list but still runs. Press to make a Normal card that does the same: the hidden instruction goes into the prompt",
+    ),
+    (
+        "자주 쓰는 지시문을 프롬프트 맨 앞에 넣습니다. 넣은 글은 고칠 수 있습니다",
+        "Puts a common instruction at the start of the prompt, where you can edit it",
+    ),
+    (
+        "필요하면: AI가 검색이 필요하다고 볼 때만 찾습니다.\n항상: 답하기 전에 꼭 찾습니다. 못 찾으면 오류로 알립니다.\n안 함: 찾지 않습니다.",
+        "When needed: the AI searches only when it needs to.\nAlways: searches before every answer. If the search fails, the node fails.\nOff: never searches.",
+    ),
+    (
+        "'항상'이 지금 쓰는 검색: {way}",
+        "'Always' now searches with: {way}",
+    ),
+    (
+        "'필요하면'은 설정 > 웹·파일에서 키가 있는 검색 API를 골라야 작동합니다.",
+        "'When needed' works once Settings > Web and files has a search API with a key.",
+    ),
+    ("{ai} 자체 검색", "{ai}'s own search"),
+    ("샘플·보관함", "Samples & library"),
+    (
+        "바로 쓰는 예시와 저장해 둔 계획, 녹음으로 문서 만들기",
+        "Ready samples, saved plans, and a document from a recording",
+    ),
+    ("계획을 만드는 중…", "Making the plan…"),
+    (
+        "계획을 만들지 못했습니다: {e}",
+        "The plan could not be made: {e}",
+    ),
+    (
+        "데모(Mock)에서는 계획을 만들 수 없습니다. 실제 AI를 선택하세요.",
+        "The demo (Mock) cannot make plans. Choose a real AI.",
+    ),
+    ("노드 {n}개짜리 계획 만들기", "Make a plan of {n} nodes"),
+    (
+        "다 만들면 '샘플·보관함' 창에 열립니다. 확인하고 캔버스에 추가하세요.",
+        "When it is done, it opens in the 'Samples & library' window. Check it and add it to the canvas.",
+    ),
+    (
+        "하나씩 고치거나 뺀 뒤에 추가합니다",
+        "Edit or leave out nodes one by one, then add them",
+    ),
+    (
+        "AI가 이 스킬의 절차를 노드 그래프로 만듭니다",
+        "The AI turns this skill's procedure into a node graph",
+    ),
+    ("새 계획", "New plan"),
+    // 12-28: more of the desktop widget
+    (
+        "무엇을 할지 적거나 아래 단추를 누르세요",
+        "Add what to do, or press a button below",
+    ),
+    ("이어서 물어보세요", "Ask a follow-up"),
+    (
+        "파일을 붙입니다. 끌어다 놓아도 되고, 그림은 Ctrl+V로도 붙습니다",
+        "Attaches files. You can also drop them here, and paste a picture with Ctrl+V",
+    ),
+    (
+        "다음 질문에 앞 대화 {n}개를 함께 보냅니다. 누르면 새로 시작합니다",
+        "Also sends the last {n} questions and answers. Press to start over",
+    ),
+    ("실패 {n}개", "Failed: {n}"),
+    ("어디서나 부르는 키", "Key that works anywhere"),
+    (
+        "다른 프로그램이 쓰고 있는 키입니다. 다른 키를 고르세요.",
+        "Another program uses this key. Pick another one.",
+    ),
+    ("복사해 둔 것도 가져오기", "Bring what I copied"),
+    (
+        "그 키로 열 때 새로 복사한 글이나 그림을 질문 칸에 붙여 보여 줍니다. 실행을 눌러야 AI로 보냅니다. 비밀번호 관리 프로그램이 복사한 것은 가져오지 않습니다.",
+        "When you open the widget with that key, newly copied text or a picture is shown in the question box. Nothing goes to the AI until you run it. What a password manager copied is left out.",
+    ),
+    ("실행이 끝나면 알림", "Notify me when a run ends"),
+    (
+        "전체·선택 실행이 끝나거나 승인을 기다릴 때, 이 앱을 보고 있지 않으면 Windows 알림을 띄웁니다.",
+        "When a run of all or selected nodes ends, or waits for approval, and you are not looking at this app, a Windows notification appears.",
+    ),
+    (
+        "앱을 껐다 켜도 최근 질문과 답 {n}개가 남습니다. 이 PC에만 저장하고, 끄면 저장한 것을 지웁니다.",
+        "The last {n} questions and answers are still there after a restart. They are stored on this PC only, and deleted when you turn this off.",
+    ),
+    ("질문 기록 보관", "Keep question history"),
+    (
+        "한 번 더 누르면 기록을 지웁니다",
+        "Press again to clear the history",
+    ),
+    ("질문 기록 지우기", "Clear question history"),
+    ("지난 질문", "Past questions"),
+    ("위젯 설정", "Widget settings"),
+    ("번역", "Translate"),
+    ("앞의 답 · {n}자", "Previous answer · {n} characters"),
+    ("복사한 글 · {n}자", "Copied text · {n} characters"),
+    ("그림 {w}×{h}", "Picture {w}×{h}"),
     // 12-24: the assistant, unused files, a newer version, the demo's word, suites
     ("메모", "Memo"),
     ("켜짐", "On"),
@@ -1924,10 +2034,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     (
         "답에서 읽지 못한 변경 {n}개를 뺐습니다.",
         "Left out {n} changes in the answer that could not be read.",
-    ),
-    (
-        "한 번에 {max}개까지만 만듭니다. 뒤의 {n}개를 뺐습니다. 이어서 만들어 달라고 하세요.",
-        "At most {max} nodes are made at a time. Left out the last {n}; ask to continue.",
     ),
     (
         "쓸 수 없는 스킬을 뺐습니다: {names}",
@@ -2709,16 +2815,8 @@ const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("✨ 블루프린트", "✨ Blueprint"),
     (
-        "프롬프트로 노드 여러 개 만들기",
-        "Create multiple nodes from one prompt",
-    ),
-    (
         "블루프린트 — 프롬프트로 노드 만들기",
         "Blueprint — create nodes from a prompt",
-    ),
-    (
-        "만들 노드 구성을 설명하세요. 예: 기사 요약 → 영문 번역 → 검수 3단계",
-        "Describe the nodes to create. E.g.: summarize article → translate to English → review, 3 steps",
     ),
     (
         "뺀 노드를 반영하면 확인할 점 {n}개",
@@ -3366,21 +3464,6 @@ const EN_TABLE: &[(&str, &str)] = &[
         "메모지를 추가했습니다. 바로 입력하세요.",
         "Note added. Type away.",
     ),
-    ("예시:", "Examples:"),
-    ("최근 설명 불러오기", "Recent descriptions"),
-    (
-        "선택한 노드 {n}개에 이어 붙이기",
-        "Build onto the {n} selected nodes",
-    ),
-    (
-        "새 노드가 선택한 노드를 읽거나 그 사이에 끼어들도록 계획합니다",
-        "Plans new nodes that read the selected ones or slot in between them",
-    ),
-    ("계획 만들기", "Make plan"),
-    (
-        "만든 계획은 확인한 뒤 캔버스에 추가합니다",
-        "You check the plan before it goes on the canvas",
-    ),
     ("{s}초", "{s}s"),
     ("계획 미리보기", "Plan preview"),
     ("{kept}/{total}개 사용", "{kept}/{total} used"),
@@ -3406,7 +3489,6 @@ const EN_TABLE: &[(&str, &str)] = &[
         "지금 계획과 요청을 함께 보내 고친 계획을 받습니다",
         "Sends the plan with your request and gets a revised plan",
     ),
-    ("블루프린트 라이브러리", "Blueprint library"),
     (
         "API 없이 불러와 미리보기로 엽니다 (Mock에서도 됩니다)",
         "Loads into the preview without an API (works with Mock too)",
@@ -3444,22 +3526,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("저장하지 못했습니다: {e}", "Could not save: {e}"),
     ("파일로 내보냈습니다: {path}", "Exported: {path}"),
     (
-        "뉴스 기사를 요약하고 영어로 번역한 뒤 오역을 검수",
-        "Summarize a news article, translate it to English, then check the translation",
-    ),
-    (
-        "주제를 웹에서 조사해 핵심을 정리하고 1쪽 보고서로 작성",
-        "Research a topic on the web, list the key points, and write a one-page report",
-    ),
-    (
-        "홍보 문구 초안 3개를 만들고 평가로 가장 좋은 것을 고르기",
-        "Write three ad copy drafts and let a judge pick the best",
-    ),
-    (
-        "고객 문의를 분류해 칭찬·불만·질문에 따라 다른 답장을 쓰기",
-        "Sort customer messages into praise, complaint or question and reply to each kind",
-    ),
-    (
         "기사 요약 → 영어 번역 → 검수",
         "Article summary → English translation → review",
     ),
@@ -3479,45 +3545,12 @@ const EN_TABLE: &[(&str, &str)] = &[
         "이메일 초안 → 다듬기 → 승인",
         "Email draft → polish → approval",
     ),
-    ("노드 수:", "Nodes:"),
     ("자동", "Auto"),
-    ("직접 지정", "Exactly"),
     ("개", ""),
-    (
-        "모델이 작업에 필요한 만큼 정합니다",
-        "The model picks as many as the job needs",
-    ),
-    ("개수 제한은 없습니다.", "No limit on the count."),
-    (
-        "개수 제한은 없습니다. {parts}번에 나눠 만들어 시간이 더 걸립니다.",
-        "No limit on the count. Built in {parts} parts, so it takes longer.",
-    ),
-    (
-        "블루프린트 생성 중… ({part}/{parts}번째 묶음, {done}/{total}개 완료)",
-        "Creating blueprint… (part {part}/{parts}, {done}/{total} nodes done)",
-    ),
-    (
-        "블루프린트 생성을 취소했습니다.",
-        "Blueprint creation cancelled.",
-    ),
-    (
-        "블루프린트 해석 실패 ({done}/{total}개에서 멈춤, 만든 노드 없음): {e}",
-        "Could not read the blueprint (stopped at {done}/{total}, nothing created): {e}",
-    ),
     ("노드 만들기", "Create nodes"),
-    ("블루프린트 생성 중…", "Creating blueprint…"),
     ("이미 생성 중입니다.", "Already creating."),
-    (
-        "Mock에서는 블루프린트를 만들 수 없습니다. 실제 API(Meta·Claude·Gemini·DeepSeek·OpenAI)를 선택하세요.",
-        "Mock cannot plan a blueprint. Select a real API (Meta, Claude, Gemini, DeepSeek or OpenAI).",
-    ),
-    (
-        "블루프린트 설명을 입력하세요.",
-        "Enter a blueprint description.",
-    ),
     ("{n}개 노드를 만들었습니다.", "Created {n} nodes."),
     ("블루프린트 해석 실패: {e}", "Blueprint parse failed: {e}"),
-    ("블루프린트 실패: {e}", "Blueprint failed: {e}"),
     (
         "블루프린트 시간 초과. 다시 시도하세요.",
         "Blueprint timed out. Try again.",
@@ -4079,8 +4112,8 @@ const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("웹 근거가 꺼져 있습니다", "Web sources are off"),
     (
-        "DuckDuckGo가 잠시 검색을 막았습니다(짧은 시간에 검색이 많음). 몇 분 뒤 다시 하거나 설정 > AI > 웹 검색에서 키가 있는 검색 API를 고르세요",
-        "DuckDuckGo is blocking searches for a while (too many in a short time). Try again in a few minutes, or pick a search API with a key in Settings > AI > Web search",
+        "DuckDuckGo가 잠시 검색을 막았습니다(짧은 시간에 검색이 많음). 몇 분 뒤 다시 하거나 설정 > 웹·파일에서 키가 있는 검색 API를 고르세요",
+        "DuckDuckGo is blocking searches for a while (too many in a short time). Try again in a few minutes, or pick a search API with a key in Settings > Web and files",
     ),
     (
         "두 AI 중 하나가 답하지 못했습니다",
@@ -4358,8 +4391,8 @@ const EN_TABLE: &[(&str, &str)] = &[
     ),
     ("웹 근거", "Web sources"),
     (
-        "설정 > AI > 웹 검색의 검색 API로 근거를 찾아 출처 번호를 붙입니다. 끄면 결과만 보고 답합니다.",
-        "Finds sources with the search API of Settings > AI > Web search and cites them by number. Off: answers from the result alone.",
+        "설정 > 웹·파일의 검색 API로 근거를 찾아 출처 번호를 붙입니다. 끄면 결과만 보고 답합니다.",
+        "Finds sources with the search API of Settings > Web and files and cites them by number. Off: answers from the result alone.",
     ),
     ("AI 분석", "AI analysis"),
     ("출처", "Sources"),
@@ -5989,10 +6022,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("철회", "Revoke"),
     ("바뀜 — 다시 승인", "Changed — approve again"),
     ("캔버스로 펼치기", "Spread into canvas"),
-    (
-        "블루프린트가 이 스킬의 절차를 노드 그래프로 만듭니다",
-        "The blueprint turns this skill's procedure into a node graph",
-    ),
     ("하위 캔버스로 넣기", "Add as sub-canvas"),
     ("트리거 평가", "Trigger eval"),
     ("올리기 확인", "Confirm upload"),
@@ -7820,10 +7849,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("다시 쓰기", "Rewrite"),
     ("기억", "Memory"),
     ("샘플", "Samples"),
-    (
-        "앱에 든 예시 계획 {n}개 · 분기·승인·반복·기억 · 모델 없이 불러오기",
-        "{n} example plans in the app · branching, approval, loops, memory · load without a model",
-    ),
     (
         "예시 입력으로 시작해 넣자마자 돌아갑니다. 데모(Mock)에서는 흐름은 그대로, 글은 데모 글입니다",
         "They start from an example input and run as soon as they are added. On the demo (Mock) the flow is real and the text is demo text",

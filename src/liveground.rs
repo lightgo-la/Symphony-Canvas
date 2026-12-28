@@ -313,7 +313,7 @@ pub(crate) fn holds_outside_text(text: &str, nodes: &[PromptNode]) -> bool {
         .collect();
     nodes
         .iter()
-        .filter(|n| n.mode.brings_outside_text() || n.outside_output)
+        .filter(|n| n.brings_outside_text() || n.outside_output)
         .any(|n| {
             [n.output.as_str(), n.prev_output.as_deref().unwrap_or("")]
                 .iter()
@@ -845,7 +845,7 @@ fn root_rules(node: &PromptNode, nodes: &[PromptNode], lang: Lang) -> Vec<String
                 "API 키가 없습니다. 설정에서 키를 입력하세요.",
                 "API 키가 없습니다. 설정에서 키를 입력하거나 환경 변수를 지정하세요",
                 "{} API 키가 없습니다. 설정 > AI에서 공급자 DeepSeek의 키를 입력하거나 {} 환경 변수를 지정하세요",
-                "{} API 키가 없습니다. 설정 > AI > 웹 검색에서 입력하거나 {} 환경 변수를 지정하세요",
+                "{} API 키가 없습니다. 설정 > 웹·파일에서 입력하거나 {} 환경 변수를 지정하세요",
             ],
         )
         || status_code(out, &["401", "403"])

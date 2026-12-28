@@ -35,6 +35,8 @@ const ARMED: Duration = Duration::from_secs(4);
 enum Act {
     Go(usize),
     Settle(u64, bool),
+    /// Look at a held answer's new nodes in the window of plans.
+    Plan(u64),
     Delete(u64, bool),
     /// The person's text for a place in the turn's cards.
     Fill(u64, String, String),
@@ -248,13 +250,15 @@ impl App {
         } else {
             egui::WindowLevel::Normal
         };
-        ctx.show_viewport_immediate(
+        crate::gui::own_window(
+            ctx,
             egui::ViewportId(egui::Id::unique("assist_os_window")),
             egui::ViewportBuilder::default()
                 .with_title(t(lang, "AI 어시스트"))
                 .with_inner_size([SIZE[0] + 28.0, SIZE[1] + 28.0])
                 .with_min_inner_size([340.0, 360.0])
                 .with_window_level(level),
+            palette(self.config.theme).window,
             |vui, _class| {
                 let vctx = &vui.ctx().clone();
                 let pal = palette(self.config.theme);
@@ -677,6 +681,19 @@ impl App {
                     {
                         acts.push(Act::Settle(turn.id, false));
                     }
+                    if held.reply.only_adds()
+                        && weighted_button(
+                            ui,
+                            pal,
+                            t(lang, "계획 미리보기"),
+                            Weight::Plain,
+                            self.blueprint_job.is_none(),
+                        )
+                        .on_hover_text(t(lang, "하나씩 고치거나 뺀 뒤에 추가합니다"))
+                        .clicked()
+                    {
+                        acts.push(Act::Plan(turn.id));
+                    }
                     // Said here, where it is in the way: a canvas of plain cards has no line
                     // for it on the run page.
                     if held.why == Why::Untrusted
@@ -961,35 +978,56 @@ impl App {
 
     /// The run that is going on: how far it is, and what happens when it ends.
     fn run_strip(&self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
-        if !self.batch.is_active() {
-            return;
+        let follow = self.assist.follow.is_some();
+        let more = follow.then(|| t(self.config.lang, "끝나면 결과를 확인합니다"));
+        if self.run_progress(ui, pal, more) {
+            acts.push(Act::StopRun);
         }
+    }
+
+    /// The whole run that is going on: how far it is (`more` is said after it) and its stop.
+    /// True when that is pressed.
+    pub(crate) fn run_progress(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        more: Option<&str>,
+    ) -> bool {
+        let crate::state::BatchState::Running {
+            queue,
+            done,
+            failed,
+            ..
+        } = &self.batch
+        else {
+            return false;
+        };
         let lang = self.config.lang;
-        let (done, all) = (self.batch.done().len(), self.batch.queue().len().max(1));
-        let waiting = self.waiting_for_person().len();
+        let (done, all) = (done.len(), queue.len().max(1));
         let mut text = t(lang, "실행 중 {done}/{all}")
             .replace("{done}", &done.to_string())
             .replace("{all}", &all.to_string());
-        if waiting > 0 {
-            text = format!(
-                "{text} · {}",
-                t(lang, "승인 대기 {n}개").replace("{n}", &waiting.to_string())
-            );
+        let counts = [
+            (failed.len(), "실패 {n}개"),
+            (self.waiting_for_person().len(), "승인 대기 {n}개"),
+        ];
+        for (n, key) in counts.into_iter().filter(|(n, _)| *n > 0) {
+            text = format!("{text} · {}", t(lang, key).replace("{n}", &n.to_string()));
         }
-        if self.assist.follow.is_some() {
-            text = format!("{text} · {}", t(lang, "끝나면 결과를 확인합니다"));
+        if let Some(more) = more {
+            text = format!("{text} · {more}");
         }
-        ui.horizontal(|ui| {
-            if ui.small_button(t(lang, "실행 중지")).clicked() {
-                acts.push(Act::StopRun);
-            }
+        let stop = ui.horizontal(|ui| {
+            let stop = ui.small_button(t(lang, "실행 중지")).clicked();
             ui.add(egui::Label::new(subtle(text).size(TEXT_SMALL)).truncate());
+            stop
         });
         ui.add(
             egui::ProgressBar::new(done as f32 / all as f32)
                 .fill(pal.accent)
                 .desired_height(4.0),
         );
+        stop.inner
     }
 
     /// The nodes "this" means in a message: the ones selected on the canvas.
@@ -1195,6 +1233,7 @@ impl App {
                 self.focus_node(id);
             }
             Act::Settle(id, make) => self.settle_review(id, make),
+            Act::Plan(id) => self.review_as_plan(id),
             Act::Delete(id, go) => self.assist_delete(id, go),
             Act::Fill(id, place, text) => self.assist_fill(id, &place, &text),
             Act::Run(id, check) => self.assist_run(id, check),

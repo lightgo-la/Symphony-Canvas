@@ -131,6 +131,13 @@ pub struct PromptNode {
         deserialize_with = "crate::store::lenient"
     )]
     pub scope_before: Option<InputScope>,
+    /// When its answer may rest on a web search (`NodeMode::may_look_up`).
+    #[serde(
+        default,
+        skip_serializing_if = "WebUse::is_default",
+        deserialize_with = "crate::store::lenient"
+    )]
+    pub web_use: WebUse,
     /// What it does when one of its inputs failed.
     #[serde(
         default,
@@ -380,6 +387,7 @@ impl PromptNode {
             mode_name: None,
             input_scope: InputScope::default(),
             scope_before: None,
+            web_use: WebUse::default(),
             on_input_failed: FailPolicy::default(),
             error_inputs: Vec::new(),
             auto_retries: None,
@@ -473,6 +481,7 @@ impl PromptNode {
             mode_name: self.mode_name.clone(),
             input_scope: self.input_scope,
             scope_before: self.scope_before,
+            web_use: self.web_use,
             on_input_failed: self.on_input_failed,
             error_inputs: self.error_inputs.clone(),
             auto_retries: self.auto_retries,
@@ -985,6 +994,7 @@ pub struct NodeFields {
     skills: Vec<String>,
     see_images: bool,
     input_scope: InputScope,
+    web_use: WebUse,
     accent: NodeAccent,
     radius: NodeRadius,
     card_bg: Option<[u8; 3]>,
@@ -1057,6 +1067,7 @@ impl NodeFields {
             skills: n.skills.clone(),
             see_images: n.see_images,
             input_scope: n.input_scope,
+            web_use: n.web_use,
             accent: n.accent,
             radius: n.radius,
             card_bg: n.card_bg,
@@ -1110,6 +1121,7 @@ impl NodeFields {
         n.skills = self.skills.clone();
         n.see_images = self.see_images;
         n.input_scope = self.input_scope;
+        n.web_use = self.web_use;
         n.accent = self.accent;
         n.radius = self.radius;
         n.card_bg = self.card_bg;
@@ -1301,6 +1313,54 @@ impl InputScope {
     }
 }
 
+/// When an answer may rest on a web search.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebUse {
+    /// When its AI finds that it needs one (`autoweb`).
+    #[default]
+    Auto,
+    /// Before every answer.
+    Always,
+    Off,
+}
+
+impl WebUse {
+    pub const ALL: [WebUse; 3] = [WebUse::Auto, WebUse::Always, WebUse::Off];
+
+    /// The one a word names, as a model writes it (on and off as well).
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_lowercase().as_str() {
+            "auto" | "" | "default" => Some(Self::Auto),
+            "always" | "on" | "true" => Some(Self::Always),
+            "off" | "never" | "false" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::Auto
+    }
+
+    pub fn label(&self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::t;
+        match self {
+            Self::Auto => t(lang, "필요하면"),
+            Self::Always => t(lang, "항상"),
+            Self::Off => t(lang, "안 함"),
+        }
+    }
+
+    /// Its word for an AI that reads or writes a card.
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Off => "off",
+        }
+    }
+}
+
 /// Node accent color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1466,7 +1526,41 @@ pub enum NodeMode {
 }
 
 impl NodeMode {
-    /// Every selectable mode, in combobox order (`Unknown` is not selectable).
+    /// The modes to pick from, in the order of the list. The rest of `ALL` are on cards of
+    /// before: a sentence in front of the prompt is one of `phrases` now, and what answers
+    /// after a look-up is a setting of the mode that looks up (12-28).
+    pub const PICK: [NodeMode; 28] = [
+        NodeMode::Normal,
+        NodeMode::Agent,
+        NodeMode::Image,
+        NodeMode::Audio,
+        NodeMode::Transcribe,
+        NodeMode::Python,
+        NodeMode::Extract,
+        NodeMode::DataProfile,
+        NodeMode::Template,
+        NodeMode::Merge,
+        NodeMode::Regex,
+        NodeMode::FileRead,
+        NodeMode::FileWrite,
+        NodeMode::SystemWrite,
+        NodeMode::Http,
+        NodeMode::Notify,
+        NodeMode::MemoryRead,
+        NodeMode::MemoryWrite,
+        NodeMode::Wait,
+        NodeMode::Judge,
+        NodeMode::Branch,
+        NodeMode::Approve,
+        NodeMode::Map,
+        NodeMode::SubCanvas,
+        NodeMode::WebSearch,
+        NodeMode::WebCrawl,
+        NodeMode::WebVideo,
+        NodeMode::Knowledge,
+    ];
+
+    /// Every mode this version runs (`Unknown` is none of them).
     pub const ALL: [NodeMode; 50] = [
         NodeMode::Normal,
         NodeMode::Agent,
@@ -1648,6 +1742,24 @@ impl NodeMode {
             NodeMode::MemoryWrite => "예: +보낸 소식",
             _ => "여기에 프롬프트를 입력하세요…",
         }
+    }
+
+    /// The two modes of one look-up: what it finds, and an AI's answer from that.
+    pub fn answer_pair(self) -> Option<(NodeMode, NodeMode)> {
+        match self {
+            NodeMode::Knowledge | NodeMode::KnowledgeAnswer => {
+                Some((NodeMode::Knowledge, NodeMode::KnowledgeAnswer))
+            }
+            NodeMode::DataProfile | NodeMode::DataAnswer => {
+                Some((NodeMode::DataProfile, NodeMode::DataAnswer))
+            }
+            _ => None,
+        }
+    }
+
+    /// The entry of the list it stands under: itself, or the look-up it answers from.
+    pub fn picked_as(self) -> NodeMode {
+        self.answer_pair().map_or(self, |(finds, _)| finds)
     }
 
     /// Menu group: the mode picker separates the groups.

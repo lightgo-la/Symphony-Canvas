@@ -20,17 +20,18 @@
 - **다중 AI 공급자 동시 라우팅:** 노드별로 **Claude, OpenAI, Gemini, DeepSeek, Meta Muse, Gnani.ai, 로컬 Ollama, 오프라인 Mock**을 혼합 배치하고 실행 전 토큰 비용 예측, 예산 상한 차단, 할인 배치(Batch API), 실패/점수 미달 시 상위 모델 계단식 재시도를 지원합니다.
 - **녹음 → 문서 자동화:** 캔버스 우클릭 → "음성·동영상 파일 추가"로 녹음이나 동영상을 분석 프롬프트와 연결해 넣을 수 있습니다(동영상은 말소리만 받아 적습니다). 녹음 파일을 창에 놓으면 받아쓰기 엔진(리턴제로·네이버 CLOVA Speech·OpenAI·Gemini·ElevenLabs·Gnani)이 녹취록으로 바꾸고, 이어지는 노드가 회의록을 쓰고 Word 문서로 저장합니다("녹음으로 문서 만들기" 템플릿).
 - **웹 영상 보기와 분석:** 유튜브·Vimeo·Dailymotion·TED·영상 파일(mp4 등)·영상이 있는 페이지의 링크를 붙여 넣으면 영상 노드가 됩니다. ▶로 앱 안에서 보고(Windows), "+ 분석"을 누르면 이어진 프롬프트 노드에서 Claude·OpenAI·Gemini·DeepSeek·Meta·Ollama 등 어떤 AI로든 물어볼 수 있습니다. Gemini는 영상을 직접 보고, 다른 AI는 영상 파일의 장면 그림과 받아 적은 말소리로 답합니다. 유튜브는 Gemini 키가 있으면 Gemini가 대신 보고 적은 기록으로, 없으면 붙여 넣은 대본으로 답합니다. TED는 약관이 AI 사용을 금지해 보기만 하고, Dailymotion은 브라우저로 열고 붙여 넣은 대본만 분석합니다. 볼 구간을 정할 수 있고, 보거나 듣지 못한 것은 답 맨 앞에 알립니다.
-- **바탕화면 위젯:** `F9`를 누르면 다른 프로그램 위에 떠 있는 작은 창이 열립니다. 바로 물어보거나 캔버스의 노드를 골라 `Enter`나 `Ctrl+Enter`로 실행하고 결과를 그 자리에서 봅니다. 큰 창은 내려놓아도 됩니다.
+- **바탕화면 위젯:** `F9`를 누르면 다른 프로그램 위에 떠 있는 작은 창이 열립니다. 바로 물어보거나 캔버스의 노드를 골라 `Enter`나 `Ctrl+Enter`로 실행하고 결과를 그 자리에서 봅니다. Windows에서는 다른 프로그램을 쓰다가도 `Alt+Shift+Space`로 부를 수 있고, 복사해 둔 글이나 그림이 함께 붙습니다. 큰 창은 내려놓아도 됩니다.
 - **필요하면 알아서 웹 검색:** 키가 있는 검색 API(Tavily·Brave·Serper·DeepSeek)를 설정해 두면, 환율·날씨·최신 버전처럼 지금의 정보가 필요한 질문은 AI가 검색어를 만들고 앱이 찾아 읽은 뒤 출처와 함께 답합니다. 검색이 필요 없는 질문은 그대로 한 번에 답합니다. 설정 → 웹·파일에서 끌 수 있습니다.
 - **말로 만드는 AI 어시스트:** 캔버스 위의 둥근 단추(`Ctrl+J`)를 눌러 AI와 대화하면 노드·프롬프트·연결·변수·설정을 만들고 고칩니다. "이 노드를 표로 답하게 해 줘", "실패한 까닭을 찾아 고쳐 줘"처럼 말하면 되고, 바뀐 것은 답 아래에 한 줄씩 보이며 한 번에 되돌릴 수 있습니다. 삭제와 실행은 사람이 눌러야 하고, 별도 창으로 떼어 다른 프로그램 위에 둘 수 있습니다.
-- **50가지 노드 실행 모드 & 블루프린트:** 자연어 한 문단으로 대규모 파이프라인을 자동 설계·배치하며, 조건 분기(`Branch`), 반복(`Map`), 심사(`Judge`), 사람 승인(`Approve`), 하위 캔버스(`SubCanvas`), 파이썬 실행, 데이터 통계 프로파일링을 제공합니다.
+- **28가지 노드 모드:** 모드는 노드가 하는 일(글 만들기, 이미지, 파일, 웹, 흐름 …)만 고릅니다. 조건 분기(`Branch`), 반복(`Map`), 심사(`Judge`), 사람 승인(`Approve`), 하위 캔버스(`SubCanvas`), 파이썬 실행, 데이터 통계 프로파일링을 제공합니다. 요약·번역·이메일 같은 지시는 **+ 문구 넣기**로 프롬프트에 넣어 그대로 보고 고칩니다. 웹 검색은 "일반" 카드에서 필요하면·항상·안 함으로 고릅니다. 예전 모드로 만든 카드는 하던 대로 돕니다.
+- **노드 많이 만들기:** 어시스트에 "장마다 카드 40개 만들어 줘"처럼 말하면 개수 제한 없이 나눠서 계획을 만들고, 확인하고 고친 뒤 캔버스에 넣습니다.
 - **양방향 MCP & 에이전트 스킬 (`SKILL.md`):** 로컬(`stdio`) 및 원격(`Streamable HTTP`) MCP 서버 호출뿐 아니라 **캔버스 자체를 로컬 MCP 서버 및 웹훅(`/hook`)으로 노출**해 Claude Code 등 외부 에이전트에서 캔버스를 제어할 수 있습니다. SHA-256 매니페스트 승인 기반 `SKILL.md`, 스킬 A/B 벤치마크, 초안 자동 생성을 지원합니다.
 - **로컬 하이브리드 RAG·기억·실시간 팩트체크:** 내 문서 폴더(`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, 코드/텍스트)를 로컬 색인해 의미+키워드 결합 검색으로 답변하고, 결과물에 대해 웹 근거 기반 주장별 팩트체크·교차 검증·오류 진단을 수행합니다.
 - **네이티브 문서 생성 & 보안 신뢰 경계:** 마크다운/표 출력을 실제 **Word(`.docx`), Excel(`.xlsx`), PowerPoint(`.pptx`), 한글(`.hwpx`), PDF, HTML, RTF**로 바로 내보내며, 외부 입력 오염 추적(Taint Tracking) 승인 게이트와 OS 사용자별 키 암호화(Windows DPAPI · macOS 키체인 · Linux 키링)·프로세스 트리 격리를 기본 탑재했습니다.
 - **캔버스 메모·텍스트·표·그림:** 캔버스를 우클릭해 메모지·텍스트 상자·표·그림을 놓습니다(캡처는 `Ctrl+V`로 붙여넣기). 메모지와 텍스트는 줄마다 왼쪽·가운데·오른쪽으로 정렬합니다(입력 중 위에 뜨는 도구 줄은 커서가 있는 줄이나 선택한 줄, 우클릭 메뉴는 글 전체). 표는 작은 스프레드시트처럼 고칩니다: 오른쪽 버튼으로 칸을 끌면 범위가 골라지면서 메뉴가 열려 바로 칸 합치기·줄마다 합치기·칸 나누기·칸별 맞춤(왼쪽/가운데/오른쪽)을 할 수 있고(칸에 입력 중이면 왼쪽 버튼으로 끌어도, 또는 Shift로도 범위를 고릅니다. 표를 옮길 때는 위쪽 띠를 끕니다), 엑셀과 복사·붙여넣기, 정렬·거르기, 칸 색, 합계·평균 줄, 경계 두 번 클릭으로 열 너비 맞추기, CSV·엑셀 파일 저장·가져오기(숫자는 엑셀이 더할 수 있는 값으로). 표를 노드의 프롬프트로 보내거나 AI 답의 표를 캔버스에 놓을 수 있고, 크게 축소한 채로 눌러도 그 항목만 원래 크기로 떠서 바로 입력합니다. 표·텍스트·메모지·그림은 저마다 하나의 노드처럼 오른쪽 가장자리의 동그라미를 끌어 프롬프트 노드에 연결합니다: 실행하면 표는 표로, 글은 글로, 그림은 이미지로 함께 전달되고, 내용을 고치면 다음 실행에 반영됩니다. 엑셀·CSV·글·그림 파일을 빈 캔버스에 놓으면 바로 연결할 수 있는 표·메모지·그림이 됩니다(한 표에 다 들어가지 않는 큰 파일은 데이터 분석 노드). 캔버스 전체는 PNG 그림으로 저장합니다.
 - **회사 양식 채우기:** 저장 노드에 회사의 Word·Excel 양식(`.docx`·`.dotx`·`.xlsx`·`.xltx`)을 붙이면 `{{이름}}` 자리에 답의 값을 넣은 새 파일을 만듭니다(양식 파일은 바뀌지 않습니다). `{{input}}`은 글 전체, `{{본문}}`은 JSON을 뺀 글, `{{고객.이름}}`은 JSON의 값, `{{표}}`는 답의 표이고, 행에 `{{#항목}}…{{/항목}}`을 쓰면 항목 수만큼 행을 넣습니다. 엑셀 수식은 옮겨 맞추고 결과를 다시 계산해 파일에 넣습니다. 노드 설정에서 양식의 자리와 채워지는지를 미리 보고, 자리에 맞는 JSON 추출 노드를 한 번에 넣을 수 있습니다.
 - **답 고치기:** 카드의 답을 큰 창에서 고칩니다. 표는 칸 단위로 고치고, 저장한 파일을 Word·Excel에서 고쳤으면 다시 읽어 오고, 고칠 내용을 AI에 시킬 수 있습니다. 적용하면 뒤 노드만 다시 돌릴 수 있고, AI의 답은 '이전 출력'에 남습니다. 출력 한도에서 잘린 답은 표시되고, 끊긴 곳부터 이어서 받을 수 있습니다.
-- **샘플 계획:** API 키 없이도 바로 돌아가는 예시 계획 11개(분기·승인·반복·기억)가 들어 있습니다.
+- **샘플·보관함:** 저장해 둔 계획과 녹음으로 문서 만들기, 그리고 API 키 없이도 바로 돌아가는 예시 계획 11개(분기·승인·반복·기억)가 한 창에 있습니다.
 - **아이콘 레일 화면과 34개 언어:** 왼쪽 레일(실행·파일·노드·화면·설정)과 오른쪽 레일(결과·선택 노드·AI 분석·공유)이 기능을 카드·타일 페이지로 펼치고, 모든 기능 창이 같은 틀을 씁니다. 화면은 한국어·영어와 중국어(간체·번체)·일본어·스페인어·프랑스어·독일어·베트남어 등 34개 언어로 바꿀 수 있습니다(영어·한국어 외에는 기계 번역).
 - **지원 OS:** Windows 10/11 (64비트, x64·ARM64), macOS 11 이상 (Apple Silicon·Intel 공용), Linux 64비트: Ubuntu 22.04 이상, RHEL 9 이상(Rocky·AlmaLinux), Fedora 44 이상, Alpine 3.22 이상, Arch.
 - **라이선스:** `Apache-2.0` ([LICENSE](LICENSE), [NOTICE](NOTICE), 제3자 및 내장 폰트 고지 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) / 앱 내 **정보 → 오픈소스 라이선스 고지** 탑재).
@@ -46,9 +47,9 @@
 - **🔀 Multi-Provider Per-Node Routing:** Mix **Anthropic Claude**, **OpenAI (Responses API)**, **Google Gemini**, **DeepSeek**, **Meta Muse API**, **Gnani.ai (Evon)**, **Local Ollama** (zero key, zero cost), and **Offline Mock** within the same canvas. Provider credentials are strictly isolated per endpoint so keys never cross-leak across hosts.
 - **🎙️ Recording → Transcript → Document:** Right-click the canvas → "Add audio or video file" for a recording with an analysis prompt linked to it (or the file alone, to link into your own prompt). Of a video only the speech is transcribed, not the picture; on Windows its sound is taken out on this PC first, so only the sound is uploaded. Drop a recording on the window (it goes to the `Transcribe` node that waits for one, or to a new one) and pick a speech-to-text engine (**RTZR**, **NAVER CLOVA Speech**, **OpenAI**, **Gemini**, **ElevenLabs**, or **Gnani**); the nodes after it turn the transcript into minutes and save a Word file. The **"Document from a recording"** template builds that chain in one click.
 - **📺 Web Videos, Watched and Asked:** Paste a link from YouTube, Vimeo, Dailymotion, TED, a video file (`.mp4`…) or a page with a video in it, and it becomes a video node. ▶ plays it inside the app (Windows; elsewhere in your browser), and **+ Ask** links a prompt node that asks about it with any AI (Claude, OpenAI, Gemini, DeepSeek, Meta, Ollama…). Gemini watches the video itself; the others work from the scenes and the speech of a video file, or, for YouTube, from Gemini's record of the video or the transcript you paste. Pick the part to look at. What was not seen or heard is said at the start of the answer. TED's talks can only be watched (its terms rule out AI), and Dailymotion's open in your browser.
-- **🪟 A Desktop Widget:** `F9` opens a small window that stays above other programs. Ask a question or run a node of the canvas, and read the result there, with the main window out of the way ([how to use it](#the-desktop-widget)).
+- **🪟 A Desktop Widget:** `F9` opens a small window that stays above other programs. Ask a question or run a node of the canvas, and read the result there, with the main window out of the way. On Windows `Alt+Shift+Space` calls it from any program, with what you just copied attached ([how to use it](#the-desktop-widget)).
 - **🌐 Searches the Web When the Answer Needs It:** With a search API that has a key (Tavily, Brave, Serper or DeepSeek), a prompt about today (a rate, the weather, the newest version) is searched by itself: the AI writes the search words, the app searches and reads the best pages, and the answer comes with its sources. A prompt that needs no search is answered in one call, as before ([how it works](#automatic-web-search)).
-- **🧩 50 Selectable Node Modes + 3 Batch Engines:** Run graphs in `Parallel`, `Sequential`, or topological `Chain` order across 50 specialized node types — including control flow (`Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`), local data science (`DataProfile`, `DataAnswer`), and deterministic transforms (`Template`, `Merge`, `Regex`, `Extract`).
+- **🧩 28 Node Modes + 3 Batch Engines:** Run graphs in `Parallel`, `Sequential`, or topological `Chain` order. A mode says what a node does, not how to ask for it — including control flow (`Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`), local data science (`DataProfile`, `DataAnswer`), and deterministic transforms (`Template`, `Merge`, `Regex`, `Extract`). Summaries, translations, e-mails and other common asks are ready sentences that **+ Insert a phrase** puts into the prompt, where you can read and change them.
 - **🔌 Bidirectional MCP (2026-07-28 Stateless & Legacy):**
   - **MCP Client:** Connects to local `stdio` subprocesses and remote `Streamable HTTP` servers with support for stateless `_meta` requests, `initialize` fallback, server-initiated user elicitation (`askui`), and long-running MCP Tasks.
   - **Canvas as an MCP Server & Webhook:** Exposes `127.0.0.1` Bearer-authenticated MCP tools and `/hook` triggers (with `Origin` CSRF/DNS-rebinding protection) so external coding agents can inspect and run your canvas workflows.
@@ -57,7 +58,7 @@
 - **📄 Native Office, Hanword (`.hwpx`) & PDF Generation:** Convert markdown, tables, or JSON directly into styled **Word (`.docx`)**, **Excel (`.xlsx`)**, **PowerPoint (`.pptx`)**, **Korean Hanword (`.hwpx`, KS X 6101)**, **PDF**, **HTML** (CSP-locked), **RTF**, **CSV/TSV**, and **JSON**, complete with a visual **Report Designer**. Slides carry real tables and lists.
 - **🧾 Your Company's Word & Excel Forms:** Give a save node a form of your own (`.docx`, `.dotx`, `.xlsx`, `.xltx`) and it saves a filled copy; the form itself is never written to. `{{input}}` is the whole text, `{{body}}` the text without its JSON, `{{customer.name}}` a value of the JSON in it and `{{table}}` its table; a row holding `{{#items}}…{{/items}}` is made once per item, with rows put in where the form has too few. Formulas, names, print areas and charts move along, and the totals are worked out again and kept in the file, so a viewer that does not calculate shows them too. The inspector lists the form's placeholders, says whether the text coming in fills them, and adds a JSON extraction node for them (its fields may be lists: `items[].name`).
 - **✏️ Answers You Can Correct:** Open an answer in the editor to change its text or its tables cell by cell, read a saved file back after changing it in Word or Excel, or ask the AI for the change. Apply it and run only the nodes after it; the AI's own answer stays as the previous output. An answer cut off at the output limit says so and can be gone on with from where it stops.
-- **🧭 Sample Plans:** 11 built-in plans (branching, approval, loops, memory) start from an example input and run on the offline Mock provider (one of them searches the web).
+- **🧭 Samples & Library:** Plans you saved, a document from a recording, and 11 built-in plans (branching, approval, loops, memory) start from an example input and run on the offline Mock provider (one of them searches the web).
 - **🧪 Local Evaluation Suites, Semantic Versioning & FinOps:** Run dataset-driven regression suites (`{{var.column}}` bindings, deterministic assertions + LLM judge grading), compare run-semantic canvas snapshots, estimate batch token costs upfront, enforce hard USD budget caps, submit 50%-off provider Batch API jobs, and configure escalating model fallback chains.
 - **🛡️ Taint-Tracked Security & Accessibility:** **Windows DPAPI**, the **macOS Keychain** or the **Linux keyring** encrypts saved secrets per OS user (or keep keys strictly in volatile RAM); untrusted canvases and external web/file inputs are **taint-tracked** and pause for explicit human approval before any side-effect node (`Http`, `Notify`, `FileWrite`, `SystemWrite`, `Python`); child processes end with their whole tree (**Windows Job Objects**, process groups on macOS and Linux); **54 themes** (20 of them **gradient designs** with white icons), a **UI in 34 languages**, and **AccessKit** screen-reader support come built in.
 - **🧭 Icon Rails & Feature Pages:** A left rail (Run, File, Node, View, Settings) and a right rail (Results, Selected node, AI analysis, Share) open each function as a page of cards and tiles beside the canvas; pressing the open icon again folds the page away. Every feature window shares one frame (painted icon header, weighted footer buttons, one Esc/close registry), and narrow windows give room to the canvas first.
@@ -106,7 +107,9 @@ flowchart LR
 
 ---
 
-## 🧩 3. All 50 Node Run Modes
+## 🧩 3. Node Run Modes
+
+The list has 28 modes. A switch on the card, **Answer with AI**, turns `DataProfile` into `DataAnswer` and `Knowledge` into `KnowledgeAnswer`.
 
 | Category | Node Modes | Description |
 |---|---|---|
@@ -114,8 +117,14 @@ flowchart LR
 | **Flow Control & Composition (7)** | `Branch`, `Map`, `Judge`, `Approve`, `Wait`, `SubCanvas`, `Extract` | Rule/regex/JSON-threshold conditional routing, list/JSON-array fan-out (`{{item}}`), criteria scoring with automatic feedback retries & model escalation, human-in-the-loop edit/approval checkpoints, timed delays, nested saved-canvas execution, and schema-enforced JSON extraction. |
 | **Deterministic & Local Data (5)** | `DataProfile`, `DataAnswer`, `Template`, `Merge`, `Regex` | Zero-hallucination local statistical profiling of CSV/TSV/XLSX/JSON tables (distributions, outliers, correlations, group totals) with optional LLM interpretation, `{{placeholder}}` templating, titled section merging, and regex match/replace. |
 | **Files, System & Integrations (5)** | `FileRead`, `FileWrite`, `SystemWrite`, `Http`, `Notify` | Scoped workspace file I/O (never silently overwrites), user-approved native shell folder export (`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, `.html`, `.rtf`, `.csv`, `.json`, etc.), templated HTTP requests (`{{env:VAR}}` secrets), and Telegram/Discord/WhatsApp dispatches. |
-| **Web, Local RAG & Memory (9)** | `WebSearch`, `WebAnswer`, `WebCrawl`, `AiSearch`, `WebVideo`, `Knowledge`, `KnowledgeAnswer`, `MemoryRead`, `MemoryWrite` | Multi-engine web search & cited Q&A, `robots.txt`-compliant web crawling, provider-native grounded search (Claude/Gemini), videos of the web to watch and ask about, local hybrid RAG retrieval & cited Q&A over your document folders, and persistent cross-run canvas memory (`key`, `+key`, `*`, `?query`). |
-| **Specialized Prompt Presets (18)** | `Summarize`, `TranslateEn`, `TranslateKo`, `Polish`, `Bullets`, `Table`, `Expand`, `Critique`, `Questions`, `ExplainCode`, `WriteCode`, `Email`, `Sns`, `Title`, `Keywords`, `Plan`, `ProsCons`, `Eli5` | Curated single-click transformation modes combinable with custom user role presets. |
+| **Web, Local RAG & Memory (7)** | `WebSearch`, `WebCrawl`, `WebVideo`, `Knowledge`, `KnowledgeAnswer`, `MemoryRead`, `MemoryWrite` | Multi-engine web search as a step of its own, `robots.txt`-compliant web crawling, videos of the web to watch and ask about, local hybrid RAG retrieval & cited Q&A over your document folders, and persistent cross-run canvas memory (`key`, `+key`, `*`, `?query`). |
+
+**On a `Normal` card:**
+
+- **+ Insert a phrase** puts one of 18 ready sentences at the head of the prompt: summary, key points, table, keywords, titles; translation, polishing, plain words; ideas, critique, questions, plan, pros and cons; e-mail, social posts; explaining and writing code. The same menu keeps the prompt as a preset of your own and puts it in again.
+- **Web search** is *When needed*, *Always* or *Off* ([how it works](#automatic-web-search)).
+
+**Cards made earlier** in one of the modes that left the list (`Summarize`, `TranslateEn`, `Email`, `WebAnswer`, `AiSearch` and the like) run as they did. **Change to Normal** on such a card makes a plain one that asks for the same thing.
 
 ---
 
@@ -240,7 +249,8 @@ Press the round button at the bottom right of the canvas or `Ctrl+J`, and write 
 
 | You say | What happens |
 |---|---|
-| "Build a flow that researches a topic and writes it up as a report" | It adds the nodes with complete prompts and links them (up to 12 in one answer; ask it to go on for more). |
+| "Build a flow that researches a topic and writes it up as a report" | It adds the nodes with complete prompts and links them. |
+| "Make 40 cards, one for each chapter" | It has them made as a plan, ten at a time and with no limit on the count, and opens it in **Samples & library**: change or leave out nodes, then add them. |
 | "Have this node answer as a table" (with a node selected) | It changes that node's prompt and shows the lines that changed. |
 | "Find out why nodes failed and fix them" | It reads the errors and results and fixes what the canvas can fix. |
 | "Set `client` to ACME and run it" | It sets the run variable and offers a run button with the number of nodes and the expected cost. |
@@ -248,6 +258,7 @@ Press the round button at the bottom right of the canvas or `Ctrl+J`, and write 
 
 - **Every answer lists what it changed.** **Undo** under the answer takes all of it back in one step, and `Ctrl+Z` works as always.
 - **Changes are made right away.** Switch **Apply changes right away** off (gear in the window) to see the list first. An answer that read text from the web or a tool, and any answer about a canvas that came from somebody else, always shows the list first.
+- **To look at new nodes one by one**, press **Plan preview** on such a list: they open as a plan in which you change or leave out nodes before you add them.
 - **Deleting always asks.** So does a run; **Start runs without asking** skips the question for runs that do not save files, send anything or run code.
 - **A text only you have** (a mail, a report) gets a box under the answer. Paste it there and it goes into every prompt that waits for it. Two texts to compare, such as a job post and a résumé, get a box each. A run started while a text is still missing waits and brings you to its box; press **Run** once more to go on without it.
 - **The run button** runs what the answer added or changed, with the nodes that read it. **Run and check the results** also sends the results back to the assistant when the run ends, so that it can fix what went wrong.
@@ -258,7 +269,13 @@ Press the round button at the bottom right of the canvas or `Ctrl+J`, and write 
 ### The Desktop Widget
 Press `F9` (or **View → Desktop widget** in the left menu). A small window opens at the top right of the screen and stays above other programs.
 
-- **Quick question:** type and press `Enter` or `Ctrl+Enter` (`Shift+Enter` for a new line). `Ctrl+Enter` works anywhere in the widget, with the cursor out of the box too. The answer streams in below, with its cost. The last 30 answers of the session can be paged through, copied, or put on the canvas as a node. The AI is picked at the top and does not change the AI your nodes use.
+- **Quick question:** type and press `Enter` or `Ctrl+Enter` (`Shift+Enter` for a new line). `Ctrl+Enter` works anywhere in the widget, with the cursor out of the box too. The answer streams in below, with its cost, and can be copied or put on the canvas as a node. The AI is picked at the top and does not change the AI your nodes use.
+- **From any program (Windows):** `Alt+Shift+Space` opens the widget, brings it up, or closes it when you are in it. Text or a picture you copied since the last time is attached to the question box. Nothing is sent until you run it, `×` takes it out, and what a password manager marks as private is not taken. The gear at the top picks another key or none, and turns the copied part off. If another program has the key, the settings there say so.
+- **One press:** Summarize, Translate, Polish and Explain simply are asked at once about what is in the box or attached, or else about the answer on show. The arrow after them has every ready sentence and your own presets. Translate goes into the language of the app; Korean text goes into English when the app is in Korean.
+- **Pictures and files:** paste a screenshot with `Ctrl+V`, drop files on the widget, or press `＋`.
+- **Follow-up questions:** a question goes on from the last six of the same conversation, which are sent with it (and cost tokens). The page icon at the right starts a new conversation, and so does an hour without a question. What an AI on your PC was asked is not sent along to a company's AI.
+- **Past questions:** the last 100 questions and answers are kept on this PC for the next start; press the count between the arrows for the list. Attached text, pictures and files are not stored, only their names. The gear turns this off, which deletes the file, or clears the list.
+- **A run of the canvas:** while all or selected nodes run, the widget shows how many are done, failed or waiting for approval, with a stop button. When the run ends, or a node waits for approval, and you are not looking at the app, a Windows notification says so.
 - **A node of the canvas:** pick it at the top left. Its prompt is shown and can be changed (`Ctrl+Z` on the canvas takes that back), and `Enter` or `Ctrl+Enter` runs it. The result, picture and cost appear in the widget. A node that waits for approval says so; approve it on the canvas.
 - **The buttons at the top** keep the widget above other windows or not, put the main window away or bring it back, and close the widget. Drag the top row to move it, its edges to resize it; its place, size and AI are kept for the next start.
 - The widget is a part of the app: closing the main window closes it too. Minimize the main window to keep only the widget.
@@ -266,8 +283,18 @@ Press `F9` (or **View → Desktop widget** in the left menu). A small window ope
 ### Automatic Web Search
 Pick a search API with a key in **Settings → Web and files** (Tavily, Brave, Serper, or DeepSeek with its AI key). From then on a node or a widget question that needs current facts is searched without picking a mode for it.
 
-- **Who decides:** the AI that answers. It is told today's date and may ask for up to two searches in place of an answer. The app then searches, reads up to three pages and asks it once more, so a searched answer is two AI calls and an answer without a search is one.
-- **Where it works:** in the widget, and in the modes that write something new (Normal, Table, Bullets, Email, Plan, Write code and the like), inside sub-canvases too. Modes that only work on the text they are given (Summarize, Translate, Polish, Title…), Repeat, agents and discount runs do not search.
+A `Normal` card has its own choice, **Web search**:
+
+| Choice | What it does |
+|---|---|
+| **When needed** | The AI asks for a search when it needs one. Works once a search API with a key is set up. |
+| **Always** | The web is searched before every answer. Works without a search key: first the search API with a key, else the own search of Claude or Gemini, else DuckDuckGo. When the search fails, the node fails instead of answering from memory. |
+| **Off** | The web is never searched. |
+
+For **When needed**:
+
+- **Who decides:** the AI that answers. It is told today's date and may ask for up to two searches in place of an answer. The app then searches, reads up to three pages and asks it once more, so a searched answer is two AI calls and an answer without a search is one. (With **Always**, a short question that stands alone is searched for as it is and takes one call.)
+- **Where it works:** in the widget, and in `Normal` cards, inside sub-canvases too. Repeat, agents and discount runs do not search, nor do earlier cards of modes that only work on the text they are given (Summarize, Translate, Polish, Title…).
 - **What goes out:** only the search words, to the search service you picked. E-mail addresses, phone numbers and keys are taken out of them. This holds for **Ollama** too: with the switch on, the search words of a local model leave your PC.
 - **What comes back** counts as outside text: a step after it that sends something or runs code asks you first.
 - Turn it off with **Search the web by itself when an answer needs current facts**. Blocked domains of the AI analysis are never used here either.
@@ -282,7 +309,7 @@ Press **`F1`** anytime in the app to open the complete shortcut reference, where
 |---|---|
 | `Ctrl+Enter` or `F5` / `Shift+Enter` or `F6` | Run all enabled (`ON`) nodes / Run selected nodes (`F5` and `F6` work while you type in a prompt too) |
 | `Ctrl+J` | Open or close the AI assistant |
-| `F9` | Open or close the desktop widget |
+| `F9` / `Alt+Shift+Space` | Open or close the desktop widget / the same from any program (Windows) |
 | `Ctrl+K` / `Space` / `G` | Command palette / Leader-key panel / Letters on the cards to jump to one |
 | `S` or `F7` / `I` / `O` | Show the selection as prompt only / picture card / bare image (press again for the whole card) |
 | `Esc ×2` or `Shift+Esc` | Cancel all active worker runs |
@@ -296,7 +323,7 @@ Press **`F1`** anytime in the app to open the complete shortcut reference, where
 
 ---
 
-## 📁 7. Project Structure (115 Modules)
+## 📁 7. Project Structure (119 Modules)
 
 ```text
 src/
@@ -308,8 +335,9 @@ src/
 ├── app.rs           Frame update loop (background logic + UI pass), shortcuts, save hooks
 ├── frame.rs         One frame's UI pass: the panels, the canvas and the windows over it
 ├── state.rs         Application state, undo/redo stack, modal/overlay management
-├── node.rs          Pure graph model, 50 NodeModes, cycle detection, topological sort
+├── node.rs          Pure graph model, the node modes, cycle detection, topological sort
 ├── modes.rs         What running each node mode does: one table that every rule reads
+├── phrases.rs       Ready sentences for a prompt, and earlier modes turned into plain cards
 ├── cards.rs         Immediate-mode canvas, node cards, ports, links, groups, minimap
 ├── cardparts.rs     The parts of a card's body
 ├── nodeopts.rs      A node's options, drawn the same on the card and in the inspector
@@ -328,7 +356,7 @@ src/
 ├── editwin.rs       The window an answer is corrected in (text, tables, files, AI)
 ├── writeon.rs       Gets the rest of an answer cut off at the output limit
 ├── inspector.rs     Right-panel selected-node editor & shared option controls
-├── panels.rs        Settings, About, Third-Party Notices viewer, Blueprint & Tool modals
+├── panels.rs        Settings, About, Third-Party Notices viewer, samples & plans, tool modals
 ├── run.rs           Multi-threaded job execution (LLM, Agent, MCP, Python, Web, RAG)
 ├── runctl.rs        Retries, fingerprint reuse cache, run history/resume, file watcher
 ├── runui.rs         Run variables, run history, budget/policy & interrupted-run dialogs
@@ -362,6 +390,9 @@ src/
 ├── memory.rs        Persistent cross-run key-value Canvas Memory (`remember` / `recall`)
 ├── http.rs         Shared blocking HTTP client cache (one per timeout)
 ├── deskwidget.rs    The desktop widget: a question or a node, run in a small window
+├── widgettalk.rs    What a widget question takes along, ready questions & the kept ones
+├── hotkey.rs        The key that opens the widget from any program, & what was copied (Windows)
+├── toast.rs         Windows notifications for a run that ended or a node that waits
 ├── filmframes.rs    Pictures of a video file's scenes
 ├── videowatch.rs    What a video becomes for an AI that cannot watch it: speech, a record
 ├── webvideo.rs      Links to web videos: what their sites say, how they play, what the model gets
@@ -417,11 +448,11 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **2,401 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **2,446 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (2,401 unit + usability + QC tests)
+cargo t                                  # Full test suite (2,446 unit + usability + QC tests)
 cargo t -- qc_                           # Run 40k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check

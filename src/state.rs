@@ -919,13 +919,13 @@ pub struct App {
     pub(crate) blueprint_group: bool,
     /// Run the created nodes right after adding them.
     pub(crate) blueprint_run_after: bool,
-    /// Plan around the selected canvas nodes (read from them, feed into them).
-    pub(crate) blueprint_extend: bool,
+    /// The cards of the canvas that the new nodes may read and feed into.
+    pub(crate) blueprint_joins: Vec<usize>,
+    /// The AI and model the plan is made with. None: the app's own.
+    pub(crate) blueprint_ai: Option<(crate::store::Provider, String)>,
     /// Saved plans (loaded when the window opens) and the name for the next save.
     pub(crate) blueprint_lib: Option<Vec<crate::blueprint::SavedBlueprint>>,
     pub(crate) blueprint_save_name: String,
-    /// The library opens unfolded on the next frame (the "Samples" row asked for it).
-    pub(crate) blueprint_show_library: bool,
     /// Alarm delivery job + last result. View state, not saved.
     pub(crate) alarm_job: Option<PendingJob>,
     pub(crate) alarm_status: String,
@@ -1284,10 +1284,10 @@ impl App {
             blueprint_feedback: String::new(),
             blueprint_group: true,
             blueprint_run_after: false,
-            blueprint_extend: false,
+            blueprint_joins: Vec::new(),
+            blueprint_ai: None,
             blueprint_lib: None,
             blueprint_save_name: String::new(),
-            blueprint_show_library: false,
             alarm_job: None,
             alarm_status: String::new(),
             alarm_queue: std::collections::VecDeque::new(),
@@ -2693,6 +2693,7 @@ impl App {
             self.canvas = [c[0], c[1]];
             return;
         }
+        let floor = crate::node::LAYOUT_ZOOM_FLOOR;
         let margin = 24.0_f32;
         // The grid's gaps, as `tile_positions_sized` leaves them: cards drawn a few px wider
         // than TILE_W (332-334 at about 70%) overlapped their neighbours with none, and
@@ -2716,13 +2717,24 @@ impl App {
         let cols = (1..=count.min(3))
             .max_by(|a, b| fit(*a).total_cmp(&fit(*b)).then(a.cmp(b)))
             .unwrap_or(1);
+        // All in one row at the smallest size, closer to the sides, comes before a second row
+        // at that size: its card ended below the canvas on Ubuntu. (Cards are drawn some
+        // 340 px wide there.)
+        let thin = margin / 2.0;
+        let row = ((count - 1) as f32 * (TILE_W + gap_x) + 340.0) * floor;
+        let thin_row = count <= 3 && fit(cols) <= floor && thin + row <= avail_w;
+        let (cols, side) = if thin_row {
+            (count, thin)
+        } else {
+            (cols, margin)
+        };
         // Never down to tiles: a small window shows the first cards and pans to the rest.
-        let zoom = crate::zoom::clamp_zoom(fit(cols).max(crate::node::LAYOUT_ZOOM_FLOOR));
+        let zoom = crate::zoom::clamp_zoom(fit(cols).max(floor));
         self.zoom = zoom;
         self.canvas = [c[0], c[1]];
         for (k, node) in self.nodes.iter_mut().enumerate() {
             node.pos = [
-                margin / zoom + (k % cols) as f32 * (TILE_W + gap_x),
+                side / zoom + (k % cols) as f32 * (TILE_W + gap_x),
                 top / zoom + (k / cols) as f32 * (TILE_H + gap_y),
             ];
         }
@@ -3383,6 +3395,8 @@ impl App {
         self.seen = Seen::default();
         self.blueprint_batch = None;
         self.blueprint_count = None;
+        self.blueprint_ai = None;
+        self.blueprint_joins.clear();
         self.blueprint_preview = None;
         self.blueprint_extra.clear();
         self.focus_snap = None;

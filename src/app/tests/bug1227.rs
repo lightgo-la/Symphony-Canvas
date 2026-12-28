@@ -390,7 +390,6 @@ fn d10_a_saved_plan_goes_at_the_second_press() {
     app.save_blueprint_preview();
     app.blueprint_preview = None;
     app.blueprint_open = true;
-    app.blueprint_show_library = true;
     for _ in 0..15 {
         run_frame(&mut app, &mut frame, &ctx, vec![]);
     }

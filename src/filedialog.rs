@@ -59,6 +59,8 @@ pub(crate) enum FileFor {
     KnowledgeDir(String),
     /// The dataset of the evaluation suite of this name (by name, as above).
     SuiteData(String),
+    /// Files a question of the desktop widget takes along.
+    WidgetFiles,
     ImportBlueprint,
     /// Holds the suggested file name.
     ExportBlueprint(String),
@@ -188,7 +190,7 @@ impl FileFor {
                     .pick_files()
                     .unwrap_or_default();
             }
-            Self::AttachFiles(_) => {
+            Self::AttachFiles(_) | Self::WidgetFiles => {
                 return new()
                     .add_filter(
                         t(lang, "분석할 수 있는 파일"),
@@ -221,9 +223,13 @@ pub(crate) struct FileDialogs {
 
 impl FileDialogs {
     pub(crate) fn ask(&mut self, purpose: FileFor, lang: Lang) {
+        self.ask_over(purpose, lang, self.parent);
+    }
+
+    /// `ask` over another window of the app than the main one.
+    pub(crate) fn ask_over(&mut self, purpose: FileFor, lang: Lang, parent: Option<isize>) {
         let shown = purpose.clone();
         let dir = self.last_dir.clone();
-        let parent = self.parent;
         self.ask_with(purpose, move || shown.show(lang, dir, parent));
     }
 
@@ -358,6 +364,11 @@ impl App {
         let lang = self.config.lang;
         match purpose {
             FileFor::OpenCanvas => self.request_open(path.to_path_buf()),
+            FileFor::WidgetFiles => {
+                for path in paths {
+                    self.give_widget(crate::widgettalk::What::File(path.display().to_string()));
+                }
+            }
             FileFor::ExportCanvas => {
                 // A file meant for sharing: no saved key or alarm tokens.
                 let doc = self.snapshot().for_sharing();

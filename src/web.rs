@@ -114,7 +114,7 @@ pub fn search(
         let how = if provider == SearchProvider::DeepSeek {
             "{} API 키가 없습니다. 설정 > AI에서 공급자 DeepSeek의 키를 입력하거나 {} 환경 변수를 지정하세요"
         } else {
-            "{} API 키가 없습니다. 설정 > AI > 웹 검색에서 입력하거나 {} 환경 변수를 지정하세요"
+            "{} API 키가 없습니다. 설정 > 웹·파일에서 입력하거나 {} 환경 변수를 지정하세요"
         };
         return Err(how
             .replacen("{}", provider.label(), 1)
@@ -263,7 +263,7 @@ pub fn duckduckgo_hits(html: &str) -> Result<Vec<SearchHit>, String> {
 }
 
 pub const DDG_BLOCKED: &str = "DuckDuckGo가 잠시 검색을 막았습니다(짧은 시간에 검색이 많음). \
-     몇 분 뒤 다시 하거나 설정 > AI > 웹 검색에서 키가 있는 검색 API를 고르세요";
+     몇 분 뒤 다시 하거나 설정 > 웹·파일에서 키가 있는 검색 API를 고르세요";
 
 /// One DuckDuckGo search at a time, this far apart, across the app: a fact check searches
 /// every claim at once, and a burst of eight got this PC blocked within seconds. Once

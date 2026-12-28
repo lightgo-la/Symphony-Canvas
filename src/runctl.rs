@@ -889,7 +889,7 @@ pub fn outside_source(nodes: &[PromptNode], id: usize) -> Option<usize> {
         if src.mode == crate::node::NodeMode::Approve {
             continue;
         }
-        if (src.mode.brings_outside_text() || src.outside_output) && !src.output.trim().is_empty() {
+        if (src.brings_outside_text() || src.outside_output) && !src.output.trim().is_empty() {
             return Some(src.id);
         }
         stack.extend(src.inputs.iter().copied());
@@ -1046,7 +1046,7 @@ impl RunNode {
         RunNode {
             id: node.id,
             title: node.title.clone(),
-            mode: crate::blueprint::mode_name(node.mode).to_string(),
+            mode: crate::blueprint::mode_name_of(node).to_string(),
             ok: !node.output.trim().is_empty() && !crate::node::is_failed_output(&node.output),
             output: node.output.chars().take(RECORD_OUTPUT_MAX).collect(),
             secs: node.last_secs,

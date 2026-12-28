@@ -176,6 +176,16 @@ pub fn refusal(path: &str) -> Option<&'static str> {
     REFUSED.iter().find(|(e, _)| *e == ext).map(|(_, why)| *why)
 }
 
+/// Why a question cannot take the file along, when its type alone tells.
+pub(crate) fn unread(path: &str) -> Option<&'static str> {
+    refusal(path).or((kind_of(path) == Kind::Audio).then_some(AUDIO_REFUSAL))
+}
+
+/// The file goes to an AI as a picture.
+pub(crate) fn is_image(path: &str) -> bool {
+    kind_of(path) == Kind::Image
+}
+
 /// A file sent only in part.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cut {

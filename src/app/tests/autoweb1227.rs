@@ -10,7 +10,7 @@ use crate::store::Provider;
 use crate::web::SearchProvider;
 use serde_json::json;
 
-const SEARCHED: &str = "1달러는 1,480원입니다 [1].";
+pub(super) const SEARCHED: &str = "1달러는 1,480원입니다 [1].";
 const KNOWN: &str = "벌은 꽃을 찾습니다.";
 
 fn claude_says(pieces: &[&str]) -> Reply {
@@ -44,7 +44,7 @@ fn ai() -> Fake {
 }
 
 /// An app on Claude with a Tavily key.
-fn desk() -> Desk {
+pub(super) fn desk() -> Desk {
     let mut d = Desk::with_ais(&[Provider::Claude]);
     d.web = ai();
     let end = format!("{}/v1/messages", d.web.base);
@@ -63,7 +63,7 @@ fn desk() -> Desk {
     d
 }
 
-fn add(d: &mut Desk, mode: NodeMode, prompt: &str, inputs: &[usize]) -> usize {
+pub(super) fn add(d: &mut Desk, mode: NodeMode, prompt: &str, inputs: &[usize]) -> usize {
     d.app.add_node("물음".into(), prompt.into(), false);
     let n = d.app.nodes.last_mut().unwrap();
     n.mode = mode;
@@ -71,7 +71,7 @@ fn add(d: &mut Desk, mode: NodeMode, prompt: &str, inputs: &[usize]) -> usize {
     n.id
 }
 
-fn ask(d: &mut Desk, mode: NodeMode, prompt: &str) -> (PromptNode, Vec<Req>) {
+pub(super) fn ask(d: &mut Desk, mode: NodeMode, prompt: &str) -> (PromptNode, Vec<Req>) {
     let id = add(d, mode, prompt, &[]);
     let before = d.web.requests().len();
     run_node_to_end(&mut d.app, id);
@@ -270,8 +270,30 @@ fn the_widget_searches_too() {
     assert_eq!(talk.usage.unwrap().calls, 2);
     d.app.keep_widget_talk(talk.id);
     assert!(d.app.nodes.last().unwrap().outside_output);
-    d.asked("벌은 무엇을 하나요?");
+    // What goes on from it rests on the web too, asked about with a press or in words.
+    d.app.config.auto_web = false;
+    d.asked("그래서요?");
     let talk = d.app.widget.talks[1].clone();
+    d.app.keep_widget_talk(talk.id);
+    assert!(d.app.nodes.last().unwrap().outside_output);
+    d.app.new_widget_talk();
+    d.app.widget.shown = 0;
+    let eli5 = crate::phrases::Pick::Ready(NodeMode::Eli5);
+    d.app.quick_widget(crate::widgettalk::Quick::Phrase(eli5));
+    d.until("answered", |app| !app.widget_asks());
+    let talk = d.app.widget.talks[2].clone();
+    assert!(
+        !talk.answer.contains("출처"),
+        "not searched: {}",
+        talk.answer
+    );
+    d.app.keep_widget_talk(talk.id);
+    assert!(d.app.nodes.last().unwrap().outside_output);
+
+    d.app.config.auto_web = true;
+    d.app.new_widget_talk();
+    d.asked("벌은 무엇을 하나요?");
+    let talk = d.app.widget.talks[3].clone();
     assert_eq!(talk.answer, KNOWN);
     d.app.keep_widget_talk(talk.id);
     assert!(!d.app.nodes.last().unwrap().outside_output);

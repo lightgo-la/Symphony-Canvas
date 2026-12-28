@@ -2312,11 +2312,14 @@ pub(crate) fn ai_settings(
     cfg: &mut crate::store::AppConfig,
 ) -> bool {
     let before = (cfg.live_ai_web, cfg.live_ai_native, cfg.live_ai_auto);
-    ui.checkbox(&mut cfg.live_ai_web, t(lang, "웹 근거 사용 (인터넷 검색 RAG)"))
-        .on_hover_text(t(
-            lang,
-            "설정 > AI > 웹 검색의 검색 API로 근거를 찾아 출처 번호를 붙입니다. 끄면 결과만 보고 답합니다.",
-        ));
+    ui.checkbox(
+        &mut cfg.live_ai_web,
+        t(lang, "웹 근거 사용 (인터넷 검색 RAG)"),
+    )
+    .on_hover_text(t(
+        lang,
+        "설정 > 웹·파일의 검색 API로 근거를 찾아 출처 번호를 붙입니다. 끄면 결과만 보고 답합니다.",
+    ));
     ui.add_enabled(
         cfg.live_ai_web,
         egui::Checkbox::new(&mut cfg.live_ai_native, t(lang, "공급자 자체 검색 (Claude·Gemini)")),

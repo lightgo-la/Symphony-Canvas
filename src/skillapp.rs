@@ -345,6 +345,10 @@ impl App {
         };
         self.blueprint_text = format!("Skill \"{name}\":\n{body}");
         self.blueprint_extra = SPREAD_SKILL.to_string();
+        if self.blueprint_job.is_none() {
+            (self.blueprint_ai, self.blueprint_count) = (None, None);
+            self.blueprint_joins.clear();
+        }
         self.blueprint_open = true;
         self.spawn_blueprint();
     }
@@ -400,7 +404,7 @@ impl App {
                     "{}. **{}** ({}){} — {}",
                     i + 1,
                     n.title,
-                    crate::blueprint::mode_name(n.mode),
+                    crate::blueprint::mode_name_of(n),
                     if inputs.is_empty() {
                         String::new()
                     } else {

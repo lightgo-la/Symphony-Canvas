@@ -1828,11 +1828,31 @@ fn ask_model(
             if let Some(video) = video {
                 return watched(&video, req, call, cancel);
             }
-            if mode.may_look_up() && crate::autoweb::is_on(cfg, provider) {
+            use crate::autoweb::{Way, When};
+            let way = crate::autoweb::way(cfg, provider);
+            let by_own = node.searches_always() && way == Way::Own;
+            let when = if !node.searches_always() {
+                (node.may_look_up() && crate::autoweb::is_on(cfg, provider)).then_some(When::Asked)
+            } else if by_own {
+                crate::autoweb::by_own_search(&mut req);
+                None
+            } else {
+                (way != Way::None).then(|| When::Always(asked.trim()))
+            };
+            if let Some(when) = when {
                 let found = AtomicBool::new(false);
+                // As the settings have it, but for a search API that has no key.
+                let free;
+                let cfg = if matches!(when, When::Always(_)) {
+                    free = crate::autoweb::settings_for(way, cfg.clone());
+                    &free
+                } else {
+                    cfg
+                };
                 let searching = crate::autoweb::Searching {
                     inner: &*client,
                     cfg,
+                    when,
                     stop: cancel,
                     found: &found,
                     say: &|_| {},
@@ -3218,6 +3238,46 @@ pub(crate) mod tests {
         post.auto_retries = Some(0);
         let e = run(&r, vec![ask(), post]).err().unwrap();
         assert!(!e.contains("외부 글"), "control: {e}");
+    }
+
+    /// One set to search always does so there too, with the switch for all off: by the search
+    /// API in one call, or by the provider itself without a key. Either way it is outside
+    /// text (12-28).
+    #[test]
+    fn a_node_of_a_sub_canvas_always_searches() {
+        struct Tells;
+        impl LlmClient for Tells {
+            fn name(&self) -> &str {
+                "tells"
+            }
+            fn generate(&self, req: &LlmRequest) -> Result<String, crate::llm::LlmError> {
+                let looked = req.context.iter().any(|b| b.source == "web:search");
+                Ok(format!("찾음 {looked}, 자체 {}", req.web_search))
+            }
+        }
+        let mut r = runner();
+        r.default_provider = Provider::Claude;
+        r.clients.insert(Provider::Claude, Arc::new(Tells));
+        r.cfg.auto_web = false;
+        let mut ask = node(1, NodeMode::Normal, "환율은?", &[]);
+        ask.web_use = crate::node::WebUse::Always;
+        let body = "POST http://127.0.0.1:9/x\n\n{{1}}";
+        let post = node(2, NodeMode::Http, body, &[1]);
+        let run = |r: &SubRunner, nodes| run_sub(r, nodes, "", &AtomicBool::new(false), &|_, _| {});
+        for (key, said) in [
+            ("k", "찾음 true, 자체 false"),
+            ("", "찾음 false, 자체 true"),
+        ] {
+            if key.is_empty() && std::env::var("TAVILY_API_KEY").is_ok() {
+                continue;
+            }
+            r.cfg.search_provider = crate::web::SearchProvider::Tavily;
+            r.cfg.tavily_key = key.into();
+            let out = run(&r, vec![ask.clone()]).unwrap().text;
+            assert!(out.starts_with(said), "{out}");
+            let e = run(&r, vec![ask.clone(), post.clone()]).err().unwrap();
+            assert!(e.contains("외부 글"), "{key}: {e}");
+        }
     }
 
     /// R15: a sub-canvas that fails after a paid call still says what that call used and

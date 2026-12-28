@@ -817,12 +817,18 @@ impl App {
         });
         menu_section(ui, t(lang, "패널"));
         let widget = self.keys_of(Cmd::Widget);
+        let mut tip = t(
+            lang,
+            "다른 프로그램 위에 떠 있는 작은 창에서 바로 묻거나 노드를 실행하고 결과를 봅니다",
+        )
+        .to_string();
+        let anywhere = &self.config.widget.key;
+        if cfg!(windows) && !anywhere.is_empty() && !self.widget.key_taken {
+            tip = format!("{tip}\n{}: {anywhere}", t(lang, "어디서나 부르는 키"));
+        }
         if MenuRow::new(Icon::Popout, t(lang, "바탕화면 위젯"))
             .value(&widget)
-            .tip(t(
-                lang,
-                "다른 프로그램 위에 떠 있는 작은 창에서 바로 묻거나 노드를 실행하고 결과를 봅니다",
-            ))
+            .tip(&tip)
             .open(self.config.widget.open)
             .show(ui, pal)
             .clicked()
@@ -966,45 +972,36 @@ impl App {
             self.open_assist();
             crate::winreg::Win::Assist.raise(ui.ctx());
         }
-        if MenuRow::new(Icon::Sparkle, t(lang, "블루프린트"))
-            .tip(t(lang, "프롬프트로 노드 여러 개 만들기"))
+        let samples = crate::samples::BUILTIN.len().to_string();
+        if MenuRow::new(Icon::Layers, t(lang, "샘플·보관함"))
+            .value(&samples)
+            .tip(t(
+                lang,
+                "바로 쓰는 예시와 저장해 둔 계획, 녹음으로 문서 만들기",
+            ))
             .open(self.blueprint_open)
             .show(ui, pal)
             .clicked()
         {
-            self.blueprint_open = true;
-            self.blueprint_status.clear();
+            self.open_library();
             crate::winreg::Win::Blueprint.raise(ui.ctx());
         }
-        let samples = crate::samples::BUILTIN.len().to_string();
-        let samples_tip = t(
-            lang,
-            "앱에 든 예시 계획 {n}개 · 분기·승인·반복·기억 · 모델 없이 불러오기",
-        )
-        .replace("{n}", &samples);
-        if MenuRow::new(Icon::Layers, t(lang, "샘플"))
-            .value(&samples)
-            .tip(&samples_tip)
-            .show(ui, pal)
-            .clicked()
-        {
-            self.blueprint_open = true;
-            self.blueprint_show_library = true;
+    }
+
+    /// Opens the window of samples and saved plans. What is said there of a plan being made
+    /// stays.
+    pub(crate) fn open_library(&mut self) {
+        self.blueprint_open = true;
+        if self.blueprint_job.is_none() {
             self.blueprint_status.clear();
-            crate::winreg::Win::Blueprint.raise(ui.ctx());
         }
-        if MenuRow::new(Icon::Mic, t(lang, "녹음으로 문서 만들기"))
-            .tip(t(
-                lang,
-                "음성 → 텍스트 → 회의록 정리 → 워드 저장(문서 폴더) 노드 셋을 연결해 만듭니다",
-            ))
-            .show(ui, pal)
-            .clicked()
-        {
-            let [first, ..] = self.add_recording_doc_template(None);
-            if let Some(pos) = self.nodes.iter().find(|n| n.id == first).map(|n| n.pos) {
-                self.reveal(pos);
-            }
+    }
+
+    /// The three nodes that make a document of a recording, brought into view.
+    pub(crate) fn lay_recording_doc(&mut self) {
+        let [first, ..] = self.add_recording_doc_template(None);
+        if let Some(pos) = self.nodes.iter().find(|n| n.id == first).map(|n| n.pos) {
+            self.reveal(pos);
         }
     }
 

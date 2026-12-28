@@ -5,7 +5,9 @@ use eframe::egui::{self, Color32, Id, Sense};
 
 use crate::cards::{CARD_BG_PRESETS, RUN_BLUE};
 use crate::i18n::{Lang, t};
-use crate::node::{NodeAccent, NodeMode, NodeRadius, PromptNode, is_error_output};
+use crate::node::{
+    ModeGroup, NodeAccent, NodeMode, NodeRadius, PromptNode, WebUse, is_error_output,
+};
 use crate::nodeopts::{Did, Edit, Place, long_text};
 use crate::schedule::fmt_when;
 use crate::state::App;
@@ -92,6 +94,7 @@ enum Act {
     Delete,
     Deselect,
     SavePreset,
+    KeepPrompt,
     RunFrom,
     RunUpTo,
     FormAgain,
@@ -201,17 +204,29 @@ fn section(
     crate::cards::note_layout_fold(ui, ("insp-section", key));
 }
 
-/// Mode, plus the numbers that only some modes have. True when anything changed.
+/// The headings of the list of modes.
+fn group_name(group: ModeGroup) -> &'static str {
+    match group {
+        ModeGroup::Run | ModeGroup::Preset => "만들기",
+        ModeGroup::Data => "글·자료·파일",
+        ModeGroup::Flow => "흐름",
+        ModeGroup::Web => "웹·지식",
+    }
+}
+
+/// Mode, plus the choices that only some modes have.
 pub(crate) fn mode_fields(
     ui: &mut egui::Ui,
     cfg: &crate::store::AppConfig,
     node: &mut PromptNode,
     salt: (&str, usize),
+    did: &mut Did,
     combo_row: impl FnOnce(&mut egui::Ui, &mut dyn FnMut(&mut egui::Ui)),
-) -> bool {
+) {
     let lang = cfg.lang;
     let before = (
         node.mode,
+        node.web_use,
         node.max_steps,
         node.pass_score,
         node.retries,
@@ -227,20 +242,32 @@ pub(crate) fn mode_fields(
             let spacing = ui.spacing_mut();
             spacing.combo_width = spacing.combo_width.min(room.max(60.0));
         }
-        let mut mode = node.mode;
+        let now = node.mode.picked_as();
+        let mut mode = now;
         egui::ComboBox::from_id_salt(salt)
-            .selected_text(t(lang, mode.label()))
+            .selected_text(t(lang, now.label()))
             .show_ui(ui, |ui| {
-                // Groups (run styles, data, flow, presets, web) are separated
-                // so each stays findable in the long list.
-                for (i, m) in NodeMode::ALL.iter().enumerate() {
-                    if i > 0 && NodeMode::ALL[i - 1].group() != m.group() {
-                        ui.separator();
+                let mut group = None;
+                for m in NodeMode::PICK {
+                    if group != Some(m.group()) {
+                        if group.is_some() {
+                            ui.separator();
+                        }
+                        group = Some(m.group());
+                        ui.label(subtle(t(lang, group_name(m.group()))));
                     }
-                    ui.selectable_value(&mut mode, *m, t(lang, m.label()));
+                    ui.selectable_value(&mut mode, m, t(lang, m.label()));
+                }
+                // A card of before has a mode that is not in the list.
+                if !NodeMode::PICK.contains(&now) {
+                    ui.separator();
+                    ui.selectable_value(&mut mode, now, t(lang, now.label()));
                 }
             });
-        node.set_mode(mode);
+        // The entry it stands under already changes nothing.
+        if mode != now {
+            node.set_mode(mode);
+        }
         if node.mode == NodeMode::Agent {
             let mut steps = node.max_steps;
             ui.add(
@@ -251,6 +278,42 @@ pub(crate) fn mode_fields(
             node.max_steps = steps.clamp(1, 10);
         }
     });
+    if let Some((finds, answers)) = node.mode.answer_pair() {
+        let mut on = node.mode == answers;
+        let tick = ui.checkbox(&mut on, t(lang, "AI로 답하기"));
+        let tick = tick.on_hover_text(t(
+            lang,
+            "켜면 AI가 찾은 글이나 계산한 통계를 근거로 프롬프트에 답합니다. 끄면 찾은 것을 그대로 냅니다",
+        ));
+        if tick.changed() {
+            node.set_mode(if on { answers } else { finds });
+        }
+    }
+    let row = (
+        node.mode.takes_phrases(),
+        node.mode.may_look_up(),
+        node.unfolds(),
+    );
+    if row != (false, false, false) {
+        ui.horizontal_wrapped(|ui| {
+            if row.0 {
+                phrase_button(ui, cfg, node, did);
+            }
+            if row.1 {
+                web_choice(ui, cfg, node, salt);
+            }
+            if row.2 {
+                let plain = ui.small_button(t(lang, "일반으로 바꾸기"));
+                let plain = plain.on_hover_text(t(
+                    lang,
+                    "이 모드는 목록에서 빠졌지만 그대로 실행됩니다. 누르면 같은 일을 하는 일반 카드가 되고, 보이지 않던 지시문은 프롬프트에 들어갑니다",
+                ));
+                if plain.clicked() {
+                    did.edits.push(Edit::Unfold(lang));
+                }
+            }
+        });
+    }
     if node.mode == NodeMode::Judge {
         ui.horizontal_wrapped(|ui| {
             ui.label(t(lang, "통과 점수:"));
@@ -290,15 +353,97 @@ pub(crate) fn mode_fields(
         ));
     }
     crate::speech_ui::engine_fields(ui, cfg, node, salt);
-    engines != node.engines()
+    did.changed |= engines != node.engines()
         || (
             node.mode,
+            node.web_use,
             node.max_steps,
             node.pass_score,
             node.retries,
             node.escalate,
             node.memory_optional,
-        ) != before
+        ) != before;
+}
+
+/// The menu of ready sentences and the person's own presets, for the prompt.
+fn phrase_button(
+    ui: &mut egui::Ui,
+    cfg: &crate::store::AppConfig,
+    node: &PromptNode,
+    did: &mut Did,
+) {
+    let lang = cfg.lang;
+    let label = egui::RichText::new(format!("+ {}", t(lang, "문구 넣기"))).small();
+    let shown = ui.menu_button(label, |ui| {
+        let written = !node.prompt.trim().is_empty();
+        match crate::phrases::menu(ui, lang, &cfg.presets, written) {
+            Some(crate::phrases::Pick::Keep) => did.keep_prompt = true,
+            Some(pick) => {
+                let sentence = pick.sentence(lang, &cfg.presets);
+                did.edits.extend(sentence.map(|s| Edit::Phrase(s, lang)));
+            }
+            None => {}
+        }
+    });
+    shown.response.on_hover_text(t(
+        lang,
+        "자주 쓰는 지시문을 프롬프트 맨 앞에 넣습니다. 넣은 글은 고칠 수 있습니다",
+    ));
+}
+
+/// When the card's answer rests on a web search.
+fn web_choice(
+    ui: &mut egui::Ui,
+    cfg: &crate::store::AppConfig,
+    node: &mut PromptNode,
+    salt: (&str, usize),
+) {
+    let lang = cfg.lang;
+    let provider = node.provider.unwrap_or(cfg.provider);
+    // Its name and the choice stay on one line. On the smallest card there is no room for
+    // them: they do not make the card wider.
+    const WIDTH: f32 = 84.0;
+    let name = egui::WidgetText::from(t(lang, "웹 검색"));
+    let font = egui::TextStyle::Body;
+    let wide = egui::TextWrapMode::Extend;
+    let named = name
+        .clone()
+        .into_galley(ui, Some(wide), f32::INFINITY, font);
+    let both = named.size().x + ui.spacing().item_spacing.x + WIDTH;
+    if ui.available_size_before_wrap().x < both {
+        ui.end_row();
+    }
+    ui.label(name);
+    egui::ComboBox::from_id_salt(("web-use", salt))
+        .width(ui.available_width().min(WIDTH))
+        .truncate()
+        .selected_text(node.web_use.label(lang))
+        .show_ui(ui, |ui| {
+            for web in WebUse::ALL {
+                ui.selectable_value(&mut node.web_use, web, web.label(lang));
+            }
+        })
+        .response
+        .on_hover_ui(|ui| {
+            ui.set_max_width(320.0);
+            ui.label(t(
+                lang,
+                "필요하면: AI가 검색이 필요하다고 볼 때만 찾습니다.
+항상: 답하기 전에 꼭 찾습니다. 못 찾으면 오류로 알립니다.
+안 함: 찾지 않습니다.",
+            ));
+            let way = crate::autoweb::way(cfg, provider);
+            ui.label(subtle(
+                t(lang, "'항상'이 지금 쓰는 검색: {way}")
+                    .replace("{way}", &way.name(cfg, provider, lang)),
+            ));
+            if !crate::autoweb::is_on(cfg, provider) {
+                ui.label(subtle(t(
+                    lang,
+                    "'필요하면'은 설정 > 웹·파일에서 키가 있는 검색 API를 골라야 작동합니다.",
+                )));
+            }
+        });
 }
 
 /// Accent color, corners and card background. True when anything changed.
@@ -508,16 +653,22 @@ fn run_state(lang: Lang, node: &PromptNode, busy: bool, retrying: bool) -> (&'st
 impl App {
     /// Saves the node's assistant instructions as a preset the user can pick on other nodes.
     pub(crate) fn save_node_preset(&mut self, id: usize) {
-        let lang = self.config.lang;
-        if let Some(n) = self.nodes.iter().find(|n| n.id == id) {
-            let name = crate::state::unique_preset_name(&self.config.presets, &n.title);
-            self.config.presets.push(crate::store::UserPreset {
-                name: name.clone(),
-                system: n.system.trim().to_string(),
-            });
-            self.status = t(lang, "프리셋 '{name}'을 저장했습니다.").replace("{name}", &name);
-            self.dirty = true;
+        let role = self.nodes.iter().find(|n| n.id == id);
+        if let Some((title, role)) = role.map(|n| (n.title.clone(), n.system.clone())) {
+            self.keep_preset(&title, &role);
         }
+    }
+
+    /// Keeps `text` as a preset under `title`, or that and a number.
+    pub(crate) fn keep_preset(&mut self, title: &str, text: &str) {
+        let lang = self.config.lang;
+        let name = crate::state::unique_preset_name(&self.config.presets, title);
+        self.config.presets.push(crate::store::UserPreset {
+            name: name.clone(),
+            system: text.trim().to_string(),
+        });
+        self.status = t(lang, "프리셋 '{name}'을 저장했습니다.").replace("{name}", &name);
+        self.dirty = true;
     }
 
     /// Editor for the selection, at its full height: the panel scrolls, so the share buttons
@@ -778,12 +929,10 @@ impl App {
 
                 // ── Prompt ──
                 section(ui, lang, "프롬프트", true, jump, |ui| {
-                    if mode_fields(ui, &self.config, node, ("insp-mode", sel), |ui, combo| {
+                    let salt = ("insp-mode", sel);
+                    mode_fields(ui, &self.config, node, salt, &mut did, |ui, combo| {
                         prop_row(ui, t(lang, "모드"), |ui| combo(ui));
-                    }) {
-                        self.touched.insert(sel);
-                        self.dirty = true;
-                    }
+                    });
                     if node.mode == NodeMode::Agent {
                         place.agent(ui, node, &mut did);
                     } else {
@@ -1026,6 +1175,9 @@ impl App {
             if did.save_preset {
                 acts.push(Act::SavePreset);
             }
+            if did.keep_prompt {
+                acts.push(Act::KeepPrompt);
+            }
             if did.pick_files {
                 self.file_dialogs
                     .ask(crate::filedialog::FileFor::AttachFiles(sel), lang);
@@ -1064,6 +1216,7 @@ impl App {
                     Act::Delete => self.delete_selected(lang),
                     Act::Deselect => self.selected.clear(),
                     Act::SavePreset => self.save_node_preset(sel),
+                    Act::KeepPrompt => self.keep_prompt(sel),
                     Act::FormAgain => self.look_at_form_again(),
                     Act::FormExtraction => self.add_form_extraction(sel),
                     Act::RunFrom => {

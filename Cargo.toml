@@ -60,9 +60,12 @@ debug = 1
 # Cryptography: DPAPI for the keys saved in the settings file.
 # Com, Shell: the real Desktop and Startup folders for the system output node.
 # WindowsAndMessaging: a second copy brings the first one's window forward (or says why not).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# DataExchange, KeyboardAndMouse: the key that opens the desktop widget from any program.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 # Audio nodes: the voices installed in Windows. Transcoding: the sound of a video. Editing: its scenes as pictures. The version accesskit already brings in.
 windows = { version = "0.62", features = ["Foundation", "Foundation_Collections", "Graphics_Imaging", "Media_Core", "Media_Editing", "Media_MediaProperties", "Media_SpeechSynthesis", "Media_Transcoding", "Storage", "Storage_Streams"] }
+# What was copied when that key is pressed (egui reads the clipboard only in its own windows).
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 # The list of moments the scenes are taken at (a part of `windows`).
 windows-collections = "0.3"
 # Web video nodes: the player's window (WebView2, which comes with Windows 11 and with Edge).

@@ -7,7 +7,7 @@
 //! (12-24, C11). Here a mode is one line of one table, and the compiler asks for that line
 //! when a mode is added: the table has no `_` arm.
 
-use crate::node::{NodeMode, PromptNode};
+use crate::node::{NodeMode, PromptNode, WebUse};
 
 /// Who does the work of a node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -433,11 +433,6 @@ impl NodeMode {
         self.traits().gate
     }
 
-    /// Brings in text someone else wrote.
-    pub fn brings_outside_text(&self) -> bool {
-        self.traits().outside
-    }
-
     /// Its answer can rest on facts of today, so its AI may ask for a web search
     /// (`autoweb`). Not one that works on the text it is given, nor one with a search or a
     /// form of its own.
@@ -457,6 +452,20 @@ impl NodeMode {
                 | Self::ProsCons
                 | Self::Eli5
         )
+    }
+
+    /// Its prompt is words for an AI, so a ready sentence can go into it (`phrases`).
+    pub(crate) fn takes_phrases(self) -> bool {
+        self.is_plain_call()
+            || matches!(
+                self,
+                Self::Agent
+                    | Self::Map
+                    | Self::AiSearch
+                    | Self::WebAnswer
+                    | Self::KnowledgeAnswer
+                    | Self::DataAnswer
+            )
     }
 
     /// Takes a run slot: work that goes out (a model, the web, a process), not a local step
@@ -498,11 +507,6 @@ impl NodeMode {
         !matches!(self.traits().work, Work::Person | Work::Clock)
     }
 
-    /// Output that depends only on what the node is given.
-    pub fn reusable(&self) -> bool {
-        self.traits().steady
-    }
-
     /// Modes this app runs itself (`run::run_local` and the memory steps), without a model.
     pub fn is_local(&self) -> bool {
         matches!(self.traits().work, Work::Here | Work::Clock | Work::Request)
@@ -517,6 +521,15 @@ impl PromptNode {
     /// unasked (12-24, A7).
     pub fn traits(&self) -> Traits {
         let mut t = self.mode.traits();
+        // As a mode of its own was that searched before each answer: the words go to a search
+        // service, and the answer is of today and of pages someone else wrote.
+        if self.searches_always() {
+            t.goes = Goes::OwnPrompt;
+            t.outside = true;
+            t.steady = false;
+            t.prose = false;
+            t.sandbox = false;
+        }
         if self.mode == NodeMode::Http
             && crate::exec::parse_http(&self.prompt)
                 .is_ok_and(|spec| matches!(spec.method.as_str(), "GET" | "HEAD"))
@@ -538,9 +551,30 @@ impl PromptNode {
         !self.sandbox_skills().is_empty()
     }
 
-    /// The sandbox skills it runs with: none in a mode that leaves them out.
+    /// The web is searched before each of its answers.
+    pub fn searches_always(&self) -> bool {
+        self.web_use == WebUse::Always && self.mode.may_look_up()
+    }
+
+    /// Its AI may ask for a web search (`autoweb`), or has one made each time.
+    pub fn may_look_up(&self) -> bool {
+        self.web_use != WebUse::Off && self.mode.may_look_up()
+    }
+
+    /// Brings in text someone else wrote.
+    pub fn brings_outside_text(&self) -> bool {
+        self.traits().outside
+    }
+
+    /// Output that depends only on what the node is given.
+    pub fn reusable(&self) -> bool {
+        self.traits().steady
+    }
+
+    /// The sandbox skills it runs with: none in a mode that leaves them out, nor where the
+    /// web is searched first (a container run does not carry the search).
     pub fn sandbox_skills(&self) -> &[String] {
-        if self.mode.traits().sandbox {
+        if self.mode.traits().sandbox && !self.searches_always() {
             &self.hosted_skills
         } else {
             &[]
@@ -712,7 +746,7 @@ mod tests {
             ],
         );
         is(
-            &|n| n.mode.brings_outside_text(),
+            &PromptNode::brings_outside_text,
             &[
                 M::WebSearch,
                 M::WebAnswer,
@@ -773,8 +807,8 @@ mod tests {
             ],
         );
         // An answer of the web is asked for again (12-24, A6).
-        assert!(!M::WebAnswer.reusable() && !M::KnowledgeAnswer.reusable());
-        assert!(M::Summarize.reusable() && M::Map.reusable());
+        assert!(!M::WebAnswer.traits().steady && !M::KnowledgeAnswer.traits().steady);
+        assert!(M::Summarize.traits().steady && M::Map.traits().steady);
     }
 
     /// An HTTP node by its method, and a node with sandbox skills: the node's own settings

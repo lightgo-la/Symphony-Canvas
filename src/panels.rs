@@ -15,13 +15,6 @@ use crate::theme::{
 };
 
 /// One-click blueprint descriptions (i18n keys).
-const BLUEPRINT_EXAMPLES: [&str; 4] = [
-    "뉴스 기사를 요약하고 영어로 번역한 뒤 오역을 검수",
-    "주제를 웹에서 조사해 핵심을 정리하고 1쪽 보고서로 작성",
-    "홍보 문구 초안 3개를 만들고 평가로 가장 좋은 것을 고르기",
-    "고객 문의를 분류해 칭찬·불만·질문에 따라 다른 답장을 쓰기",
-];
-
 /// A click in the skill settings, applied after the list is drawn.
 enum SkillUi {
     /// (name, location): names can repeat across folders and servers.
@@ -235,7 +228,7 @@ impl App {
                             && !s.needs.other_product
                             && ui
                                 .small_button(t(lang, "캔버스로 펼치기"))
-                                .on_hover_text(t(lang, "블루프린트가 이 스킬의 절차를 노드 그래프로 만듭니다"))
+                                .on_hover_text(t(lang, "AI가 이 스킬의 절차를 노드 그래프로 만듭니다"))
                                 .clicked()
                         {
                             todo.push(SkillUi::Spread(s.name.clone()));
@@ -2232,8 +2225,8 @@ impl App {
         }
     }
 
-    /// Blueprint window: describe → plan → check and edit the preview → add to the canvas.
-    /// Saved and built-in plans load into the same preview without a model.
+    /// The window of plans: the samples and the saved ones, which load without a model, and
+    /// the plan being checked, one of those or one the assistant had made.
     pub(crate) fn render_blueprint_window(&mut self, ctx: &egui::Context) {
         let lang = self.config.lang;
         if !self.blueprint_open {
@@ -2247,12 +2240,11 @@ impl App {
         let mut open = true;
         crate::gui::Shell::new(
             "modal-blueprint",
-            crate::gui::Icon::Sparkle,
-            t(lang, "블루프린트"),
+            crate::gui::Icon::Layers,
+            t(lang, "샘플·보관함"),
             lang,
             self.config.theme,
         )
-        .subtitle(t(lang, "프롬프트로 노드 여러 개 만들기"))
         .size(BLUEPRINT_SIZE[0], BLUEPRINT_SIZE[1])
         .min_size(380.0, 300.0)
         .at(self.free_side(BLUEPRINT_SIZE))
@@ -2261,12 +2253,11 @@ impl App {
                 .id_salt("blueprint-scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    self.blueprint_request_ui(ui);
+                    self.blueprint_progress_ui(ui);
                     if self.blueprint_preview.is_some() {
-                        ui.separator();
                         self.blueprint_preview_ui(ui);
+                        ui.separator();
                     }
-                    ui.separator();
                     self.blueprint_library_ui(ui);
                 });
         });
@@ -2275,123 +2266,19 @@ impl App {
         }
     }
 
-    /// Description, examples, recent descriptions, node count, extend option, and the
-    /// plan / cancel buttons.
-    fn blueprint_request_ui(&mut self, ui: &mut egui::Ui) {
+    /// How the plan being made goes, with a button to stop it, and what came of the last one.
+    fn blueprint_progress_ui(&mut self, ui: &mut egui::Ui) {
         let lang = self.config.lang;
-        ui.label(subtle(t(
-            lang,
-            "만들 노드 구성을 설명하세요. 예: 기사 요약 → 영문 번역 → 검수 3단계",
-        )));
-        ui.horizontal_wrapped(|ui| {
-            ui.label(subtle(t(lang, "예시:")));
-            for ex in BLUEPRINT_EXAMPLES {
-                if ui.small_button(t(lang, ex)).clicked() {
-                    self.blueprint_text = t(lang, ex).to_string();
-                }
-            }
-        });
-        if !self.config.blueprint_history.is_empty() {
-            let mut picked = None;
-            egui::ComboBox::from_id_salt("blueprint-history")
-                .selected_text(t(lang, "최근 설명 불러오기"))
-                .width(260.0)
-                .show_ui(ui, |ui| {
-                    for desc in &self.config.blueprint_history {
-                        let short: String = desc.chars().take(48).collect();
-                        if ui
-                            .selectable_label(false, short)
-                            .on_hover_text(desc)
-                            .clicked()
-                        {
-                            picked = Some(desc.clone());
-                        }
-                    }
-                });
-            if let Some(desc) = picked {
-                self.blueprint_text = desc;
-            }
-        }
-        ui.add(
-            egui::TextEdit::multiline(&mut self.blueprint_text)
-                .desired_rows(4)
-                .desired_width(f32::INFINITY)
-                .hint_text(t(lang, "블루프린트 설명을 입력하세요.")),
-        );
-        // Node count: the model decides, or exactly the number given (no upper limit).
-        ui.horizontal(|ui| {
-            ui.label(t(lang, "노드 수:"));
-            if ui
-                .radio(self.blueprint_count.is_none(), t(lang, "자동"))
-                .on_hover_text(t(lang, "모델이 작업에 필요한 만큼 정합니다"))
-                .clicked()
-            {
-                self.blueprint_count = None;
-            }
-            if ui
-                .radio(self.blueprint_count.is_some(), t(lang, "직접 지정"))
-                .clicked()
-                && self.blueprint_count.is_none()
-            {
-                self.blueprint_count = Some(5);
-            }
-            if let Some(n) = self.blueprint_count.as_mut() {
-                ui.add(
-                    egui::DragValue::new(n)
-                        .range(1..=usize::MAX)
-                        .suffix(t(lang, "개")),
-                );
-            }
-        });
-        let parts = self
-            .blueprint_count
-            .map_or(1, |n| n.div_ceil(crate::blueprint::BATCH_NODES));
-        ui.label(subtle(if parts > 1 {
-            t(
-                lang,
-                "개수 제한은 없습니다. {parts}번에 나눠 만들어 시간이 더 걸립니다.",
-            )
-            .replace("{parts}", &parts.to_string())
-        } else {
-            t(lang, "개수 제한은 없습니다.").to_string()
-        }));
-        // Extend the canvas: the selected nodes go to the planner as connection points.
-        let sel = self.selected.len();
-        ui.add_enabled_ui(sel > 0, |ui| {
-            ui.checkbox(
-                &mut self.blueprint_extend,
-                t(lang, "선택한 노드 {n}개에 이어 붙이기").replace("{n}", &sel.to_string()),
-            )
-            .on_hover_text(t(
-                lang,
-                "새 노드가 선택한 노드를 읽거나 그 사이에 끼어들도록 계획합니다",
-            ));
-        });
-        ui.horizontal(|ui| {
-            let busy = self.blueprint_job.is_some();
-            if ui
-                .add_enabled(
-                    !busy,
-                    egui::Button::new(egui::RichText::new(t(lang, "계획 만들기")).strong()),
-                )
-                .on_hover_text(t(lang, "만든 계획은 확인한 뒤 캔버스에 추가합니다"))
-                .clicked()
-            {
-                self.spawn_blueprint();
-            }
-            if ui.button(t(lang, "닫기")).clicked() {
-                self.blueprint_open = false;
-            }
-            if let Some(job) = &self.blueprint_job {
+        if let Some(job) = &self.blueprint_job {
+            let spent = job.started.elapsed().as_secs().to_string();
+            ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(subtle(
-                    t(lang, "{s}초").replace("{s}", &job.started.elapsed().as_secs().to_string()),
-                ));
+                ui.label(subtle(t(lang, "{s}초").replace("{s}", &spent)));
                 if ui.button(t(lang, "취소")).clicked() {
                     self.cancel_blueprint();
                 }
-            }
-        });
+            });
+        }
         if !self.blueprint_status.is_empty() {
             ui.label(&self.blueprint_status);
         }
@@ -2505,7 +2392,7 @@ impl App {
                                 .desired_width(150.0),
                         )
                         .own_undo();
-                        ui.label(subtle(t(lang, node.mode.label())));
+                        ui.label(subtle(crate::phrases::shown(node.mode, lang)));
                         if !node.inputs.is_empty() {
                             let from: Vec<String> =
                                 node.inputs.iter().map(|s| (s + 1).to_string()).collect();
@@ -2610,6 +2497,8 @@ impl App {
             Save,
             Export,
             Import,
+            Ask,
+            Recording,
         }
         let mut pick = None;
         let saved = self.blueprint_library().clone();
@@ -2621,93 +2510,107 @@ impl App {
         let has_preview = self.blueprint_preview.is_some();
         // A request's answer would replace what is loaded now.
         let idle = self.blueprint_job.is_none();
-        let unfold = std::mem::take(&mut self.blueprint_show_library);
         let pal = palette(self.config.theme);
-        let shown = egui::CollapsingHeader::new(t(lang, "블루프린트 라이브러리"))
-            .id_salt("blueprint-library")
-            .open(unfold.then_some(true))
-            .show(ui, |ui| {
-                ui.label(subtle(t(
+        ui.label(subtle(t(
+            lang,
+            "API 없이 불러와 미리보기로 엽니다 (Mock에서도 됩니다)",
+        )));
+        ui.label(subtle(t(
+            lang,
+            "예시 입력으로 시작해 넣자마자 돌아갑니다. 데모(Mock)에서는 흐름은 그대로, 글은 데모 글입니다",
+        )));
+        ui.horizontal_wrapped(|ui| {
+            // What is not here, the assistant makes.
+            if ui
+                .button(t(lang, "AI와 대화로 만들기"))
+                .on_hover_text(t(
                     lang,
-                    "API 없이 불러와 미리보기로 엽니다 (Mock에서도 됩니다)",
-                )));
-                ui.label(subtle(t(
+                    "AI와 대화하면서 노드·프롬프트·연결·설정을 만들고 고칩니다",
+                ))
+                .clicked()
+            {
+                pick = Some(Pick::Ask);
+            }
+            if ui
+                .button(t(lang, "녹음으로 문서 만들기"))
+                .on_hover_text(t(
                     lang,
-                    "예시 입력으로 시작해 넣자마자 돌아갑니다. 데모(Mock)에서는 흐름은 그대로, 글은 데모 글입니다",
-                )));
-                ui.label(egui::RichText::new(t(lang, "기본 제공")).strong());
-                for (i, b) in crate::samples::BUILTIN.iter().enumerate() {
-                    let name = t(lang, b.name);
-                    let row = pick_row(ui, &pal, ("sample", i), name, idle, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new(name).strong());
-                            let ready = match b.ready {
-                                crate::samples::Ready::Now => ui.visuals().weak_text_color(),
-                                crate::samples::Ready::Internet => ui.visuals().warn_fg_color,
-                            };
-                            ui.label(
-                                egui::RichText::new(t(lang, b.ready.label()))
-                                    .small()
-                                    .color(ready),
-                            );
-                            for tag in b.tags {
-                                let tag = format!("#{}", t(lang, tag));
-                                ui.label(egui::RichText::new(tag).small());
-                            }
-                        });
-                        ui.label(subtle(t(lang, b.about)));
-                    });
-                    if row.clicked() {
-                        pick = Some(Pick::Sample(i));
+                    "음성 → 텍스트 → 회의록 정리 → 워드 저장(문서 폴더) 노드 셋을 연결해 만듭니다",
+                ))
+                .clicked()
+            {
+                pick = Some(Pick::Recording);
+            }
+        });
+        ui.label(egui::RichText::new(t(lang, "기본 제공")).strong());
+        for (i, b) in crate::samples::BUILTIN.iter().enumerate() {
+            let name = t(lang, b.name);
+            let row = pick_row(ui, &pal, ("sample", i), name, idle, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(name).strong());
+                    let ready = match b.ready {
+                        crate::samples::Ready::Now => ui.visuals().weak_text_color(),
+                        crate::samples::Ready::Internet => ui.visuals().warn_fg_color,
+                    };
+                    ui.label(
+                        egui::RichText::new(t(lang, b.ready.label()))
+                            .small()
+                            .color(ready),
+                    );
+                    for tag in b.tags {
+                        let tag = format!("#{}", t(lang, tag));
+                        ui.label(egui::RichText::new(tag).small());
                     }
-                }
-                if !saved.is_empty() {
-                    ui.label(egui::RichText::new(t(lang, "저장한 계획")).strong());
-                    for (i, s) in saved.iter().enumerate() {
-                        let right = egui::Layout::right_to_left(egui::Align::Center);
-                        let size = egui::vec2(ui.available_width(), 32.0);
-                        ui.allocate_ui_with_layout(size, right, |ui| {
-                            let sure = armed.as_ref() == Some(&s.name);
-                            let label = t(lang, if sure { "정말 지우기" } else { "삭제" });
-                            if ui.small_button(label).clicked() {
-                                pick = Some(Pick::Delete(s.name.clone()));
-                            }
-                            let left = egui::Layout::top_down(egui::Align::Min);
-                            ui.with_layout(left, |ui| {
-                                let row = pick_row(ui, &pal, ("saved", i), &s.name, idle, |ui| {
-                                    ui.add(egui::Label::new(&s.name).truncate());
-                                });
-                                if row.clicked() {
-                                    pick = Some(Pick::Load(i));
-                                }
-                            });
-                        });
+                });
+                ui.label(subtle(t(lang, b.about)));
+            });
+            if row.clicked() {
+                pick = Some(Pick::Sample(i));
+            }
+        }
+        if !saved.is_empty() {
+            ui.label(egui::RichText::new(t(lang, "저장한 계획")).strong());
+            for (i, s) in saved.iter().enumerate() {
+                let right = egui::Layout::right_to_left(egui::Align::Center);
+                let size = egui::vec2(ui.available_width(), 32.0);
+                ui.allocate_ui_with_layout(size, right, |ui| {
+                    let sure = armed.as_ref() == Some(&s.name);
+                    let label = t(lang, if sure { "정말 지우기" } else { "삭제" });
+                    if ui.small_button(label).clicked() {
+                        pick = Some(Pick::Delete(s.name.clone()));
                     }
-                }
-                ui.add_enabled_ui(has_preview, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.blueprint_save_name)
-                                .desired_width(180.0)
-                                .hint_text(t(lang, "저장할 이름 (비우면 계획 이름)")),
-                        );
-                        if ui.button(t(lang, "미리보기 저장")).clicked() {
-                            pick = Some(Pick::Save);
-                        }
-                        if ui.button(t(lang, "파일로 내보내기")).clicked() {
-                            pick = Some(Pick::Export);
+                    let left = egui::Layout::top_down(egui::Align::Min);
+                    ui.with_layout(left, |ui| {
+                        let row = pick_row(ui, &pal, ("saved", i), &s.name, idle, |ui| {
+                            ui.add(egui::Label::new(&s.name).truncate());
+                        });
+                        if row.clicked() {
+                            pick = Some(Pick::Load(i));
                         }
                     });
                 });
-                if ui
-                    .add_enabled(idle, egui::Button::new(t(lang, "파일에서 가져오기")))
-                    .clicked()
-                {
-                    pick = Some(Pick::Import);
+            }
+        }
+        ui.add_enabled_ui(has_preview, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.blueprint_save_name)
+                        .desired_width(180.0)
+                        .hint_text(t(lang, "저장할 이름 (비우면 계획 이름)")),
+                );
+                if ui.button(t(lang, "미리보기 저장")).clicked() {
+                    pick = Some(Pick::Save);
+                }
+                if ui.button(t(lang, "파일로 내보내기")).clicked() {
+                    pick = Some(Pick::Export);
                 }
             });
-        if unfold {
-            shown.header_response.scroll_to_me(Some(egui::Align::Min));
+        });
+        if ui
+            .add_enabled(idle, egui::Button::new(t(lang, "파일에서 가져오기")))
+            .clicked()
+        {
+            pick = Some(Pick::Import);
         }
         match pick {
             Some(Pick::Sample(i)) => self.load_sample(i),
@@ -2729,6 +2632,11 @@ impl App {
             Some(Pick::Save) => self.save_blueprint_preview(),
             Some(Pick::Export) => self.export_blueprint_preview(),
             Some(Pick::Import) => self.import_blueprint_file(),
+            Some(Pick::Ask) => {
+                self.open_assist();
+                crate::winreg::Win::Assist.raise(ui.ctx());
+            }
+            Some(Pick::Recording) => self.lay_recording_doc(),
             None => {}
         }
     }

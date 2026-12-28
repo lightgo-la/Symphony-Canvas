@@ -193,6 +193,8 @@ pub(crate) enum LateBit {
     Edit(usize, crate::nodeopts::Edit),
     /// Saves the node's role instruction as a preset named after the node.
     SavePreset(usize),
+    /// Saves its prompt as one.
+    KeepPrompt(usize),
     ClearImage(usize),
     RemoveCtx(usize, usize),
 }
@@ -1461,6 +1463,13 @@ pub(crate) struct NodeMenuInfo {
     /// Its output looks as if it holds a Markdown table.
     pub(crate) has_table: bool,
     pub(crate) has_bg: bool,
+    /// Its prompt is words for an AI; there are some.
+    pub(crate) phrases: bool,
+    pub(crate) has_prompt: bool,
+    /// When it searches the web, for a card that may.
+    pub(crate) web: Option<crate::node::WebUse>,
+    /// Its mode left the list, and a plain card does the same.
+    pub(crate) unfolds: bool,
     /// Size of the selection the card belongs to (0: not selected).
     pub(crate) selection: usize,
 }
@@ -1482,6 +1491,10 @@ impl NodeMenuInfo {
             has_output: !node.output.trim().is_empty(),
             has_table: node.output.contains('|') && node.output.contains("---"),
             has_bg: node.card_bg.is_some(),
+            phrases: node.mode.takes_phrases(),
+            has_prompt: !node.prompt.trim().is_empty(),
+            web: node.mode.may_look_up().then_some(node.web_use),
+            unfolds: node.unfolds(),
             selection: if selected.contains(&node.id) {
                 selected.len()
             } else {
@@ -1518,6 +1531,12 @@ pub(crate) enum NodeMenuPick {
     Memo,
     MemoFormat,
     Bg(Option<[u8; 3]>),
+    /// A ready sentence for its prompt.
+    Phrase(crate::phrases::Pick),
+    /// When its answer rests on a web search.
+    Web(crate::node::WebUse),
+    /// A plain card in place of a mode that left the list.
+    Unfold,
     ZoomTo,
     /// Opens the assistant with this node (or the selection it is in) as what is meant.
     AskAi,
@@ -1743,9 +1762,10 @@ fn node_menu_ui(
     ui: &mut egui::Ui,
     info: NodeMenuInfo,
     words: &mut SymbolTextEdit<'_>,
-    lang: Lang,
+    cfg: &crate::store::AppConfig,
 ) -> Option<NodeMenuPick> {
     use NodeMenuPick as P;
+    let lang = cfg.lang;
     let mut pick = None;
     if info.selection > 1 {
         ui.label(
@@ -1788,6 +1808,27 @@ fn node_menu_ui(
     }
     if menu_item(ui, true, t(lang, "AI에게 부탁하기…"), "Ctrl+J") {
         pick = Some(P::AskAi);
+    }
+    // A simple card shows its title and its prompt: these are reached from here.
+    if info.phrases {
+        ui.menu_button(t(lang, "문구 넣기"), |ui| {
+            if let Some(p) = crate::phrases::menu(ui, lang, &cfg.presets, info.has_prompt) {
+                pick = Some(P::Phrase(p));
+            }
+        });
+    }
+    if let Some(now) = info.web {
+        ui.menu_button(t(lang, "웹 검색"), |ui| {
+            for web in crate::node::WebUse::ALL {
+                if ui.selectable_label(web == now, web.label(lang)).clicked() {
+                    pick = Some(P::Web(web));
+                    ui.close();
+                }
+            }
+        });
+    }
+    if info.unfolds && menu_item(ui, true, t(lang, "일반으로 바꾸기"), "") {
+        pick = Some(P::Unfold);
     }
     let toggle = if info.enabled {
         t(lang, "끄기 (OFF)")
@@ -3699,6 +3740,18 @@ impl App {
             P::ZoomTo => return Some(NodeAction::ZoomTo),
             P::AskAi => self.ask_about(id),
             P::PickImage => self.file_dialogs.ask(FileFor::CardImage(id), lang),
+            P::Phrase(phrase) => self.pick_phrase(id, phrase),
+            P::Web(_) | P::Unfold => {
+                self.push_undo();
+                if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
+                    match pick {
+                        P::Web(web) => n.web_use = web,
+                        _ => n.unfold(lang),
+                    }
+                    self.touched.insert(id);
+                }
+                self.mark_dirty();
+            }
             P::Toggle
             | P::Fold
             | P::Simple
@@ -6058,7 +6111,8 @@ impl App {
                                 typed: false,
                             };
                             tile.context_menu(|ui| {
-                                if let Some(p) = node_menu_ui(ui, info, &mut words, lang) {
+                                let cfg = &self.config;
+                                if let Some(p) = node_menu_ui(ui, info, &mut words, cfg) {
                                     menu_picks.push((node_id, p));
                                 }
                             });
@@ -6779,7 +6833,8 @@ impl App {
                                     typed: false,
                                 };
                                 resp.context_menu(|ui| {
-                                    if let Some(p) = node_menu_ui(ui, menu_info, &mut words, lang) {
+                                    let cfg = &self.config;
+                                    if let Some(p) = node_menu_ui(ui, menu_info, &mut words, cfg) {
                                         menu_picks.push((node_id, p));
                                     }
                                 });
@@ -7246,20 +7301,22 @@ impl App {
                                     ui.label(subtle(t(lang, "OFF — 전체 실행 제외")));
                                 }
                             });
-                            // Per-node mode (22 kinds)
-                            // Mode and agent steps are saved settings: without this they were lost on exit.
-                            if crate::inspector::mode_fields(
+                            let mut did = crate::nodeopts::Did::default();
+                            crate::inspector::mode_fields(
                                 ui,
                                 &self.config,
                                 node,
                                 ("node-mode", node_id),
+                                &mut did,
                                 |ui, combo| {
                                     ui.horizontal(|ui| {
                                         ui.label(t(lang, "모드:"));
                                         combo(ui);
                                     });
                                 },
-                            ) {
+                            );
+                            // Saved settings: without this they were lost on exit.
+                            if wants.take(node_id, did) {
                                 self.dirty = true;
                             }
                             if matches!(
@@ -8009,6 +8066,7 @@ impl App {
                         }
                     }
                     LateBit::SavePreset(id) => self.save_node_preset(id),
+                    LateBit::KeepPrompt(id) => self.keep_prompt(id),
                     LateBit::ClearImage(id) => {
                         if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
                             n.image_path = None;

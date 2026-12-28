@@ -244,6 +244,7 @@ impl From<LlmError> for JobError {
             LlmError::BadResponse(msg) => JobError::Parse(msg),
             LlmError::NoAnswer(msg, usage) => JobError::NoAnswer(msg, usage),
             LlmError::Refused(msg) => JobError::Refused(msg),
+            LlmError::LookUp(msg) => JobError::Other(msg),
             LlmError::Spent(e, usage) => JobError::from(*e).after(Some(usage)),
             LlmError::Cancelled => JobError::Cancelled,
         }
@@ -501,6 +502,14 @@ pub(crate) fn load_images(paths: &[String]) -> Result<Vec<crate::llm::ImageInput
 
 /// What `add_attachments` says of a file that is too long.
 const CUT_NOTE: &str = "첨부 '{name}'이(가) 길어 앞 {kept}자만 보냈습니다 (전체 {total}자)";
+
+/// What is said of a file that went only in part.
+pub(crate) fn cut_note(lang: Lang, cut: &crate::attach::Cut) -> String {
+    t(lang, CUT_NOTE)
+        .replace("{name}", &cut.name)
+        .replace("{kept}", &cut.kept.to_string())
+        .replace("{total}", &cut.total.to_string())
+}
 
 /// On the worker thread: reads the node's files into the request, and reports on the status
 /// line any that went only in part (a shortened analysis must not pass for a whole one).
@@ -2341,9 +2350,24 @@ impl App {
             && !node.trust_inputs
             && (self.runctl.caller_filled == Some(node_id)
                 || self.uses_caller_vars(&node.prompt, &node.system));
-        let web = (node.mode.may_look_up() && from.is_none() && !callers)
-            .then(|| self.auto_web(self.node_provider(node), &req))
-            .flatten();
+        let provider = self.node_provider(node);
+        // Set to search before each answer, a person has let it by already (`hold_reason`).
+        let always = node.searches_always();
+        let words = prep.prompt.as_deref().unwrap_or(&node.prompt);
+        let words = always.then(|| words.trim().to_string());
+        let way = crate::autoweb::way(&self.config, provider);
+        let web = if !always {
+            (node.may_look_up() && from.is_none() && !callers)
+                .then(|| self.auto_web(provider, &req))
+                .flatten()
+        } else if way == crate::autoweb::Way::Own {
+            crate::autoweb::by_own_search(&mut req);
+            None
+        } else if way == crate::autoweb::Way::None {
+            None
+        } else {
+            Some(crate::autoweb::settings_for(way, self.job_config()))
+        };
         if let Some(from) = &from {
             let kept = crate::writeon::kept_part(from);
             req.prompt.push_str(&crate::writeon::request(kept));
@@ -2358,7 +2382,6 @@ impl App {
             .replace("{client_name}", client.name());
         let files = node.attachments.clone();
         let data = data_job(node, &self.nodes);
-        let provider = self.node_provider(node);
         let ai = (provider, model_name.as_str());
         let video = crate::webvideo::job(node, ai, || self.video_help(limit), &self.config);
         // Its card has no picture and no name yet (a plan's, one from a shared file).
@@ -2379,10 +2402,12 @@ impl App {
         // the answer is still coming.
         let heard = (!strict).then(crate::retry::Heard::new);
         let news = heard.clone();
-        let searched = Arc::new(AtomicBool::new(false));
+        // The provider's own search is part of its answer.
+        let by_own = always && way == crate::autoweb::Way::Own;
+        let searched = Arc::new(AtomicBool::new(by_own));
         match &web {
-            Some(_) => self.runctl.searched.insert(node_id, Arc::clone(&searched)),
-            None => self.runctl.searched.remove(&node_id),
+            None if !by_own => self.runctl.searched.remove(&node_id),
+            _ => self.runctl.searched.insert(node_id, Arc::clone(&searched)),
         };
         let status = (
             t(lang, "노드 '{title}' 웹 검색 중…").replace("{title}", &title),
@@ -2438,6 +2463,9 @@ impl App {
             let searching = web.as_ref().map(|cfg| crate::autoweb::Searching {
                 inner: client.as_ref(),
                 cfg,
+                when: words
+                    .as_deref()
+                    .map_or(crate::autoweb::When::Asked, crate::autoweb::When::Always),
                 stop: &worker_cancel,
                 found: &searched,
                 say: &on_search,
@@ -3141,7 +3169,7 @@ impl App {
         } else {
             clip(&node.prompt)
         };
-        let mode = crate::blueprint::mode_name(node.mode);
+        let mode = crate::blueprint::mode_name_of(node);
         let title = node.title.clone();
         // What it runs, then (outside text) what it was given, each under its heading.
         let runs = t(lang, "실행할 내용 ({mode}):").replace("{mode}", mode);
@@ -5888,7 +5916,7 @@ impl App {
     /// can change on its own.
     pub(crate) fn node_fingerprint(&self, id: usize) -> Option<String> {
         let node = self.nodes.iter().find(|n| n.id == id)?;
-        (node.mode.reusable() && node.feedback.is_none()).then(|| self.given_to(node, false))
+        (node.reusable() && node.feedback.is_none()).then(|| self.given_to(node, false))
     }
 
     /// A picture as an answer depends on it: another one under the same name is another
@@ -5901,7 +5929,7 @@ impl App {
     }
 
     /// The hash itself, of any node. `before`: as it was made until 12-27.
-    fn given_to(&self, node: &PromptNode, before: bool) -> String {
+    pub(crate) fn given_to(&self, node: &PromptNode, before: bool) -> String {
         let vars = self.active_vars();
         let fill = |s: &str| crate::runctl::fill_vars(s, &vars).unwrap_or_else(|_| s.to_string());
         let direct: Vec<(String, String)> = crate::node::direct_inputs(node, &self.nodes)
@@ -5963,6 +5991,10 @@ impl App {
             let notes = node.note_pictures();
             let notes = notes.iter().map(|p| Self::picture_key(p, before));
             value["note_images"] = serde_json::json!(notes.collect::<Vec<_>>());
+        }
+        // As it always was, it has none: answers kept from before are not asked again.
+        if node.mode.may_look_up() && !node.web_use.is_default() {
+            value["web"] = node.web_use.key().into();
         }
         // The instructions a mode adds follow the screen's language, and so does the answer
         // (12-22, R13). Korean has none here: answers kept from before are not asked again.
@@ -6055,6 +6087,7 @@ impl App {
     pub(crate) fn alarm_if_held(&mut self) {
         if self.runctl.blocked.is_some() {
             let why = self.status.clone();
+            self.tell(&why);
             self.launch_alarm(why);
         }
     }
@@ -6331,6 +6364,12 @@ impl App {
             let notes = notes.iter().map(|p| Self::picture_key(p, before));
             more["note_pictures"] = json!(notes.collect::<Vec<_>>());
         }
+        if node.mode.may_look_up() && !node.web_use.is_default() {
+            more["web"] = json!(node.web_use.key());
+        }
+        if node.searches_always() {
+            more["search"] = json!([self.config.search_provider, self.config.search_max]);
+        }
         match node.mode {
             NodeMode::Judge => more["pass"] = json!(node.pass_score),
             NodeMode::WebSearch | NodeMode::WebAnswer => {
@@ -6511,6 +6550,7 @@ impl App {
         // (a knowledge answer went without its retrieval).
         self.node_provider(node) == Provider::Claude
             && node.mode.is_plain_call()
+            && !node.searches_always()
             && !node.in_sandbox()
             && node.skills.is_empty()
             && !self.calls_skill(node)
@@ -7208,6 +7248,9 @@ impl App {
             // Only this batch's nodes: a "run selected" alarm must not carry unrelated old outputs.
             let its: HashSet<usize> = queue.iter().copied().collect();
             // An evaluation tells once, at its end.
+            if !self.runctl.suite_row {
+                self.tell(&self.status.clone());
+            }
             if !self.runctl.suite_row && self.config.alarm.any_ready() {
                 let body = crate::node::combined_head(&self.nodes, &its, 1200);
                 self.launch_alarm(format!("{}\n\n{}", self.status, body));
@@ -7447,7 +7490,7 @@ impl App {
             agent: node.mode == NodeMode::Agent,
             node_id: id,
             title: node.title.clone(),
-            mode: crate::blueprint::mode_name(node.mode),
+            mode: crate::blueprint::mode_name_of(node),
             model,
             provider: self.node_provider(node),
             usage,
@@ -8123,7 +8166,7 @@ impl App {
                         serde_json::json!({
                             "id": n.id,
                             "title": n.title,
-                            "mode": crate::blueprint::mode_name(n.mode),
+                            "mode": crate::blueprint::mode_name_of(n),
                             "enabled": n.enabled,
                             "status": status(self, n),
                         })
@@ -8845,8 +8888,8 @@ impl App {
         self.test_status = t(lang, "연결 테스트 중…").to_string();
     }
 
-    /// What a plan may use here: the modes the current settings can run, and (when
-    /// extending the canvas) the selected nodes.
+    /// What a plan may use here: the modes the current settings can run, and the cards of
+    /// the canvas it is to join.
     pub(crate) fn plan_env(&self) -> crate::blueprint::PlanEnv {
         let mut unavailable = Vec::new();
         if self.servers.is_empty() {
@@ -8863,11 +8906,7 @@ impl App {
             unavailable.push((NodeMode::Knowledge, "no knowledge base is set up"));
             unavailable.push((NodeMode::KnowledgeAnswer, "no knowledge base is set up"));
         }
-        let existing = if self.blueprint_extend {
-            self.existing_nodes(|n| self.selected.contains(&n.id))
-        } else {
-            Vec::new()
-        };
+        let existing = self.existing_nodes(|n| self.blueprint_joins.contains(&n.id));
         crate::blueprint::PlanEnv {
             unavailable,
             existing,
@@ -8881,7 +8920,7 @@ impl App {
     }
 
     /// The canvas nodes `wanted` picks, as a plan may connect to them.
-    fn existing_nodes(
+    pub(crate) fn existing_nodes(
         &self,
         wanted: impl Fn(&PromptNode) -> bool,
     ) -> Vec<crate::blueprint::ExistingNode> {
@@ -8891,7 +8930,7 @@ impl App {
             .map(|n| crate::blueprint::ExistingNode {
                 id: n.id,
                 title: n.title.clone(),
-                mode: n.mode,
+                mode: n.told_mode(),
                 gist: n
                     .prompt
                     .chars()
@@ -8912,7 +8951,7 @@ impl App {
 
     /// System instructions for a plan under `env`, plus the skills a node may attach
     /// (approved, plain instructions, meant for models).
-    fn blueprint_system(
+    pub(crate) fn blueprint_system(
         &self,
         env: &crate::blueprint::PlanEnv,
         extra: &str,
@@ -8950,13 +8989,45 @@ impl App {
         if self.blueprint_job.is_some() {
             return Some(t(lang, "이미 생성 중입니다."));
         }
-        if self.config.provider == Provider::Mock {
+        if self.plan_ai().0 == Provider::Mock {
             return Some(t(
                 lang,
-                "Mock에서는 블루프린트를 만들 수 없습니다. 실제 API(Meta·Claude·Gemini·DeepSeek·OpenAI)를 선택하세요.",
+                "데모(Mock)에서는 계획을 만들 수 없습니다. 실제 AI를 선택하세요.",
             ));
         }
         None
+    }
+
+    /// The AI and model a plan is made with: the assistant's, when it was asked for one.
+    fn plan_ai(&self) -> (Provider, String) {
+        let of_app = || (self.config.provider, self.config.model.clone());
+        self.blueprint_ai.clone().unwrap_or_else(of_app)
+    }
+
+    /// Has the plan of many nodes `build` asks for made, in parts when it is long, by the AI
+    /// the assistant talks to. It opens in the window of plans to be checked and added. The
+    /// error says why it did not start.
+    pub(crate) fn build_plan(
+        &mut self,
+        build: &crate::assist::Build,
+        ai: (Provider, String),
+    ) -> Result<(), String> {
+        let lang = self.config.lang;
+        // The one being made goes on with the AI it began with.
+        if self.blueprint_job.is_some() {
+            return Err(t(lang, "이미 생성 중입니다.").to_string());
+        }
+        self.blueprint_ai = Some(ai);
+        self.blueprint_text = build.what.clone();
+        self.blueprint_count = Some(build.count);
+        self.blueprint_joins = build.joins.clone();
+        self.blueprint_extra.clear();
+        self.spawn_blueprint();
+        if self.blueprint_job.is_none() {
+            return Err(self.blueprint_status.clone());
+        }
+        self.blueprint_open = true;
+        Ok(())
     }
 
     /// Sends a blueprint planning request to the background. The plan comes back as a
@@ -8973,10 +9044,9 @@ impl App {
         }
         let desc = self.blueprint_text.trim().to_string();
         if desc.is_empty() {
-            self.blueprint_status = t(lang, "블루프린트 설명을 입력하세요.").to_string();
+            self.blueprint_status = t(lang, "프롬프트가 비어 있습니다").to_string();
             return;
         }
-        self.remember_blueprint_desc(&desc);
         let env = self.plan_env();
         let (system, skills) = self.blueprint_system(&env, &extra);
         match self.blueprint_count {
@@ -9019,18 +9089,9 @@ impl App {
                     env,
                     retried: false,
                 });
-                self.blueprint_status = t(lang, "블루프린트 생성 중…").to_string();
+                self.blueprint_status = t(lang, "계획을 만드는 중…").to_string();
             }
         }
-    }
-
-    /// Keeps a description among the recent ones (newest first, ten at most).
-    fn remember_blueprint_desc(&mut self, desc: &str) {
-        let history = &mut self.config.blueprint_history;
-        history.retain(|d| d != desc);
-        history.insert(0, desc.to_string());
-        history.truncate(10);
-        self.dirty = true;
     }
 
     /// Asks the model to change the previewed plan as the person describes. The plan goes
@@ -9083,8 +9144,9 @@ impl App {
         max_tokens: u32,
         env: &crate::blueprint::PlanEnv,
     ) {
-        let client = self.build_client();
-        let req = LlmRequest::new(prompt, vec![], self.config.model.clone())
+        let (provider, model) = self.plan_ai();
+        let client = self.client_for(provider);
+        let req = LlmRequest::new(prompt, vec![], model)
             .with_options(Some(0.2), Some(max_tokens), system)
             .with_schema(crate::blueprint::plan_schema(skills, env));
         let rx = spawn_job("job-blueprint".to_string(), move || {
@@ -9123,15 +9185,8 @@ impl App {
         let skills = batch.skills.clone();
         let env = batch.env.clone();
         self.send_blueprint_request(text, system, &skills, max_tokens, &env);
-        let (parts, part) = batch.progress();
-        self.blueprint_status = t(
-            lang,
-            "블루프린트 생성 중… ({part}/{parts}번째 묶음, {done}/{total}개 완료)",
-        )
-        .replace("{part}", &part.to_string())
-        .replace("{parts}", &parts.to_string())
-        .replace("{done}", &batch.done.len().to_string())
-        .replace("{total}", &batch.total.to_string());
+        let making = t(lang, "계획을 만드는 중…");
+        self.blueprint_status = format!("{making} {}/{}", batch.done.len(), batch.total);
     }
 
     /// Stops a planning request (and any parts still to come). Creates nothing.
@@ -9141,7 +9196,7 @@ impl App {
         let batch = self.blueprint_batch.take();
         self.blueprint_last = None;
         if job.is_some() || batch.is_some() {
-            self.blueprint_status = t(lang, "블루프린트 생성을 취소했습니다.").to_string();
+            self.blueprint_status = t(lang, "취소됨").to_string();
         }
     }
 
@@ -9173,13 +9228,8 @@ impl App {
                 let (system, skills) = (batch.system.clone(), batch.skills.clone());
                 self.show_blueprint_preview(desc, batch.finish(), env, system, skills);
             } else {
-                self.blueprint_status = t(
-                    lang,
-                    "블루프린트 해석 실패 ({done}/{total}개에서 멈춤, 만든 노드 없음): {e}",
-                )
-                .replace("{done}", &batch.done.len().to_string())
-                .replace("{total}", &batch.total.to_string())
-                .replace("{e}", &translated(lang, &why));
+                self.blueprint_status = t(lang, "계획을 만들지 못했습니다: {e}")
+                    .replace("{e}", &translated(lang, &why));
             }
             return;
         }
@@ -9200,8 +9250,8 @@ impl App {
                 self.blueprint_last = Some(req);
             }
             _ => {
-                self.blueprint_status =
-                    t(lang, "블루프린트 실패: {e}").replace("{e}", &translated(lang, &why));
+                self.blueprint_status = t(lang, "계획을 만들지 못했습니다: {e}")
+                    .replace("{e}", &translated(lang, &why));
             }
         }
     }
@@ -9269,12 +9319,13 @@ impl App {
     pub(crate) fn show_blueprint_preview(
         &mut self,
         desc: String,
-        plan: crate::blueprint::BlueprintPlan,
+        mut plan: crate::blueprint::BlueprintPlan,
         env: crate::blueprint::PlanEnv,
         system: String,
         skills: Vec<String>,
     ) {
         let lang = self.config.lang;
+        crate::phrases::settle(&mut plan, lang);
         let (n, w) = (plan.nodes.len(), plan.warnings.len());
         self.blueprint_status = if w == 0 {
             t(
@@ -9423,8 +9474,8 @@ impl App {
             self.next_id += 1;
             let pos = [origin[0] + layout[i][0], origin[1] + layout[i][1]];
             let mut node = PromptNode::new(id, spec.title.clone(), spec.prompt.clone(), true, pos);
-            node.set_mode(spec.mode);
             node.system = spec.system.clone();
+            node.take_mode(spec.mode, lang);
             node.model = spec.model.clone();
             node.temperature = spec.temperature;
             node.max_tokens = spec.max_tokens;
@@ -9463,7 +9514,7 @@ impl App {
             if let Some(rect) = crate::node::group_bounds(&cards) {
                 let gid = self.groups.iter().map(|g| g.id).max().unwrap_or(0) + 1;
                 let title = if plan.title.trim().is_empty() {
-                    t(lang, "블루프린트").to_string()
+                    t(lang, "새 계획").to_string()
                 } else {
                     plan.title.clone()
                 };
@@ -9494,9 +9545,12 @@ impl App {
             self.blueprint_status = t(lang, "이미 생성 중입니다.").to_string();
             return;
         }
+        // A plan kept from elsewhere: a number in it is no card of this canvas.
+        self.blueprint_joins.clear();
         let env = self.plan_env();
         match crate::blueprint::parse_plan_with(json, &env) {
             Ok(plan) => {
+                self.blueprint_ai = None;
                 let (system, skills) = self.blueprint_system(&env, "");
                 self.show_blueprint_preview(name.to_string(), plan, env, system, skills);
                 if let Some(preview) = &mut self.blueprint_preview {
@@ -9541,7 +9595,7 @@ impl App {
             return;
         };
         let name = match self.blueprint_save_name.trim() {
-            "" if plan.title.trim().is_empty() => t(lang, "블루프린트").to_string(),
+            "" if plan.title.trim().is_empty() => t(lang, "새 계획").to_string(),
             "" => plan.title.trim().to_string(),
             n => n.to_string(),
         };

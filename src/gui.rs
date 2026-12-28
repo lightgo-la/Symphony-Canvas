@@ -674,7 +674,7 @@ pub(crate) fn fit_text(
     (cut_text(painter, text, max_w, &font(s)), s)
 }
 
-fn text_width(painter: &egui::Painter, text: &str, font: &egui::FontId) -> f32 {
+pub(crate) fn text_width(painter: &egui::Painter, text: &str, font: &egui::FontId) -> f32 {
     painter
         .layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE)
         .size()
@@ -1546,6 +1546,32 @@ pub(crate) fn list_row(
         focus_ring(ui, &resp, rect, 8);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A window of its own beside the big one, drawn by `draw` on `fill`.
+///
+/// eframe 0.37 draws a big window that is put away outside its event loop, where no window can
+/// be made, and egui panics on one that is new then. Such a window is asked for as a deferred
+/// one, which eframe makes after the frame, and is drawn from the next frame on.
+pub(crate) fn own_window(
+    ctx: &egui::Context,
+    id: egui::ViewportId,
+    window: egui::ViewportBuilder,
+    fill: Color32,
+    draw: impl FnMut(&mut egui::Ui, egui::ViewportClass),
+) {
+    let (away, made) = ctx.input(|i| {
+        let away = i.viewport().visible() == Some(false);
+        (away, i.raw.viewports.contains_key(&id))
+    });
+    if away && !made && !ctx.embed_viewports() {
+        ctx.show_viewport_deferred(id, window, move |ui, _class| {
+            ui.painter().rect_filled(ui.max_rect(), 0.0, fill);
+        });
+        ctx.request_repaint();
+        return;
+    }
+    ctx.show_viewport_immediate(id, window, draw);
 }
 
 /// The body frame of a separate OS window: the fill, with room around the content (the

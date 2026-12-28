@@ -40,7 +40,7 @@ pub(crate) struct Wants {
 
 impl Wants {
     /// Takes over what the options of card `id` came to. True when the card changed.
-    fn take(&mut self, id: usize, did: Did) -> bool {
+    pub(crate) fn take(&mut self, id: usize, did: Did) -> bool {
         self.armed |= did.armed;
         self.typed |= did.typed;
         self.undo |= did.grabbed;
@@ -49,6 +49,9 @@ impl Wants {
             .extend(did.edits.into_iter().map(|e| LateBit::Edit(id, e)));
         if did.save_preset {
             self.late.push(LateBit::SavePreset(id));
+        }
+        if did.keep_prompt {
+            self.late.push(LateBit::KeepPrompt(id));
         }
         if did.pick_files {
             self.actions.push((id, NodeAction::PickFiles));

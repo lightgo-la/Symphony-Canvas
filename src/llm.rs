@@ -238,6 +238,8 @@ pub enum LlmError {
     NoAnswer(String, Option<Usage>),
     /// The model declined, or a filter stopped the answer: another provider may answer.
     Refused(String),
+    /// The web could not be searched for an answer that is to rest on it (`autoweb`).
+    LookUp(String),
     /// Any other error of a call that was billed: the error, and the tokens it used.
     Spent(Box<LlmError>, Usage),
     /// The caller stopped a streamed answer.
@@ -358,6 +360,7 @@ impl fmt::Display for LlmError {
             Self::BadResponse(msg) | Self::NoAnswer(msg, _) | Self::Refused(msg) => {
                 write!(f, "응답 해석 실패: {msg}")
             }
+            Self::LookUp(msg) => f.write_str(msg),
             Self::Spent(e, _) => e.fmt(f),
             Self::Cancelled => write!(f, "취소됨"),
         }

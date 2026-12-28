@@ -199,10 +199,10 @@ fn r1224_g2_upgrade_changes_the_design_without_a_word() {
 #[test]
 fn r1224_m2_web_answer_is_reused() {
     assert!(
-        !NodeMode::WebAnswer.reusable(),
+        !NodeMode::WebAnswer.traits().steady,
         "a web search with answer counts as unchanged"
     );
-    assert!(!NodeMode::WebSearch.reusable(), "control");
+    assert!(!NodeMode::WebSearch.traits().steady, "control");
 }
 
 /// M3: a judge does not run an agent again whose tools wrote or sent something, unless the

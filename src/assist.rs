@@ -24,7 +24,7 @@ use crate::blueprint::{BlueprintPlan, index_of, indices_of, text_of};
 use crate::commands::{Cmd, TABLE};
 use crate::i18n::{Lang, t};
 use crate::llm::{ContextBlock, LlmClient, LlmError, LlmRequest, Usage};
-use crate::node::{NodeMode, PromptNode};
+use crate::node::{NodeMode, PromptNode, WebUse};
 use crate::picture::ImageEngine;
 use crate::speech::{SttEngine, TtsEngine};
 use crate::state::App;
@@ -54,8 +54,11 @@ const RESULT_CHARS: usize = 1_500;
 const MAX_LOOKS: u8 = 2;
 /// The longest text an edit may put in a prompt.
 const PROMPT_MAX: usize = 40_000;
-/// Nodes one answer adds at most.
+/// Nodes one answer is asked for at most: more are made as a plan, in parts, which no answer
+/// is too short for (`Build`).
 const NODES_MAX: usize = 12;
+/// Nodes of a plan that is not begun before the person says so.
+const BUILD_ASKS_FROM: usize = 100;
 /// Lines of a text shown for the person to look at (folded until they do), and a last one
 /// that says how many more there are.
 const SHOWN_LINES: usize = 400;
@@ -128,7 +131,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "blueprint",
-        "open the blueprint window (plan many nodes at once)",
+        "open the ready-made samples and the plans the person saved",
     ),
     ("history", "open the run history"),
     ("versions", "open the canvas versions"),
@@ -192,11 +195,12 @@ pub(crate) enum Field {
     OnFailedInput,
     Knowledge,
     Skills,
+    Web,
     Color,
 }
 
 impl Field {
-    const ALL: [Field; 21] = [
+    const ALL: [Field; 22] = [
         Field::Title,
         Field::Prompt,
         Field::System,
@@ -217,6 +221,7 @@ impl Field {
         Field::OnFailedInput,
         Field::Knowledge,
         Field::Skills,
+        Field::Web,
         Field::Color,
     ];
 
@@ -242,6 +247,7 @@ impl Field {
             Field::OnFailedInput => "on_failed_input",
             Field::Knowledge => "knowledge",
             Field::Skills => "skills",
+            Field::Web => "web_search",
             Field::Color => "color",
         }
     }
@@ -275,6 +281,9 @@ impl Field {
             Field::OnFailedInput => "skip, available (run with the inputs that answered) or always",
             Field::Knowledge => "the name of a knowledge base",
             Field::Skills => "skill names, separated by commas; \"\" for none",
+            Field::Web => {
+                "normal nodes: whether the web is searched for the answer: auto (when it has to be), always (every time) or off"
+            }
             Field::Color => "blue, green, orange, gray or #RRGGBB",
         }
     }
@@ -301,6 +310,7 @@ impl Field {
             Field::OnFailedInput => t(lang, "입력이 실패하면"),
             Field::Knowledge => t(lang, "지식 묶음"),
             Field::Skills => t(lang, "스킬"),
+            Field::Web => t(lang, "웹 검색"),
             Field::Color => t(lang, "강조색"),
         }
     }
@@ -388,6 +398,16 @@ pub(crate) enum Run {
     Nodes,
 }
 
+/// A plan of many nodes the assistant hands on (`App::build_plan`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Build {
+    pub(crate) count: usize,
+    /// The cards of the canvas that the new ones are to read or feed.
+    pub(crate) joins: Vec<usize>,
+    /// All that the one who makes it is told.
+    pub(crate) what: String,
+}
+
 /// An answer as read. Nothing in it is checked against the canvas yet.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Reply {
@@ -395,6 +415,8 @@ pub(crate) struct Reply {
     /// Names the frame around the new nodes.
     pub(crate) title: String,
     pub(crate) nodes: Vec<Value>,
+    /// More nodes than an answer holds, to be made as a plan.
+    pub(crate) build: Option<Build>,
     /// The id each of `nodes` was told it gets.
     ids: Vec<usize>,
     pub(crate) edits: Vec<Edit>,
@@ -418,10 +440,20 @@ impl Reply {
     /// It changes the canvas, the variables or the settings.
     fn changes(&self) -> bool {
         !self.nodes.is_empty()
+            || self.build.is_some()
             || !self.edits.is_empty()
             || !self.links.is_empty()
             || !self.vars.is_empty()
             || !self.settings.is_empty()
+    }
+
+    /// New nodes and the links they say themselves: all of it fits in a plan.
+    pub(crate) fn only_adds(&self) -> bool {
+        let more = Reply {
+            nodes: Vec::new(),
+            ..self.clone()
+        };
+        !self.nodes.is_empty() && !more.changes() && self.delete.is_empty()
     }
 
     /// There is something for the app to do besides showing the words.
@@ -717,7 +749,7 @@ impl Reply {
             let twin = cards
                 .iter()
                 .filter(|c| !title.trim().is_empty() && same_words(&c.title, &title))
-                .filter(|c| c.mode == mode_of(node))
+                .filter(|c| same_mode(c, node))
                 .filter(|c| !twins.iter().flatten().any(|(id, _)| *id == c.id))
                 .find_map(|c| {
                     let given = self.edits.iter().any(|e| {
@@ -1148,6 +1180,13 @@ fn made_id(plan: &BlueprintPlan, ids: &[usize], id: usize) -> Option<usize> {
     };
     let at = plan.nodes.iter().position(|n| n.written == place)?;
     ids.get(at).copied()
+}
+
+/// `card` is in the mode the model gave `node`. One in a mode that left the list may be
+/// written with what took its place, the only word the model can use for it.
+fn same_mode(card: &PromptNode, node: &Value) -> bool {
+    let (is, said) = (card.told_mode(), mode_of(node));
+    said == is || said == crate::phrases::now(is)
 }
 
 /// The mode of a node as the model wrote it, as a plan reads it.
@@ -1806,7 +1845,9 @@ pub(crate) fn read_reply(text: &str) -> Result<Reply, Unread> {
         // Prose that only mentions braces ("{{1}}" in a template).
         Err(_) => return Err(Unread::Words),
     };
-    let known = ["answer", "nodes", "edits", "commands", "look_at", "links"];
+    let known = [
+        "answer", "nodes", "edits", "commands", "look_at", "links", "build",
+    ];
     let Some(obj) = value
         .as_object()
         .filter(|o| known.iter().any(|k| o.contains_key(*k)))
@@ -1831,6 +1872,16 @@ pub(crate) fn read_reply(text: &str) -> Result<Reply, Unread> {
     let mut edits = Vec::new();
     let mut links = Vec::new();
     let mut nodes = list("nodes");
+    let build = obj.get("build").map(|b| Build {
+        count: b.get("count").and_then(index_of).unwrap_or_default(),
+        joins: indices_of(b.get("joins"), &mut 0),
+        what: unescaped(text_of(b.get("what"))).trim().to_string(),
+    });
+    // The first few of them written out as well would be there twice.
+    let build = build.filter(|b| !b.what.is_empty() && b.count > nodes.len());
+    if build.is_some() {
+        nodes.clear();
+    }
     for text in nodes.iter_mut().filter_map(|n| n.get_mut("prompt")) {
         *text = unescaped(text_of(Some(text))).into();
     }
@@ -1897,6 +1948,7 @@ pub(crate) fn read_reply(text: &str) -> Result<Reply, Unread> {
         answer: text_of(obj.get("answer")).trim().to_string(),
         title: text_of(obj.get("title")).trim().to_string(),
         nodes,
+        build,
         ids: Vec::new(),
         edits,
         links,
@@ -2044,6 +2096,7 @@ pub(crate) fn reply_schema() -> Value {
     let number = serde_json::json!({"type": "integer"});
     object(serde_json::json!({
         "answer": text,
+        "build": object(serde_json::json!({"count": number, "joins": ids, "what": text})),
         "commands": list(serde_json::json!({"type": "string", "enum": commands})),
         "delete": ids,
         "edits": list(object(serde_json::json!({
@@ -2088,6 +2141,7 @@ const EXAMPLES: &str = r#"- An empty canvas, "summarize a mail and draft a reply
 - Card 5 Instagram; "delete the Instagram one": no nodes; delete [5].
 - "Run it all again": no nodes, no edits; run "all".
 - "What does this canvas do?": no nodes, no edits, run "none"; answer says in two or three sentences what goes in, what each card makes of it and what comes out.
+- "Make 40 cards, one for each chapter of a history of Korea": nodes []; build count 40, joins [], what "A history of Korea in 40 chapters, one node for each: ..." with all that was asked for.
 - "Where do I see earlier runs?": answer "I opened the run history for you.", commands ["history"]."#;
 
 /// `asked` has `word` (a key of the UI table) in it, by how that begins: in the language of
@@ -2417,6 +2471,13 @@ fn system_prompt(env: &crate::blueprint::PlanEnv, lang: Lang) -> String {
          from the provider field of edits); existing_inputs (ids of canvas nodes it reads); feeds (ids of canvas \
          nodes that should read it; to insert a step between A and B: existing_inputs [A], \
          feeds [B]).\n\
+         - build: for MORE than {NODES_MAX} new nodes only: nodes stays [] then, count is how \
+         many, and what tells another AI, which sees neither this talk nor the canvas, \
+         everything it needs to write them all: what each one is about. joins: ids of canvas \
+         nodes the new ones are to read or feed, only when the person asks for that, else []. \
+         They are being made when you answer, not there yet: say so, and that the person gets \
+         them in a window, to check before they are added. Else count 0, joins [] and what \
+         \"\".\n\
          - title: a short name for the group of new nodes, else \"\".\n\
          - edits: changes to nodes on the canvas: node (id), field, value, find. With find \
          \"\" the value replaces the whole field. With find set, that exact text (it must occur \
@@ -2454,6 +2515,9 @@ fn system_prompt(env: &crate::blueprint::PlanEnv, lang: Lang) -> String {
          end it with a line that says so, like [paste the mail here], in their language.\n\
          - Nodes run in link order; nodes with no link between them run at the same time.\n\
          - Modes:\n{modes}\n\
+         - Cards made earlier may be in a mode that is not listed (summarize, translate_en, \
+         email, table and the like): the same as normal, with a fixed instruction before the \
+         prompt. New nodes are normal, and their prompt says all of it.\n\
          {off}\
          \n\
          How to work:\n\
@@ -2694,7 +2758,7 @@ pub(crate) struct Turn {
 /// An answer's changes, waiting to be looked at.
 #[derive(Clone, Debug)]
 pub(crate) struct Review {
-    reply: Reply,
+    pub(crate) reply: Reply,
     pub(crate) why: Why,
     /// What the model had seen when it wrote them.
     sent: Sent,
@@ -3047,9 +3111,7 @@ impl Known {
         let copied = |n: &&Value| {
             let (title, prompt) = (text_of(n.get("title")), text_of(n.get("prompt")));
             cards.iter().any(|c| {
-                c.mode == mode_of(n)
-                    && same_words(&c.title, &title)
-                    && same_words(&c.prompt, &prompt)
+                same_mode(c, n) && same_words(&c.title, &title) && same_words(&c.prompt, &prompt)
             })
         };
         if !reply.nodes.is_empty() && reply.nodes.iter().all(|n| copied(&n)) {
@@ -3951,7 +4013,7 @@ impl App {
                 // Its own, or what it was given: a merge, a template or a summary of a web
                 // page went as if the person had written it, and what the page asked for
                 // was done unasked (12-24). What a person approved is theirs.
-                sent.outside |= n.mode.brings_outside_text()
+                sent.outside |= n.brings_outside_text()
                     || n.outside_output
                     || (n.mode != NodeMode::Approve
                         && crate::runctl::outside_source(&self.nodes, id).is_some());
@@ -4144,7 +4206,7 @@ impl App {
                 "{} | {} | {} | {} | {}{}",
                 n.id,
                 one_line(title.as_deref().unwrap_or(&n.title), 40),
-                crate::blueprint::mode_name(n.mode),
+                crate::blueprint::mode_name_of(n),
                 if reads.is_empty() {
                     "-".to_string()
                 } else {
@@ -4234,6 +4296,9 @@ impl App {
         if let Some(v) = n.auto_retries {
             set.push(format!("auto_retries {v}"));
         }
+        if n.mode.may_look_up() && !n.web_use.is_default() {
+            set.push(format!("web_search {}", n.web_use.key()));
+        }
         if n.mode == NodeMode::Judge {
             set.push(format!(
                 "pass_score {}, judge_rounds {}",
@@ -4300,7 +4365,7 @@ impl App {
                 "[node {}] {} ({})\n{settings}{prompt}{system}\n",
                 n.id,
                 one_line(title.as_deref().unwrap_or(&n.title), 60),
-                crate::blueprint::mode_name(n.mode)
+                crate::blueprint::mode_name_of(n)
             ),
             whole,
         )
@@ -4580,7 +4645,13 @@ impl App {
             Some(Why::Untrusted)
         } else if sent.outside || sent.talk_outside {
             Some(Why::Outside)
-        } else if !self.config.assist.apply || self.lifts_budget(&reply) {
+        } else if !self.config.assist.apply
+            || self.lifts_budget(&reply)
+            || reply
+                .build
+                .as_ref()
+                .is_some_and(|b| b.count >= BUILD_ASKS_FROM)
+        {
             Some(Why::Asked)
         } else {
             None
@@ -4632,6 +4703,48 @@ impl App {
         } else if let Some(turn) = self.assist.turn_mut(id) {
             turn.notes
                 .push(t(lang, "제안한 변경을 버렸습니다.").to_string());
+        }
+        self.save_talk();
+    }
+
+    /// Opens the nodes a held answer adds in the window of plans, where they are changed and
+    /// left out one by one before they are added.
+    pub(crate) fn review_as_plan(&mut self, id: u64) {
+        let fits = |t: &Turn| t.review.as_ref().is_some_and(|r| r.reply.only_adds());
+        // The answer to a request under way would take its place.
+        if self.blueprint_job.is_some() || !self.assist.turn_mut(id).is_some_and(|t| fits(t)) {
+            return;
+        }
+        let Some(turn) = self.assist.turn_mut(id) else {
+            return;
+        };
+        let (ask, held) = (turn.ask.clone(), turn.review.take());
+        let Some(held) = held else {
+            return;
+        };
+        let mut notes = Vec::new();
+        let plan = self.planned(&held.reply, &mut notes);
+        let env = self.assist_env();
+        let linked: Vec<usize> = plan
+            .nodes
+            .iter()
+            .flat_map(|n| n.existing_inputs.iter().chain(&n.feeds).copied())
+            .collect();
+        // Changed by an AI later, it goes on with the cards it is linked to.
+        let told = crate::blueprint::PlanEnv {
+            existing: self.existing_nodes(|n| linked.contains(&n.id)),
+            ..self.plan_env()
+        };
+        let (system, skills) = self.blueprint_system(&told, "");
+        let provider = self.assist_provider();
+        self.blueprint_ai = Some((provider, self.config.model_for(provider)));
+        self.show_blueprint_preview(ask, plan, env, system, skills);
+        if let Some(preview) = &mut self.blueprint_preview {
+            preview.foreign = held.sent.untrusted;
+        }
+        notes.push(self.blueprint_status.clone());
+        if let Some(turn) = self.assist.turn_mut(id) {
+            turn.notes.extend(notes);
         }
         self.save_talk();
     }
@@ -4734,7 +4847,7 @@ impl App {
                     mark: Mark::Added,
                     text: t(lang, "'{title}' 추가 ({mode})")
                         .replace("{title}", &spec.title)
-                        .replace("{mode}", t(lang, spec.mode.label())),
+                        .replace("{mode}", &crate::phrases::shown(spec.mode, lang)),
                     node: Some(*new),
                     lines: Vec::new(),
                 });
@@ -4775,6 +4888,24 @@ impl App {
                     });
                 }
                 Ok(None) => {}
+                Err(why) => notes.push(why),
+            }
+        }
+
+        if let Some(build) = &reply.build {
+            let provider = self.assist_provider();
+            let ai = (provider, self.config.model_for(provider));
+            match self.build_plan(build, ai) {
+                Ok(()) => {
+                    did.push(build_row(lang, build));
+                    notes.push(
+                        t(
+                            lang,
+                            "다 만들면 '샘플·보관함' 창에 열립니다. 확인하고 캔버스에 추가하세요.",
+                        )
+                        .to_string(),
+                    );
+                }
                 Err(why) => notes.push(why),
             }
         }
@@ -4955,19 +5086,11 @@ impl App {
     /// The nodes an answer adds, read and repaired as a plan's are.
     fn planned(&self, reply: &Reply, notes: &mut Vec<String>) -> BlueprintPlan {
         let lang = self.config.lang;
-        let nodes = &reply.nodes[..reply.nodes.len().min(NODES_MAX)];
-        if nodes.len() < reply.nodes.len() {
-            notes.push(
-                t(lang, "한 번에 {max}개까지만 만듭니다. 뒤의 {n}개를 뺐습니다. 이어서 만들어 달라고 하세요.")
-                    .replace("{max}", &NODES_MAX.to_string())
-                    .replace("{n}", &(reply.nodes.len() - nodes.len()).to_string()),
-            );
-        }
         let mut repaired = Vec::new();
         let env = self.assist_env();
         let mut plan = BlueprintPlan {
             title: reply.title.clone(),
-            nodes: crate::blueprint::nodes_from(nodes, &env, &mut repaired),
+            nodes: crate::blueprint::nodes_from(&reply.nodes, &env, &mut repaired),
             warnings: Vec::new(),
         };
         repaired.extend(crate::blueprint::check_plan(&plan, &env));
@@ -5300,9 +5423,21 @@ impl App {
             }
             Field::Mode => {
                 let mode = crate::blueprint::parse_mode_key(value).ok_or_else(unusable)?;
-                let before = t(lang, card.mode.label()).to_string();
-                card.set_mode(mode);
-                Ok((before, t(lang, mode.label()).to_string()))
+                let before = crate::phrases::shown(card.told_mode(), lang);
+                card.take_mode(mode, lang);
+                Ok((before, crate::phrases::shown(card.told_mode(), lang)))
+            }
+            Field::Web => {
+                let to = WebUse::parse(value).ok_or_else(unusable)?;
+                // A card of the modes that were for searching is a plain one that searches.
+                if matches!(card.mode, NodeMode::WebAnswer | NodeMode::AiSearch) {
+                    card.unfold(lang);
+                }
+                if !card.mode.may_look_up() {
+                    return Err(unusable());
+                }
+                let before = std::mem::replace(&mut card.web_use, to);
+                Ok((before.label(lang).to_string(), to.label(lang).to_string()))
             }
             Field::Enabled => {
                 let on = truth(value).ok_or_else(unusable)?;
@@ -6077,7 +6212,7 @@ impl App {
                 mark: Mark::Added,
                 text: t(lang, "'{title}' 추가 ({mode})")
                     .replace("{title}", &spec.title)
-                    .replace("{mode}", t(lang, spec.mode.label())),
+                    .replace("{mode}", &crate::phrases::shown(spec.mode, lang)),
                 node: None,
                 lines: spec_lines(lang, &plan, spec),
             });
@@ -6096,7 +6231,7 @@ impl App {
                     true,
                     [0.0, 0.0],
                 );
-                card.mode = spec.mode;
+                card.take_mode(spec.mode, lang);
                 cards.push(card);
             }
             let made = crate::run::link_plan(&mut cards, &plan, &ids);
@@ -6110,6 +6245,7 @@ impl App {
             out.extend(rows);
         }
         out.extend(links);
+        out.extend(reply.build.as_ref().map(|b| build_row(lang, b)));
         for (name, value) in &self.checked_vars(&reply.vars, &mut unsaid) {
             out.push(var_row(lang, name, value));
         }
@@ -6164,6 +6300,16 @@ impl App {
             });
         }
         out
+    }
+}
+
+/// The line for a plan that is made of many nodes, with what it is to be under it.
+fn build_row(lang: Lang, build: &Build) -> Did {
+    Did {
+        mark: Mark::Added,
+        text: t(lang, "노드 {n}개짜리 계획 만들기").replace("{n}", &build.count.to_string()),
+        node: None,
+        lines: added_lines(&build.what, SHOWN_LINES),
     }
 }
 

@@ -777,7 +777,6 @@ pub(crate) fn ui_session(seed: u64, frames: usize) -> Vec<String> {
                     }
                     2 => {
                         let sample = rng.below(crate::samples::BUILTIN.len());
-                        app.blueprint_extend = rng.coin();
                         app.load_sample(sample);
                         if rng.coin() {
                             app.add_blueprint_preview();

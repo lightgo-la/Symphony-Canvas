@@ -10,7 +10,7 @@ use crate::store::Provider;
 
 impl Desk {
     /// Opens the widget with the cursor in its box, a question of its own to `ai`.
-    fn widget(ai: Provider) -> Self {
+    pub(super) fn widget(ai: Provider) -> Self {
         let keys = if ai == Provider::Mock {
             vec![]
         } else {
@@ -69,9 +69,12 @@ impl Desk {
     }
 
     pub(super) fn asked(&mut self, text: &str) {
+        let before = self.app.widget.talks.last().map(|talk| talk.id);
         self.write(text);
         self.enter();
-        assert!(self.app.widget_asks(), "{}", self.app.widget.note);
+        // One that cannot even be sent has ended by now.
+        let after = self.app.widget.talks.last().map(|talk| talk.id);
+        assert_ne!(before, after, "{}", self.app.widget.note);
         self.until("answered", |app| !app.widget_asks());
     }
 }

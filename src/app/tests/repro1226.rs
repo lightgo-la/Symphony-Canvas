@@ -432,7 +432,7 @@ fn r26_21_a_stopped_discount_batch_still_tells_its_bill() {
     );
 }
 
-fn suite(a: &mut App, d: &std::path::Path, rows: usize) {
+pub(super) fn suite(a: &mut App, d: &std::path::Path, rows: usize) {
     let data = d.join("rows.csv");
     let lines: String = (0..rows).map(|i| format!("행 {i}\n")).collect();
     std::fs::write(&data, format!("도시\n{lines}")).unwrap();

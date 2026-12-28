@@ -718,11 +718,13 @@ impl App {
         let lang = self.config.lang;
         // ── OS-independent windows: same Context, so the main theme applies as-is ──
         if self.show_results_window {
-            ctx.show_viewport_immediate(
+            crate::gui::own_window(
+                ctx,
                 egui::ViewportId(egui::Id::unique("results_window")),
                 egui::ViewportBuilder::default()
                     .with_title(t(lang, "라이브 결과"))
                     .with_inner_size([560.0, 460.0]),
+                palette(self.config.theme).result,
                 |vui, _class| {
                     let vctx = &vui.ctx().clone();
                     let pal = palette(self.config.theme);
@@ -743,11 +745,13 @@ impl App {
                 .find(|n| Some(n.id) == self.output_window)
                 .map(|n| n.title.clone())
                 .unwrap_or_default();
-            ctx.show_viewport_immediate(
+            crate::gui::own_window(
+                ctx,
                 egui::ViewportId(egui::Id::unique("node_output_window")),
                 egui::ViewportBuilder::default()
                     .with_title(title)
                     .with_inner_size([520.0, 420.0]),
+                palette(self.config.theme).window,
                 |vui, _class| {
                     let vctx = &vui.ctx().clone();
                     let pal = palette(self.config.theme);
@@ -763,12 +767,14 @@ impl App {
         }
         if self.edit_win.is_some() {
             let title = self.edit_window_title();
-            ctx.show_viewport_immediate(
+            crate::gui::own_window(
+                ctx,
                 egui::ViewportId(egui::Id::unique("edit_window")),
                 egui::ViewportBuilder::default()
                     .with_title(title)
                     .with_inner_size(ai_window_size(ctx))
                     .with_min_inner_size([560.0, 380.0]),
+                palette(self.config.theme).window,
                 |vui, _class| {
                     let vctx = &vui.ctx().clone();
                     let pal = palette(self.config.theme);
@@ -784,7 +790,8 @@ impl App {
         }
         // The AI analyses started from the right panel (report, summary, …).
         if self.live_ai.window {
-            ctx.show_viewport_immediate(
+            crate::gui::own_window(
+                ctx,
                 egui::ViewportId(egui::Id::unique("live_ai_window")),
                 egui::ViewportBuilder::default()
                     .with_title(t(lang, "AI 분석 결과"))
@@ -792,6 +799,7 @@ impl App {
                     // the screen (900x720 opened larger than an 800x500 main window).
                     .with_inner_size(ai_window_size(ctx))
                     .with_min_inner_size([520.0, 380.0]),
+                palette(self.config.theme).window,
                 |vui, _class| {
                     let vctx = &vui.ctx().clone();
                     let pal = palette(self.config.theme);

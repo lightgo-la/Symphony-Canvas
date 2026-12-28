@@ -584,7 +584,7 @@ impl Cmd {
             Cmd::NewNode => t(lang, "새 노드"),
             Cmd::Assist => t(lang, "AI 어시스트"),
             Cmd::Widget => t(lang, "바탕화면 위젯"),
-            Cmd::Blueprint => t(lang, "블루프린트"),
+            Cmd::Blueprint => t(lang, "샘플·보관함"),
             Cmd::Sample(n) => {
                 let name = crate::samples::BUILTIN
                     .get(n as usize)
@@ -951,17 +951,9 @@ impl App {
             Cmd::Assist => self.open_assist(),
             Cmd::Widget if toggles => self.toggle_widget(),
             Cmd::Widget => self.open_widget(),
-            Cmd::Blueprint => {
-                self.blueprint_open = true;
-                self.blueprint_status.clear();
-            }
+            Cmd::Blueprint => self.open_library(),
             Cmd::Sample(n) => self.load_sample(n as usize),
-            Cmd::Recording => {
-                let [first, ..] = self.add_recording_doc_template(None);
-                if let Some(pos) = self.nodes.iter().find(|n| n.id == first).map(|n| n.pos) {
-                    self.reveal(pos);
-                }
-            }
+            Cmd::Recording => self.lay_recording_doc(),
             Cmd::Note => {
                 self.add_note(None);
             }
@@ -1445,6 +1437,10 @@ pub(crate) fn command_score(query: &str, cmd: Cmd, lang: Lang) -> Option<i32> {
         match_score(query, &cmd.title(Lang::Ko)),
         match_score(query, &cmd.title(Lang::En)),
         match_score(query, &cmd.spec().id),
+        // Its name until 12-28.
+        (cmd == Cmd::Blueprint)
+            .then(|| match_score(query, "블루프린트"))
+            .flatten(),
         match_score(query, &grouped).map(|s| s - 500),
     ]
     .into_iter()

@@ -96,6 +96,7 @@ impl eframe::App for App {
         self.save_for_close();
         self.end_of_run_records();
         self.wait_for_files();
+        crate::toast::clear();
         crate::closing::ended();
         self.finish_update();
     }
@@ -205,6 +206,7 @@ impl App {
         self.poll_voices(ctx);
         self.poll_videos(ctx);
         self.poll_asks();
+        self.tend_widget(ctx);
         if !self.asks.queue.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -575,6 +577,7 @@ pub(crate) mod tests {
     mod fresh1227;
     mod keys;
     mod legal1226;
+    mod merge1228;
     mod newnode1226;
     mod notelinks;
     mod notesel;
@@ -591,6 +594,7 @@ pub(crate) mod tests {
     mod voicefile;
     mod webvideo1226;
     mod widget1226;
+    mod widget1228;
 
     use super::*;
     use crate::node::{NodeMode, PromptNode, in_port, out_port, rects_overlap};
@@ -1620,21 +1624,21 @@ pub(crate) mod tests {
         assert_eq!(app.canvas, [c[0], c[1]]);
     }
 
-    /// The samples row opens the blueprint window with its library unfolded, on the plans.
+    /// The row of samples and saved plans opens their window, on the plans.
     #[test]
-    fn the_samples_row_unfolds_the_library() {
+    fn the_samples_row_shows_the_plans() {
         let ctx = egui::Context::default();
         let (mut app, mut frame) = headless_app(&ctx);
         settle(&mut app, &mut frame, &ctx);
         let plan = t(app.config.lang, crate::samples::BUILTIN[5].name).to_string();
         open_page(&mut app, &mut frame, &ctx, crate::menupage::MenuPage::Node);
-        click_named(&mut app, &mut frame, &ctx, "샘플");
+        click_named(&mut app, &mut frame, &ctx, "샘플·보관함");
         settle(&mut app, &mut frame, &ctx);
         assert!(app.blueprint_open);
         let shown = any_widget(&mut app, &mut frame, &ctx, |n| {
             n.value() == Some(plan.as_str()) || n.label() == Some(plan.as_str())
         });
-        assert!(shown.is_some(), "the library stayed folded");
+        assert!(shown.is_some(), "no plans in the window");
     }
 
     /// Five pages on the rail, settings at its foot: with a short window too the settings
@@ -1705,8 +1709,8 @@ pub(crate) mod tests {
         open_page(&mut app, &mut frame, &ctx, crate::menupage::MenuPage::Node);
         for name in [
             "노드 추가",
-            "블루프린트",
-            "샘플",
+            "AI 어시스트",
+            "샘플·보관함",
             "바둑판 정렬",
             "되돌리기",
             "출력 지우기",
@@ -5907,6 +5911,8 @@ pub(crate) mod tests {
         app.frame_view_pending = false;
         app.show_minimap = false;
         app.results_open = false;
+        // Nor the questions a test before it on this thread asked in the widget.
+        let _ = crate::widgettalk::talks_path().map(std::fs::remove_file);
         // Default settings regardless of disk, with the offline Mock provider:
         // a test that runs a node must never reach a real API with the user's key.
         app.config = crate::store::AppConfig {
@@ -16365,7 +16371,13 @@ for line in sys.stdin:
         let made = app.apply_blueprint(two_step_plan());
         assert_eq!(made, 2);
         assert_eq!(app.nodes.len(), 2);
-        assert_eq!(app.nodes[0].mode, NodeMode::Summarize);
+        assert_eq!(
+            app.nodes[0].mode,
+            NodeMode::Normal,
+            "as the list has it now"
+        );
+        let short = NodeMode::Summarize.system_preset_in(app.config.lang);
+        assert!(app.nodes[0].prompt.starts_with(&short.unwrap()));
         assert_eq!(app.nodes[1].inputs, vec![app.nodes[0].id]);
         assert_eq!(app.nodes[1].temperature, Some(0.3));
         assert!(app.selected.contains(&app.nodes[0].id));
@@ -16432,7 +16444,7 @@ for line in sys.stdin:
         assert_eq!((batch.done.len(), batch.want), (10, 10));
         assert!(app.blueprint_job.is_some());
         assert!(
-            app.blueprint_status.contains("2/3"),
+            app.blueprint_status.contains("10/25"),
             "{}",
             app.blueprint_status
         );
@@ -16613,7 +16625,6 @@ for line in sys.stdin:
                 run_frame(&mut app, &mut frame, &ctx, vec![]);
             }
             app.blueprint_open = true;
-            app.blueprint_show_library = true;
             // The list scrolls into view over some frames; a place found meanwhile moves.
             for _ in 0..15 {
                 run_frame(&mut app, &mut frame, &ctx, vec![]);
@@ -16715,24 +16726,23 @@ for line in sys.stdin:
         app.take_blueprint_answer("또 못 했습니다");
         assert!(app.blueprint_last.is_none() && app.blueprint_preview.is_none());
         assert!(
-            app.blueprint_status.contains("실패"),
+            app.blueprint_status.contains("만들지 못했습니다"),
             "{}",
             app.blueprint_status
         );
     }
 
-    /// Extending the canvas: the selected nodes are offered, a new node inserted between
+    /// Extending the canvas: the cards to join are offered, a new node inserted between
     /// two of them takes the place of their link, and the settings decide the modes.
     #[test]
-    fn blueprint_extends_selected_nodes() {
+    fn blueprint_extends_the_cards_it_joins() {
         let ctx = egui::Context::default();
         let (mut app, _frame) = headless_app(&ctx);
         app.add_node("A".to_string(), "a".to_string(), true);
         app.add_node("B".to_string(), "b".to_string(), true);
         let (a, b) = (app.nodes[0].id, app.nodes[1].id);
         app.nodes[1].add_input(a);
-        app.selected = [a, b].into_iter().collect();
-        app.blueprint_extend = true;
+        app.blueprint_joins = vec![a, b];
         let env = app.plan_env();
         assert_eq!(env.existing.len(), 2);
         assert!(
@@ -16742,7 +16752,16 @@ for line in sys.stdin:
         let json = format!(
             r#"{{"title":"검수 끼우기","nodes":[{{"title":"검수","prompt":"검수하세요","mode":"normal","inputs":[],"existing_inputs":[{a}],"feeds":[{b}]}}]}}"#
         );
-        app.load_blueprint_json("검수", &json);
+        app.blueprint_last = Some(crate::state::BlueprintRequest {
+            desc: "검수".to_string(),
+            prompt: "검수".to_string(),
+            system: String::new(),
+            skills: Vec::new(),
+            max_tokens: 4000,
+            env,
+            retried: false,
+        });
+        app.take_blueprint_answer(&json);
         assert_eq!(app.add_blueprint_preview(), 1);
         let mid = app.nodes[2].id;
         assert_eq!(app.nodes[2].inputs, vec![a]);

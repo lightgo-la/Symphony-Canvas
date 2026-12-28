@@ -40,6 +40,8 @@ pub(crate) struct Did {
     pub grabbed: bool,
     /// The role instruction is to be kept as a preset.
     pub save_preset: bool,
+    /// The prompt is.
+    pub keep_prompt: bool,
     /// Files are to be picked for the node.
     pub pick_files: bool,
     pub edits: Vec<Edit>,
@@ -69,6 +71,10 @@ pub(crate) enum Edit {
     Role(String),
     DropSkill(usize),
     AddSkill(String),
+    /// A sentence at the head of the prompt (`phrases`).
+    Phrase(String, Lang),
+    /// A plain card in place of a mode that left the list.
+    Unfold(Lang),
 }
 
 impl Edit {
@@ -95,6 +101,10 @@ impl Edit {
                     n.skills.push(name);
                 }
             }
+            Edit::Phrase(sentence, lang) => {
+                n.prompt = crate::phrases::put(&n.prompt, &sentence, lang);
+            }
+            Edit::Unfold(lang) => n.unfold(lang),
         }
     }
 }
@@ -116,7 +126,7 @@ impl Place<'_> {
 
     /// Whether the mode reads any option of `role`.
     pub fn has_role(node: &PromptNode) -> bool {
-        let t = node.mode.traits();
+        let t = node.traits();
         node.mode.asks_model() || t.skills || t.sandbox
     }
 
@@ -470,7 +480,7 @@ impl Place<'_> {
     /// The role instruction with the person's presets, and the skills.
     pub fn role(&self, ui: &mut egui::Ui, node: &mut PromptNode, did: &mut Did) {
         let lang = self.lang();
-        let traits = node.mode.traits();
+        let traits = node.traits();
         if node.mode.asks_model() {
             ui.label(subtle(t(lang, "어시스턴트 말투·역할 지시 (선택):")));
             let (field, zone) = long_text(

@@ -1,6 +1,7 @@
 //! The desktop widget: a small window of its own that stays above other programs. A question
 //! is asked and its answer read there, or a card of the canvas is run, with the big window
-//! out of the way.
+//! out of the way. A key opens it from any program (`hotkey`), and a run that ended while
+//! nobody looked is told (`toast`). What a question takes along is in `widgettalk`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -15,11 +16,12 @@ use crate::assistui::{line, mark_line, send_button, turning};
 use crate::filegen::Block;
 use crate::gui::{Icon, icon_button, paint_icon};
 use crate::i18n::t;
-use crate::llm::{LlmClient, LlmError, LlmOutput, LlmRequest, Usage};
+use crate::llm::{LlmClient, LlmError, LlmOutput, Usage};
 use crate::node::NodeMode;
 use crate::state::App;
 use crate::store::Provider;
 use crate::theme::{Palette, TEXT_SMALL, bold, err_ink, mix, palette, subtle, subtle_ink};
+use crate::widgettalk::{Given, QUICK, Quick, What};
 
 /// Its first size, the smallest it can be made, and the biggest one that is believed.
 const SIZE: [f32; 2] = [360.0, 430.0];
@@ -27,8 +29,10 @@ const MIN: [f32; 2] = [280.0, 260.0];
 const MOST: [f32; 2] = [1600.0, 1600.0];
 /// The size of the words in it.
 const TEXT: f32 = 14.0;
-/// Questions and answers it keeps until the app closes.
-const KEPT: usize = 30;
+/// Questions and answers it keeps.
+pub(crate) const KEPT: usize = 100;
+/// How long "press again" to clear them stays armed.
+const ARMED: Duration = Duration::from_secs(4);
 /// How far from its border the window is taken hold of.
 const EDGE: f32 = 6.0;
 /// What is reckoned for an answer when a request is held to the run's budget.
@@ -49,6 +53,16 @@ pub struct Prefs {
     /// The AI that answers its questions; None: the app's own.
     #[serde(deserialize_with = "crate::store::lenient")]
     pub provider: Option<Provider>,
+    /// The key that opens and closes it from any program (Windows; `hotkey::KEYS`). Empty:
+    /// none.
+    pub key: String,
+    /// What was copied comes along when that key opens it.
+    pub clip: bool,
+    /// A run that ended, or a node that waits for a person, is told by a notification
+    /// (Windows) when nobody looks at the app.
+    pub notify: bool,
+    /// Its questions and answers are there again after the next start.
+    pub keep: bool,
 }
 
 impl Default for Prefs {
@@ -59,12 +73,16 @@ impl Default for Prefs {
             at: None,
             size: None,
             provider: None,
+            key: crate::hotkey::KEYS[0].to_string(),
+            clip: true,
+            notify: true,
+            keep: true,
         }
     }
 }
 
 /// How a question ended.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum End {
     /// Not yet.
     Asked,
@@ -73,36 +91,68 @@ pub(crate) enum End {
     Failed(String),
 }
 
+/// The conversation of a question of an earlier start: none goes on from it.
+fn no_thread() -> u64 {
+    u64::MAX
+}
+
 /// A question asked in the widget, and what came of it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Talk {
     pub(crate) id: u64,
     pub(crate) ask: String,
     pub(crate) answer: String,
     pub(crate) end: End,
-    provider: Provider,
+    pub(crate) provider: Provider,
     model: String,
     pub(crate) usage: Option<Usage>,
     pub(crate) cost: Option<f64>,
     /// What it used is reckoned, not told by the service (it was stopped).
     estimated: bool,
     /// It stands on pages of the web (`autoweb`).
-    searched: bool,
+    pub(crate) searched: bool,
     /// It is a card of the canvas already.
-    kept: bool,
+    pub(crate) kept: bool,
+    /// When it was asked (Unix seconds).
+    pub(crate) at: i64,
+    /// What went along with it, by name.
+    pub(crate) with: Vec<String>,
+    /// The conversation it is a part of.
+    #[serde(skip, default = "no_thread")]
+    pub(crate) thread: u64,
+    /// What went along with it; never on the disk.
+    #[serde(skip)]
+    pub(crate) given: Vec<Arc<What>>,
 }
 
 /// What a request came back with.
 struct Answered {
-    out: Result<LlmOutput, LlmError>,
+    /// The answer, or why there is none.
+    out: Result<LlmOutput, String>,
     usage: Option<Usage>,
     estimated: bool,
     searched: bool,
+    /// Files that went only in part.
+    cuts: Vec<crate::attach::Cut>,
+}
+
+impl Answered {
+    fn failed(why: String) -> Self {
+        Self {
+            out: Err(why),
+            usage: None,
+            estimated: false,
+            searched: false,
+            cuts: Vec::new(),
+        }
+    }
 }
 
 struct Job {
     /// The question it answers.
     talk: u64,
+    /// What lay by the box when it was asked: cleared away with the answer.
+    used: Vec<Arc<What>>,
     rx: mpsc::Receiver<Answered>,
     /// The answer as it streams in.
     partial: Arc<Mutex<String>>,
@@ -137,7 +187,13 @@ pub(crate) struct Widget {
     pub(crate) card: Option<(String, usize)>,
     pub(crate) talks: Vec<Talk>,
     /// Which of them is shown.
-    shown: usize,
+    pub(crate) shown: usize,
+    /// The conversation the next question is a part of.
+    pub(crate) thread: u64,
+    /// Those of the last start were read.
+    pub(crate) loaded: bool,
+    /// What goes along with the next question.
+    pub(crate) given: Vec<Given>,
     job: Option<Job>,
     /// Stopped ones whose bill is still to come.
     late: Vec<Job>,
@@ -145,8 +201,12 @@ pub(crate) struct Widget {
     pub(crate) note: String,
     start: Option<Start>,
     called: bool,
+    /// It was opened a frame ago by its key: brought up over the program that was in front.
+    raise: bool,
     /// Frames the message box still asks for the keyboard.
-    focus: u8,
+    pub(crate) focus: u8,
+    /// The cursor goes behind what was put in the box.
+    pub(crate) to_end: bool,
     /// The answer on show, taken apart: once for each text.
     read: Option<(u64, Vec<Block>)>,
     /// The card last typed in here, and the undo step those letters went into: its number,
@@ -156,6 +216,22 @@ pub(crate) struct Widget {
     due: bool,
     /// The run asks something in the big window: that is brought back.
     pub(crate) asks_big: bool,
+    /// The key that opens it from anywhere, and for which setting it was asked for.
+    pub(crate) hotkey: Option<crate::hotkey::Hotkey>,
+    key_for: Option<String>,
+    /// Another program has that key.
+    pub(crate) key_taken: bool,
+    /// The last answer copied here: no news when the key brings it back.
+    copied: Option<u64>,
+    /// What to tell a person who is not looking, and the card it is about.
+    news: Option<(String, Option<usize>)>,
+    news_card: Option<usize>,
+    /// The nodes that waited for a person when last looked at.
+    waited: Vec<usize>,
+    /// A card run from here, whose end is told.
+    runs: Option<usize>,
+    /// Pressed once, "clear the questions" asks for a second press.
+    clear_armed: Option<Instant>,
 }
 
 /// What was pressed, done once the window is drawn.
@@ -168,6 +244,21 @@ enum Act {
     Show(usize),
     Pick(Option<usize>),
     Ai(Option<Provider>),
+    /// Asked with one press.
+    Quick(Quick),
+    /// Files are picked to go along.
+    Attach,
+    /// One of the things that go along is taken out.
+    TakeOut(usize),
+    NewTalk,
+    /// The whole run is stopped.
+    StopRun,
+    /// Another key opens it from anywhere (empty: none).
+    Key(&'static str),
+    Clip(bool),
+    Notify(bool),
+    KeepTalks(bool),
+    ClearTalks,
     Settings,
     Top,
     /// The big window put away, or brought back.
@@ -328,6 +419,31 @@ fn ctrl_enter(i: &egui::InputState) -> bool {
     })
 }
 
+fn widget_window() -> ViewportId {
+    ViewportId(egui::Id::unique("widget_os_window"))
+}
+
+/// The window in front, when it is one of this app's: what was just pressed is in it.
+#[cfg(all(windows, not(test)))]
+fn front_window() -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    let mut of = 0;
+    // SAFETY: plain questions to the system; the number is written into `of`.
+    let window = unsafe {
+        let window = GetForegroundWindow();
+        GetWindowThreadProcessId(window, &mut of);
+        window
+    };
+    (of == std::process::id()).then_some(window as isize)
+}
+
+#[cfg(not(all(windows, not(test))))]
+fn front_window() -> Option<isize> {
+    None
+}
+
 fn hash_of(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -418,7 +534,9 @@ impl App {
         self.run_card(id);
         // A key that is missing is asked for in the big window.
         self.widget.asks_big = !asked && self.modal_open();
-        if !self.widget_card_runs(id) {
+        if self.widget_card_runs(id) {
+            self.widget.runs = Some(id);
+        } else {
             self.widget.note = self.status.clone();
         }
         if self.status.is_empty() {
@@ -428,9 +546,19 @@ impl App {
 
     fn ask_widget(&mut self) {
         let lang = self.config.lang;
-        let ask = self.widget.draft.trim().to_string();
+        self.load_widget_talks();
+        let used: Vec<Arc<What>> = self.widget.given.iter().map(|g| g.what.clone()).collect();
+        let mut given = used.clone();
+        let mut ask = self.widget.draft.trim().to_string();
         if ask.is_empty() {
-            return;
+            // Copied words with nothing written to them are the question.
+            let words = given.iter().position(|g| matches!(**g, What::Text { .. }));
+            let Some(at) = words else {
+                return;
+            };
+            if let What::Text { text, .. } = &*given.remove(at) {
+                ask = text.clone();
+            }
         }
         let provider = self.widget_provider();
         if !self.provider_ready(provider) {
@@ -439,15 +567,8 @@ impl App {
             return;
         }
         let model = self.config.model_for(provider);
-        // As a new prompt card with nothing set would ask it.
-        let system = NodeMode::default().system_preset_in(lang);
-        let mut req = LlmRequest::new(ask.clone(), Vec::new(), model.clone()).with_options(
-            None,
-            None,
-            system.unwrap_or_default(),
-        );
-        req.lang = lang;
-        if let Some(why) = self.past_budget(&req, ANSWER) {
+        let (req, rest) = self.widget_request(&ask, &given);
+        if let Some(why) = self.past_budget_with(&req, Self::widget_unseen(&rest), ANSWER) {
             self.widget.note = why;
             return;
         }
@@ -463,6 +584,14 @@ impl App {
         let looks = Arc::clone(&looking);
         let work = move || {
             crate::retry::listen(&news);
+            let mut req = req;
+            let cuts = match crate::widgettalk::load_into(&mut req, &rest) {
+                Ok(cuts) => cuts,
+                Err(why) => {
+                    let _ = tx.send(Answered::failed(why));
+                    return;
+                }
+            };
             let (mut usage, mut estimated) = (None, false);
             let found = AtomicBool::new(false);
             let on_search = |begins: bool| {
@@ -473,6 +602,7 @@ impl App {
                 }
             };
             let searching = web.as_ref().map(|cfg| crate::autoweb::Searching {
+                when: crate::autoweb::When::Asked,
                 inner: client.as_ref(),
                 cfg,
                 stop: &stop,
@@ -492,10 +622,11 @@ impl App {
                 &mut estimated,
             );
             let _ = tx.send(Answered {
-                out,
+                out: out.map_err(|e| e.to_string()),
                 usage,
                 estimated,
                 searched: found.load(Ordering::Relaxed),
+                cuts,
             });
         };
         let thread = std::thread::Builder::new().name("job-widget".to_string());
@@ -504,6 +635,7 @@ impl App {
             return;
         }
         let id = self.widget.talks.last().map_or(1, |talk| talk.id + 1);
+        let searched = self.widget_rests_on_web(&given);
         self.widget.talks.push(Talk {
             id,
             ask,
@@ -514,14 +646,20 @@ impl App {
             usage: None,
             cost: None,
             estimated: false,
-            searched: false,
+            searched,
             kept: false,
+            at: chrono::Local::now().timestamp(),
+            with: given.iter().map(|g| g.name(lang)).collect(),
+            thread: self.widget.thread,
+            given,
         });
         let past = self.widget.talks.len().saturating_sub(KEPT);
         self.widget.talks.drain(..past);
         self.widget.shown = self.widget.talks.len() - 1;
+        self.forget_old_given();
         self.widget.job = Some(Job {
             talk: id,
+            used,
             rx,
             partial,
             cancel,
@@ -560,12 +698,14 @@ impl App {
             talk.end = end;
         }
         self.widget.late.push(job);
+        self.save_widget_talks();
     }
 
     fn bill_widget(&mut self, talk: u64, answered: &Answered) {
         let Some(talk) = self.widget.talks.iter_mut().find(|w| w.id == talk) else {
             return;
         };
+        talk.searched |= answered.searched;
         let Some(used) = answered.usage else {
             return;
         };
@@ -578,7 +718,10 @@ impl App {
     pub(crate) fn poll_widget(&mut self) {
         for job in std::mem::take(&mut self.widget.late) {
             match job.rx.try_recv() {
-                Ok(answered) => self.bill_widget(job.talk, &answered),
+                Ok(answered) => {
+                    self.bill_widget(job.talk, &answered);
+                    self.save_widget_talks();
+                }
                 Err(mpsc::TryRecvError::Empty) if job.started.elapsed() < job.timeout * 2 => {
                     self.widget.late.push(job);
                 }
@@ -600,19 +743,16 @@ impl App {
                 }
                 return;
             }
-            Err(mpsc::TryRecvError::Disconnected) => Answered {
-                out: Err(LlmError::Transport("작업이 중단됨".to_string())),
-                usage: None,
-                estimated: false,
-                searched: false,
-            },
+            Err(mpsc::TryRecvError::Disconnected) => {
+                let why = LlmError::Transport("작업이 중단됨".to_string());
+                Answered::failed(why.to_string())
+            }
         };
         self.bill_widget(job.talk, &answered);
         let so_far = job.partial.lock().map(|p| p.clone()).unwrap_or_default();
         let Some(talk) = self.widget.talks.iter_mut().find(|w| w.id == job.talk) else {
             return;
         };
-        talk.searched = answered.searched;
         match answered.out {
             Ok(out) => {
                 talk.answer = crate::liveai::with_cut_note(out, lang);
@@ -621,12 +761,27 @@ impl App {
                 if self.widget.draft.trim() == talk.ask {
                     self.widget.draft.clear();
                 }
+                let used = |g: &Given| job.used.iter().any(|u| Arc::ptr_eq(u, &g.what));
+                self.widget.given.retain(|g| !used(g));
+                let cuts = answered.cuts.iter();
+                let cuts = cuts.map(|cut| crate::run::cut_note(lang, cut));
+                let cuts = cuts.collect::<Vec<_>>().join(" · ");
+                if !cuts.is_empty() {
+                    self.widget.note = cuts;
+                }
             }
             Err(e) => {
                 talk.answer = so_far;
-                talk.end = End::Failed(crate::i18n::translated(lang, &e.to_string()));
+                talk.end = End::Failed(crate::i18n::translated(lang, &e));
             }
         }
+        self.save_widget_talks();
+    }
+
+    /// The question on show.
+    pub(crate) fn widget_shown(&self) -> Option<&Talk> {
+        let last = self.widget.talks.len().checked_sub(1)?;
+        self.widget.talks.get(self.widget.shown.min(last))
     }
 
     /// Puts a question and its answer on the canvas as a card.
@@ -637,7 +792,20 @@ impl App {
         talk.kept = true;
         let talk = talk.clone();
         let title = self.next_prompt_title();
-        self.add_node_in_view(title.clone(), talk.ask);
+        // What went along with it goes into the card, which asks for the same thing then.
+        let (mut ask, mut files) = (talk.ask, Vec::new());
+        for what in &talk.given {
+            match &**what {
+                What::Text { text, .. } => ask = format!("{ask}\n\n{text}"),
+                What::File(path) => files.push(path.clone()),
+                What::Picture(img) => {
+                    if let Ok(kept) = crate::canvasimage::keep_pixels(img) {
+                        files.push(kept.path.display().to_string());
+                    }
+                }
+            }
+        }
+        self.add_node_in_view(title.clone(), ask);
         let own = self.config.provider;
         if let Some(n) = self.nodes.last_mut() {
             n.output = talk.answer;
@@ -649,11 +817,143 @@ impl App {
             n.provider = (talk.provider != own).then_some(talk.provider);
             n.last_usage = talk.usage;
             n.last_cost = talk.cost;
+            n.attachments = files;
         }
         self.mark_dirty();
         let lang = self.config.lang;
         self.widget.note =
             t(lang, "캔버스에 '{title}' 노드로 넣었습니다.").replace("{title}", &title);
+        self.save_widget_talks();
+    }
+
+    // ── From other programs ─────────────────────────────────────────
+
+    /// Once a frame, the window seen or not: its key, and what a person who is not looking
+    /// is told.
+    pub(crate) fn tend_widget(&mut self, ctx: &egui::Context) {
+        self.tend_widget_key(ctx);
+        self.tend_news(ctx);
+    }
+
+    fn tend_widget_key(&mut self, ctx: &egui::Context) {
+        #[cfg(all(windows, not(test)))]
+        if self.widget.key_for.as_deref() != Some(self.config.widget.key.as_str()) {
+            let key = self.config.widget.key.clone();
+            // Let go first: the same key can be asked for again.
+            self.widget.hotkey = None;
+            self.widget.key_taken = false;
+            let wake = ctx.clone();
+            let wake = move || wake.request_repaint_of(ViewportId::ROOT);
+            let (clip, read) = (self.config.widget.clip, crate::hotkey::copied);
+            self.widget.hotkey = crate::hotkey::listen(&key, clip, read, wake);
+            self.widget.key_for = Some(key);
+        }
+        let Some(key) = &self.widget.hotkey else {
+            return;
+        };
+        key.take_copied(self.config.widget.clip);
+        for heard in key.rx.try_iter().collect::<Vec<_>>() {
+            match heard {
+                crate::hotkey::Heard::Taken => self.widget.key_taken = true,
+                crate::hotkey::Heard::Pressed(copied) => self.call_widget(ctx, copied),
+            }
+        }
+    }
+
+    /// Its key was pressed somewhere: it opens with what was copied, or goes when it is what
+    /// the person has in front of them.
+    fn call_widget(&mut self, ctx: &egui::Context, copied: Option<crate::hotkey::Clip>) {
+        let front = ctx.input(|i| {
+            let own = i.raw.viewports.get(&widget_window());
+            own.is_some_and(|v| v.focused == Some(true) && v.minimized != Some(true))
+        });
+        if self.config.widget.open && front {
+            self.close_widget();
+            return;
+        }
+        self.open_widget();
+        self.widget.raise = true;
+        let what = match copied {
+            Some(crate::hotkey::Clip::Text(text)) => {
+                let own = self.widget.copied == Some(hash_of(text.trim()));
+                (!own).then(|| What::copied(&text))
+            }
+            Some(crate::hotkey::Clip::Picture(img)) => Some(What::picture(&img)),
+            None => None,
+        };
+        if let Some(what) = what {
+            // Something else was copied: it is about that now, and what lay here for the
+            // last call goes.
+            self.widget.card = None;
+            let back = self.widget.given.iter().find_map(|g| g.called);
+            let back = back.unwrap_or(self.widget.thread);
+            self.widget.given.retain(|g| g.called.is_none());
+            self.new_widget_talk();
+            self.give_widget(what);
+            if let Some(given) = self.widget.given.last_mut() {
+                given.called = Some(back);
+            }
+            self.widget.focus = 3;
+        }
+        // With the big window put away no window is drawn, and none could open (eframe runs
+        // the logic alone then).
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
+        ctx.request_repaint_of(ViewportId::ROOT);
+    }
+
+    /// Something for a person who may not be looking: a run ended or did not start.
+    pub(crate) fn tell(&mut self, text: &str) {
+        let text = crate::assist::one_line(text, 240);
+        if self.config.widget.open {
+            self.widget.note = text.clone();
+        }
+        self.widget.news = Some((text, None));
+    }
+
+    fn tend_news(&mut self, ctx: &egui::Context) {
+        let waiting = self.waiting_for_person();
+        let new = waiting.iter().find(|id| !self.widget.waited.contains(id));
+        if let Some(id) = new.copied() {
+            let title = self.nodes.iter().find(|n| n.id == id).map(|n| &n.title);
+            let what = t(self.config.lang, "승인 대기 중");
+            let text = format!("{what}: {}", title.map_or("", |title| title));
+            self.widget.news = Some((text, Some(id)));
+        }
+        self.widget.waited = waiting;
+        if let Some(id) = self.widget.runs.filter(|id| !self.widget_card_runs(*id)) {
+            self.widget.runs = None;
+            // The end of a run of many tells more; what the person stopped is no news.
+            if let Some(n) = self.nodes.iter().find(|n| n.id == id)
+                && self.widget.news.is_none()
+                && !crate::node::is_stopped_by_person(&n.output)
+            {
+                let end = if crate::node::is_failed_output(&n.output) {
+                    "실패"
+                } else {
+                    "완료"
+                };
+                let text = format!("{}: {}", n.title, t(self.config.lang, end));
+                self.widget.news = Some((text, Some(id)));
+            }
+        }
+        if let Some((text, card)) = self.widget.news.take() {
+            let seen = ctx.input(|i| i.raw.viewports.values().any(|v| v.focused == Some(true)));
+            if self.config.widget.notify && !seen {
+                let window = self.file_dialogs.parent();
+                if crate::toast::show(ctx, window, &text) {
+                    self.widget.news_card = card;
+                }
+            }
+        }
+        if crate::toast::clicked() {
+            put_big_away(ctx, false);
+            if let Some(id) = self.widget.news_card.take() {
+                self.show_waiting_node(id);
+            }
+        }
+        if let Some(left) = crate::toast::tend() {
+            ctx.request_repaint_after(left);
+        }
     }
 
     // ── The window ──────────────────────────────────────────────────
@@ -663,8 +963,13 @@ impl App {
             return;
         }
         let lang = self.config.lang;
+        self.load_widget_talks();
         let called = std::mem::take(&mut self.widget.called);
         let stands = self.widget.start.is_some();
+        let raise = stands && std::mem::take(&mut self.widget.raise);
+        if self.widget.raise {
+            ctx.request_repaint();
+        }
         let start = *self.widget.start.get_or_insert_with(|| {
             let size = sized(self.config.widget.size);
             let points = ctx.pixels_per_point();
@@ -691,40 +996,65 @@ impl App {
         if let Some(at) = start.at {
             window = window.with_position(at);
         }
-        let id = ViewportId(egui::Id::unique("widget_os_window"));
-        ctx.show_viewport_immediate(id, window, |vui, class| {
-            let vctx = &vui.ctx().clone();
-            let pal = palette(self.config.theme);
-            let border = mix(pal.window, vui.visuals().text_color(), 0.22);
-            let frame = egui::Frame::new()
-                .fill(pal.window)
-                .stroke(Stroke::new(1.0, border))
-                .inner_margin(Margin::same(10));
-            let mut acts = Vec::new();
-            egui::CentralPanel::default()
-                .frame(frame)
-                .show(vui, |ui| self.widget_body(ui, &pal, &mut acts));
-            // Inside the big window (no windows of its own there) it is moved by that one.
-            if class != egui::ViewportClass::EmbeddedWindow {
-                self.widget_edges(vctx);
-                self.widget_place(vctx);
-                // Called again while it is open, it is brought up.
-                if called && stands {
-                    vctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    vctx.send_viewport_cmd(ViewportCommand::Focus);
+        crate::gui::own_window(
+            ctx,
+            widget_window(),
+            window,
+            palette(self.config.theme).window,
+            |vui, class| {
+                let vctx = &vui.ctx().clone();
+                let pal = palette(self.config.theme);
+                let border = mix(pal.window, vui.visuals().text_color(), 0.22);
+                let frame = egui::Frame::new()
+                    .fill(pal.window)
+                    .stroke(Stroke::new(1.0, border))
+                    .inner_margin(Margin::same(10));
+                let mut acts = Vec::new();
+                egui::CentralPanel::default()
+                    .frame(frame)
+                    .show(vui, |ui| self.widget_body(ui, &pal, &mut acts));
+                // Inside the big window (no windows of its own there) it is moved by that one.
+                if class != egui::ViewportClass::EmbeddedWindow {
+                    self.widget_edges(vctx);
+                    self.widget_place(vctx);
+                    let dropped = vctx.input(|i| i.raw.dropped_files.clone());
+                    for file in dropped {
+                        self.give_widget(What::File(file.path().display().to_string()));
+                    }
+                    // Called again while it is open, it is brought up.
+                    if raise || (called && stands) {
+                        vctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        vctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
+                    let closed = vctx.input(|i| i.viewport().close_requested());
+                    if closed || self.widget_key(vctx) {
+                        acts.push(Act::Close);
+                    }
                 }
-                let closed = vctx.input(|i| i.viewport().close_requested());
-                if closed || self.widget_key(vctx) {
-                    acts.push(Act::Close);
+                for act in acts {
+                    self.widget_do(vctx, act);
                 }
-            }
-            for act in acts {
-                self.widget_do(vctx, act);
-            }
-            if std::mem::take(&mut self.widget.asks_big) {
-                put_big_away(vctx, false);
-            }
-        });
+                if std::mem::take(&mut self.widget.asks_big) {
+                    put_big_away(vctx, false);
+                }
+            },
+        );
+    }
+
+    /// It alone, as its own window shows it.
+    #[cfg(test)]
+    pub(crate) fn draw_widget_alone(&mut self, ui: &mut egui::Ui) {
+        let pal = palette(self.config.theme);
+        let frame = egui::Frame::new()
+            .fill(pal.window)
+            .inner_margin(Margin::same(10));
+        let mut acts = Vec::new();
+        egui::CentralPanel::default()
+            .frame(frame)
+            .show(ui, |ui| self.widget_body(ui, &pal, &mut acts));
+        for act in acts {
+            self.widget_do(ui.ctx(), act);
+        }
     }
 
     /// Whether its own key was pressed in its window. Keys go to the window that has them,
@@ -798,7 +1128,10 @@ impl App {
         match act {
             Act::Go => self.run_widget(),
             Act::Stop => self.stop_widget(),
-            Act::Copy(text) => ctx.copy_text(text),
+            Act::Copy(text) => {
+                self.widget.copied = Some(hash_of(text.trim()));
+                ctx.copy_text(text);
+            }
             Act::Keep(id) => self.keep_widget_talk(id),
             Act::See(id) => {
                 self.selected = [id].into_iter().collect();
@@ -816,6 +1149,61 @@ impl App {
                 self.widget.note.clear();
                 self.mark_dirty();
             }
+            Act::Quick(quick) => {
+                // What is asked next is typed without another press.
+                self.widget.focus = 2;
+                self.quick_widget(quick);
+            }
+            Act::Attach => {
+                let lang = self.config.lang;
+                let ask = crate::filedialog::FileFor::WidgetFiles;
+                self.file_dialogs.ask_over(ask, lang, front_window());
+            }
+            Act::TakeOut(at) => {
+                if at < self.widget.given.len() {
+                    let out = self.widget.given.remove(at);
+                    // What the key brought was not meant: the talk before it goes on.
+                    let new = self.widget.thread;
+                    let begun = self.widget.talks.iter().any(|talk| talk.thread == new);
+                    if let Some(thread) = out.called.filter(|_| !begun) {
+                        self.widget.thread = thread;
+                    }
+                }
+                self.widget.focus = 2;
+            }
+            Act::NewTalk => {
+                self.new_widget_talk();
+                self.widget.focus = 2;
+            }
+            Act::StopRun => {
+                self.cancel_all();
+                self.widget.note = crate::assist::one_line(&self.status, 240);
+            }
+            Act::Key(key) => {
+                self.config.widget.key = key.to_string();
+                // The same one again: it may be free by now.
+                self.widget.key_for = None;
+                self.mark_dirty();
+            }
+            Act::Clip(on) => {
+                self.config.widget.clip = on;
+                self.mark_dirty();
+            }
+            Act::Notify(on) => {
+                self.config.widget.notify = on;
+                self.mark_dirty();
+            }
+            Act::KeepTalks(on) => self.keep_widget_talks(on),
+            Act::ClearTalks => {
+                let armed = |at: Instant| at.elapsed() < ARMED;
+                if self.widget.clear_armed.is_some_and(armed) {
+                    self.widget.clear_armed = None;
+                    self.widget.focus = 2;
+                    self.clear_widget_talks();
+                } else {
+                    self.widget.clear_armed = Some(Instant::now());
+                }
+            }
             Act::Settings => {
                 self.open_ai_settings();
                 put_big_away(ctx, false);
@@ -832,8 +1220,14 @@ impl App {
     fn widget_body(&mut self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
         self.widget_header(ui, pal, acts);
         self.widget_picks(ui, acts);
+        if self.run_progress(ui, pal, None) {
+            acts.push(Act::StopRun);
+        }
         ui.add_space(2.0);
         self.widget_box(ui, pal, acts);
+        if self.widget_card().is_none() {
+            self.widget_quick(ui, pal, acts);
+        }
         if !self.widget.note.is_empty() {
             mark_line(ui, Icon::Info, subtle_ink(), &self.widget.note);
         }
@@ -881,6 +1275,10 @@ impl App {
                 if icon_button(ui, pal, icon, label).clicked() {
                     acts.push(Act::Top);
                 }
+                let gear = icon_button(ui, pal, Icon::Gear, t(lang, "위젯 설정"));
+                egui::Popup::menu(&gear)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| self.widget_settings(ui, pal, acts));
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let name = bold(RichText::new("Symphony Canvas").size(TEXT_SMALL + 0.5));
                     ui.add(egui::Label::new(name).truncate().selectable(false));
@@ -983,16 +1381,16 @@ impl App {
         let at = card.and_then(|id| self.nodes.iter().position(|n| n.id == id));
         let id = egui::Id::unique(("widget-input", card));
         let focused = ui.memory(|m| m.has_focus(id));
-        let hint = match at {
-            Some(at) => t(lang, self.nodes[at].mode.prompt_hint_key()),
-            None => t(lang, "무엇이든 물어보세요"),
-        };
+        let words = |g: &Given| matches!(&*g.what, What::Text { .. });
+        let hint = self.widget_hint();
         let ready = match at {
             Some(at) => !self.nodes[at].lacks_prompt(),
-            None => !self.widget.draft.trim().is_empty(),
+            None => !self.widget.draft.trim().is_empty() || self.widget.given.iter().any(words),
         };
         let due = std::mem::take(&mut self.widget.due);
-        let edge = if focused {
+        // Files held over it: they can be let go here.
+        let over = at.is_none() && ui.input(|i| !i.raw.hovered_files.is_empty());
+        let edge = if focused || over {
             line(pal)
         } else {
             mix(pal.window, ui.visuals().text_color(), 0.28)
@@ -1010,6 +1408,17 @@ impl App {
             })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                if at.is_none() {
+                    self.widget_given(ui, pal, acts);
+                }
+                if std::mem::take(&mut self.widget.to_end) {
+                    let end = egui::text::CCursor::new(self.widget.draft.chars().count());
+                    let mut state =
+                        egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                    let end = egui::text::CCursorRange::one(end);
+                    state.cursor.set_char_range(Some(end));
+                    state.store(ui.ctx(), id);
+                }
                 let before = at.map(|at| self.nodes[at].prompt.clone());
                 let text = match at {
                     Some(at) => &mut self.nodes[at].prompt,
@@ -1067,6 +1476,17 @@ impl App {
                 let from_here =
                     resp.has_focus() || (own_window && !egui::Popup::is_any_open(ui.ctx()));
                 let enter = enter || (from_here && ui.input(ctrl_enter));
+                // A copied picture (the clipboard had no words).
+                if at.is_none() && from_here {
+                    let pasted = |e: &egui::Event| match e {
+                        egui::Event::PasteImage(img) => Some(img.clone()),
+                        _ => None,
+                    };
+                    let img = ui.input(|i| i.events.iter().find_map(pasted));
+                    if let Some(img) = img {
+                        self.give_widget(What::picture(&img));
+                    }
+                }
                 if enter && !busy {
                     self.widget.due = true;
                     ui.ctx().request_repaint();
@@ -1103,10 +1523,252 @@ impl App {
                             acts.push(Act::Go);
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if at.is_none() {
+                                let tip = t(
+                                    lang,
+                                    "파일을 붙입니다. 끌어다 놓아도 되고, 그림은 Ctrl+V로도 붙습니다",
+                                );
+                                if plain_button(ui, "＋", t(lang, "파일 추가"), tip, true) {
+                                    acts.push(Act::Attach);
+                                }
+                            }
                             ui.add(egui::Label::new(keys.size(TEXT_SMALL)).truncate());
                         });
                     });
                 });
+            });
+    }
+
+    /// What the empty box says.
+    pub(crate) fn widget_hint(&self) -> &'static str {
+        let lang = self.config.lang;
+        let card = self.widget_card();
+        match card.and_then(|id| self.nodes.iter().find(|n| n.id == id)) {
+            Some(card) => t(lang, card.mode.prompt_hint_key()),
+            None if !self.widget.given.is_empty() => {
+                t(lang, "무엇을 할지 적거나 아래 단추를 누르세요")
+            }
+            None if !self.widget_past().is_empty() => t(lang, "이어서 물어보세요"),
+            None => t(lang, "무엇이든 물어보세요"),
+        }
+    }
+
+    /// What goes along with the next question, each with a button that takes it out.
+    fn widget_given(&mut self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
+        if self.widget.given.is_empty() {
+            return;
+        }
+        let lang = self.config.lang;
+        egui::ScrollArea::vertical()
+            .id_salt("widget-given")
+            .max_height(78.0)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (i, given) in self.widget.given.iter_mut().enumerate() {
+                    if let (What::Picture(img), None) = (&*given.what, &given.thumb) {
+                        let [w, h] = img.size;
+                        let long = w.max(h).max(1);
+                        let fit = |side: usize| (side * 44 / long).max(1);
+                        let small = crate::widgettalk::smaller(img, [fit(w), fit(h)]);
+                        let look = egui::TextureOptions::LINEAR;
+                        given.thumb = Some(ui.ctx().load_texture("widget-given", small, look));
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                        match &given.thumb {
+                            Some(tex) => {
+                                egui::Image::new(tex)
+                                    .fit_to_exact_size(r.size())
+                                    .paint_at(ui, r);
+                            }
+                            None => {
+                                let icon = match &*given.what {
+                                    What::Text { answer: true, .. } => Icon::Chat,
+                                    What::Text { .. } => Icon::Copy,
+                                    _ => Icon::Doc,
+                                };
+                                let r = Rect::from_center_size(r.center(), vec2(14.0, 14.0));
+                                paint_icon(ui.painter(), r, icon, line(pal));
+                            }
+                        }
+                        let font = egui::FontId::proportional(TEXT_SMALL);
+                        let room = ui.available_width() - 34.0;
+                        let name = given.what.name(lang);
+                        let cut = crate::gui::cut_text(ui.painter(), &name, room.max(40.0), &font);
+                        ui.label(RichText::new(cut).size(TEXT_SMALL))
+                            .on_hover_text(given.what.peek(lang));
+                        // Words can be long to look at under the pointer: the first of them.
+                        if plain_button(ui, "×", t(lang, "첨부 빼기"), &name, true) {
+                            acts.push(Act::TakeOut(i));
+                        }
+                    });
+                }
+            });
+    }
+
+    /// Ready questions, and a new conversation when the next question would go on from one.
+    fn widget_quick(&mut self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
+        let lang = self.config.lang;
+        let free = self.widget.job.is_none();
+        let past = self.widget_past().len();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding = vec2(7.0, 2.0);
+            let font = egui::FontId::proportional(TEXT_SMALL);
+            // What is left for the row of all of them and for the new conversation.
+            let end = ui.max_rect().right() - 34.0 - if past > 0 { 30.0 } else { 0.0 };
+            for quick in QUICK {
+                let name = quick.name(lang);
+                let wide = crate::gui::text_width(ui.painter(), name, &font) + 14.0;
+                // One that does not fit is in the menu.
+                if ui.cursor().left() + wide > end {
+                    continue;
+                }
+                let b = egui::Button::new(RichText::new(name).size(TEXT_SMALL));
+                if ui.add_enabled(free, b).clicked() {
+                    acts.push(Act::Quick(quick));
+                }
+            }
+            ui.add_enabled_ui(free, |ui| {
+                let more = ui.menu_button(RichText::new("⏷").size(TEXT_SMALL), |ui| {
+                    let keep = !self.widget.draft.trim().is_empty();
+                    crate::phrases::menu(ui, lang, &self.config.presets, keep)
+                });
+                more.response.on_hover_text(t(lang, "문구 넣기"));
+                let picked = more.inner.flatten().map(Quick::Phrase);
+                acts.extend(picked.map(Act::Quick));
+            });
+            if past > 0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let new = icon_button(ui, pal, Icon::NewPage, t(lang, "새 대화"));
+                    let tip = t(
+                        lang,
+                        "다음 질문에 앞 대화 {n}개를 함께 보냅니다. 누르면 새로 시작합니다",
+                    );
+                    let tip = tip.replace("{n}", &past.to_string());
+                    if new.on_hover_text(tip).clicked() {
+                        acts.push(Act::NewTalk);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Its own settings.
+    fn widget_settings(&mut self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
+        let lang = self.config.lang;
+        let window = ui.ctx().content_rect().size();
+        ui.set_width((window.x - 40.0).clamp(200.0, 280.0));
+        let prefs = &self.config.widget;
+        let switch = |ui: &mut egui::Ui, on: bool, label: &str, tip: &str| {
+            let mut now = on;
+            let changed = crate::gui::switch_row(ui, pal, &mut now, label, tip).changed();
+            changed.then_some(now)
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("widget-settings")
+            // Without the second it stays as low as it opened when a line comes in.
+            .max_height((window.y - 70.0).max(120.0))
+            .min_scrolled_height((window.y - 70.0).max(120.0))
+            .show(ui, |ui| {
+                if cfg!(windows) {
+                    ui.label(t(lang, "어디서나 부르는 키"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                        for key in crate::hotkey::KEYS.into_iter().chain([""]) {
+                            let name = if key.is_empty() { t(lang, "끔") } else { key };
+                            let name = RichText::new(name).size(TEXT_SMALL);
+                            let row = egui::Button::selectable(prefs.key == key, name);
+                            if ui.add(row).clicked() {
+                                acts.push(Act::Key(key));
+                            }
+                        }
+                    });
+                    if self.widget.key_taken {
+                        let why = t(
+                            lang,
+                            "다른 프로그램이 쓰고 있는 키입니다. 다른 키를 고르세요.",
+                        );
+                        mark_line(ui, Icon::Warn, crate::theme::warn_ink(ui), why);
+                    }
+                    let on = switch(
+                        ui,
+                        prefs.clip,
+                        t(lang, "복사해 둔 것도 가져오기"),
+                        t(
+                            lang,
+                            "그 키로 열 때 새로 복사한 글이나 그림을 질문 칸에 붙여 보여 줍니다. 실행을 눌러야 AI로 보냅니다. 비밀번호 관리 프로그램이 복사한 것은 가져오지 않습니다.",
+                        ),
+                    );
+                    acts.extend(on.map(Act::Clip));
+                    let on = switch(
+                        ui,
+                        prefs.notify,
+                        t(lang, "실행이 끝나면 알림"),
+                        t(
+                            lang,
+                            "전체·선택 실행이 끝나거나 승인을 기다릴 때, 이 앱을 보고 있지 않으면 Windows 알림을 띄웁니다.",
+                        ),
+                    );
+                    acts.extend(on.map(Act::Notify));
+                }
+                let tip = t(
+                    lang,
+                    "앱을 껐다 켜도 최근 질문과 답 {n}개가 남습니다. 이 PC에만 저장하고, 끄면 저장한 것을 지웁니다.",
+                );
+                let tip = tip.replace("{n}", &KEPT.to_string());
+                let on = switch(ui, prefs.keep, t(lang, "질문 기록 보관"), &tip);
+                acts.extend(on.map(Act::KeepTalks));
+                if self.widget.talks.is_empty() {
+                    return;
+                }
+                let armed = |at: Instant| at.elapsed() < ARMED;
+                let armed = self.widget.clear_armed.is_some_and(armed);
+                let clear = if armed {
+                    ui.ctx().request_repaint_after(ARMED);
+                    let sure = t(lang, "한 번 더 누르면 기록을 지웁니다");
+                    RichText::new(sure).color(crate::theme::warn_ink(ui))
+                } else {
+                    RichText::new(t(lang, "질문 기록 지우기"))
+                };
+                if ui.button(clear.size(TEXT_SMALL)).clicked() {
+                    acts.push(Act::ClearTalks);
+                }
+            });
+    }
+
+    /// The questions so far, the newest first.
+    fn widget_talks(&self, ui: &mut egui::Ui, shown: usize, acts: &mut Vec<Act>) {
+        let window = ui.ctx().content_rect().size();
+        ui.set_width((window.x - 40.0).clamp(200.0, 320.0));
+        let high = ui.spacing().interact_size.y;
+        let all = self.widget.talks.len();
+        egui::ScrollArea::vertical()
+            .id_salt("widget-talks")
+            .max_height((window.y - 90.0).clamp(100.0, 320.0))
+            .show_rows(ui, high, all, |ui, rows| {
+                for at in rows.map(|row| all - 1 - row) {
+                    let talk = &self.widget.talks[at];
+                    let ask = crate::assist::one_line(&talk.ask, 80);
+                    let row = egui::Button::selectable(at == shown, ask)
+                        .truncate()
+                        .min_size(vec2(ui.available_width(), high));
+                    let when = chrono::DateTime::from_timestamp(talk.at, 0).map(|at| {
+                        let at = at.with_timezone(&chrono::Local);
+                        at.format("%Y-%m-%d %H:%M").to_string()
+                    });
+                    let tip = format!(
+                        "{} · {}\n{}",
+                        when.unwrap_or_default(),
+                        talk.provider.short(),
+                        crate::assist::one_line(&talk.ask, 300)
+                    );
+                    if ui.add(row).on_hover_text(tip).clicked() {
+                        acts.push(Act::Show(at));
+                        ui.close();
+                    }
+                }
             });
     }
 
@@ -1165,6 +1827,11 @@ impl App {
                     let ask = crate::assist::one_line(&talk.ask, 200);
                     let ask = egui::Label::new(subtle(ask).size(TEXT_SMALL)).truncate();
                     ui.add(ask).on_hover_text(&talk.ask);
+                    if !talk.with.is_empty() {
+                        let with = format!("＋ {}", talk.with.join(", "));
+                        let row = egui::Label::new(subtle(&with).size(TEXT_SMALL)).truncate();
+                        ui.add(row).on_hover_text(&with);
+                    }
                 }
                 if let (Some(id), Some(path)) = (card, &picture) {
                     self.widget_picture(ui, id, path);
@@ -1244,19 +1911,15 @@ impl App {
                 }
                 let all = self.widget.talks.len();
                 if card.is_none() && all > 1 && !busy {
-                    let turn = |ui: &mut egui::Ui, mark: &str, label: &str, on: bool| {
-                        let b = egui::Button::new(mark)
-                            .frame(false)
-                            .min_size(vec2(22.0, 26.0));
-                        let r = ui.add_enabled(on, b).on_hover_text(label);
-                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, label));
-                        r.clicked()
-                    };
-                    if turn(ui, "◀", t(lang, "이전 답"), shown > 0) {
+                    let (before, after) = (t(lang, "이전 답"), t(lang, "다음 답"));
+                    if plain_button(ui, "◀", before, before, shown > 0) {
                         acts.push(Act::Show(shown - 1));
                     }
-                    ui.label(subtle(format!("{}/{all}", shown + 1)).size(TEXT_SMALL));
-                    if turn(ui, "▶", t(lang, "다음 답"), shown + 1 < all) {
+                    let count = subtle(format!("{}/{all}", shown + 1)).size(TEXT_SMALL);
+                    ui.menu_button(count, |ui| self.widget_talks(ui, shown, acts))
+                        .response
+                        .on_hover_text(t(lang, "지난 질문"));
+                    if plain_button(ui, "▶", after, after, shown + 1 < all) {
                         acts.push(Act::Show(shown + 1));
                     }
                 }
@@ -1290,6 +1953,16 @@ impl App {
             }
         }
     }
+}
+
+/// A sign without a frame that is pressed, `name` for who cannot see it.
+fn plain_button(ui: &mut egui::Ui, sign: &str, name: &str, tip: &str, on: bool) -> bool {
+    let b = egui::Button::new(sign)
+        .frame(false)
+        .min_size(vec2(22.0, 22.0));
+    let r = ui.add_enabled(on, b).on_hover_text(tip);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, name));
+    r.clicked()
 }
 
 #[cfg(test)]
