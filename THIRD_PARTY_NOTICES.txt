@@ -3534,10 +3534,9 @@ are for Windows or macOS only).
   Notice:  Copyright 2022-2023 John Nunley
   Notice:  Copyright (c) 2022-2023 John Nunley
 
-* zbus v5.19.0
+* zbus v5.19.2
   License: MIT
   Source:  https://github.com/z-galaxy/zbus/
-  Changed: one fix of 6.9.0 is added (vendor/zbus/CHANGES.md in the source of this app)
   Notice:  Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
 * zbus-lockstep v0.5.2
@@ -3550,7 +3549,7 @@ are for Windows or macOS only).
   Source:  https://github.com/luukvanderduim/zbus-lockstep
   Authors: Luuk van der Duim <luukvanderduim@gmail.com>
 
-* zbus_macros v5.19.0
+* zbus_macros v5.19.2
   License: MIT
   Source:  https://github.com/z-galaxy/zbus/
   Notice:  Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
@@ -3570,7 +3569,7 @@ are for Windows or macOS only).
   Source:  https://github.com/z-galaxy/zcheapstr/
   Notice:  Copyright (c) 2026 Zeeshan Ali Khan & zcheapstr contributors
 
-* zvariant v5.15.1
+* zvariant v5.15.2
   License: MIT
   Source:  https://github.com/z-galaxy/zbus/
   Notice:  Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
@@ -3580,7 +3579,7 @@ are for Windows or macOS only).
   Source:  https://github.com/z-galaxy/zbus/
   Notice:  Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
-* zvariant_utils v4.2.0
+* zvariant_utils v4.2.1
   License: MIT
   Source:  https://github.com/z-galaxy/zbus/
   Authors: Zeeshan Ali Khan <zeeshanak@gnome.org>, turbocooler <turbocooler@cocaine.ninja>

@@ -83,14 +83,10 @@ security-framework = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Saved keys: AES-256-GCM with a key kept in the desktop's keyring, reached over D-Bus. Both
-# already come in with reqwest's TLS and the screen-reader support.
+# already come in with reqwest's TLS and the screen-reader support. zbus from 5.19.2 on: a
+# message of another program can cut the ones before off from D-Bus (RUSTSEC-2026-0724, -0740).
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
-zbus = "5"
-
-# Linux only: zbus 5 with the fix of RUSTSEC-2026-0724, which was made for 6.9 alone, while
-# accesskit_unix takes 5. See vendor/zbus/CHANGES.md, also for when it can go.
-[patch.crates-io]
-zbus = { path = "vendor/zbus" }
+zbus = "5.19.2"
 
 [build-dependencies]
 winresource = "0.1.34"
