@@ -190,6 +190,11 @@ impl App {
                 self.save_for_close();
                 self.end_of_run_records();
                 ended();
+                // Windows ends the program after this: there is no window closing after
+                // which a new version fetched goes in, and it was thrown away at the next
+                // start. Not started again: the session is over.
+                self.update_restart = false;
+                self.finish_update();
             }
             _ => {}
         }
@@ -256,6 +261,11 @@ impl App {
             let _ = rx.recv_timeout(limit);
         }
         if let Some(rx) = self.canvas_save.take() {
+            let _ = rx.recv_timeout(limit);
+        }
+        // An AI answer saved as a document: a PDF opens a browser first, and closed before it
+        // was there, there was no file and no word of it.
+        if let Some(rx) = self.live_ai.save_under_way() {
             let _ = rx.recv_timeout(limit);
         }
     }
@@ -381,6 +391,31 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 12-31: a new version fetched goes in when the PC is shut down with the app open.
+    /// Only Windows has the app fetch one.
+    #[cfg(windows)]
+    #[test]
+    fn a_fetched_version_goes_in_at_the_end_of_the_session() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+        let dir = std::env::temp_dir().join(format!("symphony-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("SymphonyCanvas.exe");
+        for asked in [ASKED, ENDING] {
+            std::fs::write(&exe, "old").unwrap();
+            std::fs::write(dir.join("SymphonyCanvas.exe.new"), "new").unwrap();
+            app.update_exe = Some(exe.clone());
+            app.config.auto_update = true;
+            app.update = crate::selfupdate::ready_for_test(&exe, b"new");
+            SESSION.store(asked, Ordering::SeqCst);
+            app.guard_close(&ctx);
+            // Only asked whether it may end, it may yet go on.
+            let want = if asked == ENDING { "new" } else { "old" };
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), want);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Each start that ends before it settled counts; one that settled, or ended well,
     /// starts the count over.

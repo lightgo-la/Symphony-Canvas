@@ -355,7 +355,11 @@ impl App {
 
     /// S7: saves the selected nodes (or the whole canvas) as a skill: a SKILL.md that
     /// describes the pipeline, and the canvas itself in `assets/canvas.json`.
-    pub(crate) fn export_canvas_skill(&mut self, title: &str) -> Result<PathBuf, String> {
+    /// Also returns the nodes and variables in it that seem to hold a key.
+    pub(crate) fn export_canvas_skill(
+        &mut self,
+        title: &str,
+    ) -> Result<(PathBuf, Vec<String>), String> {
         let lang = self.config.lang;
         let picked: Vec<PromptNode> = if self.selected.is_empty() {
             self.nodes.clone()
@@ -379,6 +383,7 @@ impl App {
                 n.prev_output = None;
                 n.output_edited = false;
                 n.kept_edit = None;
+                n.said = None;
                 n
             })
             .collect();
@@ -414,9 +419,38 @@ impl App {
                 )
             })
             .collect();
+        // What the steps read besides each other goes along: the variables they name, and
+        // the tables and notes linked to them. Without those the saved canvas stopped at the
+        // first `{{var.…}}` and answered without its table.
+        let linked: std::collections::HashSet<usize> =
+            nodes.iter().flat_map(|n| &n.note_inputs).copied().collect();
+        let notes: Vec<_> = self
+            .notes
+            .iter()
+            .filter(|n| linked.contains(&n.id))
+            .cloned()
+            .collect();
+        let named = |name: &str| {
+            let texts = nodes.iter().flat_map(|n| [&n.prompt, &n.system]);
+            let mut holes = texts.flat_map(|text| text.split("{{").skip(1));
+            holes.any(|rest| {
+                let hole = rest.split_once("}}").map(|(hole, _)| hole.trim());
+                let var = hole.and_then(|h| h.strip_prefix("var."));
+                var.is_some_and(|var| var.trim() == name.trim())
+            })
+        };
+        let vars: Vec<_> = self
+            .vars
+            .iter()
+            .filter(|v| named(&v.name))
+            .cloned()
+            .collect();
+        let asked: Vec<String> = vars.iter().map(|v| v.name.clone()).collect();
         let doc = crate::store::StoredDoc {
             next_id: ids.iter().max().map_or(1, |m| m + 1),
             nodes,
+            notes,
+            vars,
             ..Default::default()
         }
         .for_sharing();
@@ -431,9 +465,17 @@ impl App {
                 .unwrap_or_default()
         );
         let description: String = description.chars().take(1000).collect();
+        let fill = if asked.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "Fill in first (`{{{{var.name}}}}` in the steps): {}.\n\n",
+                asked.join(", ")
+            )
+        };
         let body = format!(
             "# {}\n\nRun these steps in order; each step reads the outputs named after \"reads\".\n\n{}\n\n\
-             In Symphony Canvas, import this skill and add it as a sub-canvas node: `assets/canvas.json`.",
+             {fill}In Symphony Canvas, import this skill and add it as a sub-canvas node: `assets/canvas.json`.",
             title.trim(),
             steps.join("\n")
         );
@@ -456,7 +498,8 @@ impl App {
         {
             self.approve_skill(&made.name);
         }
-        Ok(dir)
+        // What the person typed goes as it is: a key in it is told, as for an exported file.
+        Ok((dir, crate::store::holds_credentials(&doc)))
     }
 
     /// S7: adds a sub-canvas node that runs a canvas skill.

@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-dca282.svg?logo=rust)](https://www.rust-lang.org/)
 [![GUI](https://img.shields.io/badge/GUI-egui_%2F_eframe_0.37-007ec6.svg)](https://github.com/emilk/egui)
 [![MCP](https://img.shields.io/badge/MCP-2026--07--28_Client_%26_Server-6e56cf.svg)](https://modelcontextprotocol.io/)
-[![Tests](https://img.shields.io/badge/Tests-2%2C446_Passing_%2B_60k_QC-2ea043.svg)](#-8-development--quality-assurance)
+[![Tests](https://img.shields.io/badge/Tests-2%2C739_Passing_%2B_60k_QC-2ea043.svg)](#-8-development--quality-assurance)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 > **A zero-lag, local-first Rust desktop canvas for orchestrating multi-provider LLM pipelines, bidirectional MCP agents, local RAG knowledge bases, dataset evaluation suites, and native Office/HWPX/PDF report generation — engineered to scale smoothly to 5,000+ nodes.**
@@ -26,10 +26,11 @@
 - **28가지 노드 모드:** 모드는 노드가 하는 일(글 만들기, 이미지, 파일, 웹, 흐름 …)만 고릅니다. 조건 분기(`Branch`), 반복(`Map`), 심사(`Judge`), 사람 승인(`Approve`), 하위 캔버스(`SubCanvas`), 파이썬 실행, 데이터 통계 프로파일링을 제공합니다. 요약·번역·이메일 같은 지시는 **+ 문구 넣기**로 프롬프트에 넣어 그대로 보고 고칩니다. 웹 검색은 "일반" 카드에서 필요하면·항상·안 함으로 고릅니다. 예전 모드로 만든 카드는 하던 대로 돕니다.
 - **노드 많이 만들기:** 어시스트에 "장마다 카드 40개 만들어 줘"처럼 말하면 개수 제한 없이 나눠서 계획을 만들고, 확인하고 고친 뒤 캔버스에 넣습니다.
 - **양방향 MCP & 에이전트 스킬 (`SKILL.md`):** 로컬(`stdio`) 및 원격(`Streamable HTTP`) MCP 서버 호출뿐 아니라 **캔버스 자체를 로컬 MCP 서버 및 웹훅(`/hook`)으로 노출**해 Claude Code 등 외부 에이전트에서 캔버스를 제어할 수 있습니다. SHA-256 매니페스트 승인 기반 `SKILL.md`, 스킬 A/B 벤치마크, 초안 자동 생성을 지원합니다.
-- **로컬 하이브리드 RAG·기억·실시간 팩트체크:** 내 문서 폴더(`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, 코드/텍스트)를 로컬 색인해 의미+키워드 결합 검색으로 답변하고, 결과물에 대해 웹 근거 기반 주장별 팩트체크·교차 검증·오류 진단을 수행합니다.
+- **로컬 하이브리드 RAG·기억·실시간 팩트체크:** 내 문서 폴더(`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, 코드/텍스트)를 로컬 색인해 의미+키워드 결합 검색으로 답변하고, 결과물에 대해 웹 근거 기반 주장별 팩트체크·교차 검증·오류 진단을 수행합니다. 사실 확인은 AI가 따온 문장이 그 출처에 실제로 있는지 앱이 다시 확인하고, 없으면 '맞음'을 '확인 불가'로 내립니다. 견줄 출처가 없는 답은 확인하지 않았다고 적습니다.
 - **네이티브 문서 생성 & 보안 신뢰 경계:** 마크다운/표 출력을 실제 **Word(`.docx`), Excel(`.xlsx`), PowerPoint(`.pptx`), 한글(`.hwpx`), PDF, HTML, RTF**로 바로 내보내며, 외부 입력 오염 추적(Taint Tracking) 승인 게이트와 OS 사용자별 키 암호화(Windows DPAPI · macOS 키체인 · Linux 키링)·프로세스 트리 격리를 기본 탑재했습니다.
-- **캔버스 메모·텍스트·표·그림:** 캔버스를 우클릭해 메모지·텍스트 상자·표·그림을 놓습니다(캡처는 `Ctrl+V`로 붙여넣기). 메모지와 텍스트는 줄마다 왼쪽·가운데·오른쪽으로 정렬합니다(입력 중 위에 뜨는 도구 줄은 커서가 있는 줄이나 선택한 줄, 우클릭 메뉴는 글 전체). 표는 작은 스프레드시트처럼 고칩니다: 오른쪽 버튼으로 칸을 끌면 범위가 골라지면서 메뉴가 열려 바로 칸 합치기·줄마다 합치기·칸 나누기·칸별 맞춤(왼쪽/가운데/오른쪽)을 할 수 있고(칸에 입력 중이면 왼쪽 버튼으로 끌어도, 또는 Shift로도 범위를 고릅니다. 표를 옮길 때는 위쪽 띠를 끕니다), 엑셀과 복사·붙여넣기, 정렬·거르기, 칸 색, 합계·평균 줄, 경계 두 번 클릭으로 열 너비 맞추기, CSV·엑셀 파일 저장·가져오기(숫자는 엑셀이 더할 수 있는 값으로). 표를 노드의 프롬프트로 보내거나 AI 답의 표를 캔버스에 놓을 수 있고, 크게 축소한 채로 눌러도 그 항목만 원래 크기로 떠서 바로 입력합니다. 표·텍스트·메모지·그림은 저마다 하나의 노드처럼 오른쪽 가장자리의 동그라미를 끌어 프롬프트 노드에 연결합니다: 실행하면 표는 표로, 글은 글로, 그림은 이미지로 함께 전달되고, 내용을 고치면 다음 실행에 반영됩니다. 엑셀·CSV·글·그림 파일을 빈 캔버스에 놓으면 바로 연결할 수 있는 표·메모지·그림이 됩니다(한 표에 다 들어가지 않는 큰 파일은 데이터 분석 노드). 캔버스 전체는 PNG 그림으로 저장합니다.
-- **회사 양식 채우기:** 저장 노드에 회사의 Word·Excel 양식(`.docx`·`.dotx`·`.xlsx`·`.xltx`)을 붙이면 `{{이름}}` 자리에 답의 값을 넣은 새 파일을 만듭니다(양식 파일은 바뀌지 않습니다). `{{input}}`은 글 전체, `{{본문}}`은 JSON을 뺀 글, `{{고객.이름}}`은 JSON의 값, `{{표}}`는 답의 표이고, 행에 `{{#항목}}…{{/항목}}`을 쓰면 항목 수만큼 행을 넣습니다. 엑셀 수식은 옮겨 맞추고 결과를 다시 계산해 파일에 넣습니다. 노드 설정에서 양식의 자리와 채워지는지를 미리 보고, 자리에 맞는 JSON 추출 노드를 한 번에 넣을 수 있습니다.
+- **캔버스 메모·텍스트·표·그림:** 캔버스를 우클릭해 메모지·텍스트 상자·표·그림을 놓습니다(캡처는 `Ctrl+V`로 붙여넣기). 텍스트는 마크다운으로 보입니다: 제목·굵게·목록·체크 상자·표·링크·코드·인용을 쓴 대로 보여 주고, 글을 누르면 그 자리에 커서가 놓여 원문을 고칩니다(체크 상자는 누르면 켜지고 꺼지며, 링크는 브라우저로 엽니다. 메모지는 우클릭 메뉴의 '마크다운으로 보기'로 켭니다). 표의 행·열 수와 칸·글의 글자 수에는 제한이 없습니다. 메모지와 텍스트는 줄마다 왼쪽·가운데·오른쪽으로 정렬합니다(입력 중 위에 뜨는 도구 줄은 커서가 있는 줄이나 선택한 줄, 우클릭 메뉴는 글 전체). 표는 작은 스프레드시트처럼 고칩니다: 오른쪽 버튼으로 칸을 끌면 범위가 골라지면서 메뉴가 열려 바로 칸 합치기·줄마다 합치기·칸 나누기·칸별 맞춤(왼쪽/가운데/오른쪽)을 할 수 있고(칸에 입력 중이면 왼쪽 버튼으로 끌어도, 또는 Shift로도 범위를 고릅니다. 표를 옮길 때는 위쪽 띠를 끕니다), 엑셀과 복사·붙여넣기, 정렬·거르기, 칸 색, 합계·평균 줄, 경계 두 번 클릭으로 열 너비 맞추기, CSV·엑셀 파일 저장·가져오기(숫자는 엑셀이 더할 수 있는 값으로). 표를 노드의 프롬프트로 보내거나 AI 답의 표를 캔버스에 놓을 수 있고, 크게 축소한 채로 눌러도 그 항목만 원래 크기로 떠서 바로 입력합니다. 표·텍스트·메모지·그림은 저마다 하나의 노드처럼 오른쪽 가장자리의 동그라미를 끌어 프롬프트 노드에 연결합니다: 실행하면 표는 표로, 글은 글로, 그림은 이미지로 함께 전달되고, 내용을 고치면 다음 실행에 반영됩니다. 엑셀·CSV·글·그림 파일을 빈 캔버스에 놓으면 바로 연결할 수 있는 표·메모지·그림이 됩니다(2MB가 넘는 표 파일은 데이터 분석 노드). 캔버스 전체는 PNG 그림으로 저장합니다.
+- **평가 노드와 평가 스위트:** 평가 노드는 후보 답과 함께 그 노드가 받은 질문과 근거를 보고 채점합니다. 통과 점수에 못 미치면 카드와 상태줄에 알리고, '통과하지 못하면 여기서 멈춤'을 켜면 뒤 노드를 실행하지 않습니다. 평가 스위트는 숫자(오차 허용)·JSON 필수 항목·AI 채점을 포함한 검사로 데이터 파일의 행마다 답을 채점합니다.
+- **회사 양식 채우기:** 저장 노드에 회사의 Word·Excel 양식(`.docx`·`.dotx`·`.xlsx`·`.xltx`)을 붙이면 `{{이름}}` 자리에 답의 값을 넣은 새 파일을 만듭니다(양식 파일은 바뀌지 않습니다). `{{input}}`은 글 전체, `{{본문}}`은 JSON을 뺀 글, `{{고객.이름}}`은 JSON의 값, `{{표}}`는 답의 표이고, 행에 `{{#항목}}…{{/항목}}`을 쓰면 항목 수만큼 행을 넣습니다. 엑셀 수식은 옮겨 맞추고 결과를 다시 계산해 파일에 넣습니다. 노드 설정에서 양식의 자리와 채워지는지, 비는 자리가 몇 개인지를 미리 보고, 자리에 맞는 JSON 추출 노드를 한 번에 넣을 수 있습니다.
 - **답 고치기:** 카드의 답을 큰 창에서 고칩니다. 표는 칸 단위로 고치고, 저장한 파일을 Word·Excel에서 고쳤으면 다시 읽어 오고, 고칠 내용을 AI에 시킬 수 있습니다. 적용하면 뒤 노드만 다시 돌릴 수 있고, AI의 답은 '이전 출력'에 남습니다. 출력 한도에서 잘린 답은 표시되고, 끊긴 곳부터 이어서 받을 수 있습니다.
 - **샘플·보관함:** 저장해 둔 계획과 녹음으로 문서 만들기, 그리고 API 키 없이도 바로 돌아가는 예시 계획 11개(분기·승인·반복·기억)가 한 창에 있습니다.
 - **아이콘 레일 화면과 34개 언어:** 왼쪽 레일(실행·파일·노드·화면·설정)과 오른쪽 레일(결과·선택 노드·AI 분석·공유)이 기능을 카드·타일 페이지로 펼치고, 모든 기능 창이 같은 틀을 씁니다. 화면은 한국어·영어와 중국어(간체·번체)·일본어·스페인어·프랑스어·독일어·베트남어 등 34개 언어로 바꿀 수 있습니다(영어·한국어 외에는 기계 번역).
@@ -54,18 +55,21 @@
   - **MCP Client:** Connects to local `stdio` subprocesses and remote `Streamable HTTP` servers with support for stateless `_meta` requests, `initialize` fallback, server-initiated user elicitation (`askui`), and long-running MCP Tasks.
   - **Canvas as an MCP Server & Webhook:** Exposes `127.0.0.1` Bearer-authenticated MCP tools and `/hook` triggers (with `Origin` CSRF/DNS-rebinding protection) so external coding agents can inspect and run your canvas workflows.
 - **🛠️ Agent Skills (`agentskills.io` / `SKILL.md`):** Attach folder-based or MCP-served skills to nodes and agents with **SHA-256 full-manifest approval** (any modified file automatically invalidates approval), side-by-side **Skill A/B benchmarking**, automated `SKILL.md` drafting, blueprint expansion ("Spread into canvas"), and Claude code-execution sandbox skills.
-- **📚 Local Hybrid RAG, Canvas Memory & Grounded Live AI:** Index local folders (`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, Markdown, code) for hybrid semantic + lexical retrieval; persist cross-run key-value `Canvas Memory`; run web- and memory-grounded **Fact Checks**, **Dual-AI Cross-Checks**, **Executive Reports**, **Error Diagnoses**, and **Run-to-Run Diffs** on live outputs.
+- **📚 Local Hybrid RAG, Canvas Memory & Grounded Live AI:** Index local folders (`.docx`, `.xlsx`, `.pptx`, `.hwpx`, `.pdf`, Markdown, code) for hybrid semantic + lexical retrieval; persist cross-run key-value `Canvas Memory`; run web- and memory-grounded **Fact Checks**, **Dual-AI Cross-Checks** (you pick the second AI), **Executive Reports**, **Error Diagnoses**, and **Run-to-Run Diffs** on live outputs. Results too long for one call are read in parts when you ask for it, the pictures in them can be looked at too, and report charts draw losses below zero and many months as a line.
 - **📄 Native Office, Hanword (`.hwpx`) & PDF Generation:** Convert markdown, tables, or JSON directly into styled **Word (`.docx`)**, **Excel (`.xlsx`)**, **PowerPoint (`.pptx`)**, **Korean Hanword (`.hwpx`, KS X 6101)**, **PDF**, **HTML** (CSP-locked), **RTF**, **CSV/TSV**, and **JSON**, complete with a visual **Report Designer**. Slides carry real tables and lists.
 - **🧾 Your Company's Word & Excel Forms:** Give a save node a form of your own (`.docx`, `.dotx`, `.xlsx`, `.xltx`) and it saves a filled copy; the form itself is never written to. `{{input}}` is the whole text, `{{body}}` the text without its JSON, `{{customer.name}}` a value of the JSON in it and `{{table}}` its table; a row holding `{{#items}}…{{/items}}` is made once per item, with rows put in where the form has too few. Formulas, names, print areas and charts move along, and the totals are worked out again and kept in the file, so a viewer that does not calculate shows them too. The inspector lists the form's placeholders, says whether the text coming in fills them, and adds a JSON extraction node for them (its fields may be lists: `items[].name`).
 - **✏️ Answers You Can Correct:** Open an answer in the editor to change its text or its tables cell by cell, read a saved file back after changing it in Word or Excel, or ask the AI for the change. Apply it and run only the nodes after it; the AI's own answer stays as the previous output. An answer cut off at the output limit says so and can be gone on with from where it stops.
 - **🧭 Samples & Library:** Plans you saved, a document from a recording, and 11 built-in plans (branching, approval, loops, memory) start from an example input and run on the offline Mock provider (one of them searches the web).
-- **🧪 Local Evaluation Suites, Semantic Versioning & FinOps:** Run dataset-driven regression suites (`{{var.column}}` bindings, deterministic assertions + LLM judge grading), compare run-semantic canvas snapshots, estimate batch token costs upfront, enforce hard USD budget caps, submit 50%-off provider Batch API jobs, and configure escalating model fallback chains.
+- **🧪 Local Evaluation Suites, Semantic Versioning & FinOps:** Run dataset-driven regression suites (`{{var.column}}` bindings, deterministic assertions — text, numbers with a tolerance, required JSON fields — and grading by AI), compare run-semantic canvas snapshots, estimate batch token costs upfront, enforce hard USD budget caps, submit 50%-off provider Batch API jobs, and configure escalating model fallback chains.
 - **🛡️ Taint-Tracked Security & Accessibility:** **Windows DPAPI**, the **macOS Keychain** or the **Linux keyring** encrypts saved secrets per OS user (or keep keys strictly in volatile RAM); untrusted canvases and external web/file inputs are **taint-tracked** and pause for explicit human approval before any side-effect node (`Http`, `Notify`, `FileWrite`, `SystemWrite`, `Python`); child processes end with their whole tree (**Windows Job Objects**, process groups on macOS and Linux); **54 themes** (20 of them **gradient designs** with white icons), a **UI in 34 languages**, and **AccessKit** screen-reader support come built in.
 - **🧭 Icon Rails & Feature Pages:** A left rail (Run, File, Node, View, Settings) and a right rail (Results, Selected node, AI analysis, Share) open each function as a page of cards and tiles beside the canvas; pressing the open icon again folds the page away. Every feature window shares one frame (painted icon header, weighted footer buttons, one Esc/close registry), and narrow windows give room to the canvas first.
 - **🖼️ Node Views, Symbols & Free Sizing:** Show a node as the whole card, its prompt only, a picture card, or a bare image without a frame. Every node kind has its own symbol; pick another of 36, use your own image, and write a caption under it. Its name stands above it. Nodes resize by their edges and corner at any zoom, with no upper limit.
-- **🗒️ Notes, Text Boxes, Tables & Pictures on the Canvas:** Right-click the canvas to place a sticky note, a text box, a table or a picture (paste a screenshot with `Ctrl+V`). Align a note or a text box line by line, left, center or right: the bar above it while you type puts the line with the cursor or the selected lines on that side, and its right-click menu the whole text. Tables edit like a small spreadsheet: drag with the right button to pick a range and get its menu (join, join row by row, split, align), or pick with Shift; copy and paste with Excel, sort and filter rows, colour cells, add a sum or average row, double-click a column edge to fit its words, and save to or open CSV and Excel files (numbers go in as values Excel adds up, shown as they were typed). Drag the dot at the side of a table, text, note or picture onto a node to send what it holds with the prompt; an Excel, CSV, text or picture file dropped on the empty canvas becomes one, ready to link. A table can also become a node's prompt, and the table in an AI answer can be placed on the canvas. Zoomed far out, a click on a note or table lifts it to full size to type in. The canvas itself saves as one PNG picture.
+- **🗒️ Notes, Text Boxes, Tables & Pictures on the Canvas:** Right-click the canvas to place a sticky note, a text box, a table or a picture (paste a screenshot with `Ctrl+V`). Align a note or a text box line by line, left, center or right: the bar above it while you type puts the line with the cursor or the selected lines on that side, and its right-click menu the whole text. Tables edit like a small spreadsheet: drag with the right button to pick a range and get its menu (join, join row by row, split, align), or pick with Shift; copy and paste with Excel, sort rows, filter them by several values, colour cells, add a sum or average row, double-click a column edge to fit its words, keep the header in sight while a long table is scrolled, and save to or open CSV and Excel files (numbers go in as values Excel adds up, shown as they were typed). Drag the dot at the side of a table, text, note or picture onto a node to send what it holds with the prompt; an Excel, CSV, text or picture file dropped on the empty canvas becomes one, ready to link. Cells copied from a spreadsheet become a table when pasted on the empty canvas. Notes, tables and pictures are picked, moved, copied and deleted together with nodes. A table can also become a node's prompt, and the table in an AI answer can be placed on the canvas. Zoomed far out, a click on a note or table lifts it to full size to type in. The canvas itself saves as one PNG picture.
 - **⚡ Keyboard-Driven Canvas:** A searchable command palette, leader-key sequences, letter hints that jump to a card, and a shortcut editor to rebind commands.
-- **🔎 Find a Result:** Search the results page by title or answer, with the words marked, and double-click an answer to open it in its own window. A run that calls a paid model for 200 nodes or more asks first.
+- **🔎 Find a Result:** Search the results page or the canvas by title or answer, with the words marked, and double-click an answer to open it in its own window. The run history is searched too, and can show the failed runs only.
+- **📈 Big Runs Without Surprises:** A run that calls a paid model for 200 nodes or more asks first: how much, how long at the number of calls it makes at once, and a button each for more at once and for the half-price batch. The expected cost follows how short an answer the prompt asks for, and while it runs the page shows what is still to come, worked out from the nodes that ended.
+- **🔢 Only What Was Asked For:** A prompt that asks for a number only or for JSON only passes just that on to the next node: working steps and ```` ``` ```` marks around it are taken off, and one press shows the answer as the AI wrote it. Where it is not clear what the answer is, nothing is touched.
+- **📂 Recent Files & Recovery Copies:** The File page lists the canvases you worked on last and the copies the app kept before a risky step. A canvas exports as one `.zip` with its pictures, sounds and attachments and opens again from it on another PC. On Windows the app can open `.symphony` files by double-click and start with Windows (both off at first), and it says so when a scheduled run passed while it was closed.
 - **📤 Sharing & Image Export:** Share results to X and LinkedIn as well as by email or clipboard, and save the results as one PNG picture.
 - **🌐 34 UI Languages:** Korean, English, Simplified and Traditional Chinese, Japanese, Spanish, French, German, Portuguese, Russian, Italian, Turkish, Vietnamese, Indonesian, Malay, Polish, Ukrainian, Dutch, Filipino, Swahili, Romanian, Czech, Greek, Hungarian, Swedish, Uzbek, Azerbaijani, Danish, Finnish, Norwegian, Slovak, Bulgarian, Croatian and Serbian. The first run follows the system language; each language draws with a system font that has its script (Chinese and Japanese with their own Han shapes). Languages other than Korean and English are machine translations, checked for every key, placeholder and line break; corrections are welcome.
 
@@ -175,12 +179,14 @@ A paid request whose answer was lost is not sent again by itself, since it may h
 - **DuckDuckGo** gets the searches when no search API is chosen. It has no official API: its results page is read, so keep it to light personal use and pick a search API with a key for work or many searches.
 - **Gemini on a free-tier key:** Google may use what you send to improve its products, and people may read it. Leave personal or secret information out.
 - **The AI assistant** sends your message to the AI picked in its window, with the list of nodes, the texts of the nodes it is about and, unless you switch that off, their latest results. Results made by Ollama on your PC are not sent to another company's AI. The line under the input says what goes where.
+- **An agent's MCP tools** that delete or change things are off until you allow them, and then it asks you before each call; you can choose "Use freely", "Ask first" or "Do not use" for every tool. An MCP server started on your PC does not get the API keys in your environment variables unless you pick them for it (a key its own arguments name is passed).
 - **GitHub** is asked for the newest version number only when you press **Check for a new version** in **Settings → About**, or once a day if you switch that on there. Nothing about your PC goes with it. On Windows, **Get and apply new versions automatically** (off at first) also fetches the new version from this project's releases, checks its SHA-256 against the one GitHub gives, and puts it in place as you close the app; on macOS and Linux the download page is opened.
 - **Your own mail** carries what you write under **Settings → About → Send feedback to the developer**: the app only opens a draft with your words, the app version and the name of the operating system.
 - Answers grounded with **Google Search** (Gemini) carry Google's Search suggestions, which must stay with the answer where you show it. Results from the **Brave Search API** are not cached; its terms do not allow storing them or training AI models on them, so use another search for results that you keep in a canvas.
 - **Serper** is not affiliated with Google. It collects Google's search results; the rights in what is found belong to those sites.
 - **ElevenLabs:** voices made on its free plan may not be used commercially.
 - The text of the web pages that an AI analysis or report read is dropped once the answer is written. Only the titles and addresses of its sources are saved with the canvas.
+- AI analysis begins anew each time: starting the app or running everything by hand clears the answers before it, and no record of them is kept. Pinned answers stay until **New**. A canvas exported for sharing carries no passages of your documents or memory.
 
 ---
 
@@ -254,6 +260,7 @@ Press the round button at the bottom right of the canvas or `Ctrl+J`, and write 
 | "Have this node answer as a table" (with a node selected) | It changes that node's prompt and shows the lines that changed. |
 | "Find out why nodes failed and fix them" | It reads the errors and results and fixes what the canvas can fix. |
 | "Set `client` to ACME and run it" | It sets the run variable and offers a run button with the number of nodes and the expected cost. |
+| "Put these prices in a table" / "Correct the memo" | It makes notes and tables on the canvas and rewrites one it has read in full. |
 | "Switch to a dark theme" / "Where do I add an MCP server?" | It changes the setting or opens the page. |
 
 - **Every answer lists what it changed.** **Undo** under the answer takes all of it back in one step, and `Ctrl+Z` works as always.
@@ -323,7 +330,7 @@ Press **`F1`** anytime in the app to open the complete shortcut reference, where
 
 ---
 
-## 📁 7. Project Structure (119 Modules)
+## 📁 7. Project Structure (135 Modules)
 
 ```text
 src/
@@ -331,6 +338,10 @@ src/
 ├── instance.rs      One running copy per save file (named mutex on Windows, file lock elsewhere)
 ├── newer.rs         Whether a newer version was released (asked only when you want it)
 ├── selfupdate.rs   Taking a new version in as the app closes (Windows, off at first)
+├── recent.rs        Recent files, recovery copies, missed scheduled runs, files opened from outside
+├── shellreg.rs      The `.symphony` file type and the start with Windows (per user, off at first)
+├── bundle.rs        A canvas with its pictures, sounds and attachments as one `.zip`
+├── closing.rs      Saves as the app or Windows ends, and what the next start makes of a crash
 ├── winkeep.rs       The window's size and place from one start to the next
 ├── app.rs           Frame update loop (background logic + UI pass), shortcuts, save hooks
 ├── frame.rs         One frame's UI pass: the panels, the canvas and the windows over it
@@ -340,6 +351,7 @@ src/
 ├── phrases.rs       Ready sentences for a prompt, and earlier modes turned into plain cards
 ├── cards.rs         Immediate-mode canvas, node cards, ports, links, groups, minimap
 ├── cardparts.rs     The parts of a card's body
+├── picked.rs       Notes, tables and pictures picked, moved, copied and deleted together with nodes
 ├── nodeopts.rs      A node's options, drawn the same on the card and in the inspector
 ├── assist.rs        AI assistant: what the model is told, and its changes checked & applied
 ├── assistui.rs      The assistant's button, conversation widget and window
@@ -351,6 +363,7 @@ src/
 ├── canvasshot.rs    The canvas saved as one picture, drawn without its overlays
 ├── menupage.rs      Left icon rail & feature pages (run, file, node, view, settings)
 ├── rightpage.rs     Right icon rail & pages (results, selected node, AI analysis, share)
+├── aside.rs        Threads for work beside the window, told when the PC has no room for one
 ├── gui.rs           Shared painted icons, cards, tiles, rows & the feature-window shell
 ├── winreg.rs        Registry of every feature window (kind, Esc rule, open & close)
 ├── editwin.rs       The window an answer is corrected in (text, tables, files, AI)
@@ -359,10 +372,12 @@ src/
 ├── panels.rs        Settings, About, Third-Party Notices viewer, samples & plans, tool modals
 ├── run.rs           Multi-threaded job execution (LLM, Agent, MCP, Python, Web, RAG)
 ├── runctl.rs        Retries, fingerprint reuse cache, run history/resume, file watcher
+├── retry.rs        Which errors a call is tried again after, and how long it waits
 ├── runui.rs         Run variables, run history, budget/policy & interrupted-run dialogs
 ├── sched.rs         Pure concurrency-bounded DAG execution state machine
 ├── flow.rs          Calls & spending counted for a canvas and its sub-canvases together
 ├── ahead.rs         Before a run: missing keys and what its paid calls will take
+├── shape.rs        A number or JSON asked for alone, kept without what is around it
 ├── aimark.rs        "AI-generated" in the properties of files an AI made
 ├── schedule.rs      One-time, daily, and interval batch/per-node schedulers
 ├── llm.rs           Unified client for Mock, Claude, OpenAI, Gemini, DeepSeek, Meta, Gnani, Ollama
@@ -374,6 +389,7 @@ src/
 ├── voice.rs         Audio nodes read by Gemini or ElevenLabs, in one voice or as a talk of two
 ├── speech_ui.rs     Speech and picture settings and node controls
 ├── pricing.rs       Dated token pricing table (USD / 1M tokens) for transparent estimates
+├── modelpick.rs    Models installed in Ollama to pick from, and prices typed in by hand
 ├── estimate.rs      Pre-run token & cost estimator across linked chains and maps
 ├── agent.rs         Autonomous multi-turn tool-calling agent loop (native & JSON modes)
 ├── mcp.rs           MCP client (stdio & Streamable HTTP; 2026-07-28 stateless & legacy)
@@ -383,6 +399,7 @@ src/
 ├── skills.rs        Agent Skills (`SKILL.md`) parser, SHA-256 manifest verifier & rules
 ├── skillapp.rs      Skill discovery, approvals, A/B benchmarking, drafting & Claude upload
 ├── samples.rs       Plans that ship with the app
+├── assistnotes.rs  The notes and tables the assistant reads, makes and rewrites
 ├── blueprint.rs     Natural-language-to-DAG planner, multi-part generator & auto-repair
 ├── subcanvas.rs     Nested saved-canvas execution engine
 ├── knowledge.rs     Local document chunker, embedder & hybrid semantic+lexical index
@@ -401,12 +418,20 @@ src/
 ├── web.rs           Search APIs (Brave, Tavily, Serper, DeepSeek, DDG) & SSRF-safe crawler
 ├── liveai.rs        Grounded AI over live outputs (Fact Check, Dual-AI, Report, Diagnosis)
 ├── liveground.rs    Source policies, domain caps, claim extraction & deterministic checks
-├── evals.rs         Dataset-driven Evaluation Suites & deterministic/judge grading
+├── liveparts.rs    Results too long for one call, read in parts
+├── factcheck.rs     A fact check's verdicts: quotes held against the sources, counts, table
+├── figures.rs       Totals, shares, changes and date order of a result, recalculated by the app
+├── charts.rs        Bar & line charts of a report, drawn only from numbers the app finds in the text
+├── review.rs        A report read again by an AI and put right, each point checked by the app
+├── research.rs      One more search for the figures a decision rests on
+├── checked.rs       What a judge is given to grade by, and what a card says of its answer
+├── evals.rs         Dataset-driven Evaluation Suites: deterministic checks & grading by AI
 ├── versions.rs      Run-semantic canvas snapshots & structural diff engine
 ├── suiteapp.rs      UI & runner for Evaluation Suites and Canvas Version History
 ├── dataprof.rs      Local tabular statistics profiler (CSV, TSV, XLSX, JSON, Markdown)
 ├── exec.rs          Pure text/data flow engines (Extract, Template, Merge, Regex, Judge)
 ├── attach.rs        Node file attachments (Office, HWPX, code, vision images, PDFs)
+├── photo.rs        Pictures turned upright and made small enough to send, iPhone HEIC included
 ├── pdftext.rs       Fault-isolated child-process PDF text extractor
 ├── formfill.rs      Company Word & Excel forms filled in: placeholders, lists, tables
 ├── formsheet.rs     Excel forms: rows put in, references moved, formats & headers
@@ -420,6 +445,8 @@ src/
 ├── media.rs         Offline speech synthesis (Windows, macOS, Linux) & saved media files
 ├── picture.rs       Image nodes: Pollinations.ai, Gemini and OpenAI
 ├── nodeimage.rs     Off-thread image decoding & GPU texture upload cache
+├── mdtext.rs        Markdown drawn on the canvas for text boxes and memos
+├── tabledata.rs     Canvas tables of any size, shared until changed
 ├── tidy.rs          Finds made pictures & sounds nothing uses, for the recycle bin
 ├── alarm.rs         Non-blocking Telegram, Discord & WhatsApp completion notifications
 ├── share.rs         Email, social, messenger & clipboard sharing helpers
@@ -448,11 +475,11 @@ src/
 
 ## 🛠️ 8. Development & Quality Assurance
 
-Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **2,446 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
+Symphony Canvas enforces strict zero-warning static analysis, complete translation key coverage in all 34 languages, Windows, macOS and Ubuntu font glyph coverage, and **2,739 automated tests** (including **60,000 randomized property/QC scenarios** across `usability.rs` and `qc.rs`):
 
 ```powershell
 cargo c                                  # Fast typecheck across all targets (alias)
-cargo t                                  # Full test suite (2,446 unit + usability + QC tests)
+cargo t                                  # Full test suite (2,739 unit + usability + QC tests)
 cargo t -- qc_                           # Run 40k randomized QC suites only
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
@@ -461,7 +488,7 @@ cargo run --profile fast                 # Release-optimized build without LTO f
 
 On a Windows PC with Microsoft Office, `powershell -File packaging/windows/check_office.ps1` fills forms made by Excel and Word, opens the results in the real programs and compares every kept total with Excel's own.
 
-`packaging/windows/setup.iss` builds the Windows setup program with [Inno Setup 6](https://jrsoftware.org/isinfo.php), and `packaging/windows/check_setup.ps1` installs it into a temporary folder, checks the files, the Start menu entry and the version, and removes it again. The release workflow runs both.
+`packaging/windows/setup.iss` builds the Windows setup program with [Inno Setup 6](https://jrsoftware.org/isinfo.php), and `packaging/windows/check_setup.ps1` installs it into a temporary folder, checks the files, the Start menu entry and the version, and removes it again with what the app told Windows (the file type and the start with Windows). The release workflow runs both.
 
 ---
 

@@ -180,6 +180,8 @@ pub(crate) enum NodeAction {
     ReadBack,
     /// The hand-corrected output a run replaced goes back in.
     PutBackEdit,
+    /// All the AI wrote goes back in, where only a number or JSON of it was kept.
+    PutBackWhole,
     /// The rest of a cut answer: asked for, or no longer.
     WriteOn(bool),
     Video(crate::webvideo_ui::Act),
@@ -664,6 +666,15 @@ pub(crate) fn outcome(lang: Lang, output: &str) -> Outcome {
         Some(crate::node::FailMark::Cancelled) => Outcome::NotRun(t(lang, "취소됨")),
         _ => Outcome::Done,
     }
+}
+
+/// Whether `node` did not end well: an error, a skip, a rejection, or a list some of whose
+/// items failed (its other answers stand, and nothing told of the ones that do not).
+pub(crate) fn went_wrong(lang: Lang, node: &crate::node::PromptNode) -> bool {
+    matches!(
+        outcome(lang, &node.output),
+        Outcome::Error | Outcome::NotRun(_)
+    ) || crate::checked::map_failures(node).is_some()
 }
 
 /// A group's title bar, painted after the links so no line runs through its name.
@@ -1594,6 +1605,22 @@ fn paint_note_picture(
     }
 }
 
+/// Room for a note's words on its paper: where they go on past its edge they fade into that
+/// colour (the window's own, dark on a light memo in a dark theme, was a black band). With no
+/// paper they are cut there: a band of any one colour shows on a canvas that has several.
+fn on_paper(ui: &mut egui::Ui, body: egui::Rect, paper: Option<Color32>) -> egui::Ui {
+    let frame = egui::Frame::new().fill(paper.unwrap_or(Color32::TRANSPARENT));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(body)
+            .ui_stack_info(egui::UiStackInfo::default().with_frame(frame)),
+    );
+    if paper.is_none() {
+        child.spacing_mut().scroll.fade.strength = 0.0;
+    }
+    child
+}
+
 /// A menu item that shows whether it is on.
 pub(crate) fn menu_check(ui: &mut egui::Ui, on: bool, label: &str) -> bool {
     let clicked = ui.add(egui::Button::selectable(on, label)).clicked();
@@ -1657,6 +1684,32 @@ fn table_size_picker(ui: &mut egui::Ui, lang: Lang) -> Option<[usize; 2]> {
     resp.clicked()
         .then(|| resp.interact_pointer_pos().map(under))
         .flatten()
+}
+
+/// Under the grid of sizes, any other size: columns and rows typed in.
+fn table_size_typed(ui: &mut egui::Ui, lang: Lang) -> Option<[usize; 2]> {
+    /// An empty table of more cells than this would only fill the disk.
+    const MOST: usize = 5_000_000;
+    let kept = Id::unique("table-size-typed");
+    let mut size = ui
+        .data(|d| d.get_temp::<[usize; 2]>(kept))
+        .unwrap_or([10, 20]);
+    let mut made = false;
+    ui.horizontal(|ui| {
+        for (i, what) in ["열", "행"].into_iter().enumerate() {
+            let label = ui.label(t(lang, what));
+            let most = MOST / size[1 - i].max(1);
+            ui.add(
+                egui::DragValue::new(&mut size[i])
+                    .range(1..=most)
+                    .speed(0.2),
+            )
+            .labelled_by(label.id);
+        }
+        made = ui.button(t(lang, "추가")).clicked();
+    });
+    ui.data_mut(|d| d.insert_temp(kept, size));
+    made.then_some(size)
 }
 
 /// A menu button with its shortcut on the right. Closes the menu when clicked.
@@ -2450,6 +2503,7 @@ impl App {
         let pal = palette(self.config.theme);
         // One row: the schedule's state (the next run and how long to it), which opens the
         // editor under it.
+        self.missed_row(ui, &pal);
         let sched = &self.config.schedule;
         let state = match (sched.enabled, sched.next_due(now)) {
             (true, Some(due)) => t(lang, "다음 {at} · {left}")
@@ -2802,6 +2856,7 @@ impl App {
             if bar_resp.left_drag_started() {
                 gesture_undo = true;
                 let members = self.group_members(g.id);
+                let notes = self.group_notes(g.id);
                 let nested: Vec<usize> = self
                     .groups
                     .iter()
@@ -2810,6 +2865,7 @@ impl App {
                     .collect();
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(Id::unique(("group-members", g.id)), members);
+                    d.insert_temp(Id::unique(("group-notes", g.id)), notes);
                     d.insert_temp(Id::unique(("group-nested", g.id)), nested);
                 });
             }
@@ -2950,6 +3006,14 @@ impl App {
                 n.pos[0] += step[0];
                 n.pos[1] += step[1];
             }
+            let notes: Vec<usize> = ui
+                .ctx()
+                .data(|m| m.get_temp(Id::unique(("group-notes", gid))))
+                .unwrap_or_default();
+            for n in self.notes.iter_mut().filter(|n| notes.contains(&n.id)) {
+                n.pos[0] += step[0];
+                n.pos[1] += step[1];
+            }
             self.dirty = true;
         }
         for (gid, d) in resizes {
@@ -3002,6 +3066,11 @@ impl App {
                 d.remove::<egui::text_edit::TextEditState>(Id::unique(("note-text", id)))
             });
         }
+        // The words of notes taken away are not kept.
+        if self.note_md.len() > self.notes.len() {
+            let there: std::collections::HashSet<usize> = self.notes.iter().map(|n| n.id).collect();
+            self.note_md.retain(|id, _| there.contains(id));
+        }
         if self.notes.is_empty() {
             return;
         }
@@ -3019,6 +3088,10 @@ impl App {
             Format(usize),
             /// Text and memos: the side their lines sit on.
             Align(usize, crate::node::TextAlign),
+            /// Text and memos: shown as Markdown, or as typed.
+            Markdown(usize, bool),
+            /// A box in a note's words is ticked (where it is in the text).
+            Tick(usize, usize),
             /// A picture note: pick another picture.
             Replace(usize),
             /// A picture note: its picture's shape again (the picture's pixels).
@@ -3066,22 +3139,21 @@ impl App {
             let ui_z = z.clamp(crate::node::LAYOUT_ZOOM_FLOOR, 2.5);
             let is_image = image.is_some();
             let (is_table, is_text) = (self.notes[idx].is_table(), self.notes[idx].is_text_box());
-            let table_info = self.notes[idx]
-                .table
-                .as_ref()
-                .filter(|_| is_table)
-                .map(|t| {
-                    // From the header: the cell being typed in, else the last cell.
-                    let cell = self.note_cell.filter(|c| c.0 == id).map_or(
-                        [t.rows.len().saturating_sub(1), t.cols().saturating_sub(1)],
-                        |(_, r, c)| [r, c],
-                    );
-                    let picked = self
-                        .table_sel
-                        .filter(|s| s.id == id)
-                        .map(|s| t.span(s.a, s.b));
-                    TableMenuInfo::of(t, cell, picked, self.one_selected_title())
-                });
+            let table = self.notes[idx].table.clone().filter(|_| is_table);
+            // Worked out while its menu is open: every table's was, every frame.
+            let picked_in = self.table_sel;
+            let worked_in = is_table.then(|| self.table_worked_in(id)).flatten();
+            let one_title = is_table.then(|| self.one_selected_title()).flatten();
+            let table_info = move || {
+                let t = table.as_ref()?;
+                // From the header: the cells picked or the one typed in, else the last cell.
+                let cell = worked_in.map_or(
+                    [t.rows.len().saturating_sub(1), t.cols().saturating_sub(1)],
+                    |(_, first)| first,
+                );
+                let picked = picked_in.filter(|s| s.id == id).map(|s| t.span(s.a, s.b));
+                Some(TableMenuInfo::of(t, cell, picked, one_title.clone()))
+            };
             if !clip.intersects(r) {
                 // Cells picked in a table that went off the screen are let go: Delete and
                 // letters meant for what is on it went into them (12-22, L6).
@@ -3205,6 +3277,45 @@ impl App {
             if head_resp.left_dragged() && self.linking.is_none() {
                 moves.push((id, head_resp.drag_delta()));
             }
+            let pad = if is_image {
+                crate::node::IMAGE_PAD * ui_z
+            } else if is_table {
+                crate::node::TABLE_PAD * ui_z
+            } else {
+                6.0 * ui_z
+            };
+            let body = egui::Rect::from_min_max(
+                egui::pos2(r.min.x + pad, head.max.y + pad * 0.5),
+                egui::pos2(r.max.x - pad, r.max.y - pad),
+            );
+            let roomy =
+                z >= crate::node::LAYOUT_ZOOM_FLOOR && body.width() > 20.0 && body.height() > 10.0;
+            // Words written in Markdown are shown as such until they are typed in (or their
+            // format is being set: what is selected is seen).
+            let field = Id::unique(("note-text", id));
+            let typed_in = self.note_focus == Some(id)
+                || self.note_bar == Some(id)
+                || self.memo_format == Some(crate::memofont::MemoTarget::Note(id))
+                || ui.memory(|m| m.has_focus(field));
+            let mut words = None;
+            if roomy && !typed_in && self.notes[idx].shows_markdown() {
+                let mut shown = self.note_md.remove(&id).unwrap_or_default();
+                shown.set(&self.notes[idx].text);
+                if shown.is_blank() {
+                    self.note_md.insert(id, shown);
+                } else {
+                    let resp = ui.interact(
+                        body.intersect(hit),
+                        Id::unique(("note-body", id)),
+                        Sense::click_and_drag(),
+                    );
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Label, true, shown.plain())
+                    });
+                    words = Some((shown, resp));
+                }
+            }
+            let as_markdown = self.notes[idx].shows_markdown();
             let whole = {
                 let style = &self.notes[idx].style;
                 style.lines.is_empty().then_some(style.align)
@@ -3219,10 +3330,21 @@ impl App {
                     }
                 });
             };
+            let markdown_row = |ui: &mut egui::Ui, acts: &mut Vec<NoteAct>| {
+                if menu_check(ui, as_markdown, t(lang, "마크다운으로 보기")) {
+                    acts.push(NoteAct::Markdown(id, !as_markdown));
+                }
+            };
             if !self.right_click_spent {
-                head_resp.context_menu(|ui| {
+                // Words shown as Markdown are no text field with a menu of its own.
+                let menu_on = match &words {
+                    Some((_, resp)) => head_resp.union(resp.clone()),
+                    None => head_resp.clone(),
+                };
+                menu_on.context_menu(|ui| {
                     if is_text {
                         align_row(ui, &mut acts);
+                        markdown_row(ui, &mut acts);
                         if menu_item(ui, true, t(lang, "글자 서식"), "") {
                             acts.push(NoteAct::Format(id));
                         }
@@ -3260,8 +3382,8 @@ impl App {
                             }
                         }
                     });
-                    if let Some(info) = &table_info {
-                        if let Some(pick) = table_menu(ui, lang, info) {
+                    if let Some(info) = table_info() {
+                        if let Some(pick) = table_menu(ui, lang, &info) {
                             acts.push(table_act(id, pick, None));
                         }
                         return;
@@ -3286,6 +3408,7 @@ impl App {
                         return;
                     }
                     align_row(ui, &mut acts);
+                    markdown_row(ui, &mut acts);
                     if menu_item(ui, true, t(lang, "글자 서식"), "") {
                         acts.push(NoteAct::Format(id));
                     }
@@ -3330,17 +3453,6 @@ impl App {
                     acts.push(NoteAct::Format(id));
                 }
             }
-            let pad = if is_image {
-                crate::node::IMAGE_PAD * ui_z
-            } else if is_table {
-                crate::node::TABLE_PAD * ui_z
-            } else {
-                6.0 * ui_z
-            };
-            let body = egui::Rect::from_min_max(
-                egui::pos2(r.min.x + pad, head.max.y + pad * 0.5),
-                egui::pos2(r.max.x - pad, r.max.y - pad),
-            );
             if is_image {
                 if body.width() > 1.0 && body.height() > 1.0 {
                     paint_note_picture(ui, lang, picture.as_ref(), body, clip);
@@ -3359,18 +3471,102 @@ impl App {
                 {
                     moves.push((id, d));
                 }
-            } else if z >= crate::node::LAYOUT_ZOOM_FLOOR
-                && body.width() > 20.0
-                && body.height() > 10.0
-            {
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+            } else if let Some((mut shown, resp)) = words {
+                let mut child = on_paper(ui, body, (!is_text).then_some(fill));
+                child.set_clip_rect(body.intersect(clip).intersect(hit));
+                let look = self.markdown_look(ui.ctx(), idx, ui_z, text_ink, fill);
+                let over = resp.hovered() || resp.clicked();
+                let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+                let scroll = egui::ScrollArea::vertical()
+                    .id_salt(("note-scroll", id))
+                    .auto_shrink([false, false])
+                    .max_height(body.height())
+                    // A drag moves the note.
+                    .scroll_source(egui::scroll_area::ScrollSource {
+                        drag: egui::scroll_area::DragScroll::Never,
+                        ..Default::default()
+                    })
+                    .show_viewport(&mut child, |ui, view| {
+                        let room = ui.available_width() - 8.0;
+                        let look = crate::mdtext::Look {
+                            width: room,
+                            ..look
+                        };
+                        let out = shown.show(ui, view, &look, pointer.filter(|_| over));
+                        if out.shift != 0.0 {
+                            ui.scroll_with_delta_animation(
+                                egui::vec2(0.0, -out.shift),
+                                egui::style::ScrollAnimation::none(),
+                            );
+                        }
+                        out.spot
+                    });
+                if scroll.content_size.y > scroll.inner_rect.height() + 0.5 {
+                    let r = scroll.inner_rect;
+                    self.note_zones.push([r.min.x, r.min.y, r.max.x, r.max.y]);
+                }
+                let spot = scroll.inner.unwrap_or_default();
+                let mut cursor = egui::CursorIcon::Text;
+                if spot.link.is_some() || spot.check.is_some() {
+                    cursor = egui::CursorIcon::PointingHand;
+                }
+                if resp.left_dragged() {
+                    cursor = egui::CursorIcon::Grabbing;
+                }
+                if resp.hovered() || resp.left_dragged() {
+                    ui.ctx().set_cursor_icon(cursor);
+                }
+                if let Some(link) = &spot.link
+                    && resp.hovered()
+                {
+                    resp.clone().on_hover_text_at_pointer(link.as_ref());
+                }
+                undo |= resp.left_drag_started();
+                if resp.left_drag_started() && !typing && self.linking.is_none() {
+                    pick = Some(id);
+                }
+                if resp.left_dragged() && self.linking.is_none() {
+                    moves.push((id, resp.drag_delta()));
+                }
+                if resp.clicked() && self.linking.is_none() && ui.input(|i| i.modifiers.shift) {
+                    pick = Some(id);
+                } else if resp.clicked() && self.linking.is_none() {
+                    let text = &self.notes[idx].text;
+                    match (pointer.filter(|_| over), &spot.check, &spot.link) {
+                        (Some(_), Some(at), _) => acts.push(NoteAct::Tick(id, *at)),
+                        (Some(_), _, Some(link)) => {
+                            crate::gui::open_external(link.as_ref());
+                        }
+                        (at, ..) => {
+                            // With the keyboard, at the end, as in any box stepped into.
+                            self.note_caret = at.map(|p| {
+                                let to = spot.at.min(text.len());
+                                (id, text[..to].chars().count(), p.y)
+                            });
+                            self.note_focus = Some(id);
+                            self.note_focus_wait = 0;
+                        }
+                    }
+                }
+                self.note_md.insert(id, shown);
+            } else if roomy {
+                let mut child = on_paper(ui, body, (!is_text).then_some(fill));
                 child.set_clip_rect(body.intersect(clip).intersect(hit));
                 // A new note may reuse the id of a deleted one: its text history goes too.
                 // Without it the cursor starts after the words (a note clicked zoomed out).
+                let mut caret_y = None;
                 if self.note_focus == Some(id) {
-                    ui.ctx().data_mut(|d| {
-                        d.remove::<egui::text_edit::TextEditState>(Id::unique(("note-text", id)))
-                    });
+                    ui.ctx()
+                        .data_mut(|d| d.remove::<egui::text_edit::TextEditState>(field));
+                    // A click in words shown as Markdown: the cursor where it was made.
+                    if let Some((_, at, y)) = self.note_caret.take().filter(|c| c.0 == id) {
+                        let mut state = egui::text_edit::TextEditState::default();
+                        let at = egui::text::CCursor::new(at);
+                        let at = egui::text::CCursorRange::one(at);
+                        state.cursor.set_char_range(Some(at));
+                        state.store(ui.ctx(), field);
+                        caret_y = Some((at, y));
+                    }
                 }
                 let style = self.notes[idx].style.clone();
                 let base = if is_text {
@@ -3387,7 +3583,7 @@ impl App {
                     crate::memofont::memo_format_on(&style, font.clone(), INK, fill)
                 };
                 let ink = format.color;
-                let in_words = ui.memory(|m| m.has_focus(Id::unique(("note-text", id))));
+                let in_words = ui.memory(|m| m.has_focus(field));
                 let was = style.text_before(&self.notes[idx].text);
                 let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
                     let (text, format) = (text.as_str(), format.clone());
@@ -3402,7 +3598,7 @@ impl App {
                     .max_height(body.height())
                     .show(&mut child, |ui| {
                         let output = egui::TextEdit::multiline(note_text)
-                            .id(Id::unique(("note-text", id)))
+                            .id(field)
                             // 0.37 drops the default padding with an explicit frame; without it
                             // the text touched the note's edge and wrapped 8 px wider.
                             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2)))
@@ -3429,6 +3625,16 @@ impl App {
                                 px,
                             );
                         }
+                        // The line clicked stays under the pointer: headings and tables took
+                        // more room than the words they are typed as.
+                        if let Some((at, y)) = caret_y {
+                            let line = output.galley.pos_from_cursor(at.primary);
+                            let now = output.galley_pos.y + line.center().y;
+                            ui.scroll_with_delta_animation(
+                                egui::vec2(0.0, y - now),
+                                egui::style::ScrollAnimation::none(),
+                            );
+                        }
                         output.response
                     });
                 if scroll.content_size.y > scroll.inner_rect.height() + 0.5 {
@@ -3440,9 +3646,12 @@ impl App {
                     edit.request_focus();
                     self.note_focus = None;
                 }
-                // An empty note has nothing to keep: a step here would make the first undo
-                // after adding a note do nothing visible.
-                let armed = edit.gained_focus() && !self.notes[idx].text.is_empty();
+                // A note just added has nothing to keep: a step here would make the first undo
+                // after adding a note do nothing visible. One that was there at the last step
+                // has its own, empty or not: without it, one undo took back the words of two.
+                let just_added = self.notes[idx].text.is_empty()
+                    && (self.undo.last()).is_some_and(|s| s.notes.iter().all(|n| n.id != id));
+                let armed = edit.gained_focus() && !just_added;
                 self.settle_text_undo(armed, edit.changed());
                 if edit.changed() {
                     let n = &mut self.notes[idx];
@@ -3461,12 +3670,13 @@ impl App {
                 // Zoomed far out: the first line only. A click types in the note, shown in the
                 // lens at a size its words can be read (`note_on_screen`); a drag moves it.
                 if body.height() > 4.0 {
-                    let first = self.notes[idx]
-                        .text
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
+                    let text = &self.notes[idx].text;
+                    let first = if as_markdown {
+                        crate::mdtext::first_line(text)
+                    } else {
+                        let line = text.lines().next().unwrap_or("");
+                        line.chars().take(400).collect()
+                    };
                     let ink = if is_text { text_ink } else { INK };
                     let p = ui.painter().with_clip_rect(body.intersect(clip));
                     let line = p.layout_no_wrap(first, egui::FontId::proportional(10.0), ink);
@@ -3496,7 +3706,9 @@ impl App {
                 if resp.left_dragged() && self.linking.is_none() {
                     moves.push((id, resp.drag_delta()));
                 }
-                if resp.clicked() {
+                if resp.clicked() && ui.input(|i| i.modifiers.shift) {
+                    pick = Some(id);
+                } else if resp.clicked() {
                     self.note_focus = Some(id);
                     self.note_focus_wait = 0;
                 }
@@ -3543,7 +3755,7 @@ impl App {
                 );
             }
             // Not in a picture of the canvas.
-            if self.note_sel == Some(id) && !self.shooting {
+            if (self.note_sel == Some(id) || self.picked.has(id)) && !self.shooting {
                 ui.painter().rect_stroke(
                     r,
                     6.0,
@@ -3553,14 +3765,23 @@ impl App {
             }
         }
         if let Some(id) = pick {
-            self.select_note(id);
+            let (shift, held) = ui.input(|i| (i.modifiers.shift, i.pointer.primary_down()));
+            if held && self.picked.has(id) {
+                // Dragged with all that is picked beside it.
+            } else if shift && !held {
+                self.toggle_note(id);
+            } else {
+                self.select_note(id);
+            }
             ui.ctx().request_repaint();
         }
         if undo {
             self.push_undo_gesture();
         }
         for (id, d) in moves {
-            if let Some(n) = self.notes.iter_mut().find(|n| n.id == id) {
+            if self.picked.has(id) {
+                self.move_picked([d.x / z, d.y / z]);
+            } else if let Some(n) = self.notes.iter_mut().find(|n| n.id == id) {
                 n.pos[0] += d.x / z;
                 n.pos[1] += d.y / z;
             }
@@ -3595,6 +3816,20 @@ impl App {
                         let target = crate::memofont::MemoTarget::Note(id);
                         self.apply_memo_style(ui.ctx(), target, style);
                     }
+                }
+                NoteAct::Markdown(id, on) => {
+                    self.push_undo();
+                    if let Some(n) = self.notes.iter_mut().find(|n| n.id == id) {
+                        n.markdown = Some(on);
+                    }
+                    self.mark_dirty();
+                }
+                NoteAct::Tick(id, at) => {
+                    self.push_undo();
+                    if let Some(n) = self.notes.iter_mut().find(|n| n.id == id) {
+                        crate::mdtext::tick(&mut n.text, at);
+                    }
+                    self.mark_dirty();
                 }
                 NoteAct::Replace(id) => self.file_dialogs.ask(FileFor::NoteImage(id), lang),
                 NoteAct::Fit(id, [w, h]) => {
@@ -3635,6 +3870,35 @@ impl App {
                 }
                 NoteAct::Delete(id) => self.delete_note(id),
             }
+        }
+    }
+
+    /// How note `idx`'s words look as Markdown at `ui_z`, on `fill` (the canvas's colour for
+    /// a text box). The room they have is the caller's to say.
+    fn markdown_look(
+        &mut self,
+        ctx: &egui::Context,
+        idx: usize,
+        ui_z: f32,
+        text_ink: Color32,
+        fill: Color32,
+    ) -> crate::mdtext::Look {
+        let note = &self.notes[idx];
+        let (base, ink) = if note.is_text_box() {
+            (crate::node::TEXT_BOX_TEXT, text_ink)
+        } else {
+            (crate::node::NOTE_TEXT_SIZE, INK)
+        };
+        let style = &note.style;
+        let font = self.memo_fonts.font_id(ctx, style, base * ui_z, ui_z);
+        let link = palette(self.config.theme).accent;
+        crate::mdtext::Look {
+            format: crate::memofont::memo_format_on(style, font, ink, fill),
+            bold: style.bold,
+            link: crate::theme::readable_over(link, &[fill], 4.5),
+            width: 0.0,
+            align: style.align,
+            lines: style.lines.clone(),
         }
     }
 
@@ -3861,7 +4125,7 @@ impl App {
             // The menu click is deliberate (the Delete key asks twice); undo brings them back.
             P::SelDelete => {
                 let ids: Vec<usize> = self.selected.iter().copied().collect();
-                self.delete_nodes(&ids);
+                self.delete_picked(&ids, &self.notes_picked());
                 self.selected.clear();
             }
         }
@@ -3904,8 +4168,13 @@ impl App {
         if menu_item(ui, true, t(lang, "여기에 텍스트 추가"), "") {
             self.add_text_box(at);
         }
-        ui.menu_button(t(lang, "여기에 표 추가"), |ui| {
-            if let Some([cols, rows]) = table_size_picker(ui, lang) {
+        // It has numbers to type: a click in one must not close the menu.
+        let stays = egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let tables = egui::containers::menu::SubMenuButton::new(t(lang, "여기에 표 추가"));
+        tables.config(stays).ui(ui, |ui| {
+            let picked = table_size_picker(ui, lang);
+            if let Some([cols, rows]) = picked.or(table_size_typed(ui, lang)) {
                 self.add_table_note(at, cols, rows);
                 ui.close();
             }
@@ -3960,13 +4229,18 @@ impl App {
             ui.close();
         }
         let n = self.selected.len();
-        if n > 0 {
-            if ui.button(t(lang, "선택 복사 (Ctrl+C)")).clicked() {
-                if let Some(text) = self.copy_selection() {
-                    ui.ctx().copy_text(text);
-                }
-                ui.close();
+        let notes = self.notes_picked();
+        if n + notes.len() > 0 && ui.button(t(lang, "선택 복사 (Ctrl+C)")).clicked() {
+            if let Some(text) = self.copy_selection() {
+                ui.ctx().copy_text(text);
             }
+            ui.close();
+        }
+        if n == 0 && !notes.is_empty() && ui.button(t(lang, "선택 삭제")).clicked() {
+            self.delete_picked(&[], &notes);
+            ui.close();
+        }
+        if n > 0 {
             if ui.button(t(lang, "선택 실행")).clicked() {
                 self.run_selected();
                 ui.close();
@@ -3978,7 +4252,7 @@ impl App {
             }
             if ui.button(t(lang, "선택 삭제")).clicked() {
                 let ids: Vec<usize> = self.selected.iter().copied().collect();
-                self.delete_nodes(&ids);
+                self.delete_picked(&ids, &notes);
                 self.selected.clear();
                 ui.close();
             }
@@ -4383,7 +4657,17 @@ impl App {
                                 self.selected = hit.into_iter().collect();
                             }
                             self.band_start = None;
-                            self.drop_note_sel();
+                            let notes: Vec<(usize, [f32; 4])> =
+                                self.notes.iter().map(|n| (n.id, self.note_box(n))).collect();
+                            let hit = select_in_rect(&notes, band);
+                            self.pick_notes(hit);
+                            let notes = self.notes_picked().len();
+                            if notes > 0 {
+                                self.status =
+                                    t(lang, "노드 {n}개와 메모·표·그림 {m}개를 선택했습니다.")
+                                        .replace("{n}", &self.selected.len().to_string())
+                                        .replace("{m}", &notes.to_string());
+                            }
                         }
                     } else {
                         self.band_start = None;
@@ -4391,8 +4675,8 @@ impl App {
                 }
                 // Click empty space = deselect. Shift+click toggles just that card.
                 if bg.clicked() {
-                    self.drop_note_sel();
                     if shift {
+                        self.picked.added = true;
                         if let Some(m) = ctx.pointer_latest_pos() {
                             let mouse_xy = [m.x, m.y];
                             // Test overlapping cards topmost-first (from the back of the vector).
@@ -4408,6 +4692,7 @@ impl App {
                             }
                         }
                     } else {
+                        self.drop_notes();
                         self.selected.clear();
                     }
                 }
@@ -4587,7 +4872,12 @@ impl App {
                 let bare_canvas =
                     crate::gradient::under_words(self.config.theme, self.config.canvas_bg);
                 let on_canvas = Some((bare_canvas, on_fill(bare_canvas)));
-                if self.nodes.len() < 4 && !self.shooting {
+                // Not through the words of a memo or a table lying there.
+                let tips = ctx.data(|d| d.get_temp::<egui::Vec2>(canvas_tips_bottom_id()));
+                let tips = egui::Rect::from_min_size(ui.cursor().min, tips.unwrap_or_default());
+                let on_tips = |n| self.note_on_screen(n).1.intersects(tips);
+                let covered = tips.is_positive() && self.notes.iter().any(on_tips);
+                if self.nodes.len() < 4 && !self.shooting && !covered {
                     let mut bottom = ui.cursor().top();
                     // Clear of the canvas's edge: its dotted line and the menu's grip ran
                     // over their first letters.
@@ -4597,7 +4887,7 @@ impl App {
                         top: 4,
                         bottom: 0,
                     };
-                    egui::Frame::new().inner_margin(room).show(ui, |ui| {
+                    let shown = egui::Frame::new().inner_margin(room).show(ui, |ui| {
                         crate::theme::with_subtle_on(on_canvas, || {
                             for tip in [
                                 crate::panels::MADE_BY_AI,
@@ -4611,7 +4901,10 @@ impl App {
                         });
                     });
                     // The first-run cards are laid out below this (they covered the tips).
-                    ctx.data_mut(|d| d.insert_temp(canvas_tips_bottom_id(), bottom));
+                    ctx.data_mut(|d| {
+                        d.insert_temp(canvas_tips_bottom_id(), bottom);
+                        d.insert_temp(canvas_tips_bottom_id(), shown.response.rect.size());
+                    });
                 }
                 // Empty-canvas hint: nudge to add a node when there are none. Not over notes,
                 // text or tables: on a canvas of those it covered them and took their clicks.
@@ -6158,7 +6451,10 @@ impl App {
                                     if let Some(src) = self.linking.filter(|s| *s != node_id) {
                                         wants.actions.push((node_id, NodeAction::LinkFrom(src)));
                                     } else {
-                                        if !add {
+                                        if add {
+                                            self.picked.added = true;
+                                        } else {
+                                            self.picked.clear();
                                             self.selected.clear();
                                         }
                                         self.selected.insert(node_id);
@@ -6170,7 +6466,10 @@ impl App {
                                 TileInput::DragStart(add) => {
                                     wants.undo = true;
                                     if !self.selected.contains(&node_id) {
-                                        if !add {
+                                        if add {
+                                            self.picked.added = true;
+                                        } else {
+                                            self.picked.clear();
                                             self.selected.clear();
                                         }
                                         self.selected.insert(node_id);
@@ -6918,7 +7217,9 @@ impl App {
                             ctx.data_mut(|m| m.insert_temp(free_key, free));
                             // The others follow the card as it landed (after snapping and
                             // walls), or the selection's shape drifts.
-                            if self.selected.contains(&node_id) && self.selected.len() > 1 {
+                            if self.selected.contains(&node_id)
+                                && (self.selected.len() > 1 || !self.picked.is_empty())
+                            {
                                 let step = [node.pos[0] - pre[0], node.pos[1] - pre[1]];
                                 group_move = Some((node_id, pre, step));
                             }
@@ -6932,7 +7233,10 @@ impl App {
                             // If the grabbed card is outside the selection, move the selection here.
                             if self.linking.is_none() && !self.selected.contains(&node_id) {
                                 let shift = ctx.input(|i| i.modifiers.shift);
-                                if !shift {
+                                if shift {
+                                    self.picked.added = true;
+                                } else {
+                                    self.picked.clear();
                                     self.selected.clear();
                                 }
                                 self.selected.insert(node_id);
@@ -6962,13 +7266,16 @@ impl App {
                         if self.linking.is_none() && bar.clicked() {
                             let shift = ctx.input(|i| i.modifiers.shift);
                             if shift {
+                                self.picked.added = true;
                                 if !self.selected.remove(&node_id) {
                                     self.selected.insert(node_id);
                                 }
-                            } else if self.selected.len() != 1 || !self.selected.contains(&node_id)
-                            {
-                                self.selected.clear();
-                                self.selected.insert(node_id);
+                            } else {
+                                self.picked.clear();
+                                if self.selected.len() != 1 || !self.selected.contains(&node_id) {
+                                    self.selected.clear();
+                                    self.selected.insert(node_id);
+                                }
                             }
                         }
                         // Link mode: clicking this title bar makes it the link target.
@@ -7935,6 +8242,9 @@ impl App {
             for n in self.nodes.iter_mut().filter(|n| ids.contains(&n.id)) {
                 n.pos = [n.pos[0] + common[0], n.pos[1] + common[1]];
             }
+            if self.selected.contains(&grabbed) {
+                self.move_picked_notes(common);
+            }
             self.dirty = true;
         }
         // egui raises an area that reappears. Put the cards meant to be above it back on top.
@@ -7992,6 +8302,7 @@ impl App {
                     [n.pos[0] + common[0], n.pos[1] + common[1]]
                 };
             }
+            self.move_picked_notes(common);
             self.dirty = true;
         }
         // Of neighbors overlapping the dropped card, push only ones not overlapping at gesture start.
@@ -8126,6 +8437,7 @@ impl App {
                 }
                 NodeAction::ReadBack => self.open_read_back(id),
                 NodeAction::PutBackEdit => self.put_back_edit(id),
+                NodeAction::PutBackWhole => self.put_back_whole(id),
                 NodeAction::WriteOn(true) => self.write_on(id),
                 NodeAction::WriteOn(false) => self.stop_write_on(id),
                 NodeAction::Video(act) => self.video_act(id, act),

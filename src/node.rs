@@ -2,11 +2,18 @@
 
 use crate::llm::ContextBlock;
 use crate::schedule::NodeSched;
+pub use crate::tabledata::{MergeMap, SharedTable, TableRow};
 use std::collections::HashMap;
+
+/// The fields of a saved thing this version does not know, by name.
+pub type Rest = std::collections::BTreeMap<String, serde_json::Value>;
 
 /// One prompt node on the canvas. `pos` is in canvas coordinates (persisted).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PromptNode {
+    /// What a newer version wrote that this one does not know: kept, and written back.
+    #[serde(flatten)]
+    pub rest: Rest,
     pub id: usize,
     pub title: String,
     pub prompt: String,
@@ -104,6 +111,10 @@ pub struct PromptNode {
     /// (list the stronger models there), so a low score is answered by a better model.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub escalate: bool,
+    /// Judge: with its best score still below the pass mark once its tries are spent, it
+    /// ends as failed, so nothing after it goes on with an answer that did not pass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_below: bool,
     /// A memory read that finds nothing goes on with an empty note instead of failing
     /// (a first run has no memory yet).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -282,6 +293,13 @@ pub struct PromptNode {
     /// out of `prev_output` too, and hours of corrections were gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_edit: Option<String>,
+    /// The answer as the AI wrote it, when the app kept only the number or the JSON it was
+    /// asked for (`shape`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
+    /// The answer stays as the AI writes it, whatever shape the prompt asks for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_answer: bool,
     /// A save node's company form (Word or Excel, `formfill`): the file it saves is the
     /// form filled in. A path on this PC: never shared, nor taken from a file from elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,6 +372,7 @@ impl PromptNode {
             pos,
             context: Vec::new(),
             inputs: Vec::new(),
+            rest: Rest::new(),
             input_legacy: None,
             model: None,
             skills: Vec::new(),
@@ -379,6 +398,7 @@ impl PromptNode {
             pass_score: 0.0,
             retries: default_retries(),
             escalate: false,
+            stop_below: false,
             memory_optional: false,
             feedback: None,
             input_branch: Default::default(),
@@ -424,6 +444,8 @@ impl PromptNode {
             prev_output: None,
             output_edited: false,
             kept_edit: None,
+            said: None,
+            whole_answer: false,
             form_file: None,
             last_done: None,
             width_scale: default_width_scale(),
@@ -448,6 +470,7 @@ impl PromptNode {
             pos,
             context: self.context.clone(),
             inputs: self.inputs.clone(),
+            rest: Rest::new(),
             input_legacy: None,
             model: self.model.clone(),
             skills: self.skills.clone(),
@@ -473,6 +496,7 @@ impl PromptNode {
             pass_score: self.pass_score,
             retries: self.retries,
             escalate: self.escalate,
+            stop_below: self.stop_below,
             memory_optional: self.memory_optional,
             feedback: None,
             input_branch: self.input_branch.clone(),
@@ -519,6 +543,8 @@ impl PromptNode {
             prev_output: None,
             output_edited: false,
             kept_edit: None,
+            said: None,
+            whole_answer: self.whole_answer,
             // A copy on this canvas saves into the same form; pasted text drops it.
             form_file: self.form_file.clone(),
             last_done: None,
@@ -810,7 +836,7 @@ impl PromptNode {
     }
 
     /// Whether `src`'s output reaches this node: the link is live, and a node that runs on
-    /// the inputs that answered does not get a failure notice (unless by an error path).
+    /// what its inputs answered does not get a failure notice (unless by an error path).
     pub fn delivers(&self, src: &PromptNode) -> bool {
         self.edge_active(src)
             && !(self.drops_failed() && !self.error_link(src.id) && is_failed_output(&src.output))
@@ -836,9 +862,11 @@ impl PromptNode {
         self.delivers(src) && !src.branch_skipped && !src.output.trim().is_empty()
     }
 
-    /// Runs on the inputs that answered: failure notices are left out of what it reads.
+    /// Failure notices are left out of what it reads, unless it is set to be given them. One
+    /// that waits for its inputs to do well is not started after a failure; run by itself, it
+    /// took the notice for the text it was to work on.
     pub fn drops_failed(&self) -> bool {
-        self.on_input_failed == FailPolicy::Available
+        self.on_input_failed != FailPolicy::Always
     }
 
     /// Whether failed inputs keep this node from running (`failed` tells which inputs
@@ -1023,9 +1051,11 @@ pub struct NodeFields {
     /// Also settings a click changes; left out, they made no undo step and an earlier
     /// step's undo put them back without a word.
     escalate: bool,
+    stop_below: bool,
     fallbacks: Vec<Fallback>,
     fallback_cloud: bool,
     watch_files: bool,
+    whole_answer: bool,
     /// Picture and speech engines (image, audio and speech-to-text nodes).
     engines: Engines,
     /// Bits, as the pass score.
@@ -1097,9 +1127,11 @@ impl NodeFields {
             memory_optional: n.memory_optional,
             with_downstream: n.sched.with_downstream,
             escalate: n.escalate,
+            stop_below: n.stop_below,
             fallbacks: n.fallbacks.clone(),
             fallback_cloud: n.fallback_cloud,
             watch_files: n.watch_files,
+            whole_answer: n.whole_answer,
             engines: n.engines(),
             scale: (
                 n.width_scale.to_bits(),
@@ -1152,9 +1184,11 @@ impl NodeFields {
         n.memory_optional = self.memory_optional;
         n.sched.with_downstream = self.with_downstream;
         n.escalate = self.escalate;
+        n.stop_below = self.stop_below;
         n.fallbacks = self.fallbacks.clone();
         n.fallback_cloud = self.fallback_cloud;
         n.watch_files = self.watch_files;
+        n.whole_answer = self.whole_answer;
         (n.tts_engine, n.stt_engine, n.voice, n.eleven, n.image) = self.engines.clone();
         n.width_scale = f32::from_bits(self.scale.0);
         n.height_scale = f32::from_bits(self.scale.1);
@@ -2095,6 +2129,9 @@ pub const GROUP_COLORS: [[u8; 3]; 5] = [
 /// canvas units.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CanvasNote {
+    /// As a node's.
+    #[serde(flatten)]
+    pub rest: Rest,
     pub id: usize,
     #[serde(default)]
     pub text: String,
@@ -2115,7 +2152,15 @@ pub struct CanvasNote {
     pub text_box: bool,
     /// A table note: its cells take the place of the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub table: Option<NoteTable>,
+    pub table: Option<SharedTable>,
+    /// Whether its words are shown as the Markdown they are written in. None: as its kind
+    /// is, a text box shown so and a memo as typed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::store::lenient"
+    )]
+    pub markdown: Option<bool>,
 }
 
 impl CanvasNote {
@@ -2133,7 +2178,13 @@ impl CanvasNote {
         self.text_box && self.image.is_none() && self.table.is_none()
     }
 
-    /// The words in it, for a search: its text, or every cell of its table.
+    /// Whether its words are shown as the Markdown they are written in.
+    pub fn shows_markdown(&self) -> bool {
+        self.image.is_none() && self.table.is_none() && self.markdown.unwrap_or(self.text_box)
+    }
+
+    /// The words in it: its text, or every cell of its table.
+    #[cfg(test)]
     pub fn words(&self) -> String {
         match &self.table {
             Some(t) if self.image.is_none() => t
@@ -2149,17 +2200,11 @@ impl CanvasNote {
 
 /// The colours of a table's cells by their place (see `NoteTable::fill_map`).
 #[derive(Clone, Debug, Default)]
-pub struct FillMap {
-    cols: usize,
-    at: Vec<Option<[u8; 3]>>,
-}
+pub struct FillMap(std::collections::HashMap<(usize, usize), [u8; 3]>);
 
 impl FillMap {
     pub fn get(&self, r: usize, c: usize) -> Option<[u8; 3]> {
-        if c >= self.cols {
-            return None;
-        }
-        self.at.get(r * self.cols + c).copied().flatten()
+        self.0.get(&(r, c)).copied()
     }
 }
 
@@ -2167,7 +2212,7 @@ impl FillMap {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NoteTable {
     #[serde(default)]
-    pub rows: Vec<Vec<String>>,
+    pub rows: Vec<TableRow>,
     /// Each column's share of the table's width. Empty, or the wrong length: equal shares.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub widths: Vec<f32>,
@@ -2296,17 +2341,37 @@ pub struct CellSide {
     pub align: CellAlign,
 }
 
-/// The rows a filtered table shows: those whose cell in column `col` is `value`.
+/// The order a column's cells are sorted in: numbers by their value, empty ones last.
+fn cell_order(x: &str, y: &str, desc: bool) -> std::cmp::Ordering {
+    let (x, y) = (x.trim(), y.trim());
+    match (x.is_empty(), y.is_empty()) {
+        (true, true) => return std::cmp::Ordering::Equal,
+        (true, false) => return std::cmp::Ordering::Greater,
+        (false, true) => return std::cmp::Ordering::Less,
+        _ => {}
+    }
+    let by = crate::dataprof::by_value(x, y)
+        .unwrap_or_else(|| x.to_lowercase().cmp(&y.to_lowercase()).then(x.cmp(y)));
+    if desc { by.reverse() } else { by }
+}
+
+/// The rows a filtered table shows: those whose cell in column `col` is one of `values`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableFilter {
     pub col: usize,
-    pub value: String,
+    pub values: std::collections::BTreeSet<String>,
+    /// The row typed in: shown until it is left, whatever its cell says by then. Hidden at
+    /// the first letter, it took the text box with it, and the next letters were shortcuts.
+    pub typed: Option<usize>,
 }
 
-/// The most rows and columns a table holds, and the most characters in one cell.
-pub const TABLE_MAX_ROWS: usize = 200;
-pub const TABLE_MAX_COLS: usize = 26;
-pub const TABLE_CELL_MAX: usize = 2_000;
+impl TableFilter {
+    /// What a row added to the filtered table says in the column, to be among those shown.
+    pub fn new_value(&self) -> String {
+        self.values.first().cloned().unwrap_or_default()
+    }
+}
+
 /// The table sizes the canvas menu offers: columns by rows.
 pub const TABLE_PICK: [usize; 2] = [8, 8];
 /// A new table row's height, and the margin around a table (canvas units).
@@ -2345,7 +2410,7 @@ pub fn cell_range(a: [usize; 2], b: [usize; 2]) -> [usize; 4] {
     ]
 }
 
-fn ranges_meet(a: [usize; 4], b: [usize; 4]) -> bool {
+pub(crate) fn ranges_meet(a: [usize; 4], b: [usize; 4]) -> bool {
     a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
 }
 
@@ -2354,52 +2419,45 @@ fn range_holds(outer: [usize; 4], inner: [usize; 4]) -> bool {
 }
 
 impl NoteTable {
-    /// An empty table, `cols` by `rows` within the limits.
+    /// An empty table, `cols` by `rows` (one of each at least).
     pub fn new(cols: usize, rows: usize) -> NoteTable {
-        let (cols, rows) = (cols.clamp(1, TABLE_MAX_COLS), rows.clamp(1, TABLE_MAX_ROWS));
         NoteTable {
-            rows: vec![vec![String::new(); cols]; rows],
+            rows: vec![TableRow::empty(cols.max(1)); rows.max(1)],
             ..NoteTable::default()
         }
     }
 
-    /// A table of these cells (a file's, an AI answer's), made whole within the limits.
-    /// True with it when some of the cells did not fit.
-    pub fn from_rows(rows: Vec<Vec<String>>) -> (NoteTable, bool) {
-        let cut = rows.len() > TABLE_MAX_ROWS
-            || rows.iter().any(|r| r.len() > TABLE_MAX_COLS)
-            || rows.iter().flatten().any(|c| cell_too_long(c));
+    /// A table of these cells (a file's, an AI answer's), made whole.
+    pub fn from_rows(rows: Vec<Vec<String>>) -> NoteTable {
         let mut t = NoteTable {
-            rows,
+            rows: rows.into_iter().map(TableRow::from).collect(),
             ..NoteTable::default()
         };
         t.clean();
-        (t, cut)
+        t
     }
 
     pub fn cols(&self) -> usize {
-        self.rows.first().map_or(0, Vec::len)
+        self.rows.first().map_or(0, |row| row.len())
     }
 
-    /// Made whole whatever a file holds: one row and column at least, rows of one length
-    /// within the limits, cells within their limit, widths and heights that can be drawn,
-    /// joined cells inside the table and apart from each other.
+    /// Made whole whatever a file holds: one row and column at least, rows of one length,
+    /// cells without control characters, widths and heights that can be drawn, joined cells
+    /// inside the table and apart from each other.
     pub fn clean(&mut self) {
-        self.rows.truncate(TABLE_MAX_ROWS);
-        let cols = self
-            .rows
-            .iter()
-            .map(Vec::len)
-            .max()
-            .unwrap_or(0)
-            .clamp(1, TABLE_MAX_COLS);
+        let cols = self.rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
         if self.rows.is_empty() {
-            self.rows.push(Vec::new());
+            self.rows.push(TableRow::default());
         }
         for row in &mut self.rows {
-            row.resize(cols, String::new());
-            for cell in row.iter_mut() {
-                *cell = clean_cell(cell);
+            if row.len() != cols {
+                row.resize(cols, String::new());
+            }
+            // A row that is as it should be stays shared, and is not written anew.
+            if !row.iter().all(|c| is_clean_cell(c)) {
+                for cell in row.iter_mut() {
+                    *cell = clean_cell(cell);
+                }
             }
         }
         let rows = self.rows.len();
@@ -2413,33 +2471,23 @@ impl NoteTable {
         if self.aligns.iter().all(|a| *a == CellAlign::Auto) {
             self.aligns.clear();
         }
-        let mut kept: Vec<CellMerge> = Vec::new();
-        for m in std::mem::take(&mut self.merges) {
-            let inside = m.rows >= 1
-                && m.cols >= 1
-                && m.rows * m.cols > 1
-                && m.r.checked_add(m.rows).is_some_and(|end| end <= rows)
-                && m.c.checked_add(m.cols).is_some_and(|end| end <= cols);
-            if inside && !kept.iter().any(|k| ranges_meet(k.range(), m.range())) {
-                kept.push(m);
-            }
-        }
+        let (joined, kept) = MergeMap::of(&self.merges, rows, cols);
         self.merges = kept;
-        let mut fills: Vec<CellFill> = Vec::new();
-        for f in std::mem::take(&mut self.fills) {
-            if f.r < rows && f.c < cols && !self.covered(f.r, f.c) {
-                fills.retain(|k| (k.r, k.c) != (f.r, f.c));
-                fills.push(f);
-            }
-        }
+        // Of two colours a file gives one cell, the later.
+        let mut seen = std::collections::HashSet::new();
+        let mut fills: Vec<CellFill> = std::mem::take(&mut self.fills)
+            .into_iter()
+            .rev()
+            .filter(|f| f.r < rows && f.c < cols && !joined.covered(f.r, f.c))
+            .filter(|f| seen.insert((f.r, f.c)))
+            .collect();
+        fills.reverse();
         self.fills = fills;
-        let mut sides: Vec<CellSide> = Vec::new();
-        for s in std::mem::take(&mut self.sides) {
-            if s.r < rows && s.c < cols && !self.covered(s.r, s.c) && s.align != self.col_align(s.c)
-            {
-                sides.push(s);
-            }
-        }
+        let mut sides: Vec<CellSide> = std::mem::take(&mut self.sides)
+            .into_iter()
+            .filter(|s| s.r < rows && s.c < cols && !joined.covered(s.r, s.c))
+            .filter(|s| s.align != self.col_align(s.c))
+            .collect();
         sides.sort_by_key(|s| (s.r, s.c));
         sides.dedup_by_key(|s| (s.r, s.c));
         self.sides = sides;
@@ -2451,22 +2499,25 @@ impl NoteTable {
     /// Each column's share of the width, adding up to one.
     pub fn shares(&self) -> Vec<f32> {
         let cols = self.cols().max(1);
-        let sum: f32 = self.widths.iter().sum();
+        let sum: f64 = self.widths.iter().map(|w| f64::from(*w)).sum();
         if self.widths.len() == cols && sum.is_finite() && sum > 0.0 {
-            self.widths.iter().map(|w| w / sum).collect()
+            let share = |w: &f32| (f64::from(*w) / sum) as f32;
+            self.widths.iter().map(share).collect()
         } else {
-            vec![1.0 / cols as f32; cols]
+            vec![(1.0 / cols as f64) as f32; cols]
         }
     }
 
     /// Each row's share of the cells' height, adding up to one.
     pub fn row_shares(&self) -> Vec<f32> {
         let rows = self.rows.len().max(1);
-        let sum: f32 = self.heights.iter().sum();
+        // In f64: added up in f32, the rows of a long table came out a thousandth short.
+        let sum: f64 = self.heights.iter().map(|h| f64::from(*h)).sum();
         if self.heights.len() == rows && sum.is_finite() && sum > 0.0 {
-            self.heights.iter().map(|h| h / sum).collect()
+            let share = |h: &f32| (f64::from(*h) / sum) as f32;
+            self.heights.iter().map(share).collect()
         } else {
-            vec![1.0 / rows as f32; rows]
+            vec![(1.0 / rows as f64) as f32; rows]
         }
     }
 
@@ -2498,7 +2549,10 @@ impl NoteTable {
     /// and the left for words.
     pub fn align(&self, r: usize, c: usize, text: &str) -> CellAlign {
         match self.side_of(r, c) {
-            CellAlign::Auto if crate::dataprof::number(text).is_some() => CellAlign::Right,
+            // No number is this long: long words are not read through for one.
+            CellAlign::Auto if text.len() < 400 && crate::dataprof::number(text).is_some() => {
+                CellAlign::Right
+            }
             CellAlign::Auto => CellAlign::Left,
             set => set,
         }
@@ -2548,23 +2602,20 @@ impl NoteTable {
         }
     }
 
-    /// The cells' colours, to look many of them up: found one by one in the list, a table of
-    /// 5,000 coloured cells took 8 ms a frame.
-    pub fn fill_map(&self) -> FillMap {
-        let cols = self.cols();
-        if self.fills.is_empty() {
-            return FillMap::default();
-        }
-        let mut at = vec![None; cols * self.rows.len()];
-        for f in self.fills.iter().filter(|f| f.c < cols) {
+    /// The colours of the cells `wanted` picks, to look many of them up: found one by one in
+    /// the list, a table of 5,000 coloured cells took 8 ms a frame.
+    pub fn fill_map(&self, wanted: impl Fn(usize, usize) -> bool) -> FillMap {
+        let mut map = FillMap::default();
+        for f in self.fills.iter().filter(|f| wanted(f.r, f.c)) {
             // The first one counts, as in `fill_of`.
-            if let Some(slot) = at.get_mut(f.r * cols + f.c)
-                && slot.is_none()
-            {
-                *slot = Some(f.rgb);
-            }
+            map.0.entry((f.r, f.c)).or_insert(f.rgb);
         }
-        FillMap { cols, at }
+        map
+    }
+
+    /// The table's joined cells, to look many cells up in.
+    pub fn merge_map(&self) -> MergeMap {
+        MergeMap::of(&self.merges, self.rows.len(), self.cols()).0
     }
 
     /// A cell's own colour.
@@ -2576,13 +2627,43 @@ impl NoteTable {
             .map(|f| f.rgb)
     }
 
+    /// Whether filter `f` shows row `r`: the header, the row typed in and the ones it is for.
+    fn keeps(&self, f: &TableFilter, r: usize) -> bool {
+        let picked = || {
+            self.rows[r]
+                .get(f.col)
+                .is_some_and(|v| f.values.contains(v))
+        };
+        self.is_head(r) || f.typed == Some(r) || picked()
+    }
+
+    /// The different values of column `col`, in the order a sort puts them, and whether there
+    /// are more than the `most` asked for.
+    pub fn column_values(&self, col: usize, most: usize) -> (Vec<&str>, bool) {
+        let mut found = std::collections::BTreeSet::new();
+        for row in &self.rows[usize::from(self.header).min(self.rows.len())..] {
+            found.insert(row.get(col).map_or("", String::as_str));
+            if found.len() > most {
+                break;
+            }
+        }
+        let more = found.len() > most;
+        let mut values: Vec<&str> = found.into_iter().collect();
+        values.sort_by(|a, b| cell_order(a, b, false));
+        values.truncate(most);
+        (values, more)
+    }
+
+    /// Whether row `r` is there and shown.
+    pub fn shows_row(&self, r: usize) -> bool {
+        r < self.rows.len() && self.filter.as_ref().is_none_or(|f| self.keeps(f, r))
+    }
+
     /// The rows shown: all of them, or with a filter the header and the rows it keeps.
     pub fn shown_rows(&self) -> Vec<usize> {
         match &self.filter {
             None => (0..self.rows.len()).collect(),
-            Some(f) => (0..self.rows.len())
-                .filter(|&r| self.is_head(r) || self.rows[r].get(f.col) == Some(&f.value))
-                .collect(),
+            Some(f) => (0..self.rows.len()).filter(|&r| self.keeps(f, r)).collect(),
         }
     }
 
@@ -2590,10 +2671,11 @@ impl NoteTable {
     /// these, as in a spreadsheet. A filter's hidden rows lie between them, and Delete,
     /// Cut and a colour reached those too (12-22, L5).
     pub fn shown_in(&self, range: [usize; 4]) -> Vec<usize> {
-        self.shown_rows()
-            .into_iter()
-            .filter(|r| (range[0]..=range[2]).contains(r))
-            .collect()
+        let picked = range[0]..range[2].saturating_add(1).min(self.rows.len());
+        match &self.filter {
+            None => picked.collect(),
+            Some(f) => picked.filter(|&r| self.keeps(f, r)).collect(),
+        }
     }
 
     /// Whether joined cells reach over more than one row: rows can then not be sorted,
@@ -2602,140 +2684,187 @@ impl NoteTable {
         self.merges.iter().any(|m| m.rows > 1)
     }
 
-    /// A row of empty cells before row `at`, as high as the rows are on average. False at
-    /// the limit.
-    pub fn insert_row(&mut self, at: usize) -> bool {
-        if self.rows.len() >= TABLE_MAX_ROWS {
-            return false;
-        }
+    /// A row of empty cells before row `at`, as high as the rows are on average.
+    #[cfg(test)]
+    pub fn insert_row(&mut self, at: usize) {
+        self.insert_rows(at, 1);
+    }
+
+    /// `count` rows of empty cells before row `at`, as high as the rows are on average.
+    pub fn insert_rows(&mut self, at: usize, count: usize) {
         let cols = self.cols().max(1);
         let at = at.min(self.rows.len());
         if !self.heights.is_empty() {
-            let mean = self.heights.iter().sum::<f32>() / self.heights.len() as f32;
-            self.heights.insert(at, mean);
+            let sum: f64 = self.heights.iter().map(|h| f64::from(*h)).sum();
+            let mean = (sum / self.heights.len() as f64) as f32;
+            let at = at.min(self.heights.len());
+            self.heights
+                .splice(at..at, std::iter::repeat_n(mean, count));
         }
-        self.rows.insert(at, vec![String::new(); cols]);
+        self.rows
+            .splice(at..at, std::iter::repeat_n(TableRow::empty(cols), count));
         for m in &mut self.merges {
             if at <= m.r {
-                m.r += 1;
+                m.r += count;
             } else if at < m.r + m.rows {
-                m.rows += 1;
+                m.rows += count;
             }
         }
         self.move_marks(|r, _| {
-            *r += usize::from(*r >= at);
+            *r += if *r >= at { count } else { 0 };
             true
         });
-        true
     }
 
-    /// A column of empty cells before column `at`, as wide as an equal share. False at the
-    /// limit.
-    pub fn insert_col(&mut self, at: usize) -> bool {
-        let cols = self.cols();
-        if cols >= TABLE_MAX_COLS {
-            return false;
+    /// A column of empty cells before column `at`, as wide as an equal share.
+    #[cfg(test)]
+    pub fn insert_col(&mut self, at: usize) {
+        self.insert_cols(at, 1);
+    }
+
+    /// `count` columns of empty cells before column `at`, each as wide as an equal share.
+    pub fn insert_cols(&mut self, at: usize, count: usize) {
+        if count == 0 {
+            return;
         }
+        let cols = self.cols();
         let at = at.min(cols);
         let mut shares = self.shares();
         for row in &mut self.rows {
-            row.insert(at, String::new());
+            row.splice(at..at, std::iter::repeat_n(String::new(), count));
         }
-        // The new column takes an equal share; the others give it up in proportion.
-        let new = 1.0 / (cols + 1) as f32;
+        // The new columns take an equal share; the others give it up in proportion.
+        let new = 1.0 / (cols + count) as f32;
         for s in &mut shares {
-            *s *= 1.0 - new;
+            *s *= cols as f32 * new;
         }
-        shares.insert(at, new);
+        shares.splice(at..at, std::iter::repeat_n(new, count));
         self.widths = shares;
         if let Some(f) = self.filter.as_mut().filter(|f| f.col >= at) {
-            f.col += 1;
+            f.col += count;
         }
         if at < self.aligns.len() {
-            self.aligns.insert(at, CellAlign::Auto);
+            self.aligns
+                .splice(at..at, std::iter::repeat_n(CellAlign::Auto, count));
         }
         for m in &mut self.merges {
             if at <= m.c {
-                m.c += 1;
+                m.c += count;
             } else if at < m.c + m.cols {
-                m.cols += 1;
+                m.cols += count;
             }
         }
         self.move_marks(|_, c| {
-            *c += usize::from(*c >= at);
+            *c += if *c >= at { count } else { 0 };
             true
         });
-        true
     }
 
     /// Takes row `at` out. False when it is the last row.
+    #[cfg(test)]
     pub fn remove_row(&mut self, at: usize) -> bool {
-        if self.rows.len() <= 1 || at >= self.rows.len() {
+        self.remove_rows(&[at])
+    }
+
+    /// Takes the rows `gone` (in order, each once) out. False, and nothing changed, when one
+    /// of them is not there or none would be left.
+    pub fn remove_rows(&mut self, gone: &[usize]) -> bool {
+        let rows = self.rows.len();
+        if gone.is_empty() || gone.len() >= rows || gone.last().is_some_and(|r| *r >= rows) {
             return false;
         }
-        // The words of a joined cell are in its first row: they go on to the next.
-        let firsts = self.merges.iter().filter(|m| m.r == at && m.rows > 1);
-        let kept: Vec<usize> = firsts.map(|m| m.c).collect();
-        for &c in &kept {
-            self.rows[at + 1][c] = std::mem::take(&mut self.rows[at][c]);
-        }
-        self.rows.remove(at);
-        if at < self.heights.len() {
-            self.heights.remove(at);
-        }
+        // The words of a joined cell are in its first row: they go on to the first one left.
+        let mut firsts = std::collections::HashMap::new();
         for m in &mut self.merges {
-            if at < m.r {
-                m.r -= 1;
-            } else if at < m.r + m.rows {
-                m.rows -= 1;
+            let Some((first, left)) = what_is_left(gone, m.r, m.rows) else {
+                m.rows = 0;
+                continue;
+            };
+            if first != m.r {
+                firsts.insert((m.r, m.c), first);
+                let words = std::mem::take(&mut self.rows[m.r][m.c]);
+                self.rows[first][m.c] = words;
             }
+            m.r = first - before(gone, first);
+            m.rows = left;
         }
-        self.merges.retain(|m| m.rows >= 1 && m.rows * m.cols > 1);
+        self.merges
+            .retain(|m| m.rows > 1 || m.rows == 1 && m.cols > 1);
+        take_out(&mut self.rows, gone);
+        if self.heights.len() == rows {
+            take_out(&mut self.heights, gone);
+        }
         self.move_marks(|r, c| {
-            let kept = *r != at || kept.contains(c);
-            *r -= usize::from(*r > at);
-            kept
+            if gone.binary_search(r).is_ok() {
+                match firsts.get(&(*r, *c)) {
+                    Some(first) => *r = *first,
+                    None => return false,
+                }
+            }
+            *r -= before(gone, *r);
+            true
         });
         true
     }
 
     /// Takes column `at` out. False when it is the last column.
+    #[cfg(test)]
     pub fn remove_col(&mut self, at: usize) -> bool {
+        self.remove_cols(at, 1)
+    }
+
+    /// Takes `count` columns from column `at` on out. False, and nothing changed, when they
+    /// are not all there or none would be left.
+    pub fn remove_cols(&mut self, at: usize, count: usize) -> bool {
         let cols = self.cols();
-        if cols <= 1 || at >= cols {
+        if count == 0 || count >= cols || at + count > cols {
             return false;
         }
+        let gone: Vec<usize> = (at..at + count).collect();
         let mut shares = self.shares();
-        let firsts = self.merges.iter().filter(|m| m.c == at && m.cols > 1);
-        let kept: Vec<usize> = firsts.map(|m| m.r).collect();
-        for &r in &kept {
-            self.rows[r][at + 1] = std::mem::take(&mut self.rows[r][at]);
+        let mut firsts = std::collections::HashMap::new();
+        for m in &mut self.merges {
+            let Some((first, left)) = what_is_left(&gone, m.c, m.cols) else {
+                m.cols = 0;
+                continue;
+            };
+            if first != m.c {
+                firsts.insert((m.r, m.c), first);
+                let row = &mut self.rows[m.r];
+                row[first] = std::mem::take(&mut row[m.c]);
+            }
+            m.c = first - before(&gone, first);
+            m.cols = left;
         }
+        self.merges
+            .retain(|m| m.cols > 1 || m.cols == 1 && m.rows > 1);
         for row in &mut self.rows {
-            row.remove(at);
+            row.drain(at..at + count);
         }
-        shares.remove(at);
+        shares.drain(at..at + count);
         self.widths = shares;
         // The filter goes with its column.
-        self.filter = self.filter.take().filter(|f| f.col != at).map(|mut f| {
-            f.col -= usize::from(f.col > at);
-            f
-        });
-        if at < self.aligns.len() {
-            self.aligns.remove(at);
+        self.filter = self
+            .filter
+            .take()
+            .filter(|f| gone.binary_search(&f.col).is_err())
+            .map(|mut f| {
+                f.col -= before(&gone, f.col);
+                f
+            });
+        let end = (at + count).min(self.aligns.len());
+        if at < end {
+            self.aligns.drain(at..end);
         }
-        for m in &mut self.merges {
-            if at < m.c {
-                m.c -= 1;
-            } else if at < m.c + m.cols {
-                m.cols -= 1;
-            }
-        }
-        self.merges.retain(|m| m.cols >= 1 && m.rows * m.cols > 1);
         self.move_marks(|r, c| {
-            let kept = *c != at || kept.contains(r);
-            *c -= usize::from(*c > at);
-            kept
+            if gone.binary_search(c).is_ok() {
+                match firsts.get(&(*r, *c)) {
+                    Some(first) => *c = *first,
+                    None => return false,
+                }
+            }
+            *c -= before(&gone, *c);
+            true
         });
         true
     }
@@ -2832,18 +2961,7 @@ impl NoteTable {
             return false;
         }
         let mut order: Vec<usize> = (start..self.rows.len()).collect();
-        order.sort_by(|&a, &b| {
-            let (x, y) = (self.rows[a][col].trim(), self.rows[b][col].trim());
-            match (x.is_empty(), y.is_empty()) {
-                (true, true) => return std::cmp::Ordering::Equal,
-                (true, false) => return std::cmp::Ordering::Greater,
-                (false, true) => return std::cmp::Ordering::Less,
-                _ => {}
-            }
-            let by = crate::dataprof::by_value(x, y)
-                .unwrap_or_else(|| x.to_lowercase().cmp(&y.to_lowercase()).then(x.cmp(y)));
-            if desc { by.reverse() } else { by }
-        });
+        order.sort_by(|&a, &b| cell_order(&self.rows[a][col], &self.rows[b][col], desc));
         let mut new_at = vec![0; self.rows.len()];
         for (i, &old) in order.iter().enumerate() {
             new_at[old] = start + i;
@@ -2852,7 +2970,7 @@ impl NoteTable {
             *at = r;
         }
         let old_rows = std::mem::take(&mut self.rows);
-        let mut rows = vec![Vec::new(); old_rows.len()];
+        let mut rows = vec![TableRow::default(); old_rows.len()];
         for (old, row) in old_rows.into_iter().enumerate() {
             rows[new_at[old]] = row;
         }
@@ -2872,27 +2990,11 @@ impl NoteTable {
         true
     }
 
-    /// Whether the words of `range` together are more than one cell holds.
-    pub fn too_long_joined(&self, range: [usize; 4]) -> bool {
-        let [r0, c0, r1, c1] = range;
-        let rows = self.rows.iter().take(r1 + 1).skip(r0);
-        let cells = rows.flat_map(|row| row.iter().take(c1 + 1).skip(c0));
-        let words: Vec<&str> = cells
-            .map(String::as_str)
-            .filter(|w| !w.is_empty())
-            .collect();
-        cell_too_long(&words.join(" "))
-    }
-
     /// Joins the cells of `range` into one, their words kept in its top-left cell. False
-    /// when it is one cell, joined cells stick out of it, or the words would be cut.
+    /// when it is one cell, or joined cells stick out of it.
     pub fn merge(&mut self, range: [usize; 4]) -> bool {
         let [r0, c0, r1, c1] = range;
-        if r1 >= self.rows.len()
-            || c1 >= self.cols()
-            || (r0 == r1 && c0 == c1)
-            || self.too_long_joined(range)
-        {
+        if r1 >= self.rows.len() || c1 >= self.cols() || (r0 == r1 && c0 == c1) {
             return false;
         }
         if self
@@ -2903,12 +3005,7 @@ impl NoteTable {
             return false;
         }
         self.merges.retain(|m| !range_holds(range, m.range()));
-        let words: Vec<String> = (r0..=r1)
-            .flat_map(|r| (c0..=c1).map(move |c| (r, c)))
-            .map(|(r, c)| std::mem::take(&mut self.rows[r][c]))
-            .filter(|w| !w.is_empty())
-            .collect();
-        self.rows[r0][c0] = clean_cell(&words.join(" "));
+        self.join_words(range);
         self.move_marks(|r, c| (*r, *c) == (r0, c0) || !range_holds(range, [*r, *c, *r, *c]));
         self.merges.push(CellMerge {
             r: r0,
@@ -2919,16 +3016,67 @@ impl NoteTable {
         true
     }
 
+    /// Joins the cells of each of `ranges` (a sheet's, read with these rows); those that meet
+    /// another or go past the table are left as they are.
+    pub(crate) fn join_cells(&mut self, ranges: Vec<[usize; 4]>) {
+        let (rows, cols) = (self.rows.len(), self.cols());
+        for [r0, c0, r1, c1] in ranges {
+            let (r1, c1) = (r1.min(rows.max(1) - 1), c1.min(cols.max(1) - 1));
+            if r0 > r1 || c0 > c1 || (r0 == r1 && c0 == c1) {
+                continue;
+            }
+            self.merges.push(CellMerge {
+                r: r0,
+                c: c0,
+                rows: r1 - r0 + 1,
+                cols: c1 - c0 + 1,
+            });
+        }
+        self.clean();
+    }
+
+    /// The words of the cells of `range`, all in its top-left cell.
+    fn join_words(&mut self, [r0, c0, r1, c1]: [usize; 4]) {
+        let mut words = Vec::new();
+        for row in &mut self.rows[r0..=r1] {
+            for c in c0..=c1 {
+                if !row[c].is_empty() {
+                    words.push(std::mem::take(&mut row[c]));
+                }
+            }
+        }
+        if !words.is_empty() {
+            self.rows[r0][c0] = clean_cell(&words.join(" "));
+        }
+    }
+
     /// Joins the cells of `range` row by row: one joined cell in each row. False (and
     /// nothing changed) when it is one column, or joined cells reach over several rows.
     pub fn merge_rows(&mut self, range: [usize; 4]) -> bool {
         let [r0, c0, r1, c1] = range;
-        let mut joined = self.clone();
-        let done = (r0..=r1).all(|r| joined.merge([r, c0, r, c1]));
-        if done {
-            *self = joined;
+        let in_a_row = |m: &CellMerge| m.rows == 1 && range_holds(range, m.range());
+        if r1 >= self.rows.len()
+            || c1 >= self.cols()
+            || c0 == c1
+            || self
+                .merges
+                .iter()
+                .any(|m| ranges_meet(m.range(), range) && !in_a_row(m))
+        {
+            return false;
         }
-        done
+        self.merges.retain(|m| !in_a_row(m));
+        self.move_marks(|r, c| *c == c0 || !range_holds(range, [*r, *c, *r, *c]));
+        for r in r0..=r1 {
+            self.join_words([r, c0, r, c1]);
+            self.merges.push(CellMerge {
+                r,
+                c: c0,
+                rows: 1,
+                cols: c1 - c0 + 1,
+            });
+        }
+        true
     }
 
     /// Splits every joined cell that reaches into `range`; how many there were.
@@ -2942,17 +3090,19 @@ impl NoteTable {
     /// the column's own, which Markdown can tell too.
     pub fn set_side(&mut self, range: [usize; 4], align: CellAlign) {
         let shown = self.shown_in(range);
+        let joined = self.merge_map();
         for c in range[1]..=range[3].min(self.cols().saturating_sub(1)) {
             if shown.len() == self.rows.len() {
                 self.set_col_align(c, align);
                 continue;
             }
-            self.sides.retain(|s| s.c != c || !shown.contains(&s.r));
+            self.sides
+                .retain(|s| s.c != c || shown.binary_search(&s.r).is_err());
             if align == self.col_align(c) {
                 continue;
             }
             for &r in &shown {
-                if !self.covered(r, c) {
+                if !joined.covered(r, c) {
                     self.sides.push(CellSide { r, c, align });
                 }
             }
@@ -2976,12 +3126,14 @@ impl NoteTable {
     /// Gives the cells of `range` a colour of their own, or takes it away (`None`).
     pub fn set_fill(&mut self, range: [usize; 4], rgb: Option<[u8; 3]>) {
         let shown = self.shown_in(range);
-        self.fills
-            .retain(|f| !(range_holds(range, [f.r, f.c, f.r, f.c]) && shown.contains(&f.r)));
+        self.fills.retain(|f| {
+            !(range_holds(range, [f.r, f.c, f.r, f.c]) && shown.binary_search(&f.r).is_ok())
+        });
         if let Some(rgb) = rgb {
+            let joined = self.merge_map();
             for r in shown {
                 for c in range[1]..=range[3].min(self.cols().saturating_sub(1)) {
-                    if !self.covered(r, c) {
+                    if !joined.covered(r, c) {
                         self.fills.push(CellFill { r, c, rgb });
                     }
                 }
@@ -2993,6 +3145,14 @@ impl NoteTable {
     pub fn clear(&mut self, range: [usize; 4]) -> usize {
         let mut n = 0;
         for r in self.shown_in(range) {
+            let picked = |row: &TableRow| {
+                let mut cells = row.iter().take(range[3] + 1).skip(range[1]);
+                cells.any(|c| !c.is_empty())
+            };
+            // A row with nothing to empty stays shared.
+            if !picked(&self.rows[r]) {
+                continue;
+            }
             for cell in self.rows[r].iter_mut().take(range[3] + 1).skip(range[1]) {
                 if !cell.is_empty() {
                     cell.clear();
@@ -3004,38 +3164,31 @@ impl NoteTable {
     }
 
     /// Puts `cells` in from row `r`, column `c` (as a spreadsheet pastes a range), adding
-    /// rows and columns as needed within the limits. Joined cells the paste reaches are
-    /// split, so no words go under them. With a filter on, the rows go in the rows shown,
-    /// then in new ones: they went over the hidden rows. True when some of it did not fit.
-    pub fn paste(&mut self, r: usize, c: usize, cells: &[Vec<String>]) -> bool {
-        let mut cut = false;
+    /// rows and columns as needed. Joined cells the paste reaches are split, so no words go
+    /// under them. With a filter on, the rows go in the rows shown, then in new ones: they
+    /// went over the hidden rows.
+    pub fn paste(&mut self, r: usize, c: usize, cells: &[Vec<String>]) {
         let want_cols = c + cells.iter().map(Vec::len).max().unwrap_or(0);
-        while self.cols() < want_cols.min(TABLE_MAX_COLS) {
-            self.insert_col(self.cols());
-        }
-        cut |= want_cols > TABLE_MAX_COLS;
+        self.insert_cols(self.cols(), want_cols.saturating_sub(self.cols()));
         let mut into: Vec<usize> = self.shown_rows().into_iter().filter(|x| *x >= r).collect();
-        while into.len() < cells.len() && self.insert_row(self.rows.len()) {
-            into.push(self.rows.len() - 1);
-            // Shown by the filter like the rows it was pasted with.
-            if let Some(f) = &self.filter
-                && let Some(cell) = self.rows.last_mut().and_then(|row| row.get_mut(f.col))
-            {
-                *cell = f.value.clone();
+        let (old, new) = (self.rows.len(), cells.len().saturating_sub(into.len()));
+        if new > 0 {
+            self.insert_rows(old, new);
+            into.extend(old..old + new);
+            // Shown by the filter like the rows they were pasted with.
+            if let Some(f) = &self.filter {
+                for row in &mut self.rows[old..] {
+                    row[f.col] = f.new_value();
+                }
             }
         }
-        cut |= into.len() < cells.len();
         let cols = self.cols();
         for (line, at) in cells.iter().zip(&into) {
             let Some(row) = self.rows.get_mut(*at) else {
                 break;
             };
             for (j, cell) in line.iter().enumerate() {
-                if let Some(slot) = row.get_mut(c + j).filter(|_| c + j < cols) {
-                    // Cut only when its words went past the cell limit: a control character
-                    // or a space at the end left out is no cut (QA 12-20: a spreadsheet cell
-                    // ending in a space said the table was full).
-                    cut |= cell_too_long(cell);
+                if let Some(slot) = row.get_mut(c + j) {
                     *slot = clean_cell(cell);
                 }
             }
@@ -3052,7 +3205,6 @@ impl NoteTable {
             ];
             self.merges.retain(|m| !ranges_meet(m.range(), reach));
         }
-        cut
     }
 
     /// Each column's sum or average over the rows shown (not the header), as its cells
@@ -3093,6 +3245,36 @@ impl NoteTable {
                 })
                 .collect(),
         )
+    }
+
+    /// The table with its total row as a row like the others, for a file, the clipboard or a
+    /// model: worked out and never typed, it was in none of them. Over every row, as all of
+    /// them go there, a filter on or not. Its name goes in the first column without a total.
+    pub(crate) fn with_total(&self, lang: crate::i18n::Lang) -> std::borrow::Cow<'_, NoteTable> {
+        let Some(kind) = self.total else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        let mut whole = self.clone();
+        whole.filter = None;
+        let Some(sums) = whole.totals().filter(|s| s.iter().any(Option::is_some)) else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        let name = match kind {
+            TableTotal::Sum => "합계",
+            TableTotal::Average => "평균",
+        };
+        let at = sums.iter().position(Option::is_none);
+        let row: Vec<String> = (sums.into_iter().enumerate())
+            .map(|(c, sum)| match sum {
+                Some(sum) => sum,
+                None if at == Some(c) => crate::i18n::t(lang, name).to_string(),
+                None => String::new(),
+            })
+            .collect();
+        whole.total = None;
+        whole.rows.push(TableRow::from(row));
+        whole.clean();
+        std::borrow::Cow::Owned(whole)
     }
 
     /// The table as a spreadsheet takes it from the clipboard: tab-separated rows, each
@@ -3271,16 +3453,44 @@ fn group_thousands(digits: &str) -> String {
     out
 }
 
-/// Whether a cell's words go past the cell limit, so `clean_cell` cuts some of them.
-pub fn cell_too_long(cell: &str) -> bool {
-    cell.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
-        .count()
-        > TABLE_CELL_MAX
+/// How many of `gone` (in order) come before `at`.
+fn before(gone: &[usize], at: usize) -> usize {
+    gone.partition_point(|g| *g < at)
+}
+
+/// Of the `len` rows or columns from `first` on, the first left once `gone` (in order) are
+/// taken out, by its number before that, and how many are; None when none is.
+fn what_is_left(gone: &[usize], first: usize, len: usize) -> Option<(usize, usize)> {
+    let (from, to) = (before(gone, first), before(gone, first + len));
+    let left = len - (to - from);
+    // The rows taken out from the first on, one after the other.
+    let run = gone[from..to]
+        .iter()
+        .enumerate()
+        .take_while(|(i, g)| **g == first + i)
+        .count();
+    (left > 0).then_some((first + run, left))
+}
+
+/// Takes the items `gone` (in order) out of `list`.
+fn take_out<T>(list: &mut Vec<T>, gone: &[usize]) {
+    let (mut at, mut next) = (0, gone.iter().peekable());
+    list.retain(|_| {
+        let out = next.next_if(|g| **g == at).is_some();
+        at += 1;
+        !out
+    });
+}
+
+/// Whether a cell is as `clean_cell` leaves it.
+fn is_clean_cell(cell: &str) -> bool {
+    !cell.chars().any(|c| c.is_control() && c != '\n')
+        && !cell.ends_with('\n')
+        && cell.split('\n').all(|l| l.trim_end().len() == l.len())
 }
 
 /// A cell as the table keeps it: its lines (a tab is a space, a CR a line break), no control
-/// characters, no spaces at a line's end or empty lines at its end, within the cell limit.
+/// characters, no spaces at a line's end or empty lines at its end.
 pub fn clean_cell(cell: &str) -> String {
     let kept: String = cell
         .replace("\r\n", "\n")
@@ -3291,7 +3501,6 @@ pub fn clean_cell(cell: &str) -> String {
             c => c,
         })
         .filter(|c| *c == '\n' || !c.is_control())
-        .take(TABLE_CELL_MAX)
         .collect();
     let lines: Vec<&str> = kept.split('\n').map(str::trim_end).collect();
     lines.join("\n").trim_end_matches('\n').to_string()
@@ -3871,6 +4080,7 @@ pub fn restore_results(current: &[PromptNode], restored: &mut [PromptNode]) {
                 node.prev_output = live.prev_output.clone();
                 node.output_edited = live.output_edited;
                 node.kept_edit = live.kept_edit.clone();
+                node.said = live.said.clone();
                 node.run_count = live.run_count;
                 node.last_secs = live.last_secs;
                 node.last_done = live.last_done;
@@ -4626,36 +4836,147 @@ pub fn topo_order(nodes: &[PromptNode], targets: &[usize]) -> Vec<usize> {
     ordered
 }
 
-/// Combined results text: joins executed nodes' title+output in canvas order.
-/// In node order (by id): the canvas list is also the drawing order, and a click on a card
-/// moves it to the end, which reshuffled every "all results" text.
-/// The results for an AI analysis within `budget` characters, and how many of how many
-/// went in. When all fit, it is `combined_results`. Otherwise the failed ones go first
-/// and every result gets an even share (its start): cutting the joined text at the budget
-/// sent the first 40 of 500 and none of the failures after them.
-pub fn fitted_results(nodes: &[PromptNode], budget: usize) -> (String, usize, usize) {
-    let mut with: Vec<&PromptNode> = nodes
-        .iter()
-        .filter(|n| !n.output.trim().is_empty())
-        .collect();
-    let total = with.len();
-    let full = combined_results(nodes);
-    if full.chars().count() <= budget {
-        return (full, total, total);
+/// Results brought within the length an analysis reads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fitted {
+    pub text: String,
+    /// How many of how many results are in it.
+    pub used: usize,
+    pub total: usize,
+    /// Characters of the results in it, and of all of them.
+    pub sent: usize,
+    pub whole: usize,
+}
+
+impl Fitted {
+    /// Some of the results is not in it.
+    pub fn cut(&self) -> bool {
+        self.sent < self.whole
     }
-    with.sort_by_key(|n| (!is_failed_output(&n.output), n.id));
+}
+
+/// The words of a failure without what is another each time (a request's id, an address, a
+/// large number), to tell which are the same one.
+fn failure_kind(text: &str) -> String {
+    let own = |w: &str| w.len() > 3 && w.bytes().any(|b| b.is_ascii_digit());
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+        .filter(|w| !w.is_empty())
+        .map(|w| if own(w) { "#" } else { w })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The results for an AI analysis within `budget` characters. When all fit, it is
+/// `combined_results`. Otherwise the failed ones go first and every result gets the same room
+/// (its start), what a short one leaves going to the longer ones: cutting the joined text at
+/// the budget sent the first 40 of 500 and none of the failures after them, and an even share
+/// sent 14,000 characters of a long result beside four short ones, with 45,000 to spare.
+pub fn fitted_results<'n>(
+    nodes: impl IntoIterator<Item = &'n PromptNode>,
+    budget: usize,
+) -> Fitted {
     const MIN_SHARE: usize = 300;
-    let share = (budget / total.max(1)).max(MIN_SHARE);
-    let mut out = String::new();
-    let mut used = 0;
-    let mut left_out: Vec<&str> = Vec::new();
-    for n in &with {
-        let head_len = n.title.chars().count() + 4;
-        if out.chars().count() + head_len + MIN_SHARE > budget {
-            left_out.push(&n.title);
-            continue;
+    /// Room for the names of the results left out.
+    const NAMES: usize = 1_000;
+    let mut with: Vec<(&PromptNode, &str, usize)> = nodes
+        .into_iter()
+        .map(|n| (n, n.output.trim()))
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(n, text)| (n, text, text.chars().count()))
+        .collect();
+    with.sort_by_key(|(n, _, _)| n.id);
+    let total = with.len();
+    let mut whole: usize = with.iter().map(|(_, _, len)| len).sum();
+    // "## " and a line break around the title, "…" after a cut text, two breaks between.
+    let around = |n: &PromptNode| n.title.chars().count() + 7;
+    let framed: usize = with.iter().map(|(n, _, _)| around(n)).sum();
+    if framed + whole <= budget {
+        let text = joined_results(with.iter().map(|(n, _, _)| *n));
+        // Not with a screenful of blanks around a result, which is no more to read.
+        if text.chars().count() <= budget {
+            return Fitted {
+                text,
+                used: total,
+                total,
+                sent: whole,
+                whole,
+            };
         }
-        let (text, cut) = head(n.output.trim(), share.saturating_sub(head_len));
+    }
+    with.sort_by_key(|(n, _, _)| (!is_failed_output(&n.output), n.id));
+    // One failure on many cards is read once, with the names of the others: 892 times "too
+    // many requests" left room for 312 of 5,000 results (12-31).
+    let mut first: HashMap<String, usize> = HashMap::new();
+    let mut same: HashMap<usize, (usize, Vec<&str>)> = HashMap::new();
+    with.retain(|(n, text, len)| {
+        let failed = is_failed_output(&n.output);
+        let of = failed.then(|| *first.entry(failure_kind(text)).or_insert(n.id));
+        let Some(of) = of.filter(|of| *of != n.id) else {
+            return true;
+        };
+        let its = same.entry(of).or_default();
+        its.0 += len;
+        its.1.push(n.title.as_str());
+        false
+    });
+    let others: HashMap<usize, String> = same
+        .iter()
+        .map(|(id, (_, titles))| {
+            let names = titles
+                .iter()
+                .take(20)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let (names, cut) = head(&names, 200);
+            let more = if cut || titles.len() > 20 { "…" } else { "" };
+            let n = titles.len();
+            (
+                *id,
+                format!("\n(the same failure on {n} more: {names}{more})"),
+            )
+        })
+        .collect();
+    let around =
+        |n: &PromptNode| around(n) + others.get(&n.id).map_or(0, |line| line.chars().count());
+    // Those that get at least a beginning, in their order.
+    let least = |n: &PromptNode, len: usize| around(n) + len.min(MIN_SHARE);
+    let all: usize = with.iter().map(|(n, _, len)| least(n, *len)).sum();
+    let room = if all <= budget {
+        budget
+    } else {
+        budget.saturating_sub(NAMES)
+    };
+    let mut taken = 0;
+    let (mut inside, mut left_out) = (Vec::new(), Vec::new());
+    for r in with {
+        let its = least(r.0, r.2);
+        if taken + its <= room {
+            taken += its;
+            inside.push(r);
+        } else {
+            left_out.push(r.0.title.as_str());
+        }
+    }
+    // The room each one has: a text shorter than its share leaves the rest to the others.
+    let frames: usize = inside.iter().map(|(n, _, _)| around(n)).sum();
+    let mut left = room.saturating_sub(frames);
+    let mut lengths: Vec<usize> = inside.iter().map(|(_, _, len)| *len).collect();
+    lengths.sort_unstable();
+    let mut share = usize::MAX;
+    for (i, len) in lengths.iter().enumerate() {
+        let each = left / (lengths.len() - i);
+        if *len > each {
+            share = each;
+            break;
+        }
+        left -= len;
+    }
+    let mut out = String::new();
+    let mut sent = 0;
+    let mut used = inside.len();
+    for (n, text, len) in &inside {
+        let (text, cut) = head(text, share);
         if !out.is_empty() {
             out.push_str("\n\n");
         }
@@ -4663,24 +4984,138 @@ pub fn fitted_results(nodes: &[PromptNode], budget: usize) -> (String, usize, us
         if cut {
             out.push('…');
         }
-        used += 1;
+        sent += share.min(*len);
+        if let (Some(line), Some((chars, titles))) = (others.get(&n.id), same.get(&n.id)) {
+            out.push_str(line);
+            // Read with the first of them: no more of it to read.
+            whole -= chars;
+            used += titles.len();
+        }
     }
     if !left_out.is_empty() {
-        let names: Vec<&str> = left_out.iter().copied().take(50).collect();
-        out.push_str(&format!(
-            "\n\n(not included, {} more results: {})",
-            left_out.len(),
-            names.join(", ")
-        ));
+        let names = left_out.iter().take(50).copied().collect::<Vec<_>>();
+        let names = names.join(", ");
+        let start = format!("\n\n(not included, {} more results: ", left_out.len());
+        let (names, cut) = head(&names, NAMES.saturating_sub(start.chars().count() + 2));
+        out.push_str(&format!("{start}{names}{})", if cut { "…" } else { "" }));
     }
-    (out, used, total)
+    Fitted {
+        text: out,
+        used,
+        total,
+        sent,
+        whole,
+    }
 }
 
+/// Some of the results, short enough to be read at once.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResultPart {
+    pub text: String,
+    /// Results that begin in it, and those of them that failed.
+    pub results: usize,
+    pub failed: usize,
+    /// Characters of the results' own text in it.
+    pub chars: usize,
+}
+
+/// All the results in parts of at most `room` characters, the failed ones first: a result
+/// stays whole where it fits, and one longer than a part goes on in the next. The same failure
+/// on many cards is there once, with the names of the others.
+pub fn result_parts<'n>(
+    nodes: impl IntoIterator<Item = &'n PromptNode>,
+    room: usize,
+) -> Vec<ResultPart> {
+    let mut with: Vec<(&PromptNode, &str)> = nodes
+        .into_iter()
+        .map(|n| (n, n.output.trim()))
+        .filter(|(_, text)| !text.is_empty())
+        .collect();
+    with.sort_by_key(|(n, _)| (!is_failed_output(&n.output), n.id));
+    let mut same: HashMap<String, (usize, Vec<&str>)> = HashMap::new();
+    with.retain(|(n, text)| {
+        if !is_failed_output(&n.output) {
+            return true;
+        }
+        let its = same
+            .entry(failure_kind(text))
+            .or_insert_with(|| (n.id, Vec::new()));
+        its.1.push(n.title.as_str());
+        its.0 == n.id
+    });
+    let others: HashMap<usize, Vec<&str>> = same.into_values().collect();
+    let mut parts: Vec<ResultPart> = Vec::new();
+    let mut now = ResultPart::default();
+    let mut used = 0;
+    for (n, text) in with {
+        let mut whole = format!("## {}\n{text}", n.title);
+        let mut results = 1;
+        let mut failed = 0;
+        if let Some(titles) = others.get(&n.id) {
+            (results, failed) = (titles.len(), titles.len());
+            if titles.len() > 1 {
+                let names = titles[1..].join(", ");
+                let (names, cut) = head(&names, 400);
+                let more = titles.len() - 1;
+                let end = if cut { "…" } else { "" };
+                whole.push_str(&format!(
+                    "\n(the same failure on {more} more: {names}{end})"
+                ));
+            }
+        }
+        let long = whole.chars().count();
+        if used > 0 && used + long + 2 > room {
+            parts.push(std::mem::take(&mut now));
+            used = 0;
+        }
+        now.results += results;
+        now.failed += failed;
+        let mut rest = whole.as_str();
+        while !rest.is_empty() {
+            let (piece, cut) = first_lines(rest, room - used.min(room / 2));
+            if !now.text.is_empty() {
+                now.text.push_str("\n\n");
+            }
+            now.text.push_str(piece);
+            let chars = piece.chars().count();
+            now.chars += chars;
+            used += chars + 2;
+            rest = rest[piece.len()..].trim_start_matches('\n');
+            if cut {
+                parts.push(std::mem::take(&mut now));
+                now.text = format!("## {} (goes on)", n.title);
+                used = now.text.chars().count() + 2;
+            }
+        }
+    }
+    if used > 0 {
+        parts.push(now);
+    }
+    parts
+}
+
+/// The beginning of `text` of at most `max` characters, ended at a line break when there is
+/// one in its second half, and whether anything is after it.
+fn first_lines(text: &str, max: usize) -> (&str, bool) {
+    let Some((end, _)) = text.char_indices().nth(max.max(1)) else {
+        return (text, false);
+    };
+    let at = text[..end].rfind('\n').filter(|at| *at > end / 2);
+    (&text[..at.unwrap_or(end)], true)
+}
+
+/// Combined results text: joins executed nodes' title+output in canvas order.
+/// In node order (by id): the canvas list is also the drawing order, and a click on a card
+/// moves it to the end, which reshuffled every "all results" text.
 pub fn combined_results(nodes: &[PromptNode]) -> String {
-    let mut out = String::new();
     let mut ordered: Vec<&PromptNode> = nodes.iter().collect();
     ordered.sort_by_key(|n| n.id);
-    for node in ordered.into_iter().filter(|n| !n.output.trim().is_empty()) {
+    joined_results(ordered.into_iter())
+}
+
+fn joined_results<'n>(ordered: impl Iterator<Item = &'n PromptNode>) -> String {
+    let mut out = String::new();
+    for node in ordered.filter(|n| !n.output.trim().is_empty()) {
         if !out.is_empty() {
             out.push_str("\n\n");
         }
@@ -4840,6 +5275,55 @@ pub fn combined_preview(nodes: &[PromptNode], lang: crate::i18n::Lang) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every result is in one part, whole where it fits, and the same failure once.
+    #[test]
+    fn all_the_results_are_in_the_parts() {
+        let of = |id: usize, out: String| {
+            let mut n = PromptNode::new(id, format!("t{id}"), String::new(), true, [0.0; 2]);
+            n.output = out;
+            n
+        };
+        let mut nodes: Vec<PromptNode> = (1..=50)
+            .map(|id| of(id, format!("답{id} {}", "가".repeat(80))))
+            .collect();
+        nodes[40].output = "[오류] 요청이 너무 많습니다 (429)".into();
+        nodes[41].output = "[오류] 요청이 너무 많습니다 (429)".into();
+        nodes[42].output = String::new();
+        nodes[9].output = (0..300).map(|i| format!("줄 {i}\n")).collect();
+        let parts = result_parts(&nodes, 1_000);
+        assert!(parts.iter().all(|p| p.text.chars().count() <= 1_000));
+        assert_eq!(parts.iter().map(|p| p.results).sum::<usize>(), 49);
+        assert_eq!((parts[0].failed, parts[0].results > 2), (2, true));
+        assert!(
+            parts[0].text.starts_with("## t41\n[오류]"),
+            "{}",
+            parts[0].text
+        );
+        assert!(parts[0].text.contains("(the same failure on 1 more: t42)"));
+        let all: String = parts
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for n in nodes.iter().filter(|n| !matches!(n.id, 10 | 42 | 43)) {
+            assert!(all.contains(&n.output), "{}", n.id);
+        }
+        // The long one goes on where it was cut, at the end of a line.
+        assert!(all.contains("## t10 (goes on)"));
+        assert!((0..300).all(|i| all.contains(&format!("줄 {i}\n"))));
+        assert!(result_parts(&[of(1, " ".into())], 1_000).is_empty());
+        let one = of(1, "가".repeat(2_500));
+        let parts = result_parts(&[one], 1_000);
+        assert_eq!(
+            parts
+                .iter()
+                .map(|p| p.text.matches('가').count())
+                .sum::<usize>(),
+            2_500
+        );
+        assert_eq!(parts.iter().map(|p| p.results).sum::<usize>(), 1);
+    }
 
     #[test]
     fn a_folded_card_is_estimated_at_its_folded_height() {
@@ -5041,6 +5525,48 @@ mod tests {
             node(4, true, "바쁨"),
         ];
         assert_eq!(runnable_ids(&nodes, &[4]), vec![1]);
+    }
+
+    /// 12-31: one failure on many cards is read once, and the good results have the room.
+    #[test]
+    fn the_same_failure_is_read_once() {
+        let mut nodes: Vec<PromptNode> = (1..=1_000).map(|i| node(i, true, "p")).collect();
+        for n in &mut nodes {
+            n.title = format!("카드 {}", n.id);
+            n.output = match n.id {
+                1..=600 => format!(
+                    "[오류] 서버 오류 429: too many requests (request_id req_{:08}) 자세한 설명이 여기에 있습니다",
+                    n.id * 7_919
+                ),
+                601 => "[오류] 서버 오류 404: too many requests (request_id req_1) 자세한 설명이 여기에 있습니다".into(),
+                _ => format!("{}의 답", n.id),
+            };
+        }
+        let fit = fitted_results(&nodes, 12_000);
+        assert!(fit.text.chars().count() <= 12_000);
+        assert_eq!(fit.text.matches("429").count(), 1);
+        assert_eq!(
+            fit.text.matches("404").count(),
+            1,
+            "another failure is told apart"
+        );
+        assert!(
+            fit.text
+                .contains("(the same failure on 599 more: 카드 2, 카드 3,"),
+            "{}",
+            head(&fit.text, 400).0
+        );
+        assert!(fit.text.contains("## 카드 1000\n1000의 답"));
+        assert_eq!((fit.used, fit.total, fit.cut()), (1_000, 1_000, false));
+        // Good answers that are alike are each a result.
+        for n in &mut nodes {
+            n.output = "같은 답".into();
+        }
+        assert!(
+            !fitted_results(&nodes, 12_000)
+                .text
+                .contains("the same failure")
+        );
     }
 
     #[test]
@@ -5701,7 +6227,7 @@ mod tests {
         assert_eq!(NodeFields::of(&n), NodeFields::of(&n));
         // The run settings are click edits too: each one is a change, and comes back.
         let start = NodeFields::of(&n);
-        let edits: [fn(&mut PromptNode); 22] = [
+        let edits: [fn(&mut PromptNode); 23] = [
             |n| n.frameless = !n.frameless,
             |n| n.symbol = "gear".into(),
             |n| n.symbol_text = "words".into(),
@@ -5709,6 +6235,7 @@ mod tests {
             |n| n.picture_only = !n.picture_only,
             // U5 (2026-11-25): these made no undo step.
             |n| n.escalate = !n.escalate,
+            |n| n.stop_below = !n.stop_below,
             |n| {
                 n.fallbacks.push(Fallback {
                     provider: crate::store::Provider::OpenAi,
@@ -6272,29 +6799,31 @@ mod tests {
     }
 
     #[test]
-    fn only_words_past_the_cell_limit_are_a_cut_paste() {
+    fn a_paste_keeps_every_word_of_a_cell() {
         let mut t = NoteTable::new(2, 1);
         // A space at the end, a bell, a line break in a cell: kept tidy (the line break
         // kept, 12-20), nothing cut.
-        assert!(!t.paste(
+        t.paste(
             0,
             0,
-            &[vec!["값 ".into(), "a\u{7}b".into()], vec!["두\n줄".into()]]
-        ));
+            &[vec!["값 ".into(), "a\u{7}b".into()], vec!["두\n줄".into()]],
+        );
         assert_eq!(t.rows, vec![vec!["값", "ab"], vec!["두\n줄", ""]]);
-        assert!(!t.paste(0, 0, &[vec!["가".repeat(TABLE_CELL_MAX)]]));
-        assert!(t.paste(0, 0, &[vec!["가".repeat(TABLE_CELL_MAX + 1)]]));
-        assert_eq!(t.rows[0][0].chars().count(), TABLE_CELL_MAX);
+        // However long, a cell keeps all of its words.
+        t.paste(0, 0, &[vec!["가".repeat(100_000)]]);
+        assert_eq!(t.rows[0][0].chars().count(), 100_000);
+        t.clean();
+        assert_eq!(t.rows[0][0].chars().count(), 100_000);
     }
 
     #[test]
     fn a_table_is_written_for_a_spreadsheet_and_for_markdown() {
         let t = NoteTable {
             rows: vec![
-                vec!["항목".into(), "금액".into()],
-                vec!["=HYPERLINK(1)".into(), "-1,234".into()],
-                vec!["a|b".into(), "say \"hi\"".into()],
-                vec![String::new(), "x".into()],
+                vec!["항목".into(), "금액".into()].into(),
+                vec!["=HYPERLINK(1)".into(), "-1,234".into()].into(),
+                vec!["a|b".into(), "say \"hi\"".into()].into(),
+                vec![String::new(), "x".into()].into(),
             ],
             widths: Vec::new(),
             ..NoteTable::default()
@@ -6305,16 +6834,16 @@ mod tests {
         );
         // What the app writes, read back the way a spreadsheet reads it.
         let back = parse_tsv(&t.to_tsv());
-        assert_eq!(back[2], t.rows[2]);
+        assert_eq!(back[2], *t.rows[2]);
         assert_eq!(back.len(), 4);
         // One column whose last cells are empty: every row comes back (QC 12-20).
         for rows in [vec![""], vec!["a", ""], vec!["", "", ""]] {
             let t = NoteTable {
-                rows: rows.iter().map(|c| vec![c.to_string()]).collect(),
+                rows: rows.iter().map(|c| vec![c.to_string()].into()).collect(),
                 widths: Vec::new(),
                 ..NoteTable::default()
             };
-            assert_eq!(parse_tsv(&t.to_tsv()), t.rows, "{rows:?}");
+            assert!(t.rows.iter().eq(&parse_tsv(&t.to_tsv())), "{rows:?}");
         }
         assert_eq!(
             t.to_markdown(),
@@ -6326,7 +6855,7 @@ mod tests {
     fn columns_put_in_and_taken_out_keep_the_others_widths() {
         let mut t = NoteTable::new(2, 1);
         t.widths = vec![3.0, 1.0];
-        assert!(t.insert_col(1));
+        t.insert_col(1);
         let s = t.shares();
         assert_eq!(s.len(), 3);
         assert!((s[1] - 1.0 / 3.0).abs() < 1e-5, "{s:?}");
@@ -6342,29 +6871,27 @@ mod tests {
         assert!(t.remove_col(0));
         assert!(!t.remove_col(0), "the last column stays");
         assert!(!t.remove_row(0), "the last row stays");
-        let mut full = NoteTable::new(TABLE_MAX_COLS, 1);
-        assert!(!full.insert_col(0));
-        assert_eq!(full.cols(), TABLE_MAX_COLS);
     }
 
     #[test]
-    fn a_pasted_range_grows_the_table_within_its_limits() {
+    fn a_pasted_range_grows_the_table() {
         let mut t = NoteTable::new(2, 2);
-        let cut = t.paste(1, 1, &parse_tsv("a\tb\tc\nd\te\tf"));
-        assert!(!cut);
+        t.paste(1, 1, &parse_tsv("a\tb\tc\nd\te\tf"));
         assert_eq!((t.rows.len(), t.cols()), (3, 4));
         assert_eq!(t.rows[1], vec!["", "a", "b", "c"]);
         assert_eq!(t.rows[2], vec!["", "d", "e", "f"]);
-        let wide = vec![vec!["x".to_string(); TABLE_MAX_COLS + 3]];
-        assert!(t.paste(0, 0, &wide), "too wide is said");
-        assert_eq!(t.cols(), TABLE_MAX_COLS);
-        assert!(!t.paste(0, 0, &[vec!["long\r\nline \r".to_string()]]));
+        // However wide and long the range is, all of it comes.
+        t.paste(0, 0, &vec![vec!["x".to_string(); 300]; 5_000]);
+        assert_eq!((t.rows.len(), t.cols()), (5_000, 300));
+        assert!(t.rows.iter().flatten().all(|c| c == "x"));
+        t.paste(0, 0, &[vec!["long\r\nline \r".to_string()]]);
         assert_eq!(t.rows[0][0], "long\nline");
     }
 
     #[test]
     fn a_table_from_a_file_is_made_whole() {
         let mut notes = vec![CanvasNote {
+            rest: Default::default(),
             id: 1,
             text: String::new(),
             pos: [0.0, 0.0],
@@ -6373,14 +6900,18 @@ mod tests {
             style: Default::default(),
             image: None,
             text_box: false,
-            table: Some(NoteTable {
-                rows: vec![
-                    vec!["a".into()],
-                    vec!["b\u{7}".into(), "c".into(), "d".into()],
-                ],
-                widths: vec![1.0, f32::NAN, 2.0],
-                ..NoteTable::default()
-            }),
+            table: Some(
+                NoteTable {
+                    rows: vec![
+                        vec!["a".into()].into(),
+                        vec!["b\u{7}".into(), "c".into(), "d".into()].into(),
+                    ],
+                    widths: vec![1.0, f32::NAN, 2.0],
+                    ..NoteTable::default()
+                }
+                .into(),
+            ),
+            markdown: None,
         }];
         clean_note_tables(&mut notes);
         let t = notes[0].table.as_ref().unwrap();
@@ -6397,13 +6928,11 @@ mod tests {
     }
 
     fn grid(rows: &[&[&str]]) -> NoteTable {
-        let (t, cut) = NoteTable::from_rows(
+        NoteTable::from_rows(
             rows.iter()
                 .map(|r| r.iter().map(|c| c.to_string()).collect())
                 .collect(),
-        );
-        assert!(!cut);
-        t
+        )
     }
 
     /// 12-20 (4.2-6): numbers as people write them stand to the right, words to the left,
@@ -6468,8 +6997,9 @@ mod tests {
         assert_eq!(avg[2].as_deref(), Some("2,333.33원"));
         t.total = Some(TableTotal::Sum);
         t.filter = Some(TableFilter {
+            typed: None,
             col: 0,
-            value: "배".into(),
+            values: ["배".into()].into(),
         });
         assert_eq!(t.shown_rows(), vec![0, 2]);
         assert_eq!(t.totals().unwrap()[1].as_deref(), Some("800"));
@@ -6488,7 +7018,7 @@ mod tests {
         assert_eq!(t.anchor(1, 1), [0, 0]);
         assert_eq!(t.span([1, 1], [2, 2]), [0, 0, 2, 2]);
         assert!(!t.merge([1, 1, 2, 2]), "over other joined cells");
-        assert!(t.insert_row(1));
+        t.insert_row(1);
         assert_eq!(t.merges[0].range(), [0, 0, 2, 1]);
         assert!(t.remove_col(0));
         assert_eq!(t.merges[0].range(), [0, 0, 2, 0]);
@@ -6496,6 +7026,26 @@ mod tests {
         assert!(t.merges.is_empty());
         // One cell is nothing to join.
         assert!(!t.merge([0, 0, 0, 0]));
+    }
+
+    /// Several rows or columns put in at once move what is under or beside them by as many.
+    #[test]
+    fn rows_and_columns_put_in_together_move_joins_and_colours() {
+        let mut t = grid(&[&["a", "b", "c"], &["d", "e", "f"], &["g", "h", "i"]]);
+        assert!(t.merge([1, 1, 2, 2]));
+        let rgb = [1, 2, 3];
+        t.fills = vec![CellFill { r: 0, c: 0, rgb }, CellFill { r: 1, c: 1, rgb }];
+        t.insert_rows(1, 3);
+        t.insert_cols(1, 2);
+        assert_eq!((t.rows.len(), t.cols()), (6, 5));
+        assert_eq!(t.merges[0].range(), [4, 3, 5, 4]);
+        let at: Vec<_> = t.fills.iter().map(|f| (f.r, f.c)).collect();
+        assert_eq!(at, [(0, 0), (4, 3)]);
+        assert_eq!(t.rows[4][3], "e f h i");
+        // Inside the joined cells they make them bigger.
+        t.insert_rows(5, 4);
+        t.insert_cols(4, 2);
+        assert_eq!(t.merges[0].range(), [4, 3, 9, 6]);
     }
 
     /// 4.3-12: cells hold lines; a range copies them quoted as a spreadsheet does, and a

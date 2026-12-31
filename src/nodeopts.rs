@@ -236,6 +236,19 @@ impl Place<'_> {
         prop_row(ui, t(lang, "추론 깊이"), |ui| {
             did.changed |= effort_combo(ui, lang, &mut node.effort, (self.at, self.id));
         });
+        if crate::shape::asked_of(node).is_some() {
+            let mut alone = !node.whole_answer;
+            let shown = ui
+                .checkbox(&mut alone, t(lang, "답에서 숫자·JSON만 남기기"))
+                .on_hover_text(t(
+                    lang,
+                    "프롬프트가 숫자만 또는 JSON만 달라고 할 때, AI가 앞뒤에 덧붙인 풀이나 ``` 표시를 앱이 떼어 냅니다. 어느 것이 답인지 분명하지 않으면 그대로 둡니다",
+                ));
+            if shown.changed() {
+                node.whole_answer = !alone;
+                did.changed = true;
+            }
+        }
     }
 
     /// The node's fallback chain: a provider and model per step, in order, plus whether a
@@ -435,7 +448,7 @@ impl Place<'_> {
                 .checkbox(&mut node.see_images, t(lang, "이미지도 보내기 (비전)"))
                 .on_hover_text(t(
                     lang,
-                    "카드 이미지와 연결된 노드의 이미지를 함께 보냅니다 (최대 4장·5MB) — Claude·Gemini·deepseek-flash",
+                    "카드 이미지와 연결된 노드의 이미지를 함께 보냅니다 (최대 4장, 5MB가 넘으면 줄여서) — Claude·Gemini·deepseek-flash",
                 ))
                 .changed();
         }
@@ -455,7 +468,7 @@ impl Place<'_> {
                 .small_button(t(lang, "파일 추가"))
                 .on_hover_text(t(
                     lang,
-                    "실행할 때 AI에게 함께 보내 분석하게 합니다. 글·CSV·코드·docx·xlsx·pptx·hwpx·이미지(최대 10개), PDF는 Claude·Gemini",
+                    "실행할 때 AI에게 함께 보내 분석하게 합니다. 글·CSV·코드·docx·xlsx·pptx·hwpx·PDF·이미지, 최대 10개입니다. PDF는 Claude와 Gemini가 그대로 읽고, 다른 AI에는 글자만 뽑아 보냅니다",
                 ))
                 .clicked()
             {

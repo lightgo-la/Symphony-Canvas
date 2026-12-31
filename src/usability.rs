@@ -429,10 +429,7 @@ fn kept(cell: &str) -> String {
             c => chars.push(c),
         }
     }
-    let one: String = chars
-        .into_iter()
-        .take(crate::node::TABLE_CELL_MAX)
-        .collect();
+    let one: String = chars.into_iter().collect();
     let lines: Vec<&str> = one.split('\n').map(str::trim_end).collect();
     let mut out = lines.join("\n");
     while out.ends_with('\n') {
@@ -463,20 +460,15 @@ fn as_clipboard(cells: &[Vec<String>]) -> String {
 
 /// What must hold for a table at any time.
 fn table_ok(seed: u64, what: &str, t: &crate::node::NoteTable, fails: &mut Vec<String>) {
-    use crate::node::{TABLE_CELL_MAX, TABLE_MAX_COLS, TABLE_MAX_ROWS};
     let (rows, cols) = (t.rows.len(), t.cols());
-    if rows == 0 || rows > TABLE_MAX_ROWS || cols == 0 || cols > TABLE_MAX_COLS {
+    if rows == 0 || cols == 0 {
         fails.push(format!("seed {seed} {what}: 표 크기 {rows}×{cols}"));
         return;
     }
     if t.rows.iter().any(|r| r.len() != cols) {
         fails.push(format!("seed {seed} {what}: 행 길이가 들쭉날쭉"));
     }
-    if t.rows
-        .iter()
-        .flatten()
-        .any(|c| c.chars().count() > TABLE_CELL_MAX || c.contains(['\r', '\t']))
-    {
+    if t.rows.iter().flatten().any(|c| c.contains(['\r', '\t'])) {
         fails.push(format!("seed {seed} {what}: 칸 내용이 규칙을 벗어남"));
     }
     let sum: f32 = t.shares().iter().sum();
@@ -491,7 +483,7 @@ fn table_ok(seed: u64, what: &str, t: &crate::node::NoteTable, fails: &mut Vec<S
 /// canvas; or open a file someone edited by hand. Then a picture of the canvas. Empty means
 /// pass.
 pub fn eval_table(seed: u64) -> Vec<String> {
-    use crate::node::{CanvasNote, NoteTable, TABLE_MAX_COLS, TABLE_MAX_ROWS, parse_tsv};
+    use crate::node::{CanvasNote, NoteTable, parse_tsv};
     let mut rng = Rng((seed ^ 0x7AB1E).wrapping_mul(0x9E3779B97F4A7C15) | 1);
     let mut fails = Vec::new();
     let pick = |rng: &mut Rng| -> String {
@@ -504,13 +496,14 @@ pub fn eval_table(seed: u64) -> Vec<String> {
 
     let mut t = if rng.below(5) == 0 {
         // A file edited by hand, or written by another version.
-        // Mostly small; one in eight past the limits.
+        // Mostly small; one in eight larger than tables once could be.
         let big = rng.below(8) == 0;
         let rows = rng.below(if big { 230 } else { 12 });
         let most_cols = if big { 32 } else { 8 };
         let mut t = NoteTable {
             rows: (0..rows)
                 .map(|_| (0..rng.below(most_cols)).map(|_| pick(&mut rng)).collect())
+                .map(|row: Vec<String>| row.into())
                 .collect(),
             widths: (0..rng.below(30))
                 .map(|_| [f32::NAN, -1.0, 0.0, 0.5, 2.0, f32::INFINITY][rng.below(6)])
@@ -550,13 +543,11 @@ pub fn eval_table(seed: u64) -> Vec<String> {
         }
         t
     } else {
-        // The canvas menu's size picker: up to 8×8, the palette 3×3; a bad size is clamped.
+        // The canvas menu's size picker: up to 8×8, the palette 3×3; a file's any size.
         let cols = [0, 1, 2, 3, 3, 5, 8, 30][rng.below(8)];
         let rows = [0, 1, 2, 3, 3, 6, 8, 250][rng.below(8)];
         let t = NoteTable::new(cols, rows);
-        if (t.cols(), t.rows.len())
-            != (cols.clamp(1, TABLE_MAX_COLS), rows.clamp(1, TABLE_MAX_ROWS))
-        {
+        if (t.cols(), t.rows.len()) != (cols.max(1), rows.max(1)) {
             fails.push(format!(
                 "seed {seed}: {cols}×{rows} 표가 {}×{}",
                 t.cols(),
@@ -594,26 +585,12 @@ pub fn eval_table(seed: u64) -> Vec<String> {
                 }
                 let (r, c) = (rng.below(rows + 1), rng.below(cols + 1));
                 let before = t.clone();
-                let cut = t.paste(r, c, &cells);
-                // Cut: rows or columns past the limits, or a cell's words past its limit.
-                // A line break, a control character or a space at the end is not words.
-                let too_long = range.iter().flatten().any(|x| {
-                    x.chars()
-                        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
-                        .count()
-                        > crate::node::TABLE_CELL_MAX
-                });
-                let want_cut = r + h > TABLE_MAX_ROWS || c + w > TABLE_MAX_COLS || too_long;
-                if cut != want_cut {
-                    fails.push(format!(
-                        "seed {seed} {what}: 붙여넣기 '잘림' 보고 {cut}, 실제 {want_cut}"
-                    ));
-                }
+                t.paste(r, c, &cells);
+                // All of it comes: the table grows as far as it takes.
                 for (i, line) in cells.iter().enumerate() {
                     for (j, x) in line.iter().enumerate() {
-                        if let Some(got) = t.rows.get(r + i).and_then(|row| row.get(c + j))
-                            && *got != kept(x)
-                        {
+                        let got = t.rows.get(r + i).and_then(|row| row.get(c + j));
+                        if got != Some(&kept(x)) {
                             fails.push(format!(
                                 "seed {seed} {what}: 붙인 칸 ({},{})",
                                 r + i,
@@ -636,24 +613,26 @@ pub fn eval_table(seed: u64) -> Vec<String> {
                 let shares = t.shares();
                 let (r, c) = (rng.below(rows), rng.below(cols));
                 let (changed, ratio_kept) = match rng.below(6) {
-                    0 => (t.insert_row(r), true),
-                    1 => (t.insert_row(r + 1), true),
+                    0 => {
+                        t.insert_row(r);
+                        (true, true)
+                    }
+                    1 => {
+                        t.insert_row(r + 1);
+                        (true, true)
+                    }
                     2 => {
-                        let ok = t.insert_col(c);
+                        t.insert_col(c);
                         // The old columns keep their widths to each other.
                         let mut s = t.shares();
-                        if ok {
-                            s.remove(c);
-                        }
-                        (ok, ratios_match(&shares, &s))
+                        s.remove(c);
+                        (true, ratios_match(&shares, &s))
                     }
                     3 => {
-                        let ok = t.insert_col(c + 1);
+                        t.insert_col(c + 1);
                         let mut s = t.shares();
-                        if ok {
-                            s.remove(c + 1);
-                        }
-                        (ok, ratios_match(&shares, &s))
+                        s.remove(c + 1);
+                        (true, ratios_match(&shares, &s))
                     }
                     4 => (t.remove_row(r), true),
                     _ => {
@@ -677,7 +656,7 @@ pub fn eval_table(seed: u64) -> Vec<String> {
             8 => {
                 // The mark before what a spreadsheet would run comes off again.
                 let back = parse_tsv(&t.to_tsv());
-                if back != t.rows {
+                if !t.rows.iter().eq(&back) {
                     fails.push(format!(
                         "seed {seed} {what}: 엑셀용 복사→붙여넣기 {}×{} → {}×{}",
                         cols,
@@ -724,6 +703,7 @@ pub fn eval_table(seed: u64) -> Vec<String> {
 
     // Saved in the canvas file and opened again: the same table, words for search.
     let note = CanvasNote {
+        rest: Default::default(),
         id: 1,
         text: String::new(),
         pos: [0.0, 0.0],
@@ -732,7 +712,8 @@ pub fn eval_table(seed: u64) -> Vec<String> {
         style: Default::default(),
         image: None,
         text_box: false,
-        table: Some(t.clone()),
+        table: Some(t.clone().into()),
+        markdown: None,
     };
     match serde_json::to_string(&note).and_then(|j| serde_json::from_str::<CanvasNote>(&j)) {
         Ok(back) if back == note => {}
@@ -751,6 +732,7 @@ pub fn eval_table(seed: u64) -> Vec<String> {
     // A text box: its words are what was typed, and it saves as a text box.
     let typed = pick(&mut rng);
     let text_box = CanvasNote {
+        rest: Default::default(),
         text: typed.clone(),
         text_box: true,
         table: None,

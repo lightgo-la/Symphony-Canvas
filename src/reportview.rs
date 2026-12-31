@@ -8,6 +8,7 @@ use eframe::egui::{
     text::LayoutJob,
 };
 
+use crate::charts::{self, Chart};
 use crate::filegen::{Block, blocks, broken_lines, plain, runs};
 use crate::node::CellAlign;
 use crate::reportdesign::{Band, Design, c32, hex};
@@ -20,9 +21,28 @@ pub(crate) struct Section {
     pub(crate) blocks: Vec<Block>,
 }
 
+impl Section {
+    /// The section's blocks, each with the chart its table stands for in a chart section.
+    pub(crate) fn drawn(&self) -> impl Iterator<Item = (&Block, Option<Chart>)> {
+        let charts = charts::is_heading(&self.title);
+        let mut name = self.title.as_str();
+        self.blocks.iter().map(move |b| {
+            if let Block::Heading(_, title) = b {
+                name = title;
+            }
+            let chart = match b {
+                Block::Table(rows) if charts => Chart::of_table(&plain(name), rows),
+                _ => None,
+            };
+            (b, chart)
+        })
+    }
+}
+
 /// The report's title (its first `#` heading, when it opens with one) and its sections.
 /// Text before the first section goes under `intro`; a heading below `##` stays inside its
-/// section; sections with nothing under them are left out.
+/// section. No words are left out: a heading alone keeps its row (`label: words` as the
+/// label's row), and one that only opens the text is its title.
 pub(crate) fn sections(text: &str, intro: &str) -> (Option<String>, Vec<Section>) {
     let mut title = None;
     let mut out: Vec<Section> = Vec::new();
@@ -47,7 +67,23 @@ pub(crate) fn sections(text: &str, intro: &str) -> (Option<String>, Vec<Section>
             }
         }
     }
-    out.retain(|s| !s.blocks.is_empty());
+    // "## Expert review" with the sections after it.
+    if title.is_none() && out.len() > 1 && out[0].blocks.is_empty() && !out[0].title.contains(": ")
+    {
+        title = Some(out.remove(0).title);
+    }
+    for s in out.iter_mut().filter(|s| s.blocks.is_empty()) {
+        // Left out before, "## Answer: 5,800 won." took the whole answer with it.
+        let words = match s.title.split_once(": ") {
+            Some((label, words)) if !label.trim().is_empty() && !words.trim().is_empty() => {
+                let words = words.trim().to_string();
+                s.title = label.trim().to_string();
+                words
+            }
+            _ => "—".to_string(),
+        };
+        s.blocks.push(Block::Para(words));
+    }
     (title, out)
 }
 
@@ -79,7 +115,11 @@ pub(crate) struct Report<'a> {
 
 /// The colours and measures of the view: the app theme's, or a design's on white paper.
 #[derive(Clone, Copy)]
-struct Look {
+struct Look<'a> {
+    /// The sources that `[n]` in the text names, and where a click on one is kept until its
+    /// row is drawn.
+    sources: &'a [SourceRow],
+    jump: egui::Id,
     /// The title band and the words on it.
     accent: Color32,
     on_accent: Color32,
@@ -106,7 +146,7 @@ struct Look {
     paper: bool,
 }
 
-impl Look {
+impl Look<'_> {
     fn new(ui: &egui::Ui, pal: &Palette, size: f32, design: Option<&Design>) -> Self {
         if let Some(d) = design {
             return Self::paper(d, size);
@@ -118,6 +158,8 @@ impl Look {
         };
         let base = v.panel_fill;
         Self {
+            sources: &[],
+            jump: egui::Id::NULL,
             accent: fill_accent(pal),
             on_accent: Color32::WHITE,
             band_kind: Band::Solid,
@@ -144,6 +186,8 @@ impl Look {
     fn paper(d: &Design, size: f32) -> Self {
         let text = c32(d.text);
         Self {
+            sources: &[],
+            jump: egui::Id::NULL,
             accent: c32(d.band),
             on_accent: c32(d.band_text),
             band_kind: d.band_kind,
@@ -193,7 +237,11 @@ pub(crate) fn show_parsed(
     r: &Report,
     parsed: &Parsed,
 ) -> egui::Response {
-    let look = Look::new(ui, pal, r.size, r.design);
+    let look = Look {
+        sources: r.sources,
+        jump: ui.scope_id().with("cited source"),
+        ..Look::new(ui, pal, r.size, r.design)
+    };
     let (title, sections) = (parsed.0.clone(), parsed.1.as_slice());
     let title = title.unwrap_or_else(|| r.fallback_title.to_string());
     if look.paper {
@@ -373,25 +421,103 @@ fn table(ui: &mut egui::Ui, look: &Look, add: impl FnOnce(&mut egui::Ui)) {
 
 fn styled(text: &str, look: &Look, color: Color32, bold_color: Color32) -> LayoutJob {
     let mut job = LayoutJob::default();
+    let mut add = |words: &str, color| {
+        let format = TextFormat::simple(FontId::proportional(look.size), color);
+        job.append(words, 0.0, format);
+    };
     for (words, bold) in runs(text) {
-        job.append(
-            &words,
-            0.0,
-            TextFormat::simple(
-                FontId::proportional(look.size),
-                if bold { bold_color } else { color },
-            ),
-        );
+        let color = if bold { bold_color } else { color };
+        let mut from = 0;
+        for (at, _) in cites(&words, look.sources.len()) {
+            add(&words[from..at.start], color);
+            add(&words[at.clone()], look.mark);
+            from = at.end;
+        }
+        add(&words[from..], color);
     }
     job
 }
 
+/// Where a text cites one of `count` sources (`[1]`, `[1, 3]`), and which. `list[1]` is an
+/// index, and a number no source has names nothing.
+fn cites(text: &str, count: usize) -> Vec<(std::ops::Range<usize>, usize)> {
+    static CITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\[\d{1,3}(?:\s*[,，\-–~]\s*\d{1,3})*\]|【\d{1,3}(?:\s*[,，\-–~]\s*\d{1,3})*】",
+        )
+        .expect("cite")
+    });
+    static NUMBER: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\d+").expect("number"));
+    let mut out: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+    if count == 0 {
+        return out;
+    }
+    for c in CITE.find_iter(text) {
+        let before = text[..c.start()].chars().next_back();
+        if before.is_some_and(|b| b.is_ascii_alphanumeric() || b == '_') {
+            continue;
+        }
+        // Each number with the marks before it, the last one with the closing bracket.
+        let (mut from, first) = (c.start(), out.len());
+        for d in NUMBER.find_iter(c.as_str()) {
+            let end = c.start() + d.end();
+            if let Some(n) = d.as_str().parse().ok().filter(|n| (1..=count).contains(n)) {
+                out.push((from..end, n));
+                from = end;
+            }
+        }
+        if let Some((last, _)) = out[first..].last_mut() {
+            last.end = c.end();
+        }
+    }
+    out
+}
+
+/// Text the reader can select, its source numbers links to the table of sources.
 fn text_label(ui: &mut egui::Ui, look: &Look, text: &str) {
-    ui.add(
-        egui::Label::new(styled(text, look, look.text, look.strong))
-            .wrap()
-            .selectable(true),
+    let job = styled(text, look, look.text, look.strong);
+    let cited = cites(&job.text, look.sources.len());
+    let label = egui::Label::new(job).wrap().selectable(true);
+    if cited.is_empty() {
+        ui.add(label);
+        return;
+    }
+    let (at, galley, r) = label.layout_in_ui(ui);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text()));
+    if !ui.is_rect_visible(r.rect) {
+        return;
+    }
+    let chars = |byte: usize| galley.text()[..byte].chars().count();
+    let place = |byte: usize| galley.pos_from_cursor(egui::text::CCursor::new(chars(byte)));
+    let pointer = r.hover_pos();
+    let over = cited.iter().find(|(its, _)| {
+        let (a, b) = (place(its.start), place(its.end));
+        let its = Rect::from_min_max(a.min, b.max).translate(at.to_vec2());
+        pointer.is_some_and(|p| its.expand(1.0).contains(p))
+    });
+    let over = over.and_then(|(_, n)| Some((*n, look.sources.get(n - 1)?)));
+    egui::text_selection::LabelSelectionState::label_text_selection(
+        ui,
+        &r,
+        at,
+        galley,
+        look.text,
+        Stroke::NONE,
     );
+    let Some((n, source)) = over else {
+        return;
+    };
+    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    if r.clicked() {
+        ui.data_mut(|d| d.insert_temp(look.jump, n));
+    }
+    r.on_hover_ui_at_pointer(|ui| {
+        ui.label(egui::RichText::new(format!("[{n}] {}", source.title)).strong());
+        if !source.url.is_empty() {
+            ui.label(&source.url);
+        }
+    });
 }
 
 fn head_label(ui: &mut egui::Ui, look: &Look, text: &str, color: Color32) {
@@ -466,13 +592,177 @@ fn body(ui: &mut egui::Ui, look: &Look, sections: &[Section], section: &str, con
                         head_label(ui, look, &s.title, look.strong);
                     });
                 } else {
-                    for b in &s.blocks {
-                        block(ui, look, b);
+                    for (b, chart) in s.drawn() {
+                        match chart {
+                            Some(chart) => bars(ui, look, &chart, fill),
+                            None => block(ui, look, b),
+                        }
                     }
                 }
             });
         }
     });
+}
+
+/// The mark's colour as a bar's on `paper`, deep enough to be seen on it.
+fn bar_ink(mark: Color32, paper: Color32) -> Color32 {
+    crate::theme::readable_over(mark, &[paper], 3.0)
+}
+
+/// How thick a bar is at most, how round at the end of its number, and its room.
+const BAR: f32 = 16.0;
+const BAR_ROUND: u8 = 4;
+const BAR_ROOM: f32 = 26.0;
+/// How high standing bars go.
+const BARS_HIGH: f32 = 120.0;
+
+/// A chart in the section's own colours: bars from a line at zero, each with its name and its
+/// number as the report writes it, or a line through many points in time.
+fn bars(ui: &mut egui::Ui, look: &Look, chart: &Chart, paper: Color32) {
+    let ink = bar_ink(look.mark, paper);
+    let font = FontId::proportional(look.size - 1.0);
+    let laid = |ui: &egui::Ui, words: &str, color: Color32, width: f32| {
+        let mut job =
+            LayoutJob::single_section(words.to_string(), TextFormat::simple(font.clone(), color));
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+        ui.ctx().fonts_mut(|f| f.layout_job(job))
+    };
+    let width = ui.available_width();
+    let wide = |ui: &egui::Ui, words: &str| laid(ui, words, look.text, f32::INFINITY).size().x;
+    let names = (chart.bars.iter().map(|b| wide(ui, &b.name))).fold(0.0, f32::max);
+    let numbers = (chart.bars.iter().map(|b| wide(ui, &b.shown))).fold(0.0, f32::max);
+    let slot = width / chart.bars.len() as f32;
+    let lines = chart.lines();
+    let stands = lines || chart.stands() && names.max(numbers) + 6.0 <= slot;
+    let line = look.size + 5.0;
+    let zero_at = chart.zero();
+    // Room for the numbers under the bars that go down.
+    let under = if zero_at > 0.0 { line } else { 0.0 };
+    let high = if stands {
+        BARS_HIGH + 2.0 * line + 4.0 + under
+    } else {
+        BAR_ROOM * chart.bars.len() as f32
+    };
+    ui.add_space(4.0);
+    let (area, r) = ui.allocate_exact_size(egui::vec2(width, high), Sense::hover());
+    r.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Image, ui.is_enabled(), chart.in_words())
+    });
+    ui.add_space(6.0);
+    if !ui.is_rect_visible(area) {
+        return;
+    }
+    let painter = ui.painter();
+    let zero = Stroke::new(1.0, look.line);
+    let left = names.min(width * 0.34);
+    let foot = area.top() + line + BARS_HIGH;
+    let level = |end: f32| foot - BARS_HIGH * end;
+    if lines {
+        painter.hline(area.x_range(), level(zero_at), zero);
+        let points: Vec<egui::Pos2> = (chart.ends().iter().enumerate())
+            .map(|(i, end)| egui::pos2(area.left() + slot * (i as f32 + 0.5), level(*end)))
+            .collect();
+        let near = r.hover_pos().map(|p| ((p.x - area.left()) / slot) as usize);
+        let near = near.map(|i| i.min(points.len() - 1));
+        if let Some(i) = near {
+            painter.vline(points[i].x, area.top() + line..=foot, zero);
+        }
+        painter.add(egui::Shape::line(points.clone(), Stroke::new(2.0, ink)));
+        for p in &points {
+            painter.circle(*p, 4.0, ink, Stroke::new(1.5, paper));
+        }
+        let mut taken: Vec<Rect> = Vec::new();
+        for i in chart.told() {
+            let number = laid(ui, &chart.bars[i].shown, look.strong, f32::INFINITY);
+            let size = number.size();
+            let below = chart.bars[i].value < 0.0;
+            let y = points[i].y + if below { 5.0 } else { -5.0 - size.y };
+            let x = (points[i].x - size.x / 2.0).min(area.right() - size.x);
+            let its = Rect::from_min_size(egui::pos2(x.max(area.left()), y), size);
+            if !taken.iter().any(|t| t.expand(2.0).intersects(its)) {
+                painter.galley(its.min, number, look.strong);
+                taken.push(its);
+            }
+        }
+        for i in chart.named(names, slot) {
+            let name = laid(ui, &chart.bars[i].name, look.text, f32::INFINITY);
+            let x = (points[i].x - name.size().x / 2.0).min(area.right() - name.size().x);
+            let at = egui::pos2(x.max(area.left()), foot + under + 4.0);
+            painter.galley(at, name, look.text);
+        }
+        if let Some(bar) = near.map(|i| &chart.bars[i]) {
+            r.on_hover_text_at_pointer(format!("{}: {}", bar.name, bar.shown));
+        }
+        return;
+    }
+    let from = area.left() + left + 8.0;
+    let room = (area.right() - from - numbers - 8.0).max(20.0);
+    let mut hovered = None;
+    for (i, (bar, end)) in chart.bars.iter().zip(chart.ends()).enumerate() {
+        let below = bar.value < 0.0;
+        let name = |most: f32| laid(ui, &bar.name, look.text, most);
+        let number = laid(ui, &bar.shown, look.strong, f32::INFINITY);
+        let its = if stands {
+            let its = Rect::from_min_size(
+                area.min + egui::vec2(slot * i as f32, 0.0),
+                egui::vec2(slot, high),
+            );
+            let (base, tip) = (level(zero_at), level(end));
+            let thick = (slot * 0.6).min(BAR * 1.5);
+            let shape = Rect::from_x_y_ranges(
+                egui::Rangef::new(its.center().x - thick / 2.0, its.center().x + thick / 2.0),
+                egui::Rangef::new(tip.min(base), tip.max(base)),
+            );
+            let mut round = CornerRadius::ZERO;
+            if below {
+                (round.sw, round.se) = (BAR_ROUND, BAR_ROUND);
+            } else {
+                (round.nw, round.ne) = (BAR_ROUND, BAR_ROUND);
+            }
+            painter.rect_filled(shape, round, ink);
+            let y = if below { tip + 2.0 } else { tip - line };
+            let at = egui::pos2(its.center().x - number.size().x / 2.0, y);
+            painter.galley(at, number, look.strong);
+            let name = name(slot - 4.0);
+            let at = egui::pos2(its.center().x - name.size().x / 2.0, foot + under + 4.0);
+            painter.galley(at, name, look.text);
+            its
+        } else {
+            let its = Rect::from_min_size(
+                area.min + egui::vec2(0.0, BAR_ROOM * i as f32),
+                egui::vec2(width, BAR_ROOM),
+            );
+            let middle = its.center().y;
+            let shape = Rect::from_min_max(
+                egui::pos2(from + room * end.min(zero_at), middle - BAR / 2.0),
+                egui::pos2(from + room * end.max(zero_at), middle + BAR / 2.0),
+            );
+            let mut round = CornerRadius::ZERO;
+            if below {
+                (round.nw, round.sw) = (BAR_ROUND, BAR_ROUND);
+            } else {
+                (round.ne, round.se) = (BAR_ROUND, BAR_ROUND);
+            }
+            painter.rect_filled(shape, round, ink);
+            let name = name(left);
+            let at = egui::pos2(from - 8.0 - name.size().x, middle - name.size().y / 2.0);
+            painter.galley(at, name, look.text);
+            let at = egui::pos2(shape.right() + 6.0, middle - number.size().y / 2.0);
+            painter.galley(at, number, look.strong);
+            its
+        };
+        if r.hover_pos().is_some_and(|p| its.contains(p)) {
+            hovered = Some(bar);
+        }
+    }
+    if stands {
+        painter.hline(area.x_range(), level(zero_at), zero);
+    } else {
+        painter.vline(from + room * zero_at, area.y_range(), zero);
+    }
+    if let Some(bar) = hovered {
+        r.on_hover_text_at_pointer(format!("{}: {}", bar.name, bar.shown));
+    }
 }
 
 /// Markdown in the app's own colours with no title band or section table around it: an
@@ -697,6 +987,9 @@ fn skipped(ui: &mut egui::Ui, widths: &[f32], key: u64) -> bool {
     true
 }
 
+/// How long a source's row stays outlined after its number was clicked.
+const LIT_SECS: f64 = 2.5;
+
 /// The sources: number, title (a link when it has an address), date, address.
 fn sources(ui: &mut egui::Ui, look: &Look, rows: &[SourceRow], words: &[&str]) {
     let [title, num, name, date, address] = [words[0], words[1], words[2], words[3], words[4]];
@@ -716,7 +1009,7 @@ fn sources(ui: &mut egui::Ui, look: &Look, rows: &[SourceRow], words: &[&str]) {
         for (n, s) in rows.iter().enumerate() {
             let fill = if n % 2 == 0 { look.plain } else { look.stripe };
             let date_fill = if s.old { look.warn } else { fill };
-            row(
+            let its = row(
                 ui,
                 look,
                 &widths,
@@ -745,6 +1038,26 @@ fn sources(ui: &mut egui::Ui, look: &Look, rows: &[SourceRow], words: &[&str]) {
                     }
                 },
             );
+            // Its number was clicked in the text: shown, and outlined for a moment.
+            let now = ui.input(|i| i.time);
+            let lit = look.jump.with("lit");
+            if ui.data(|d| d.get_temp::<usize>(look.jump)) == Some(n + 1) {
+                ui.data_mut(|d| {
+                    d.remove::<usize>(look.jump);
+                    d.insert_temp(lit, (n, now + LIT_SECS));
+                });
+                ui.scroll_to_rect(its, Some(egui::Align::Center));
+            }
+            if let Some((row, until)) = ui.data(|d| d.get_temp::<(usize, f64)>(lit))
+                && row == n
+                && now < until
+            {
+                let line = Stroke::new(2.0, look.mark);
+                let outline = its.shrink(1.0);
+                (ui.painter()).rect_stroke(outline, 2.0, line, egui::StrokeKind::Inside);
+                let left = std::time::Duration::from_secs_f64(until - now);
+                ui.ctx().request_repaint_after(left);
+            }
         }
     });
 }
@@ -934,6 +1247,46 @@ fn gap(after: u32) -> String {
     )
 }
 
+/// The source numbers in runs of text as links to their rows of the sources table.
+fn word_cited(xml: &str, count: usize) -> String {
+    static RUN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?s)<w:r><w:rPr>(.*?)</w:rPr>(.*?)</w:r>").expect("run")
+    });
+    static WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"<w:t xml:space="preserve">([^<]*)</w:t>"#).expect("words")
+    });
+    static COLOR: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"<w:color w:val="\w*"/>"#).expect("color"));
+    let run = |c: &regex::Captures<'_>| -> String {
+        let props = &c[1];
+        // `list[1]` of a program is no source.
+        if props.contains("Consolas") {
+            return c[0].to_string();
+        }
+        let blue = COLOR.replace(props, "<w:color w:val=\"0563C1\"/>");
+        let words = |w: &regex::Captures<'_>| -> String {
+            let text = &w[1];
+            let t = |text: &str| format!("<w:t xml:space=\"preserve\">{text}</w:t>");
+            let mut out = String::new();
+            let mut from = 0;
+            for (at, n) in cites(text, count) {
+                out.push_str(&t(&text[from..at.start]));
+                out.push_str(&format!(
+                    "</w:r><w:hyperlink w:anchor=\"source{n}\" w:history=\"1\"><w:r><w:rPr>{blue}</w:rPr>{}</w:r></w:hyperlink><w:r><w:rPr>{props}</w:rPr>",
+                    t(&text[at.clone()])
+                ));
+                from = at.end;
+            }
+            out + &t(&text[from..])
+        };
+        format!(
+            "<w:r><w:rPr>{props}</w:rPr>{}</w:r>",
+            WORDS.replace_all(&c[2], words)
+        )
+    };
+    RUN.replace_all(xml, run).into_owned()
+}
+
 /// The answer as a Word file laid out as the AI window shows it, in its design: the
 /// title band, the facts, the report as a section | content table and the sources.
 pub(crate) fn report_docx(r: &WordReport) -> Result<Vec<u8>, String> {
@@ -942,6 +1295,7 @@ pub(crate) fn report_docx(r: &WordReport) -> Result<Vec<u8>, String> {
     let title = title.unwrap_or_else(|| r.fallback_title.clone());
     let mut body = String::new();
     let mut links: Vec<String> = Vec::new();
+    let mut drawn: Vec<charts::WordChart> = Vec::new();
 
     // The title band, as its kind draws it.
     body.push_str(&table_open(&[PAGE_W], None, (0, 0, 280)));
@@ -1043,11 +1397,30 @@ pub(crate) fn report_docx(r: &WordReport) -> Result<Vec<u8>, String> {
                 ink.stripe.as_str()
             };
             let name = cell_para(&run(&s.title, &ink.run("<w:b/>")), "");
-            let content: String = s
-                .blocks
-                .iter()
-                .map(|b| word_block(b, &ink, right - 2 * ink.pad.2))
-                .collect();
+            let room = right - 2 * ink.pad.2;
+            let mut content = String::new();
+            for (b, chart) in s.drawn() {
+                let Some(chart) = chart else {
+                    content.push_str(&word_block(b, &ink, room));
+                    continue;
+                };
+                let paper = if n % 2 == 0 || !r.design.stripes {
+                    [255, 255, 255]
+                } else {
+                    r.design.stripe
+                };
+                let bar = bar_ink(c32(r.design.mark), c32(paper));
+                let bar = hex([bar.r(), bar.g(), bar.b()]);
+                content.push_str(&charts::word_drawing(&chart, drawn.len(), room));
+                drawn.push(charts::word_chart(
+                    &chart,
+                    &bar,
+                    &ink.text,
+                    ink.small * 50,
+                    room,
+                )?);
+            }
+            let content = word_cited(&content, r.sources.len());
             let cells = format!(
                 "{}{}",
                 cell(left, &ink.tint, &name, Some(&left_bar(&ink.mark))),
@@ -1113,6 +1486,10 @@ pub(crate) fn report_docx(r: &WordReport) -> Result<Vec<u8>, String> {
                     ink.mark, ink.small
                 ),
             );
+            let number = format!(
+                "<w:bookmarkStart w:id=\"{n}\" w:name=\"source{}\"/>{number}<w:bookmarkEnd w:id=\"{n}\"/>",
+                n + 1
+            );
             let date = run(
                 &s.date,
                 &format!(
@@ -1137,7 +1514,7 @@ pub(crate) fn report_docx(r: &WordReport) -> Result<Vec<u8>, String> {
         body.push_str("</w:tbl>");
     }
     body.push_str("<w:p/>");
-    crate::filegen::word_package(&body, &links, PAGE_MARGIN, &r.design, &[])
+    crate::filegen::word_package(&body, &links, PAGE_MARGIN, &r.design, &[], &drawn)
 }
 
 /// A document's margin and the width between its margins, twips.
@@ -1207,7 +1584,7 @@ pub(crate) fn document_docx(text: &str, design: &Design) -> Result<Vec<u8>, Stri
             )),
         }
     }
-    crate::filegen::word_package(&body, &[], DOC_MARGIN, design, &starts)
+    crate::filegen::word_package(&body, &[], DOC_MARGIN, design, &starts, &[])
 }
 
 /// One piece of a section's content, `width` twips wide.
@@ -1369,10 +1746,167 @@ fn esc(text: &str) -> String {
 
 /// A section's content as HTML: bullets grouped in a list, numbers as badges, tables
 /// with a header, figures on the right and warnings tinted.
-fn html_blocks(blocks: &[Block]) -> String {
+/// A page's source numbers as links to their rows.
+fn cites_linked(html: &str, count: usize) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut from = 0;
+    for (at, n) in cites(html, count) {
+        // In a tag it is a chart's words for a screen reader: a link there broke the tag, and
+        // its rest was on the page.
+        if html[..at.start]
+            .rfind(['<', '>'])
+            .is_some_and(|i| html[i..].starts_with('<'))
+        {
+            continue;
+        }
+        out.push_str(&html[from..at.start]);
+        out.push_str(&format!("<a href=\"#s{n}\">{}</a>", &html[at.clone()]));
+        from = at.end;
+    }
+    out.push_str(&html[from..]);
+    out
+}
+
+/// A chart as plain boxes: the page loads nothing and runs nothing, and it prints as it is.
+fn html_bars(chart: &Chart) -> String {
+    let stands = chart.stands();
+    let zero = chart.zero();
+    if chart.lines() || stands && zero > 0.0 {
+        return html_drawing(chart);
+    }
+    let mut out = format!(
+        "<div class=\"{}\" role=\"img\" aria-label=\"{}\">",
+        if stands { "chart cols" } else { "chart bars" },
+        esc(&chart.in_words())
+    );
+    for (bar, length) in chart.bars.iter().zip(chart.ends()) {
+        let (name, number) = (esc(&bar.name), esc(&bar.shown));
+        out.push_str(&if zero > 0.0 {
+            // From the line at zero, to either side.
+            let (from, wide) = (length.min(zero), (length - zero).abs());
+            let side = if bar.value < 0.0 { " class=\"below\"" } else { "" };
+            format!(
+                "<span>{name}</span><div class=\"bar both\"><i{side} style=\"margin-left:calc((100% - 8.5em)*{from:.4});width:calc((100% - 8.5em)*{wide:.4})\"></i><b>{number}</b></div>"
+            )
+        } else if stands {
+            format!(
+                "<div class=\"col\"><b>{number}</b><i style=\"height:{:.1}px\"></i><span>{name}</span></div>",
+                110.0 * length
+            )
+        } else {
+            format!(
+                "<span>{name}</span><div class=\"bar\"><i style=\"width:calc((100% - 8.5em)*{length:.4})\"></i><b>{number}</b></div>"
+            )
+        });
+    }
+    out + "</div>"
+}
+
+/// A line through points in time, or standing bars with losses among them: a drawing in the
+/// page itself.
+fn html_drawing(chart: &Chart) -> String {
+    const WIDE: f32 = 640.0;
+    const HIGH: f32 = 120.0;
+    const LINE: f32 = 18.0;
+    let slot = WIDE / chart.bars.len() as f32;
+    let zero = chart.zero();
+    let under = if zero > 0.0 { LINE } else { 0.0 };
+    let foot = LINE + HIGH;
+    let level = |end: f32| foot - HIGH * end;
+    let middle = |i: usize| slot * (i as f32 + 0.5);
+    // About as wide as the page's letters are.
+    let wide = |s: &str| -> f32 {
+        s.chars()
+            .map(|c| if c.is_ascii() { 6.2 } else { 11.0 })
+            .sum()
+    };
+    let mut out = format!(
+        "<div class=\"chart\"><svg viewBox=\"0 0 {WIDE} {}\" role=\"img\" aria-label=\"{}\">",
+        foot + under + LINE + 4.0,
+        esc(&chart.in_words())
+    );
+    let mut word = |x: f32, y: f32, text: &str| {
+        let half = wide(text) / 2.0;
+        let x = x.min(WIDE - half).max(half);
+        out.push_str(&format!(
+            "<text x=\"{x:.1}\" y=\"{y:.1}\">{}</text>",
+            esc(text)
+        ));
+        [x - half, y - 12.0, x + half, y]
+    };
+    let ends = chart.ends();
+    let number_at = |i: usize| {
+        let y = level(ends[i]);
+        y + if chart.bars[i].value < 0.0 {
+            15.0
+        } else {
+            -7.0
+        }
+    };
+    let lines = chart.lines();
+    let names = chart.bars.iter().map(|b| wide(&b.name)).fold(0.0, f32::max);
+    let named = if lines {
+        chart.named(names, slot)
+    } else {
+        (0..ends.len()).collect()
+    };
+    for i in named {
+        word(middle(i), foot + under + 15.0, &chart.bars[i].name);
+    }
+    let told = if lines {
+        chart.told()
+    } else {
+        (0..ends.len()).collect()
+    };
+    let mut taken: Vec<[f32; 4]> = Vec::new();
+    for i in told {
+        let (half, y) = (wide(&chart.bars[i].shown) / 2.0, number_at(i));
+        let x = middle(i).min(WIDE - half).max(half);
+        let its = [x - half, y - 12.0, x + half, y];
+        let over = |t: &[f32; 4]| {
+            its[0] < t[2] + 2.0 && its[2] > t[0] - 2.0 && its[1] < t[3] && its[3] > t[1]
+        };
+        if !taken.iter().any(over) {
+            taken.push(word(middle(i), y, &chart.bars[i].shown));
+        }
+    }
+    let base = level(zero);
+    out.push_str(&format!("<path class=\"zero\" d=\"M0 {base:.1}H{WIDE}\"/>"));
+    if lines {
+        let points: Vec<String> = (ends.iter().enumerate())
+            .map(|(i, end)| format!("{:.1},{:.1}", middle(i), level(*end)))
+            .collect();
+        out.push_str(&format!(
+            "<polyline class=\"line\" points=\"{}\"/>",
+            points.join(" ")
+        ));
+    }
+    for (i, (bar, end)) in chart.bars.iter().zip(&ends).enumerate() {
+        let tip = format!("<title>{}: {}</title>", esc(&bar.name), esc(&bar.shown));
+        let (x, y) = (middle(i), level(*end));
+        out.push_str(&if lines {
+            format!("<circle class=\"mark\" cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"4\">{tip}</circle>")
+        } else {
+            let thick = (slot * 0.6).min(24.0);
+            format!(
+                "<rect class=\"mark\" x=\"{:.1}\" y=\"{:.1}\" width=\"{thick:.1}\" height=\"{:.1}\">{tip}</rect>",
+                x - thick / 2.0,
+                y.min(base),
+                (y - base).abs()
+            )
+        });
+    }
+    out + "</svg></div>"
+}
+
+fn html_blocks(section: &Section) -> String {
     let mut out = String::new();
     let mut in_list = false;
-    for b in blocks {
+    for (b, chart) in section.drawn() {
+        if let Some(chart) = chart {
+            out.push_str(&html_bars(&chart));
+            continue;
+        }
         if in_list && !matches!(b, Block::Bullet(_)) {
             out.push_str("</ul>");
             in_list = false;
@@ -1483,7 +2017,7 @@ pub(crate) fn report_html(r: &WordReport) -> String {
             body.push_str(&format!(
                 "<tr><th class=\"sec\" scope=\"row\">{}</th><td>{}</td></tr>",
                 esc(&s.title),
-                html_blocks(&s.blocks)
+                cites_linked(&html_blocks(s), r.sources.len())
             ));
         }
         body.push_str("</tbody></table>");
@@ -1510,7 +2044,7 @@ pub(crate) fn report_html(r: &WordReport) -> String {
                 " class=\"d\""
             };
             body.push_str(&format!(
-                "<tr><td class=\"n\">{}</td><td>{}</td><td{old}>{}</td><td>{address}</td></tr>",
+                "<tr id=\"s{0}\"><td class=\"n\">{0}</td><td>{1}</td><td{old}>{2}</td><td>{address}</td></tr>",
                 n + 1,
                 esc(&s.title),
                 esc(&s.date)
@@ -1526,6 +2060,10 @@ pub(crate) fn report_html(r: &WordReport) -> String {
         ("@header@", hex(d.header)),
         ("@tint@", hex(d.tint)),
         ("@mark@", hex(d.mark)),
+        ("@bar@", {
+            let bar = bar_ink(c32(d.mark), c32(stripe));
+            hex([bar.r(), bar.g(), bar.b()])
+        }),
         ("@stripe@", hex(stripe)),
         ("@line@", hex(d.line)),
         ("@warn@", hex(d.warn)),
@@ -1584,6 +2122,25 @@ table.inner>tbody>tr>td{background:#fff}\
 td.fig{text-align:right;white-space:nowrap}\
 table.inner>tbody>tr>td.warn,td.warn{background:#@warn@}\
 pre{background:#@stripe@;border:1px solid #@line@;border-radius:@small_radius@px;padding:8px;white-space:pre-wrap;font-size:@small@pt}\
+.chart{margin:6px 0 12px;font-size:@small@pt;break-inside:avoid}\
+.chart i{display:block;background:#@bar@}\
+.bars{display:grid;grid-template-columns:fit-content(34%) 1fr;column-gap:8px;align-items:stretch}\
+.bars span{text-align:right;align-self:center}\
+.bar{display:flex;align-items:center;gap:6px;padding:3px 0;border-left:1px solid #@line@}\
+.bar i{height:14px;border-radius:0 4px 4px 0}\
+.bar b,.col b{font-weight:600;white-space:nowrap}\
+.both{border-left:0}\
+.both i{border-left:1px solid #@line@}\
+.both i.below{border-left:0;border-right:1px solid #@line@;border-radius:4px 0 0 4px}\
+.chart svg{display:block;width:100%;max-width:760px}\
+.chart text{fill:#@text@;font-size:11px;text-anchor:middle}\
+.chart .mark{fill:#@bar@}\
+.chart .line{fill:none;stroke:#@bar@;stroke-width:2;stroke-linejoin:round}\
+.chart .zero{stroke:#@line@}\
+.cols{display:flex;align-items:flex-end}\
+.col{flex:1;display:flex;flex-direction:column;align-items:center}\
+.col i{width:60%;max-width:24px;margin-top:2px;border-radius:4px 4px 0 0}\
+.col span{width:100%;text-align:center;border-top:1px solid #@line@;padding-top:3px}\
 .src-title{color:#@mark@;font-size:12pt;margin:18px 0 6px}\
 .src>thead>tr>th{background:#@tint@}\
 .src>tbody>tr:nth-child(even)>td{background:#@stripe@}\
@@ -1663,10 +2220,11 @@ mod tests {
         let (title, secs) = sections(text, "개요");
         assert_eq!(title.as_deref(), Some("커피 가격 보고서"));
         let names: Vec<&str> = secs.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(names, ["개요", "요약", "핵심 수치", "빈 절", "권고 사항"]);
         assert_eq!(
-            names,
-            ["개요", "요약", "핵심 수치", "권고 사항"],
-            "the empty one left out"
+            secs[3].blocks,
+            [Block::Para("—".into())],
+            "said to be empty"
         );
         assert_eq!(
             secs[2].blocks[0],
@@ -1680,11 +2238,145 @@ mod tests {
             Block::Heading(3, "세부".into()),
             "kept inside"
         );
-        assert_eq!(secs[3].blocks, [Block::Numbered("1. 올린다".into())]);
+        assert_eq!(secs[4].blocks, [Block::Numbered("1. 올린다".into())]);
         // No heading at all: one intro row, no title.
         let (title, secs) = sections("그냥 글", "개요");
         assert!(title.is_none());
         assert_eq!(secs.len(), 1);
+    }
+
+    /// Words in a heading with nothing under it reach the window and the files: a follow-up
+    /// answered in its heading showed an empty report.
+    #[test]
+    fn a_heading_alone_keeps_its_words() {
+        let text = "## 답: 가격은 5,800원입니다.\n## 판단 근거: [1]\n## 참고 자료";
+        let (title, secs) = sections(text, "개요");
+        assert!(title.is_none());
+        let row = |n: usize| (secs[n].title.as_str(), secs[n].blocks.as_slice());
+        assert_eq!(
+            row(0),
+            ("답", &[Block::Para("가격은 5,800원입니다.".into())][..])
+        );
+        assert_eq!(row(1), ("판단 근거", &[Block::Para("[1]".into())][..]));
+        assert_eq!(row(2), ("참고 자료", &[Block::Para("—".into())][..]));
+        // One that opens the text, with sections after it, is its title.
+        let (title, secs) = sections("## 전문가 검토\n## 덧붙일 점\n- 하나", "개요");
+        assert_eq!(title.as_deref(), Some("전문가 검토"));
+        assert_eq!(secs.len(), 1);
+        // Alone, it is what there is to show.
+        assert_eq!(sections("## 답", "개요").1.len(), 1);
+    }
+
+    #[test]
+    fn a_source_number_is_told_from_an_index() {
+        let found = |text: &str| -> Vec<(String, usize)> {
+            let list = cites(text, 3);
+            list.into_iter()
+                .map(|(at, n)| (text[at].to_string(), n))
+                .collect()
+        };
+        let of = |list: &[(&str, usize)]| -> Vec<(String, usize)> {
+            list.iter().map(|(s, n)| (s.to_string(), *n)).collect()
+        };
+        assert_eq!(found("49,000원[1]이며 [3]."), of(&[("[1]", 1), ("[3]", 3)]));
+        assert_eq!(found("둘 다 [1, 3]"), of(&[("[1", 1), (", 3]", 3)]));
+        assert_eq!(found("【2】"), of(&[("【2】", 2)]));
+        assert!(found("list[1], a_[2], [4], [2026], [표]").is_empty());
+        assert!(cites("[1]", 0).is_empty(), "no sources to name");
+        let page = cites_linked("<p>값 [2]</p><pre>row[1]</pre>", 2);
+        assert_eq!(page, "<p>값 <a href=\"#s2\">[2]</a></p><pre>row[1]</pre>");
+        // A chart's words for a screen reader are an attribute: no link breaks the tag.
+        let chart = "<svg aria-label=\"매출 [1]\"><text>매출 [1]</text></svg>";
+        assert_eq!(
+            cites_linked(chart, 2),
+            "<svg aria-label=\"매출 [1]\"><text>매출 <a href=\"#s1\">[1]</a></text></svg>"
+        );
+    }
+
+    /// A click on `[2]` in the text brings its row of the source table into sight.
+    #[test]
+    fn a_click_on_a_source_number_goes_to_its_row() {
+        let pal = crate::theme::palette(crate::theme::Theme::default());
+        let ctx = egui::Context::default();
+        let row = |n: usize| SourceRow {
+            title: format!("기사 {n}"),
+            date: String::new(),
+            old: false,
+            url: format!("https://news.example/{n}"),
+        };
+        let rows: Vec<SourceRow> = (1..=60).map(row).collect();
+        let text = format!("## 답\n[30] 값\n\n{}", "긴 글\n\n".repeat(60));
+        let parsed = sections(&text, "개요");
+        let report = Report {
+            fallback_title: "제목",
+            byline: "",
+            facts: &[],
+            sources: &rows,
+            words: [
+                "개요", "항목", "내용", "출처", "번호", "제목", "날짜", "주소",
+            ],
+            size: 14.0,
+            design: None,
+        };
+        let time = std::cell::Cell::new(0.0);
+        // Where the view is scrolled to, where the cite is and which sources are in sight.
+        let frame = |events: Vec<egui::Event>| {
+            time.set(time.get() + 0.1);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                time: Some(time.get()),
+                events,
+                ..Default::default()
+            };
+            let mut offset = 0.0;
+            let mut out = ctx.run_ui(input, |ui| {
+                let area = egui::ScrollArea::vertical().animated(false);
+                let shown = area.show(ui, |ui| show_parsed(ui, &pal, &report, &parsed));
+                offset = shown.state.clamped_offset().y;
+            });
+            out.textures_delta.clear();
+            let cite = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "[30] 값" => Some((t.pos, t.galley.size().x)),
+                _ => None,
+            });
+            let in_sight = |n: usize| {
+                let title = format!("기사 {n}");
+                out.shapes.iter().any(|s| match &s.shape {
+                    Shape::Text(t) => t.galley.text() == title && (0.0..380.0).contains(&t.pos.y),
+                    _ => false,
+                })
+            };
+            let seen = [1, 30, 60].map(in_sight);
+            (offset, cite, out.platform_output.cursor_icon, seen)
+        };
+        frame(vec![]);
+        let (_, cite, _, seen) = frame(vec![]);
+        assert_eq!(seen, [false; 3]);
+        let (cite, width) = cite.expect("the cite is drawn");
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let click = |pos: egui::Pos2| {
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            let (_, _, icon, _) = frame(vec![]);
+            frame(vec![press(pos, true)]);
+            frame(vec![press(pos, false)]);
+            frame(vec![]);
+            let (offset, _, _, seen) = frame(vec![]);
+            (icon, offset, seen)
+        };
+        // Beside the number: text to select, and nothing moves.
+        let (icon, offset, _) = click(cite + egui::vec2(width - 4.0, 8.0));
+        assert_eq!((icon, offset), (egui::CursorIcon::Text, 0.0));
+        let (icon, offset, seen) = click(cite + egui::vec2(8.0, 8.0));
+        assert_eq!(icon, egui::CursorIcon::PointingHand);
+        assert_eq!(seen, [false, true, false], "scrolled to {offset}");
     }
 
     /// The parts of a Word file, by name.
@@ -1769,6 +2461,209 @@ mod tests {
             doc.matches("<w:tr>").count(),
             doc.matches("<w:cantSplit/>").count()
         );
+    }
+
+    /// A report with a chart and cited sources.
+    fn charted(names: [&str; 3]) -> WordReport {
+        let [a, b, c] = names;
+        WordReport {
+            text: format!(
+                "# 배송\n\n## 요약\n\n늦은 배송이 **많다 [1]**. 원인은 상차다 [2, 9].\n\n```\nx = \
+                 list[1]\ny = [1]\n```\n\n## 그래프\n\n### 지역 & 늦은 배송\n\n| 이름 | 값 \
+                 |\n|---|---:|\n| {a} | 340건 |\n| {b} | 210건 |\n| {c} | 120건 |\n\n## 표\n\n| 이름 | \
+                 값 |\n|---|---:|\n| 가 | 3건 |\n| 나 | 2건 |\n| 다 | 1건 |\n"
+            ),
+            ..sample(crate::reportdesign::Preset::CorporateBlue.design())
+        }
+    }
+
+    /// A chart section is drawn as bars in every form of the report, and any other table is
+    /// still a table.
+    #[test]
+    fn a_chart_is_drawn_wherever_the_report_is_shown() {
+        use std::io::Read as _;
+        let shops = charted(["용인 <b>", "수원", "성남"]);
+        let months = charted(["1월", "2월", "3월"]);
+        let html = report_html(&shops);
+        assert_eq!(html.matches("<div class=\"bar\">").count(), 3);
+        assert!(html.contains("<span>용인 &lt;b&gt;</span>"), "{html}");
+        assert!(html.contains("*1.0000)\"></i><b>340건</b>"), "{html}");
+        assert!(html.contains("*0.3529)\"></i><b>120건</b>"), "{html}");
+        assert!(html.contains("aria-label=\"지역 &amp; 늦은 배송: 용인 &lt;b&gt; 340건"));
+        assert!(
+            !html.contains("<td>수원") && html.contains(">나</td>"),
+            "{html}"
+        );
+        assert_eq!(
+            report_html(&months).matches("<div class=\"col\">").count(),
+            3
+        );
+
+        let parts = |r: &WordReport| {
+            let file = std::io::Cursor::new(report_docx(r).unwrap());
+            let mut z = zip::ZipArchive::new(file).unwrap();
+            let names: Vec<String> = z.file_names().map(|n| n.unwrap().to_string()).collect();
+            let read = |name: String| {
+                let mut out = Vec::new();
+                z.by_name(&name).unwrap().read_to_end(&mut out).unwrap();
+                (name, out)
+            };
+            names
+                .into_iter()
+                .map(read)
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        for (r, dir) in [(&shops, "bar"), (&months, "col")] {
+            let parts = parts(r);
+            let text = |name: &str| String::from_utf8(parts[name].clone()).unwrap();
+            let doc = text("word/document.xml");
+            assert_eq!(doc.matches("<c:chart ").count(), 1);
+            assert!(doc.contains("r:id=\"rIdC0\"") && doc.contains(">나</w:t>"));
+            assert!(!doc.contains(">수원</w:t>") && !doc.contains(">2월</w:t>"));
+            assert!(text("word/_rels/document.xml.rels").contains("Target=\"charts/chart0.xml\""));
+            assert!(text("[Content_Types].xml").contains("/word/charts/chart0.xml"));
+            let chart = text("word/charts/chart0.xml");
+            assert!(chart.contains(&format!("<c:barDir val=\"{dir}\"/>")));
+            assert!(chart.contains("<c:v>340</c:v>") && chart.contains("<a:t>340건</a:t>"));
+            assert!(text("word/charts/_rels/chart0.xml.rels").contains("embeddings/chart0.xlsx"));
+            // Its numbers can be edited: the workbook holds them.
+            let book = std::io::Cursor::new(parts["word/embeddings/chart0.xlsx"].clone());
+            let mut book = zip::ZipArchive::new(book).unwrap();
+            let mut sheet = String::new();
+            let mut file = book.by_name("xl/worksheets/sheet1.xml").unwrap();
+            file.read_to_string(&mut sheet).unwrap();
+            assert!(
+                sheet.contains("<v>340</v>") && sheet.contains("<v>120</v>"),
+                "{sheet}"
+            );
+        }
+        // No chart: none of its parts.
+        let plain = parts(&sample(crate::reportdesign::Preset::CorporateBlue.design()));
+        assert!(!plain.keys().any(|n| n.contains("chart")));
+        let types = String::from_utf8(plain["[Content_Types].xml"].clone()).unwrap();
+        assert!(!types.contains("xlsx"));
+    }
+
+    /// In the window: each bar as long as its number, the words clear of the bars and inside
+    /// the view, whether they lie or stand, in every theme and at any width.
+    #[test]
+    fn the_bars_of_the_window_are_as_long_as_their_numbers() {
+        let words = [
+            "개요", "항목", "내용", "출처", "번호", "제목", "날짜", "주소",
+        ];
+        for (names, width) in [
+            (["용인", "수원", "성남"], 700.0),
+            (
+                ["아주 긴 이름을 가진 물류 센터 용인", "수원", "성남"],
+                420.0,
+            ),
+            (["1월", "2월", "3월"], 700.0),
+        ] {
+            for theme in crate::theme::Theme::ALL {
+                let pal = crate::theme::palette(theme);
+                let ctx = egui::Context::default();
+                let r = charted(names);
+                let report = Report {
+                    fallback_title: "제목",
+                    byline: "",
+                    facts: &[],
+                    sources: &r.sources,
+                    words,
+                    size: 14.0,
+                    design: None,
+                };
+                let parsed = sections(&r.text, "개요");
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0));
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    show_parsed(ui, &pal, &report, &parsed);
+                });
+                out.textures_delta.clear();
+                let words = |text: &str| {
+                    let its = out.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == text => {
+                            Some(Rect::from_min_size(t.pos, t.galley.size()))
+                        }
+                        _ => None,
+                    });
+                    its.unwrap_or_else(|| panic!("{text} is not drawn"))
+                };
+                let round = |c: CornerRadius| c.ne == BAR_ROUND && c.sw == 0;
+                let bars: Vec<(Rect, Color32)> = (out.shapes.iter())
+                    .filter_map(|s| match &s.shape {
+                        Shape::Rect(b) if round(b.corner_radius) => Some((b.rect, b.fill)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(bars.len(), 3, "{theme:?}");
+                let stands = names[0] == "1월";
+                let long = |r: Rect| if stands { r.height() } else { r.width() };
+                let first = long(bars[0].0);
+                for ((bar, _), (number, value)) in
+                    bars.iter()
+                        .zip([("340건", 340.0), ("210건", 210.0), ("120건", 120.0)])
+                {
+                    assert!(
+                        (long(*bar) / first - value / 340.0).abs() < 0.01,
+                        "{number}"
+                    );
+                    let number = words(number);
+                    assert!(!number.intersects(*bar) && screen.contains_rect(number));
+                }
+                let name = words(names[1]);
+                assert!(bars.iter().all(|(b, _)| !b.intersects(name)));
+                // Seen on the paper it is on.
+                let paper = (out.shapes.iter()).rfind(|s| match &s.shape {
+                    Shape::Rect(p) => {
+                        p.fill.a() == 255 && p.rect.contains_rect(bars[0].0.expand(4.0))
+                    }
+                    _ => false,
+                });
+                if let Some(Shape::Rect(paper)) = paper.map(|s| &s.shape) {
+                    let seen = crate::theme::contrast(bars[0].1, paper.fill);
+                    assert!(seen >= 2.95, "{theme:?}: {seen}");
+                }
+            }
+        }
+    }
+
+    /// A source number of the Word file leads to its row of the sources table.
+    #[test]
+    fn a_word_report_links_its_citations_to_the_sources() {
+        let doc = unzip_text(&charted(["가", "나", "다"]), "word/document.xml");
+        let link = |n: usize| doc.matches(&format!("w:anchor=\"source{n}\"")).count();
+        // `[2, 9]` has one source that is there, and the program's `[1]` is none.
+        assert_eq!((link(1), link(2), link(9)), (1, 1, 0), "{doc}");
+        for n in 1..=2 {
+            let mark = format!("<w:bookmarkStart w:id=\"{}\" w:name=\"source{n}\"/>", n - 1);
+            assert_eq!(doc.matches(&mark).count(), 1);
+        }
+        assert_eq!(doc.matches("<w:bookmarkEnd").count(), 2);
+        // The words around it are whole, the bold ones bold, and the number stays bold too.
+        assert!(
+            doc.contains(">많다 </w:t>") && doc.contains(">y = [1]</w:t>"),
+            "{doc}"
+        );
+        let at = doc.find("w:anchor=\"source1\"").unwrap();
+        let its = &doc[at..at + doc[at..].find("</w:hyperlink>").unwrap()];
+        assert!(its.contains("<w:b/>") && its.contains("0563C1"), "{its}");
+        assert!(its.contains(">[1]</w:t>"), "{its}");
+        // With no sources nothing is a link.
+        let mut bare = charted(["가", "나", "다"]);
+        bare.sources.clear();
+        assert!(!unzip_text(&bare, "word/document.xml").contains("w:anchor"));
+    }
+
+    fn unzip_text(r: &WordReport, name: &str) -> String {
+        use std::io::Read as _;
+        let file = std::io::Cursor::new(report_docx(r).unwrap());
+        let mut out = String::new();
+        let mut z = zip::ZipArchive::new(file).unwrap();
+        z.by_name(name).unwrap().read_to_string(&mut out).unwrap();
+        out
     }
 
     fn sample(design: Design) -> WordReport {

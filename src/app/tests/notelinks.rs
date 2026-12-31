@@ -278,13 +278,15 @@ fn dropped_files_become_one_note_each() {
         vec!["품목".to_string(), "값".into()],
         vec!["배".into(), "7".into()],
     ];
-    let (made, _) = NoteTable::from_rows(rows);
+    let made = NoteTable::from_rows(rows);
     let design = app.file_design();
     let bytes = crate::filegen::xlsx_of_table(crate::i18n::Lang::Ko, &made, &design).unwrap();
     std::fs::write(file("표.xlsx"), bytes).unwrap();
     std::fs::write(file("글.txt"), "첫 줄\r\n둘째 줄").unwrap();
     let long: String = (0..500).map(|i| format!("{i},{i}\n")).collect();
-    std::fs::write(file("큰.csv"), format!("a,b\n{long}")).unwrap();
+    std::fs::write(file("긴.csv"), format!("a,b\n{long}")).unwrap();
+    std::fs::write(file("큰.csv"), format!("a,b\n{}", "1,2\n".repeat(600_000))).unwrap();
+    std::fs::write(file("글.md"), "# 제목").unwrap();
     let paths = ["표.xlsx", "글.txt", "사진.png"].map(file);
     let paths: Vec<&std::path::Path> = paths.iter().map(|p| p.as_path()).collect();
     drop_files(&mut app, &mut frame, &ctx, &paths);
@@ -294,8 +296,15 @@ fn dropped_files_become_one_note_each() {
     assert_eq!(table.table.as_ref().unwrap().rows[1], ["배", "7"]);
     assert!(app.notes.iter().any(|n| n.text == "첫 줄\n둘째 줄"));
     assert!(app.notes.iter().any(|n| n.is_image()));
+    assert!(app.notes.iter().all(|n| !n.shows_markdown()));
+    // However many rows it has it is a table; a file past 2 MB is for a node that reads it.
+    drop_files(&mut app, &mut frame, &ctx, &[&file("긴.csv")]);
+    let long = app.notes.last().unwrap().table.as_ref().unwrap();
+    assert_eq!((long.rows.len(), long.cols()), (501, 2));
+    drop_files(&mut app, &mut frame, &ctx, &[&file("글.md")]);
+    assert!(app.notes.last().unwrap().shows_markdown());
     drop_files(&mut app, &mut frame, &ctx, &[&file("큰.csv")]);
-    assert_eq!(app.notes.len(), 3);
+    assert_eq!(app.notes.len(), 5);
     assert_eq!(app.nodes[0].mode, NodeMode::DataProfile);
     assert_eq!(app.nodes[0].attachments.len(), 1);
 }

@@ -54,15 +54,80 @@ pub trait ToolBackend: Send + Sync {
     }
 }
 
+/// What an agent may do with one tool without asking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolRule {
+    /// It calls it.
+    Free,
+    /// The person is asked before each call.
+    Ask,
+    /// It is not offered.
+    Never,
+}
+
+/// The tools (server, name) a person is asked about before each call, and the way to ask.
+#[derive(Clone, Default)]
+pub struct AskFirst {
+    pub tools: std::collections::HashSet<(String, String)>,
+    pub tx: Option<std::sync::mpsc::Sender<crate::mcp::InputAsk>>,
+}
+
 /// Backend that uses the connected MCP servers as-is.
 pub struct McpBackend {
     clients: Vec<(String, Arc<McpClient>)>,
     tools: Vec<AgentTool>,
+    ask: AskFirst,
+    /// The card it works for, named in a question.
+    card: String,
 }
 
 impl McpBackend {
     pub fn new(clients: Vec<(String, Arc<McpClient>)>, tools: Vec<AgentTool>) -> Self {
-        Self { clients, tools }
+        Self {
+            clients,
+            tools,
+            ask: AskFirst::default(),
+            card: String::new(),
+        }
+    }
+
+    /// Asks the person before the tools of `ask`, for the card `card`.
+    pub fn asking(mut self, ask: AskFirst, card: &str) -> Self {
+        (self.ask, self.card) = (ask, card.to_string());
+        self
+    }
+
+    /// Whether the call may go: Err is what the model is told instead. A web page the agent
+    /// read could have a tool delete or send something with nobody asked.
+    fn allowed(
+        &self,
+        tool: &AgentTool,
+        args: &serde_json::Value,
+        going: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let named = (tool.server.clone(), tool.name.clone());
+        if !self.ask.tools.contains(&named) {
+            return Ok(());
+        }
+        let not_done = "the call was not made";
+        let Some(tx) = &self.ask.tx else {
+            return Err(format!("{not_done}: this tool needs the person's word"));
+        };
+        let params = serde_json::json!({
+            "mode": "tool",
+            "tool": tool.name,
+            "card": self.card,
+            "arguments": args,
+        });
+        match crate::mcp::ask_person(tx, &tool.server, &params, going) {
+            Ok(crate::mcp::InputAnswer::Accept(_)) => Ok(()),
+            Ok(_) => Err(format!(
+                "{not_done}: the person said no. Do not try it again; go on without it, or say \
+                 plainly in the answer that it was not done"
+            )),
+            Err(e) => Err(format!("{not_done}: {e}")),
+        }
     }
 
     fn pick(&self, server: &str) -> Option<Arc<McpClient>> {
@@ -96,13 +161,14 @@ impl ToolBackend for McpBackend {
         let offered = self
             .tools
             .iter()
-            .any(|t| t.name == tool && (server.is_empty() || t.server == server));
-        if !offered {
+            .find(|t| t.name == tool && (server.is_empty() || t.server == server));
+        let Some(offered) = offered else {
             return Err(format!("tool '{tool}' is not available to the agent"));
-        }
+        };
         let Some(client) = self.pick(server) else {
             return Err(format!("no connected server for '{server}'"));
         };
+        self.allowed(offered, &args, going)?;
         client
             .call_tool_while(tool, args, timeout, going)
             .map(|text| for_model(&text))

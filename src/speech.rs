@@ -1458,6 +1458,89 @@ pub fn wav_pieces(info: &WavInfo, max_bytes: u64) -> Vec<(u64, u64)> {
     out
 }
 
+/// How far before its limit a piece may end, to end in a pause.
+const PAUSE_WITHIN_SECS: u64 = 20;
+/// The shortest pause looked for, and the step it is looked for in, in thousandths of a second.
+const PAUSE_MS: u64 = 300;
+const PAUSE_STEP_MS: u64 = 50;
+
+/// `wav_pieces` that end where nobody speaks: the quietest moment of the last seconds before
+/// the limit. Cut at the limit itself, the word there was heard as two halves.
+pub fn wav_pieces_at_pauses(path: &Path, info: &WavInfo, max_bytes: u64) -> Vec<(u64, u64)> {
+    let whole = wav_pieces(info, max_bytes);
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return whole;
+    };
+    let Some(step) = whole.first().map(|(_, n)| *n) else {
+        return whole;
+    };
+    let end = info.data_start + info.data_len;
+    let mut out = Vec::new();
+    let mut at = info.data_start;
+    while at < end {
+        let mut n = step.min(end - at);
+        if at + n < end
+            && let Some(pause) = quietest(&mut file, info, at, n)
+        {
+            n = pause;
+        }
+        out.push((at, n));
+        at += n;
+    }
+    out
+}
+
+/// Where in the last seconds of the `n` bytes from `at` it is quietest, in bytes from `at` at
+/// a whole frame. None: samples this cannot read, or a stretch too short to choose in.
+fn quietest(file: &mut std::fs::File, info: &WavInfo, at: u64, n: u64) -> Option<u64> {
+    let align = u64::from(info.block_align.max(1));
+    let per_step = u64::from(info.rate) * PAUSE_STEP_MS / 1000 * align;
+    let steps = (PAUSE_WITHIN_SECS * 1000 / PAUSE_STEP_MS).min(n / 2 / per_step.max(1));
+    let wide = (PAUSE_MS / PAUSE_STEP_MS) as usize;
+    if per_step == 0 || (steps as usize) < wide * 2 {
+        return None;
+    }
+    let from = n - n % align - steps * per_step;
+    file.seek(SeekFrom::Start(at + from)).ok()?;
+    let mut samples = vec![0u8; (steps * per_step) as usize];
+    file.read_exact(&mut samples).ok()?;
+    let width = usize::from(info.bits / 8);
+    let loud = |s: &[u8]| -> Option<f64> {
+        Some(match (info.format, s) {
+            (3, [a, b, c, d]) => f64::from(f32::from_le_bytes([*a, *b, *c, *d])).abs(),
+            (1, [a]) => (f64::from(*a) - 128.0).abs() / 128.0,
+            (1, [a, b]) => f64::from(i16::from_le_bytes([*a, *b])).abs() / 32_768.0,
+            (1, [a, b, c]) => {
+                f64::from(i32::from_le_bytes([0, *a, *b, *c])).abs() / 2_147_483_648.0
+            }
+            (1, [a, b, c, d]) => {
+                f64::from(i32::from_le_bytes([*a, *b, *c, *d])).abs() / 2_147_483_648.0
+            }
+            _ => return None,
+        })
+    };
+    let mut levels = Vec::with_capacity(steps as usize);
+    for part in samples.chunks_exact(per_step as usize) {
+        let mut sum = 0.0;
+        for s in part.chunks_exact(width.max(1)) {
+            sum += loud(s)?;
+        }
+        levels.push(sum);
+    }
+    let sums = levels.windows(wide).map(|w| w.iter().sum::<f64>());
+    // The latest of the equally quiet ones: the pieces stay as long as they can.
+    let (best, _) = sums
+        .enumerate()
+        .min_by(|(i, a), (j, b)| a.total_cmp(b).then(j.cmp(i)))?;
+    if best + wide == levels.len() {
+        // The limit is in the pause.
+        return None;
+    }
+    Some(from + (best as u64 * per_step) + per_step * (wide as u64) / 2)
+        .map(|b| b - b % align)
+        .filter(|b| *b > 0)
+}
+
 /// The tag of WAVE_FORMAT_EXTENSIBLE, whose real format is inside the fmt chunk.
 pub const WAVE_EXTENSIBLE: u16 = 0xFFFE;
 
@@ -2013,6 +2096,40 @@ mod tests {
         let pieces = wav_pieces(&info, 1_001);
         assert!(pieces.iter().all(|(_, n)| n % 2 == 0 && n + 44 <= 1_001));
         assert_eq!(pieces.iter().map(|(_, n)| n).sum::<u64>(), 24_000);
+    }
+
+    /// 12-31: a long recording is cut where nobody speaks, not in the middle of a word.
+    #[test]
+    fn a_long_recording_is_cut_in_a_pause() {
+        let dir = TempDir::new("pause");
+        // 8 kHz, 16 bits: a voice all the way, silent from 52.0 to 52.6 s and, further from
+        // the limit than is looked, from 10 to 12 s.
+        let mut bytes = fake::wav(8_000, 100.0);
+        for i in 0..800_000usize {
+            let secs = i as f64 / 8_000.0;
+            let quiet = (52.0..52.6).contains(&secs) || (10.0..12.0).contains(&secs);
+            let v: i16 = if quiet { 3 } else { 9_000 - (i % 7) as i16 };
+            bytes[44 + i * 2..46 + i * 2].copy_from_slice(&v.to_le_bytes());
+        }
+        let path = dir.file("a.wav", &bytes);
+        let info = wav_info_bytes(&bytes).unwrap();
+        let most = 60 * 16_000 + 44;
+        let pieces = wav_pieces_at_pauses(Path::new(&path), &info, most);
+        let cut = (pieces[0].1 as f64) / 16_000.0;
+        assert!((52.1..52.5).contains(&cut), "{cut}");
+        assert_eq!(pieces.iter().map(|(_, n)| n).sum::<u64>(), info.data_len);
+        assert!(
+            pieces
+                .iter()
+                .all(|(at, n)| at % 2 == 0 && n % 2 == 0 && n + 44 <= most)
+        );
+        assert_eq!(pieces[1].0, pieces[0].0 + pieces[0].1);
+        // Samples it cannot read are cut where they were.
+        let odd = WavInfo { format: 7, ..info };
+        assert_eq!(
+            wav_pieces_at_pauses(Path::new(&path), &odd, most),
+            wav_pieces(&odd, most)
+        );
     }
 
     #[test]

@@ -411,9 +411,22 @@ impl App {
         let mut req =
             LlmRequest::new(ask.to_string(), context, model).with_options(None, None, system);
         req.lang = lang;
+        self.hide_in(&mut req);
         let rest = old.into_iter().chain(new);
         let rest = rest.filter(|g| !matches!(***g, What::Text { .. }));
         (req, rest.cloned().collect())
+    }
+
+    /// Takes keys out of what is about to be sent: copied words hold one as often as typed
+    /// ones, and the assistant hid them where the widget did not.
+    fn hide_in(&self, req: &mut LlmRequest) {
+        let secrets = self.assist_secrets();
+        let texts = req.context.iter_mut().map(|block| &mut block.text);
+        for text in texts.chain([&mut req.prompt]) {
+            if let Some(hidden) = crate::assist::hide_keys(text, &secrets) {
+                *text = hidden;
+            }
+        }
     }
 
     /// Tokens the things `load_into` puts in will take.
@@ -514,7 +527,7 @@ impl App {
     /// Whether they are kept from now on. Turned off, those on the disk go.
     pub(crate) fn keep_widget_talks(&mut self, on: bool) {
         self.config.widget.keep = on;
-        self.mark_dirty();
+        self.mark_app_changed();
         if on {
             self.save_widget_talks();
         } else if let Some(path) = talks_path() {

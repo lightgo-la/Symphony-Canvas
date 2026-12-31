@@ -50,8 +50,36 @@ fn parse(bytes: &[u8]) -> Result<String, String> {
     pdf_extract::extract_text_from_mem(bytes).map_err(|e| e.to_string())
 }
 
+/// The text of a PDF that came from the web, read from a file of its own that is gone
+/// after. A few at once at most: each reader may take a gigabyte, and a fact check asks for
+/// a page of each claim at the same time.
+pub(crate) fn extract_bytes(bytes: &[u8], wait: Duration) -> Result<String, String> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    static READERS: [std::sync::Mutex<()>; 2] =
+        [std::sync::Mutex::new(()), std::sync::Mutex::new(())];
+    struct Gone(std::path::PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let _turn = READERS[n as usize % READERS.len()]
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let name = format!("symphony-webpdf-{}-{n}.pdf", std::process::id());
+    let file = Gone(std::env::temp_dir().join(name));
+    std::fs::write(&file.0, bytes).map_err(|e| e.to_string())?;
+    extract_within(&file.0, wait)
+}
+
 /// The text of the PDF at `path`, or why there is none.
 pub fn extract(path: &Path) -> Result<String, String> {
+    extract_within(path, WAIT)
+}
+
+fn extract_within(path: &Path, wait: Duration) -> Result<String, String> {
     let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     if size > MAX_PDF_BYTES {
         return Err(format!(
@@ -59,7 +87,7 @@ pub fn extract(path: &Path) -> Result<String, String> {
             MAX_PDF_BYTES / 1024 / 1024
         ));
     }
-    let mut text = read_text(path)?.replace('\u{0}', "");
+    let mut text = read_text(path, wait)?.replace('\u{0}', "");
     if text.len() > MAX_TEXT_BYTES {
         let mut end = MAX_TEXT_BYTES;
         while !text.is_char_boundary(end) {
@@ -77,7 +105,7 @@ pub fn extract(path: &Path) -> Result<String, String> {
 /// Tests run in a harness that cannot become the child, and unwind on panic: the parser
 /// runs on a thread of its own there, with the same time limit.
 #[cfg(test)]
-fn read_text(path: &Path) -> Result<String, String> {
+fn read_text(path: &Path, wait: Duration) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -85,14 +113,14 @@ fn read_text(path: &Path) -> Result<String, String> {
             .unwrap_or_else(|_| Err("PDF를 읽다가 멈췄습니다(손상된 파일)".to_string()));
         let _ = tx.send(got);
     });
-    rx.recv_timeout(WAIT)
+    rx.recv_timeout(wait)
         .unwrap_or_else(|_| Err("PDF를 읽는 데 너무 오래 걸립니다".to_string()))
 }
 
 #[cfg(not(test))]
-fn read_text(path: &Path) -> Result<String, String> {
+fn read_text(path: &Path, wait: Duration) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    in_child(&exe, path, WAIT)
+    in_child(&exe, path, wait)
 }
 
 /// Runs `exe --pdf-text <path>` and takes its text; ends it after `wait`.

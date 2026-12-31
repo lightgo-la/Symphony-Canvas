@@ -77,8 +77,27 @@ pub(crate) fn refusal(path: &str) -> Option<String> {
     None
 }
 
-/// The form at `path` filled from `text`: the bytes of the new file.
-pub(crate) fn fill_file(path: &str, text: &str, design: &Design) -> Result<Vec<u8>, String> {
+/// A filled form.
+#[derive(Debug)]
+pub(crate) struct Filled {
+    /// The new file.
+    pub(crate) bytes: Vec<u8>,
+    /// The places the text has a name for and nothing in it: they are blank in the file.
+    pub(crate) blank: Vec<String>,
+}
+
+/// The line on a form's blank places (none: all of them hold something).
+pub(crate) fn blank_line(lang: crate::i18n::Lang, blank: &[String]) -> Option<String> {
+    let names: Vec<&str> = blank.iter().map(String::as_str).collect();
+    (!names.is_empty()).then(|| {
+        crate::i18n::t(lang, "빈 자리 {n}개: {names}")
+            .replace("{n}", &names.len().to_string())
+            .replace("{names}", &crate::state::some_names(&names))
+    })
+}
+
+/// The form at `path` filled from `text`.
+pub(crate) fn fill_file(path: &str, text: &str, design: &Design) -> Result<Filled, String> {
     if let Some(why) = refusal(path) {
         return Err(why);
     }
@@ -105,7 +124,7 @@ pub(crate) fn fill(
     text: &str,
     design: &Design,
 ) -> Result<Vec<u8>, String> {
-    fill_parts(name, unpack(bytes)?, text, design)
+    fill_parts(name, unpack(bytes)?, text, design).map(|filled| filled.bytes)
 }
 
 /// Fills an opened form (`name` tells Word from Excel).
@@ -114,7 +133,7 @@ fn fill_parts(
     mut parts: Vec<Part>,
     text: &str,
     design: &Design,
-) -> Result<Vec<u8>, String> {
+) -> Result<Filled, String> {
     let kind = kind_of(name)
         .ok_or_else(|| "양식은 .docx·.dotx·.xlsx·.xltx 파일만 쓸 수 있습니다".to_string())?;
     check(&mut parts)?;
@@ -128,7 +147,10 @@ fn fill_parts(
         }
     }
     report.result()?;
-    pack(&parts)
+    Ok(Filled {
+        bytes: pack(&parts)?,
+        blank: report.blank,
+    })
 }
 
 /// The parts of a form's text that hold places, a repeated row's in one piece.
@@ -350,6 +372,8 @@ pub(crate) struct Report {
     pub(crate) found: usize,
     unknown: Vec<String>,
     problems: Vec<String>,
+    /// Places filled with nothing, by name (one in a repeated row with its list's).
+    blank: Vec<String>,
 }
 
 impl Report {
@@ -357,6 +381,17 @@ impl Report {
         let place = format!("{{{{{name}}}}}");
         if !self.unknown.contains(&place) {
             self.unknown.push(place);
+        }
+    }
+
+    pub(crate) fn blank(&mut self, name: &str, row: Option<&str>) {
+        let place = match row {
+            Some(list) if name == "." || name == "this" => list.to_string(),
+            Some(list) => format!("{list}.{name}"),
+            None => name.to_string(),
+        };
+        if !self.blank.contains(&place) {
+            self.blank.push(place);
         }
     }
 
@@ -885,7 +920,12 @@ pub(crate) fn resolve(
         return None;
     }
     match values.get(name, item) {
-        Some(got) => Some(got),
+        Some(got) => {
+            if got.text().trim().is_empty() {
+                report.blank(name, row);
+            }
+            Some(got)
+        }
         None => {
             report.unknown(name);
             None
@@ -1198,6 +1238,7 @@ fn repeat_rows(
             .collect::<String>()
             .replace('{', HELD);
         if items.is_empty() {
+            report.blank(&list, None);
             // Its places are counted: the row was there to be filled.
             report.found += 1;
         }
@@ -2457,7 +2498,7 @@ mod tests {
             r#"{"고객": "a", "항목": [{"품목": "라떼", "수량": "2"}], "끝": ""}"#.to_string();
         let found = looked(&mut app);
         let filled = &found.as_ref().as_ref().ok().unwrap().filled;
-        assert_eq!(*filled, Some(Ok(())));
+        assert_eq!(*filled, Some(Ok(vec!["끝".to_string()])));
         // The form changed outside is read again when asked to.
         std::fs::write(
             &path,
@@ -2578,7 +2619,7 @@ mod tests {
             let path = entry.path().display().to_string();
             let bytes =
                 fill_file(&path, &report, &design()).unwrap_or_else(|e| panic!("{name}: {e}"));
-            std::fs::write(dir.join(format!("made_{rest}")), bytes).unwrap();
+            std::fs::write(dir.join(format!("made_{rest}")), bytes.bytes).unwrap();
             made += 1;
         }
         assert!(made > 0, "no forms in {}", dir.display());
@@ -2714,13 +2755,14 @@ mod tests {
             vars: Vec::new(),
             lang,
             form: Some((form_name.clone(), design())),
+            design: design(),
             ai: false,
         };
-        let input = [crate::exec::InputDoc {
-            title: "추출".to_string(),
-            text: text.to_string(),
-        }];
-        let run = |spec: &str| {
+        let run_with = |spec: &str, text: &str| {
+            let input = [crate::exec::InputDoc {
+                title: "추출".to_string(),
+                text: text.to_string(),
+            }];
             crate::run::run_local(
                 crate::node::NodeMode::FileWrite,
                 spec,
@@ -2730,10 +2772,27 @@ mod tests {
                 &std::sync::atomic::AtomicBool::new(false),
             )
         };
+        let run = |spec: &str| run_with(spec, text);
         let crate::run::JobResult::Text(said) = run("c.docx") else {
             panic!("the file node saved nothing");
         };
-        assert!(said.contains("c.docx"), "{said}");
+        assert!(
+            said.contains("c.docx") && !said.contains("빈 자리"),
+            "{said}"
+        );
+        // A place its text has nothing for is named, by both nodes.
+        let hollow = r#"{"고객": null}"#;
+        let crate::run::JobResult::Text(said) = run_with("d.docx", hollow) else {
+            panic!("the file node saved nothing");
+        };
+        assert!(said.ends_with("빈 자리 1개: 고객"), "{said}");
+        let form = (Some(form_name.as_str()), false);
+        let to = [dir.join("e.docx")];
+        let said = crate::sysout::save_all_form(lang, &to, hollow, "견적", &design(), form);
+        assert!(
+            said.as_ref().is_ok_and(|s| s.contains("빈 자리 1개: 고객")),
+            "{said:?}"
+        );
         assert!(doc_of(&std::fs::read(dir.join("c.docx")).unwrap()).contains("한빛 귀하"));
         let crate::run::JobResult::Error(e) = run("c.txt") else {
             panic!("a text file next to a Word form");

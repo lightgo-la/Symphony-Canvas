@@ -69,11 +69,55 @@ impl Rate {
     }
 }
 
+type Own = std::collections::HashMap<String, Rate>;
+
+#[cfg(not(test))]
+static OWN: std::sync::RwLock<Option<Own>> = std::sync::RwLock::new(None);
+// The tests run side by side: each has prices of its own.
+#[cfg(test)]
+thread_local! {
+    static OWN: std::cell::RefCell<Option<Own>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Takes the prices the person typed in, which come before the table's. One left at nothing
+/// for both is not filled in yet: a budget would have let such a model spend without end.
+pub(crate) fn set_own(prices: &[crate::modelpick::ModelPrice]) {
+    let filled = (prices.iter()).filter(|p| p.input > 0.0 || p.output > 0.0);
+    let own: Own = filled
+        .map(|p| {
+            let rate = Rate {
+                input: p.input,
+                output: p.output,
+                cache_read: p.input,
+                cache_write: p.input,
+            };
+            (p.model.trim().to_string(), rate)
+        })
+        .collect();
+    #[cfg(not(test))]
+    if let Ok(mut now) = OWN.write() {
+        *now = Some(own);
+    }
+    #[cfg(test)]
+    OWN.with(|now| *now.borrow_mut() = Some(own));
+}
+
+fn own(model: &str) -> Option<Rate> {
+    #[cfg(not(test))]
+    let rate = OWN.read().ok()?.as_ref()?.get(model).copied();
+    #[cfg(test)]
+    let rate = OWN.with(|now| now.borrow().as_ref()?.get(model).copied());
+    rate
+}
+
 /// Rate of `model` for a call made at `at` whose prompt had `prompt_tokens` tokens. A
 /// prompt-size threshold here must be one of `llm::LONG_PROMPT` (summed usage keeps its
 /// calls apart only at those sizes).
 pub fn rate(model: &str, prompt_tokens: u64, at: DateTime<Utc>) -> Option<Rate> {
     let model = model.trim();
+    if let Some(own) = own(model) {
+        return Some(own);
+    }
     Some(match model {
         // Claude (platform.claude.com pricing). Cache reads: 2.5% on Fable/Mythos 5.1 and
         // 5.2, 5% on Opus/Sonnet 5.5 and 5.6, 10% elsewhere.
@@ -438,6 +482,29 @@ mod tests {
         assert!((r.input - 1.875).abs() < 1e-9 && (r.cache_read - 0.075).abs() < 1e-9);
         let before = rate("gemini-helium", 1_000, at(2027, 1, 11, 23)).unwrap();
         assert!((before.input - 1.5).abs() < 1e-9);
+    }
+
+    /// What the person typed in comes before the table; a price not filled in is none.
+    #[test]
+    fn prices_typed_in_are_used_first() {
+        let price = |model: &str, input, output| crate::modelpick::ModelPrice {
+            model: model.into(),
+            input,
+            output,
+        };
+        let u = usage(1_000_000, 1_000_000);
+        let now = at(2026, 12, 23, 0);
+        set_own(&[
+            price(" muse-spark-1.3 ", 1.0, 3.0),
+            price("claude-sonnet-5-6", 1.0, 1.0),
+            price("my-proxy-model", 0.0, 0.0),
+        ]);
+        assert_eq!(cost("muse-spark-1.3", &u, now), Some(4.0));
+        assert_eq!(cost("claude-sonnet-5-6", &u, now), Some(2.0));
+        assert_eq!(cost("my-proxy-model", &u, now), None);
+        set_own(&[]);
+        assert_eq!(cost("muse-spark-1.3", &u, now), None);
+        assert_eq!(cost("claude-sonnet-5-6", &u, now), Some(12.0));
     }
 
     /// No entry, no number: unknown models never get an invented price.

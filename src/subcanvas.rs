@@ -78,6 +78,8 @@ pub struct SubRunner {
     /// The app's connected MCP servers and the tools agents may use.
     pub mcp: Vec<(String, Arc<crate::mcp::McpClient>)>,
     pub tools: Vec<crate::agent::AgentTool>,
+    /// Those of them the person is asked about first.
+    pub ask: crate::agent::AskFirst,
     /// The sub-canvas file's memory (read only; marked as outside, the file cannot vouch).
     pub memory: Vec<crate::memory::MemoryItem>,
     /// The app's skills by name, or why one cannot be used on a node.
@@ -294,6 +296,8 @@ struct Given {
     /// Direct inputs, the parent's input first when the node starts the sub-canvas.
     direct: Vec<crate::exec::InputDoc>,
     context: Vec<ContextBlock>,
+    /// What a judge's candidates were asked and given.
+    grounds: Vec<ContextBlock>,
     /// The pictures it looks at, or why there are none to look at.
     pictures: Result<Vec<String>, String>,
     /// The pictures an image node works from.
@@ -843,9 +847,21 @@ impl<'env> Run<'env> {
         context.extend(crate::node::ancestor_context(node, &self.nodes));
         context.extend(node.context.iter().cloned());
         crate::run::push_feedback(node, &mut context);
+        let grounds = if node.mode == NodeMode::Judge {
+            // A node with nothing before it was given what the canvas was given.
+            let fed = |n: &PromptNode| {
+                (n.inputs.is_empty() && !self.input.trim().is_empty())
+                    .then(|| self.input.to_string())
+            };
+            let lang = self.runner.cfg.lang;
+            crate::checked::grounds(node, &self.nodes, &self.runner.vars, lang, &fed)
+        } else {
+            Vec::new()
+        };
         Given {
             direct,
             context,
+            grounds,
             pictures: crate::run::image_paths(node, &self.nodes),
             references: node.picture_references(&self.nodes),
             outside: self.runner.outside
@@ -894,6 +910,13 @@ impl<'env> Run<'env> {
                 if self.send_back(id) {
                     self.redone.remove(&id);
                     return;
+                }
+                let stopped = self
+                    .node(id)
+                    .and_then(|n| crate::checked::stopped_here(self.runner.cfg.lang, n));
+                if let Some(text) = stopped {
+                    set_output(&mut self.nodes, id, text);
+                    self.failed.push(id);
                 }
             }
             Err(e) => {
@@ -1029,7 +1052,16 @@ impl<'env> Run<'env> {
             .filter(|n| !n.branch_skipped)
             .collect();
         if !ends.is_empty() && ends.iter().all(|n| self.failed.contains(&n.id)) {
-            let first = ends[0];
+            // Skipped for a failure before it, the last node does not say what went wrong:
+            // the one that failed does.
+            let skipped = |n: &&PromptNode| n.output.starts_with("[건너뜀]");
+            let first = Some(ends[0])
+                .filter(|n| !skipped(n))
+                .or_else(|| {
+                    let failed = self.failed.iter().filter_map(|id| self.node(*id));
+                    failed.into_iter().find(|n| !skipped(n))
+                })
+                .unwrap_or(ends[0]);
             return Err(self.stop(format!("'{}': {}", first.title, first.output)));
         }
         let text = match ends.as_slice() {
@@ -1381,10 +1413,16 @@ fn run_with_retries(
     let mut before: Option<Bill> = None;
     loop {
         let e = match run_node(runner, node, given, late, cancel) {
-            Ok(answer) => return Ok(answer_after(answer, before)),
+            Ok(answer) => {
+                if node.mode.calls_provider() {
+                    let provider = node.provider.unwrap_or(runner.default_provider);
+                    runner.seat.heard(provider);
+                }
+                return Ok(answer_after(answer, before));
+            }
             Err(e) => e,
         };
-        // A rate limit is no fault of the request: two more tries than for other errors,
+        // A rate limit is no fault of the request: more tries than for other errors,
         // but not for a node that acts (an agent's comes before any tool ran).
         let throttled = e.throttled();
         let extra = throttled && (!node.has_side_effects() || node.mode == NodeMode::Agent);
@@ -1395,6 +1433,11 @@ fn run_with_retries(
                 0
             };
         if !e.is_retryable() || tries >= limit {
+            return Err(error_after(runner, node, e, before));
+        }
+        // As on the canvas: a search is billed whether or not its answer came in time.
+        let provider = node.provider.unwrap_or(runner.default_provider);
+        if e.timed_out() && crate::autoweb::own_search(&runner.cfg, node, provider) {
             return Err(error_after(runner, node, e, before));
         }
         tries += 1;
@@ -1446,9 +1489,14 @@ fn look_up(
         .ok_or_else(|| JobError::Other(format!("'{}': 지식 묶음을 고르세요", node.title)))?;
     let query = knowledge_query(spec, &given.direct, &runner.vars)?;
     let k = node.knowledge_k.clamp(1, 20) as usize;
-    let found = crate::knowledge::query(&node.knowledge, emb.as_ref(), &query, k)
+    let (found, old) = crate::knowledge::query(&node.knowledge, emb.as_ref(), &query, k)
         .map_err(JobError::Other)?;
-    Ok((query, found))
+    let note = crate::knowledge::outdated_note(runner.cfg.lang, &node.knowledge, &old);
+    let found = [Some(found), note]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    Ok((query, found.join("\n\n")))
 }
 
 /// The file an image node's answer (`[이미지 저장됨] …`) names.
@@ -1571,7 +1619,12 @@ fn run_node(
         ),
         Work::Engine => make_media(runner, node, given, timeout, cancel),
         Work::Model | Work::ModelPerItem | Work::ModelSteps | Work::LookUpModel => {
-            ask_model(runner, node, given, timeout, cancel)
+            let mut answer = ask_model(runner, node, given, timeout, cancel)?;
+            let cut = answer.usage.is_some_and(|u| u.cut > 0);
+            if let Some(alone) = crate::shape::kept(node, &answer.text, cut) {
+                answer.text = alone;
+            }
+            Ok(answer)
         }
         // Refused before the canvas started (`refused`).
         Work::Person | Work::Nobody => Err(JobError::Other(
@@ -1745,21 +1798,15 @@ fn ask_model(
                     node.title
                 )));
             }
-            let blocks = direct
-                .iter()
-                .enumerate()
-                .map(|(i, d)| {
-                    ContextBlock::new(crate::exec::judge_label(i + 1, &d.title), d.text.clone())
-                })
-                .collect();
-            let req = LlmRequest::new(
-                crate::exec::judge_prompt(cfg.lang, &node.prompt, direct.len()),
-                blocks,
-                model,
-            )
-            .with_options(node.temperature, node.max_tokens, node.system.clone())
-            .with_effort(effort)
-            .with_schema(crate::exec::judge_schema());
+            let mut blocks = given.grounds.clone();
+            let asked = crate::exec::judge_prompt(cfg.lang, &node.prompt, direct.len(), &blocks);
+            blocks.extend(direct.iter().enumerate().map(|(i, d)| {
+                ContextBlock::new(crate::exec::judge_label(i + 1, &d.title), d.text.clone())
+            }));
+            let req = LlmRequest::new(asked, blocks, model)
+                .with_options(node.temperature, node.max_tokens, node.system.clone())
+                .with_effort(effort)
+                .with_schema(crate::exec::judge_schema());
             let mut answer = call(&req)?;
             // An answer it cannot use was billed all the same (12-23, r3).
             let verdict = crate::exec::judge_verdict(&answer.text, direct)
@@ -1796,10 +1843,12 @@ fn ask_model(
                 Vec::new()
             };
             let asked = prep.prompt.unwrap_or_else(|| node.prompt.clone());
+            let mut found = 0;
             if mode == NodeMode::WebAnswer {
                 let listed =
                     crate::run::web_fetch(NodeMode::WebSearch, &asked, cfg, timeout, cancel)?;
                 // Results are outside text: they go in as reference data, not instructions.
+                found = crate::web::listed_hits(&listed);
                 context.push(ContextBlock::new("web:search", listed));
             }
             let extract = mode == NodeMode::Extract;
@@ -1863,8 +1912,11 @@ fn ask_model(
             }
             let mut answer = call(&req)?;
             if extract {
-                answer.text = crate::exec::json_answer(&answer.text)
+                answer.text = crate::exec::extract_answer(&node.prompt, &answer.text)
                     .map_err(|e| JobError::Parse(e).after(answer.usage))?;
+            }
+            if mode == NodeMode::WebAnswer {
+                answer.text = crate::autoweb::cites_checked(answer.text, found, cfg.lang);
             }
             Ok(answer)
         }
@@ -1917,7 +1969,8 @@ fn run_agent(
 ) -> Result<Answer, JobError> {
     let cfg = &runner.cfg;
     let provider = node.provider.unwrap_or(runner.default_provider);
-    let base = crate::agent::McpBackend::new(runner.mcp.clone(), runner.tools.clone());
+    let base = crate::agent::McpBackend::new(runner.mcp.clone(), runner.tools.clone())
+        .asking(runner.ask.clone(), &node.title);
     let offered: Vec<crate::skills::Skill> = runner
         .offered
         .iter()
@@ -2079,6 +2132,7 @@ pub(crate) mod tests {
             kb_names: HashMap::new(),
             mcp: Vec::new(),
             tools: Vec::new(),
+            ask: Default::default(),
             memory: Vec::new(),
             skills: HashMap::new(),
             offered: Vec::new(),
@@ -2888,8 +2942,9 @@ pub(crate) mod tests {
         let e = run_sub(&r, vec![n], "", &AtomicBool::new(false), &|_, _| {})
             .err()
             .unwrap();
-        // The first try and the two more a rate limit gets.
-        assert_eq!(e.usage.map(|u| u.output), Some(3_000));
+        // The first try and the ones more a rate limit gets.
+        let tries = 1 + u64::from(crate::run::THROTTLE_EXTRA_TRIES);
+        assert_eq!(e.usage.map(|u| u.output), Some(1_000 * tries));
         assert!(e.cost.is_some_and(|c| c > 0.0), "{:?}", e.cost);
         assert!(
             e.message.contains("529") || e.message.contains("busy"),
@@ -3071,7 +3126,10 @@ pub(crate) mod tests {
         assert_eq!(
             got,
             // An answer lost to thinking is asked for twice, and a rate limit waited out.
-            (600 + 120) + 2 * 600 + 2 * 120 + 2 * 2 * crate::runctl::RETRY_AFTER_MAX,
+            (600 + 120)
+                + 2 * 600
+                + 2 * 120
+                + 2 * u64::from(crate::run::THROTTLE_EXTRA_TRIES) * crate::runctl::RETRY_AFTER_MAX,
             "wait + its limit, own limit, parent's"
         );
         assert_eq!(time_limit(&[], per, now), per);
@@ -3080,10 +3138,11 @@ pub(crate) mod tests {
         let secs = |n: &PromptNode| time_limit(std::slice::from_ref(n), per, now).as_secs();
         let rests = |n: u64| n * crate::runctl::RETRY_AFTER_MAX;
         let plain = secs(&quick);
-        assert_eq!(plain, 2 * 120 + rests(2));
+        let extra = u64::from(crate::run::THROTTLE_EXTRA_TRIES);
+        assert_eq!(plain, 2 * 120 + rests(extra));
         // The second try has twice the time of the first (12-24, C1).
         quick.auto_retries = Some(1);
-        assert_eq!(secs(&quick), 2 * 120 + 2 * 240 + rests(3));
+        assert_eq!(secs(&quick), 2 * 120 + 2 * 240 + rests(extra + 1));
         // Each step of its fallback chain takes as long again, and so does each round a
         // judge may ask for.
         quick.auto_retries = Some(0);
@@ -3102,7 +3161,7 @@ pub(crate) mod tests {
         let mut agent = node(4, NodeMode::Agent, "a", &[]);
         agent.auto_retries = Some(0);
         agent.max_steps = 5;
-        assert_eq!(secs(&agent), 6 * 120 + rests(2));
+        assert_eq!(secs(&agent), 6 * 120 + rests(extra));
         let mut map = node(5, NodeMode::Map, "a", &[]);
         map.auto_retries = Some(0);
         assert!(secs(&map) > 10 * 120);

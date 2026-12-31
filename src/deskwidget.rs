@@ -48,6 +48,13 @@ pub struct Prefs {
     /// Its top left corner on the desktop, in points; None: the screen's top right.
     #[serde(deserialize_with = "crate::store::lenient")]
     pub at: Option<[f32; 2]>,
+    /// The same in the desktop's own dots. Points are another length on each screen: read
+    /// with the scale of the big window's, a place on a screen with another one was lost.
+    #[serde(
+        deserialize_with = "crate::store::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub at_px: Option<[i32; 2]>,
     #[serde(deserialize_with = "crate::store::lenient")]
     pub size: Option<[f32; 2]>,
     /// The AI that answers its questions; None: the app's own.
@@ -71,6 +78,7 @@ impl Default for Prefs {
             open: false,
             on_top: true,
             at: None,
+            at_px: None,
             size: None,
             provider: None,
             key: crate::hotkey::KEYS[0].to_string(),
@@ -180,8 +188,39 @@ struct Start {
     active: bool,
 }
 
+/// Where the window is to be, in the desktop's dots, and how often it was sent there: made
+/// on one screen, it can open at another place on a second one with another scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Way {
+    to: [i32; 2],
+    sent: u8,
+}
+
+/// The most times the window is sent to its place. The answer to one comes a frame or two
+/// later.
+const SENDS: u8 = 12;
+
+impl Way {
+    /// The place to send the window to that is at `now`; None: it is there, or cannot be.
+    fn next(&mut self, now: [i32; 2], points: f32) -> Option<egui::Pos2> {
+        let there = (0..2).all(|i| (self.to[i] - now[i]).abs() <= 2);
+        if there || self.sent >= SENDS {
+            return None;
+        }
+        self.sent += 1;
+        let [x, y] = self.to.map(|v| v as f32 / points);
+        Some(egui::pos2(x, y))
+    }
+}
+
+/// A place in points as dots of the desktop.
+fn dots(at: egui::Pos2, points: f32) -> [i32; 2] {
+    [at.x, at.y].map(|v| (v * points).round() as i32)
+}
+
 #[derive(Default)]
 pub(crate) struct Widget {
+    way: Option<Way>,
     pub(crate) draft: String,
     /// The card it runs, and the document that is in; None: a question of its own.
     pub(crate) card: Option<(String, usize)>,
@@ -458,7 +497,7 @@ impl App {
     pub(crate) fn open_widget(&mut self) {
         if !self.config.widget.open {
             self.config.widget.open = true;
-            self.mark_dirty();
+            self.mark_app_changed();
         }
         self.widget.called = true;
         self.widget.focus = 3;
@@ -467,7 +506,7 @@ impl App {
     pub(crate) fn close_widget(&mut self) {
         self.config.widget.open = false;
         self.widget.start = None;
-        self.mark_dirty();
+        self.mark_app_changed();
     }
 
     pub(crate) fn toggle_widget(&mut self) {
@@ -566,8 +605,18 @@ impl App {
                 t(lang, "키가 없습니다. 설정에서 키를 넣으면 쓸 수 있습니다.").to_string();
             return;
         }
+        // Not in the talk either: it is kept in a file.
+        let secrets = self.assist_secrets();
+        let mut hid = false;
+        if let Some(hidden) = crate::assist::hide_keys(&ask, &secrets) {
+            (ask, hid) = (hidden, true);
+        }
         let model = self.config.model_for(provider);
         let (req, rest) = self.widget_request(&ask, &given);
+        hid |= given.iter().any(|g| match &**g {
+            What::Text { text, .. } => crate::assist::hide_keys(text, &secrets).is_some(),
+            _ => false,
+        });
         if let Some(why) = self.past_budget_with(&req, Self::widget_unseen(&rest), ANSWER) {
             self.widget.note = why;
             return;
@@ -633,6 +682,13 @@ impl App {
         if let Err(e) = thread.spawn(work) {
             self.widget.note = e.to_string();
             return;
+        }
+        if hid {
+            self.widget.note = t(
+                lang,
+                "키로 보이는 글은 가리고 보냈습니다. 키는 설정이나 환경 변수에 넣으세요.",
+            )
+            .to_string();
         }
         let id = self.widget.talks.last().map_or(1, |talk| talk.id + 1);
         let searched = self.widget_rests_on_web(&given);
@@ -854,7 +910,17 @@ impl App {
         key.take_copied(self.config.widget.clip);
         for heard in key.rx.try_iter().collect::<Vec<_>>() {
             match heard {
-                crate::hotkey::Heard::Taken => self.widget.key_taken = true,
+                crate::hotkey::Heard::Taken => {
+                    self.widget.key_taken = true;
+                    // The settings of the widget say so too, but only who opens them saw why
+                    // the key did nothing.
+                    self.status = t(
+                        self.config.lang,
+                        "위젯 단축키 {key}은(는) 다른 프로그램이 쓰고 있어 듣지 못합니다. 위젯 설정에서 다른 키를 고르세요.",
+                    )
+                    .replace("{key}", &self.config.widget.key);
+                    self.tell(&self.status.clone());
+                }
                 crate::hotkey::Heard::Pressed(copied) => self.call_widget(ctx, copied),
             }
         }
@@ -973,8 +1039,16 @@ impl App {
         let start = *self.widget.start.get_or_insert_with(|| {
             let size = sized(self.config.widget.size);
             let points = ctx.pixels_per_point();
-            let left = self.config.widget.at;
-            let left = left.filter(|at| reachable(*at, size, |p| on_a_screen(p, points)));
+            let left = if let Some(px) = self.config.widget.at_px {
+                let (at, wide) = (px.map(|v| v as f32), size.map(|v| v * points));
+                let to = reachable(at, wide, |p| on_a_screen(p, 1.0)).then_some(px);
+                self.widget.way = to.map(|to| Way { to, sent: 0 });
+                to.map(|to| to.map(|v| v as f32 / points))
+            } else {
+                // Left by a version that kept points only.
+                let left = self.config.widget.at;
+                left.filter(|at| reachable(*at, size, |p| on_a_screen(p, points)))
+            };
             Start {
                 at: left.or_else(|| Some(corner_of(screen_of(ctx)?, size))),
                 size,
@@ -1108,15 +1182,26 @@ impl App {
         if away || inner.width() < 1.0 {
             return;
         }
+        let points = ctx.pixels_per_point();
+        let px = dots(outer.min, points);
+        if let Some(way) = &mut self.widget.way {
+            if let Some(to) = way.next(px, points) {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(to));
+                ctx.request_repaint();
+                return;
+            }
+            self.widget.way = None;
+        }
         let near = |a: Option<[f32; 2]>, b: [f32; 2]| {
             a.is_some_and(|a| (a[0] - b[0]).abs() < 1.0 && (a[1] - b[1]).abs() < 1.0)
         };
         let at = [outer.min.x.round(), outer.min.y.round()];
         let size = [inner.width().round(), inner.height().round()];
         let prefs = &mut self.config.widget;
-        if !near(prefs.at, at) || !near(prefs.size, size) {
-            (prefs.at, prefs.size) = (Some(at), Some(size));
-            self.mark_dirty();
+        let same = prefs.at_px == Some(px) || prefs.at_px.is_some() && near(prefs.at, at);
+        if !same || !near(prefs.size, size) {
+            (prefs.at, prefs.at_px, prefs.size) = (Some(at), Some(px), Some(size));
+            self.mark_app_changed();
         }
     }
 
@@ -1147,7 +1232,7 @@ impl App {
             Act::Ai(to) => {
                 self.config.widget.provider = to;
                 self.widget.note.clear();
-                self.mark_dirty();
+                self.mark_app_changed();
             }
             Act::Quick(quick) => {
                 // What is asked next is typed without another press.
@@ -1183,15 +1268,15 @@ impl App {
                 self.config.widget.key = key.to_string();
                 // The same one again: it may be free by now.
                 self.widget.key_for = None;
-                self.mark_dirty();
+                self.mark_app_changed();
             }
             Act::Clip(on) => {
                 self.config.widget.clip = on;
-                self.mark_dirty();
+                self.mark_app_changed();
             }
             Act::Notify(on) => {
                 self.config.widget.notify = on;
-                self.mark_dirty();
+                self.mark_app_changed();
             }
             Act::KeepTalks(on) => self.keep_widget_talks(on),
             Act::ClearTalks => {
@@ -1210,7 +1295,7 @@ impl App {
             }
             Act::Top => {
                 self.config.widget.on_top = !self.config.widget.on_top;
-                self.mark_dirty();
+                self.mark_app_changed();
             }
             Act::Big(away) => put_big_away(ctx, away),
             Act::Close => self.close_widget(),
@@ -1969,6 +2054,28 @@ fn plain_button(ui: &mut egui::Ui, sign: &str, name: &str, tip: &str, on: bool) 
 mod tests {
     use super::*;
     use eframe::egui::pos2;
+
+    /// F9: made on a second screen with another scale, the window is sent to the dot it was
+    /// left at, in that screen's points, and only until it is there.
+    #[test]
+    fn it_goes_back_to_its_dot_on_a_screen_with_another_scale() {
+        // Left at 2600 on a screen at 150%, read by a big window at 100%.
+        let to = [2600, 300];
+        assert_eq!(dots(pos2(1733.33, 200.0), 1.5), to);
+        let mut way = Way { to, sent: 0 };
+        let opened = [3900, 450];
+        assert_eq!(way.next(opened, 1.5), Some(pos2(2600.0 / 1.5, 200.0)));
+        assert_eq!(dots(way.next(opened, 1.5).unwrap(), 1.5), to, "sent again");
+        assert_eq!(way.next([2601, 299], 1.5), None);
+        // A place it cannot take does not hold it for ever.
+        let mut way = Way { to, sent: 0 };
+        let sent = std::iter::from_fn(|| way.next(opened, 1.5))
+            .take(100)
+            .count();
+        assert_eq!(sent, usize::from(SENDS));
+        // A minus place, of a screen on the left of the main one, is a place too.
+        assert_eq!(dots(pos2(-1000.0, 10.0), 1.25), [-1250, 13]);
+    }
 
     /// A window left on a monitor that is gone comes back where it can be reached.
     #[test]

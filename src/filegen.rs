@@ -104,7 +104,7 @@ fn unfenced(text: &str) -> String {
     let mut found: Vec<String> = Vec::new();
     let mut open: Option<Vec<&str>> = None;
     for line in text.lines() {
-        if line.trim_start().starts_with("```") {
+        if turns_code(open.is_some(), line) {
             match open.take() {
                 Some(lines) => found.push(lines.join("\n")),
                 None => open = Some(Vec::new()),
@@ -234,6 +234,22 @@ fn para_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether a line opens a code block. "```npm install```" holds its code itself: read as an
+/// opening, its words were gone and all after it was code.
+pub(crate) fn opens_code(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("```") && !line.trim_start_matches('`').contains('`')
+}
+
+/// Whether a line opens a code block, or closes the one it is in.
+pub(crate) fn turns_code(inside: bool, line: &str) -> bool {
+    if inside {
+        line.trim_start().starts_with("```")
+    } else {
+        opens_code(line)
+    }
+}
+
 /// `blocks`, each with the lines it came from.
 pub(crate) fn placed(text: &str) -> Vec<Placed> {
     /// Ends the paragraph being gathered; `at` is the line after it.
@@ -262,7 +278,7 @@ pub(crate) fn placed(text: &str) -> Vec<Placed> {
             .map(|c| if c == '\t' { 4 } else { 1 })
             .sum();
         let mut aligns = Vec::new();
-        let block = if t.starts_with("```") {
+        let block = if opens_code(t) {
             i += 1;
             let mut code = Vec::new();
             while i < lines.len() && !lines[i].trim_start().starts_with("```") {
@@ -337,7 +353,7 @@ const CODE_BRACKET: char = '\u{E0F1}';
 /// `text` with the signs inside its `code` set aside: there `a**2` is no bold.
 fn code_kept(text: &str) -> std::borrow::Cow<'_, str> {
     static CODE: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"``[^`]+``|`[^`]+`").unwrap());
+        LazyLock::new(|| regex::Regex::new(r"```[^`]+```|``[^`]+``|`[^`]+`").unwrap());
     CODE.replace_all(text, |c: &regex::Captures<'_>| {
         c[0].replace('*', CODE_STAR.encode_utf8(&mut [0; 4]))
             .replace('[', CODE_BRACKET.encode_utf8(&mut [0; 4]))
@@ -388,7 +404,7 @@ pub(crate) fn xml(text: &str) -> String {
 
 const XML_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
 
-fn zipped(parts: &[(String, String)]) -> Result<Vec<u8>, String> {
+fn zipped<B: AsRef<[u8]>>(parts: &[(String, B)]) -> Result<Vec<u8>, String> {
     let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, body) in parts {
         // Hanword reads the `mimetype` entry raw, as EPUB readers do.
@@ -402,7 +418,7 @@ fn zipped(parts: &[(String, String)]) -> Result<Vec<u8>, String> {
             zip::write::SimpleFileOptions::default().compression_method(method),
         )
         .map_err(|e| format!("파일 만들기 실패: {e}"))?;
-        out.write_all(body.as_bytes())
+        out.write_all(body.as_ref())
             .map_err(|e| format!("파일 만들기 실패: {e}"))?;
     }
     out.finish()
@@ -459,6 +475,7 @@ pub(crate) fn word_package(
     margin: u32,
     design: &Design,
     starts: &[(u32, usize)],
+    charts: &[crate::charts::WordChart],
 ) -> Result<Vec<u8>, String> {
     let font = design.typeface.word();
     let half = |pt: f32| (pt * 2.0).round().max(8.0) as u32;
@@ -499,11 +516,18 @@ pub(crate) fn word_package(
             "<w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\"/><w:sz w:val=\"20\"/>"
         ),
     );
-    zipped(&[
+    let parts = vec![
         part(
             "[Content_Types].xml",
             format!(
-                "{XML_HEAD}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/><Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/><Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/></Types>"
+                "{XML_HEAD}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/><Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/><Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>{}</Types>",
+                if charts.is_empty() {
+                    String::new()
+                } else {
+                    let chart = |n: usize| format!("<Override PartName=\"/word/charts/chart{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.chart+xml\"/>");
+                    let book = "<Default Extension=\"xlsx\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\"/>";
+                    book.to_string() + &(0..charts.len()).map(chart).collect::<String>()
+                }
             ),
         ),
         part(
@@ -523,6 +547,9 @@ pub(crate) fn word_package(
                         "<Relationship Id=\"rIdL{i}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{}\" TargetMode=\"External\"/>",
                         xml(url)
                     ))
+                    .chain((0..charts.len()).map(|n| format!(
+                        "<Relationship Id=\"rIdC{n}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"charts/chart{n}.xml\"/>"
+                    )))
                     .collect::<String>()
             ),
         ),
@@ -540,7 +567,24 @@ pub(crate) fn word_package(
                 "{XML_HEAD}<w:document {ns}><w:body>{body}<w:sectPr><w:footerReference w:type=\"default\" r:id=\"rId3\"/><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"{margin}\" w:right=\"{margin}\" w:bottom=\"{margin}\" w:left=\"{margin}\" w:header=\"708\" w:footer=\"708\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>"
             ),
         ),
-    ])
+    ];
+    let mut parts: Vec<(String, Vec<u8>)> = (parts.into_iter())
+        .map(|(name, text)| (name, text.into_bytes()))
+        .collect();
+    for (n, chart) in charts.iter().enumerate() {
+        let book = format!("word/embeddings/chart{n}.xlsx");
+        let link = format!(
+            "{XML_HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/package\" Target=\"../embeddings/chart{n}.xlsx\"/></Relationships>"
+        );
+        let file = |name: &str| format!("word/charts/{name}");
+        parts.push((
+            file(&format!("chart{n}.xml")),
+            chart.xml.clone().into_bytes(),
+        ));
+        parts.push((file(&format!("_rels/chart{n}.xml.rels")), link.into_bytes()));
+        parts.push((book, chart.book.clone()));
+    }
+    zipped(&parts)
 }
 
 // ── Tables: Excel, CSV, TSV ─────────────────────────────────────
@@ -818,7 +862,7 @@ fn is_number(cell: &str) -> bool {
     NUMBER.is_match(cell)
 }
 
-fn column_name(mut index: usize) -> String {
+pub(crate) fn column_name(mut index: usize) -> String {
     let mut name = String::new();
     loop {
         name.insert(0, (b'A' + (index % 26) as u8) as char);
@@ -911,7 +955,12 @@ fn sheet_xml(sheet: &Sheet, styles: &mut Styles, stripes: bool) -> String {
         .map(Vec::len)
         .max()
         .unwrap_or(0)
-        .min(16_384);
+        .min(SHEET_MAX.1);
+    // One by one in the list, 5,000 coloured cells were looked through for every cell.
+    let mut fills = std::collections::HashMap::new();
+    for (r, c, rgb) in &sheet.fills {
+        fills.entry((*r, *c)).or_insert(*rgb);
+    }
     // The columns that hold mostly values: their headers sit over them.
     let valued: Vec<bool> = (0..cols)
         .map(|c| {
@@ -925,9 +974,9 @@ fn sheet_xml(sheet: &Sheet, styles: &mut Styles, stripes: bool) -> String {
         .collect();
     let mut widths: Vec<usize> = Vec::new();
     let mut body = String::new();
-    for (r, row) in sheet.rows.iter().take(1_048_576).enumerate() {
+    for (r, row) in sheet.rows.iter().take(SHEET_MAX.0).enumerate() {
         body.push_str(&format!("<row r=\"{}\">", r + 1));
-        for (c, cell) in row.iter().take(16_384).enumerate() {
+        for (c, cell) in row.iter().take(SHEET_MAX.1).enumerate() {
             if widths.len() <= c {
                 widths.push(0);
             }
@@ -956,11 +1005,7 @@ fn sheet_xml(sheet: &Sheet, styles: &mut Styles, stripes: bool) -> String {
                 CellAlign::Auto if head && valued.get(c) == Some(&true) => CellAlign::Right,
                 align => align,
             };
-            let fill = sheet
-                .fills
-                .iter()
-                .find(|(fr, fc, _)| (*fr, *fc) == (r, c))
-                .map(|(_, _, rgb)| *rgb);
+            let fill = fills.get(&(r, c)).copied();
             // Only as Excel shows it as written.
             let value = (!head).then(|| xlsx_value(cell)).flatten();
             let style = styles.of(value.map_or(base, |(_, s)| s), align, fill);
@@ -1023,7 +1068,7 @@ fn sheet_xml(sheet: &Sheet, styles: &mut Styles, stripes: bool) -> String {
             sheet.merges.len()
         )
     };
-    let rows = sheet.rows.len().min(1_048_576);
+    let rows = sheet.rows.len().min(SHEET_MAX.0);
     let marked = if sheet.words {
         format!("<sheetPr {WORDS_SHEET}/>")
     } else {
@@ -1059,6 +1104,9 @@ fn sheet_xml(sheet: &Sheet, styles: &mut Styles, stripes: bool) -> String {
     )
 }
 
+/// The rows and columns an Excel sheet holds at most.
+pub(crate) const SHEET_MAX: (usize, usize) = (1_048_576, 16_384);
+
 /// What one Excel cell holds at most, as Excel counts: an emoji is two. A file with more in
 /// a cell does not open.
 pub(crate) const CELL_UNITS: usize = 32_767;
@@ -1087,8 +1135,8 @@ const MAX_COLUMN: usize = 60;
 
 /// The cells a sheet's filter covers (`A1:C9`): its table, when it has a header and rows.
 fn filter_range(sheet: &Sheet) -> Option<String> {
-    let cols = sheet.rows.iter().map(Vec::len).max()?.min(16_384);
-    let rows = sheet.rows.len().min(1_048_576);
+    let cols = sheet.rows.iter().map(Vec::len).max()?.min(SHEET_MAX.1);
+    let rows = sheet.rows.len().min(SHEET_MAX.0);
     (sheet.header && cols > 0 && rows > 1).then(|| format!("A1:{}{rows}", column_name(cols - 1)))
 }
 
@@ -1424,7 +1472,7 @@ pub(crate) fn xlsx_of_table(
     workbook(
         &[Sheet {
             name: t(lang, "표").to_string(),
-            rows: table.rows.clone(),
+            rows: table.rows.iter().map(|r| r.to_vec()).collect(),
             header: table.header,
             merges: table.merges.iter().map(|m| m.range()).collect(),
             aligns: table.aligns.clone(),
@@ -1434,6 +1482,16 @@ pub(crate) fn xlsx_of_table(
         }],
         design,
     )
+}
+
+/// A workbook of one plain sheet, `Sheet1`: the numbers behind a chart.
+pub(crate) fn plain_book(rows: Vec<Vec<String>>) -> Result<Vec<u8>, String> {
+    let sheet = Sheet {
+        name: "Sheet1".to_string(),
+        rows,
+        ..Sheet::default()
+    };
+    workbook(&[sheet], &crate::reportdesign::Preset::Auto.design())
 }
 
 /// The first Markdown table in a text (an AI answer), its cells as plain words: `**` taken
@@ -2517,23 +2575,39 @@ fn html_inline(text: &str) -> String {
 /// A web page holding the text. Everything in it is escaped and the policy loads nothing.
 fn html_page(text: &str, title: &str, design: &Design) -> String {
     let mut body = String::new();
-    let mut in_list = false;
+    // The lists open now, one in another, by how far in their points are written.
+    let mut lists: Vec<usize> = Vec::new();
     for p in placed(text) {
-        if in_list && !matches!(p.block, Block::Bullet(_)) {
-            body.push_str("</ul>\n");
-            in_list = false;
+        if !matches!(p.block, Block::Bullet(_)) {
+            body.push_str(&"</li>\n</ul>\n".repeat(lists.len()));
+            lists.clear();
         }
         match p.block {
             Block::Heading(level, t) => {
                 body.push_str(&format!("<h{level}>{}</h{level}>\n", html_inline(&t)));
             }
             Block::Bullet(t) => {
-                if !in_list {
-                    body.push_str("<ul>\n");
-                    in_list = true;
+                while lists.len() > 1 && lists.last().is_some_and(|at| p.indent + 1 < *at) {
+                    body.push_str("</li>\n</ul>\n");
+                    lists.pop();
                 }
-                body.push_str(&format!("<li>{}</li>\n", html_inline(&t)));
+                if lists.last().is_none_or(|at| p.indent > at + 1) {
+                    body.push_str(if lists.is_empty() {
+                        "<ul>\n"
+                    } else {
+                        "\n<ul>\n"
+                    });
+                    lists.push(p.indent);
+                } else {
+                    body.push_str("</li>\n");
+                }
+                body.push_str(&format!("<li>{}", html_inline(&t)));
             }
+            Block::Numbered(t) if p.indent > 1 => body.push_str(&format!(
+                "<p style=\"margin-left:{}em\">{}</p>\n",
+                (p.indent / 2).min(8) * 2,
+                html_inline(&t)
+            )),
             Block::Numbered(t) | Block::Para(t) => body.push_str(&format!(
                 "<p>{}</p>\n",
                 html_inline(&t).replace('\n', "<br>\n")
@@ -2568,9 +2642,7 @@ fn html_page(text: &str, title: &str, design: &Design) -> String {
             Block::Rule => body.push_str("<hr>\n"),
         }
     }
-    if in_list {
-        body.push_str("</ul>\n");
-    }
+    body.push_str(&"</li>\n</ul>\n".repeat(lists.len()));
     format!(
         "<!doctype html>\n<html lang=\"ko\"><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"><title>{}</title><style>body{{font-family:{font};font-size:{size}pt;line-height:1.6;max-width:820px;margin:32px auto;padding:0 16px;color:#{ink}}}h1,h2,h3,h4{{color:#{mark}}}table{{border-collapse:collapse;width:100%;margin:12px 0}}th,td{{border:1px solid #{line};padding:6px 10px;text-align:left}}th{{background:#{head};color:#{head_text}}}{stripes}thead{{display:table-header-group}}tr{{break-inside:avoid}}pre{{background:#f3f4f6;padding:12px;white-space:pre-wrap}}</style></head><body>\n{body}</body></html>\n",
         xml(title),
@@ -3513,6 +3585,60 @@ mod tests {
         assert_eq!(words, serde_json::json!({"text":"그냥 글"}));
     }
 
+    /// 12-31: a list in a list is one in the web page (and the PDF made of it) too.
+    #[test]
+    fn a_page_keeps_lists_inside_lists() {
+        let design = look();
+        let page = |text: &str| {
+            let page = html_page(text, "t", &design);
+            let at = page.find("<body>\n").unwrap() + 7;
+            page[at..page.find("</body>").unwrap()].to_string()
+        };
+        assert_eq!(
+            page("- 가\n  - 나\n  - 다\n    - 라\n- 마"),
+            "<ul>\n<li>가\n<ul>\n<li>나</li>\n<li>다\n<ul>\n<li>라</li>\n</ul>\n</li>\n</ul>\n</li>\n<li>마</li>\n</ul>\n"
+        );
+        assert_eq!(
+            page("- 가\n- 나\n\n끝"),
+            "<ul>\n<li>가</li>\n<li>나</li>\n</ul>\n<p>끝</p>\n"
+        );
+        // A first point written further in than the ones after it.
+        assert_eq!(
+            page("    - 가\n- 나"),
+            "<ul>\n<li>가</li>\n<li>나</li>\n</ul>\n"
+        );
+        assert_eq!(
+            page("1. 가\n   2. 나"),
+            "<p>1. 가</p>\n<p style=\"margin-left:2em\">2. 나</p>\n"
+        );
+        for text in [
+            "- a\n    - b\n  - c\n - d\n        - e\n글\n- f",
+            "- a\n\n  - b",
+        ] {
+            let page = page(text);
+            for tag in ["ul", "li"] {
+                let of = |s: String| page.matches(&s).count();
+                assert_eq!(of(format!("<{tag}>")), of(format!("</{tag}>")), "{page}");
+            }
+        }
+    }
+
+    /// 12-31: "```npm install```" on one line is code in a text, and opens no block: its
+    /// words were gone and all after it was code.
+    #[test]
+    fn code_on_one_line_opens_no_block() {
+        assert!(opens_code("```") && opens_code("  ```rust") && opens_code("````md"));
+        assert!(!opens_code("```npm install```") && !opens_code("``a``"));
+        assert!(turns_code(true, "```") && !turns_code(false, "```a```"));
+        let text = "먼저\n```npm install```\n## 다음\n글 ```*a*``` 끝\n```sh\nls\n```\n끝";
+        let made = blocks(text);
+        let page = format!("{made:?}");
+        assert!(page.contains("npm install"), "{page}");
+        assert!(page.contains("Heading"), "{page}");
+        assert!(plain("글 ```*a*``` 끝").contains("*a*"));
+        assert_eq!(crate::exec::split_items("```a```\n나"), ["```a```", "나"]);
+    }
+
     #[test]
     fn plain_files_stay_as_written_and_code_loses_its_fence() {
         assert_eq!(string("a.txt", "```\n그대로\n```"), "```\n그대로\n```");
@@ -3684,7 +3810,7 @@ mod tests {
     /// when it is one, and read back as the app reads any workbook.
     #[test]
     fn a_canvas_table_saves_as_a_workbook_and_reads_back() {
-        let (mut table, _) = crate::node::NoteTable::from_rows(vec![
+        let mut table = crate::node::NoteTable::from_rows(vec![
             vec!["품목".into(), "수량".into(), "날짜".into()],
             vec!["사과".into(), "1,234".into(), "2026-01-05".into()],
             vec!["배".into(), "20".into(), "2026-02-01".into()],
@@ -3740,7 +3866,7 @@ mod tests {
         .iter()
         .map(|r| r.iter().map(|c| c.to_string()).collect())
         .collect();
-        let (table, _) = crate::node::NoteTable::from_rows(rows.clone());
+        let table = crate::node::NoteTable::from_rows(rows.clone());
         let bytes = xlsx_of_table(Lang::Ko, &table, &look()).unwrap();
         let sheet = entry(&bytes, "xl/worksheets/sheet1.xml");
         // Numbers are values Excel adds up; the line break wraps.
@@ -3758,7 +3884,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.xlsx");
         std::fs::write(&path, &bytes).unwrap();
-        let back = crate::tables::read_table_file(&path).map(|(rows, _)| rows);
+        let back = crate::tables::read_table_file(&path).map(|read| read.rows);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(back.unwrap(), rows);
     }
@@ -3793,11 +3919,11 @@ mod tests {
             "$3.125",
             "-1,200.12345",
         ] {
-            let (table, _) = crate::node::NoteTable::from_rows(vec![vec![cell.to_string()]]);
+            let table = crate::node::NoteTable::from_rows(vec![vec![cell.to_string()]]);
             let bytes = xlsx_of_table(Lang::Ko, &table, &look()).unwrap();
             assert!(xlsx_value(cell).is_some(), "{cell} is words");
-            let (back, _) = crate::attach::excel_table(&bytes).unwrap();
-            assert_eq!(back, [[cell]]);
+            let back = crate::attach::excel_table(&bytes).unwrap();
+            assert_eq!(back.rows, [[cell]]);
         }
         assert_eq!(xlsx_value("1.50"), Some((1.5, 13)));
         assert_eq!(xlsx_value("123456789012"), Some((123456789012.0, 14)));
@@ -3915,7 +4041,7 @@ mod tests {
     /// 12-25: one cell's own alignment goes to Excel, apart from its column's.
     #[test]
     fn a_cells_own_alignment_goes_to_excel() {
-        let (mut table, _) = crate::node::NoteTable::from_rows(vec![
+        let mut table = crate::node::NoteTable::from_rows(vec![
             vec!["a".into(), "b".into()],
             vec!["x".into(), "y".into()],
             vec!["z".into(), "w".into()],
@@ -3936,7 +4062,7 @@ mod tests {
     /// A cell coloured on the canvas keeps its colour, and no stripe covers it.
     #[test]
     fn a_canvas_tables_colours_and_alignment_go_to_excel() {
-        let (mut table, _) = crate::node::NoteTable::from_rows(vec![
+        let mut table = crate::node::NoteTable::from_rows(vec![
             vec!["a".into(), "b".into()],
             vec!["1".into(), "".into()],
             vec!["x".into(), "y".into()],

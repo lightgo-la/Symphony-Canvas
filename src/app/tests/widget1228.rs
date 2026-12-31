@@ -664,6 +664,8 @@ fn an_evaluation_is_told_once() {
         why: None,
         carry: (0.0, 0),
         suite: None,
+        pace: None,
+        cheaper: false,
     });
     d.app.status = "예상 비용이 예산을 넘습니다".into();
     d.app.alarm_if_held();

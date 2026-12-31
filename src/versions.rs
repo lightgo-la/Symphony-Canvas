@@ -37,6 +37,7 @@ const RUNTIME: &[&str] = &[
     "prev_output",
     "output_edited",
     "kept_edit",
+    "said",
     "last_done",
     "input_legacy",
 ];
@@ -68,6 +69,9 @@ const LOOK: &[&str] = &[
 /// and its evaluation suites.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DocExtras {
+    /// What a newer version wrote beside the nodes: kept, and written back.
+    #[serde(flatten)]
+    pub rest: crate::node::Rest,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub doc_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -75,9 +79,9 @@ pub struct DocExtras {
     /// What the canvas remembers between runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory: Vec<crate::memory::MemoryItem>,
-    /// The AI answers on the results, kept with the document: paid for, they were gone
-    /// with the next start or the next document. Only in the saved file: the app keeps
-    /// them in the AI window's list.
+    /// The AI answers on the results, kept with the document: opened again, it has them. The
+    /// app's own start takes only the pinned ones (`LiveAi::kept_for_a_start`). Only in the
+    /// saved file: the app keeps them in the AI window's list.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",

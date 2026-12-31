@@ -427,6 +427,16 @@ pub struct AppConfig {
     /// Ctrl+S writes there. This PC's path, so a shared file never carries it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub doc_path: String,
+    /// Prices of models the app has none of, or an older one.
+    #[serde(
+        default,
+        deserialize_with = "lenient_each",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub prices: Vec<crate::modelpick::ModelPrice>,
+    /// The document files worked on last, the newest first. This PC's, as `doc_path`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_docs: Vec<String>,
     /// The canvas has changes the document file does not (survives a restart with the
     /// app's own copy). Never in the document itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -546,6 +556,14 @@ pub struct AppConfig {
     /// Off: such tools are left out of the agent's catalog and refused if called anyway.
     #[serde(default)]
     pub agent_destructive: bool,
+    /// What an agent may do with a tool, where the person said so ("server/tool",
+    /// `App::agent_rule`).
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        deserialize_with = "lenient"
+    )]
+    pub agent_tools: std::collections::BTreeMap<String, crate::agent::ToolRule>,
     /// Claude automatic prompt caching (repeated context billed at the cache-read price).
     #[serde(default)]
     pub claude_cache: bool,
@@ -589,6 +607,19 @@ pub struct AppConfig {
     /// Claude and Gemini search the web themselves for it instead of the app.
     #[serde(default)]
     pub live_ai_native: bool,
+    /// A report is read once more, for what it leaves out or has wrong, and put right.
+    #[serde(default = "default_true")]
+    pub live_ai_review: bool,
+    /// Another provider's AI does that reading, when one is set up: the result goes to it.
+    #[serde(default)]
+    pub live_ai_review_other: bool,
+    /// The second AI of a cross-check, and of a review by another one. None: the first that
+    /// is set up.
+    #[serde(default, deserialize_with = "lenient")]
+    pub live_ai_second: Option<Provider>,
+    /// The pictures among the results are looked at with them.
+    #[serde(default = "default_true")]
+    pub live_ai_pictures: bool,
     /// A summary of all results after each run.
     #[serde(default)]
     pub live_ai_auto: bool,
@@ -850,6 +881,7 @@ impl Default for AppConfig {
             deepseek_thinking: false,
             claude_cache: false,
             agent_destructive: false,
+            agent_tools: Default::default(),
             max_concurrent: default_max_concurrent(),
             provider_concurrent: default_provider_concurrent(),
             reuse_unchanged: false,
@@ -872,6 +904,8 @@ impl Default for AppConfig {
             skills_claude: false,
             skill_uploads: Vec::new(),
             doc_path: String::new(),
+            prices: Vec::new(),
+            recent_docs: Vec::new(),
             doc_dirty: false,
             doc_held: DocHeld::default(),
             doc_stamp: None,
@@ -899,6 +933,10 @@ impl Default for AppConfig {
             live_ai_web: true,
             auto_web: true,
             live_ai_native: false,
+            live_ai_review: true,
+            live_ai_review_other: false,
+            live_ai_second: None,
+            live_ai_pictures: true,
             live_ai_auto: false,
             live_ai_block: String::new(),
             assist: crate::assist::Prefs::default(),
@@ -910,6 +948,9 @@ impl Default for AppConfig {
         }
     }
 }
+
+/// The format of the files this version writes.
+pub const DOC_VERSION: u32 = 1;
 
 /// Whole save-file structure.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -1029,6 +1070,9 @@ impl StoredDoc {
         let unread = UNREAD.with(|u| std::mem::take(&mut *u.borrow_mut()));
         let mut doc: Self = read.map_err(|e| e.to_string())?;
         doc.unread = unread;
+        if doc.version > DOC_VERSION {
+            doc.unread.push(format!("version {}", doc.version));
+        }
         // Migrates the legacy single input of old saves to multiple inputs.
         for node in &mut doc.nodes {
             if node.inputs.is_empty() {
@@ -1257,24 +1301,27 @@ pub(crate) fn sanitize_floats(doc: &mut StoredDoc) {
             finite_or(v, 0.0);
         }
     }
-    for n in doc.notes.iter_mut() {
-        for v in n.pos.iter_mut() {
-            finite_or(v, 0.0);
-        }
-        finite_or(&mut n.size[0], 220.0);
-        finite_or(&mut n.size[1], 150.0);
-        n.style.size = n.style.size.filter(|s| s.is_finite() && *s > 0.0);
-        if let Some(t) = n.table.as_mut() {
-            if !t.widths.iter().all(|w| w.is_finite()) {
-                t.widths.clear();
-            }
-            if !t.heights.iter().all(|h| h.is_finite()) {
-                t.heights.clear();
-            }
-        }
-    }
+    doc.notes.iter_mut().for_each(sanitize_note_floats);
     for a in doc.extras.ai_answers.iter_mut() {
         finite_or(&mut a.secs, 0.0);
+    }
+}
+
+/// Numbers of a note no file can hold (`null` in it), put right.
+pub(crate) fn sanitize_note_floats(n: &mut crate::node::CanvasNote) {
+    for v in n.pos.iter_mut() {
+        finite_or(v, 0.0);
+    }
+    finite_or(&mut n.size[0], 220.0);
+    finite_or(&mut n.size[1], 150.0);
+    n.style.size = n.style.size.filter(|s| s.is_finite() && *s > 0.0);
+    if let Some(t) = n.table.as_mut() {
+        if !t.widths.iter().all(|w| w.is_finite()) {
+            t.widths.clear();
+        }
+        if !t.heights.iter().all(|h| h.is_finite()) {
+            t.heights.clear();
+        }
     }
 }
 
@@ -1443,6 +1490,8 @@ impl StoredDoc {
     pub fn strip_secrets(self) -> StoredDoc {
         let mut doc = self;
         doc.config.doc_path.clear();
+        doc.config.recent_docs.clear();
+        doc.config.prices.clear();
         doc.config.doc_dirty = false;
         doc.config.doc_held = DocHeld::default();
         doc.config.doc_stamp = None;
@@ -1544,6 +1593,7 @@ impl StoredDoc {
                 Some(&mut node.output),
                 node.prev_output.as_mut(),
                 node.kept_edit.as_mut(),
+                node.said.as_mut(),
             ]
             .into_iter()
             .flatten()
@@ -1563,6 +1613,11 @@ impl StoredDoc {
         // What was asked about too: the results it holds say where files were saved.
         for a in &mut doc.extras.ai_answers {
             a.each_text(&|text| *text = without_paths(text));
+            // The passages of the person's own documents and of the canvas memory it was
+            // written with: the memory itself is not shared either.
+            for s in &mut a.sources {
+                s.excerpt.clear();
+            }
         }
         // A picture note's copy sits in this PC's app folder, under the user's name: the
         // note stays a picture note, shown as missing on the next PC.
@@ -1590,6 +1645,7 @@ impl StoredDoc {
         // Switches that loosen this PC's safety: the next one decides for itself.
         doc.config.mcp_approvals = false;
         doc.config.agent_destructive = false;
+        doc.config.agent_tools.clear();
         doc.config.crawl_allow_private = false;
         // A key put in an endpoint's query (`?key=…`) or login goes with the file otherwise.
         doc.config.endpoint = redact_url(&doc.config.endpoint);
@@ -2475,7 +2531,11 @@ pub fn keep_replaced(dir: &std::path::Path, doc: &StoredDoc) -> Result<std::path
 
 /// Previous-generation backup path ("...json" → "...json.bak").
 pub fn backup_path(path: &std::path::Path) -> std::path::PathBuf {
-    path.with_extension("json.bak")
+    // One of the app's own type has a backup of its own beside that of a `.json` of its name.
+    let own = path
+        .extension()
+        .is_some_and(|e| e == crate::recent::EXTENSION);
+    path.with_extension(if own { "symphony.bak" } else { "json.bak" })
 }
 
 pub fn load_from(path: &std::path::Path) -> Result<StoredDoc, String> {
@@ -2487,18 +2547,52 @@ pub fn load_from(path: &std::path::Path) -> Result<StoredDoc, String> {
 pub struct Loaded {
     pub doc: StoredDoc,
     pub main_failed: Option<String>,
+    /// It came with its files (`bundle`).
+    pub bundled: bool,
+}
+
+/// Said of a JSON file that is something else than a canvas.
+pub const NOT_A_CANVAS: &str = "캔버스 파일이 아닌 JSON입니다. 표로 쓰려면 창에 끌어다 놓으세요";
+
+/// Whether `text`, read as a document, is one. Any JSON object reads as an empty canvas, and
+/// Ctrl+S then wrote that over the person's data.
+fn is_document(text: &str, doc: &StoredDoc) -> bool {
+    if !doc.nodes.is_empty() || !doc.notes.is_empty() || !doc.groups.is_empty() {
+        return true;
+    }
+    // An empty canvas of this app: every file it writes has these.
+    let head: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+    head.is_empty()
+        || ["nodes", "config", "canvas"]
+            .iter()
+            .any(|key| head.contains_key(*key))
 }
 
 /// `load_from` that says when it fell back to the backup: done quietly, the unreadable
 /// newer file was rotated away by the next saves and nobody knew a step was lost.
 pub fn load_checked(path: &std::path::Path) -> Result<Loaded, String> {
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
+        return crate::bundle::load(path);
+    }
     let main = std::fs::read_to_string(path)
         .map_err(|e| e.to_string())
-        .and_then(|text| StoredDoc::from_json(&text));
+        .and_then(|text| {
+            let doc = StoredDoc::from_json(&text)?;
+            if is_document(&text, &doc) {
+                Ok(doc)
+            } else {
+                Err(NOT_A_CANVAS.to_string())
+            }
+        });
     match main {
         Ok(doc) => Ok(Loaded {
             doc,
             main_failed: None,
+            bundled: false,
         }),
         Err(first) => {
             let bak = backup_path(path);
@@ -2506,6 +2600,7 @@ pub fn load_checked(path: &std::path::Path) -> Result<Loaded, String> {
             Ok(Loaded {
                 doc: StoredDoc::from_json(&btext)?,
                 main_failed: Some(first),
+                bundled: false,
             })
         }
     }
@@ -2615,6 +2710,7 @@ mod tests {
                 command: "npx".to_string(),
                 args: vec!["-y".to_string()],
                 auth: "MCP-TOKEN".to_string(),
+                pass_env: Vec::new(),
             }],
             groups: Vec::new(),
             notes: Vec::new(),
@@ -2649,6 +2745,7 @@ mod tests {
                 "8".into(),
             ],
             auth: String::new(),
+            pass_env: Vec::new(),
         };
         redact_server(&mut remote);
         assert_eq!(remote.command, "https://mcp.example/s");
@@ -2845,6 +2942,11 @@ mod tests {
         // Files saved before the setting existed get the unlimited map.
         let old: StoredDoc =
             StoredDoc::from_json(r#"{"config":{"board_w":600.0,"board_h":600.0}}"#).unwrap();
+        // A report's review is on, and by the AI that wrote it: nothing goes to another
+        // company's unasked, in an old file or a new one.
+        for config in [&old.config, &AppConfig::default()] {
+            assert!(config.live_ai_review && !config.live_ai_review_other);
+        }
         assert!(old.config.board_unlimited);
         assert_eq!(old.config.board_limit(), None);
         assert_eq!(
@@ -3121,6 +3223,7 @@ mod tests {
                     color: [0, 0, 0],
                 });
                 d.notes.push(crate::node::CanvasNote {
+                    rest: Default::default(),
                     id: 1,
                     text: "n".to_string(),
                     pos: [f32::NAN, 1.0],
@@ -3130,11 +3233,15 @@ mod tests {
                     image: None,
                     text_box: false,
                     // Column widths dragged to nothing were written as `null`.
-                    table: Some(crate::node::NoteTable {
-                        rows: vec![vec!["a".into(), "b".into()]],
-                        widths: vec![f32::NAN, 0.5],
-                        ..Default::default()
-                    }),
+                    table: Some(
+                        crate::node::NoteTable {
+                            rows: vec![vec!["a".into(), "b".into()].into()],
+                            widths: vec![f32::NAN, 0.5],
+                            ..Default::default()
+                        }
+                        .into(),
+                    ),
+                    markdown: None,
                 });
                 d
             }),
@@ -3143,6 +3250,7 @@ mod tests {
             ("table width only", {
                 let mut d = base();
                 d.notes.push(crate::node::CanvasNote {
+                    rest: Default::default(),
                     id: 1,
                     text: String::new(),
                     pos: [0.0, 0.0],
@@ -3151,12 +3259,16 @@ mod tests {
                     style: Default::default(),
                     image: None,
                     text_box: false,
-                    table: Some(crate::node::NoteTable {
-                        rows: vec![vec!["a".into(), "b".into()]],
-                        widths: vec![0.5, f32::INFINITY],
-                        heights: vec![f32::NAN],
-                        ..Default::default()
-                    }),
+                    table: Some(
+                        crate::node::NoteTable {
+                            rows: vec![vec!["a".into(), "b".into()].into()],
+                            widths: vec![0.5, f32::INFINITY],
+                            heights: vec![f32::NAN],
+                            ..Default::default()
+                        }
+                        .into(),
+                    ),
+                    markdown: None,
                 });
                 d
             }),
@@ -3341,6 +3453,12 @@ mod tests {
             saved_key: "k".into(),
             remember_key: true,
             doc_path: "C:/me/doc.json".into(),
+            prices: vec![crate::modelpick::ModelPrice {
+                model: "my-model".into(),
+                input: 1.0,
+                output: 2.0,
+            }],
+            recent_docs: vec!["C:/me/doc.json".into()],
             doc_dirty: true,
             doc_stamp: Some([1, 2]),
             own_docs: vec![("C:/me/doc.json".into(), [1, 2])],
@@ -3365,6 +3483,7 @@ mod tests {
             mcp_serve_token: "t".into(),
             mcp_approvals: true,
             agent_destructive: true,
+            agent_tools: [("s/t".to_string(), crate::agent::ToolRule::Free)].into(),
             brave_key: "b".into(),
             tavily_key: "t".into(),
             serper_key: "s".into(),
@@ -3388,6 +3507,7 @@ mod tests {
             open: true,
             on_top: false,
             at: Some([10.0, 20.0]),
+            at_px: Some([15, 30]),
             size: Some([400.0, 500.0]),
             provider: Some(Provider::Local),
             key: String::new(),
@@ -3487,6 +3607,10 @@ mod tests {
             "live_ai_web",
             "auto_web",
             "live_ai_native",
+            "live_ai_review",
+            "live_ai_review_other",
+            "live_ai_second",
+            "live_ai_pictures",
             "live_ai_auto",
             "live_ai_block",
             "report_design",
@@ -3497,6 +3621,8 @@ mod tests {
             "remember_key",
             "alarm",
             "doc_path",
+            "recent_docs",
+            "prices",
             "doc_dirty",
             "doc_held",
             "doc_stamp",
@@ -3524,6 +3650,7 @@ mod tests {
             "mcp_serve_token",
             "mcp_approvals",
             "agent_destructive",
+            "agent_tools",
             "brave_key",
             "tavily_key",
             "serper_key",
@@ -3603,6 +3730,7 @@ mod tests {
         let doc = StoredDoc {
             nodes: vec![node],
             notes: vec![crate::node::CanvasNote {
+                rest: Default::default(),
                 id: 1,
                 text: String::new(),
                 pos: [0.0, 0.0],
@@ -3612,6 +3740,7 @@ mod tests {
                 image: Some(r"C:\Users\me\AppData\Roaming\canvas-images\ab.png".into()),
                 text_box: false,
                 table: None,
+                markdown: None,
             }],
             ..Default::default()
         };
@@ -3789,12 +3918,30 @@ mod repro1223 {
             pinned: false,
             follow: None,
             before: None,
+            draft: None,
+            made: None,
             cites: Default::default(),
             here: false,
             by: None,
+            basis: Some(crate::liveai::Basis {
+                of: crate::liveai::Of::Part,
+                ids: vec![1],
+                mark: "m".into(),
+                cut: Some(crate::liveai::Cut {
+                    used: 1,
+                    total: 2,
+                    sent: 3,
+                    whole: 4,
+                    parts: 5,
+                    unread: 1,
+                }),
+            }),
         };
         let table = node::NoteTable {
-            rows: vec![vec!["가".into(), "1".into()], vec!["나".into(), "2".into()]],
+            rows: vec![
+                vec!["가".into(), "1".into()].into(),
+                vec!["나".into(), "2".into()].into(),
+            ],
             aligns: vec![node::CellAlign::Left, node::CellAlign::Right],
             total: Some(node::TableTotal::Sum),
             ..Default::default()
@@ -3807,8 +3954,10 @@ mod repro1223 {
                 command: "npx".into(),
                 args: vec!["-y".into()],
                 auth: String::new(),
+                pass_env: Vec::new(),
             }],
             notes: vec![node::CanvasNote {
+                rest: Default::default(),
                 id: 1,
                 text: "x".into(),
                 pos: [0.0, 0.0],
@@ -3817,7 +3966,8 @@ mod repro1223 {
                 style: Default::default(),
                 image: None,
                 text_box: false,
-                table: Some(table),
+                table: Some(table.into()),
+                markdown: None,
             }],
             extras: crate::versions::DocExtras {
                 doc_id: "d".into(),
@@ -3974,6 +4124,7 @@ mod repro1223 {
                 command: inside.clone(),
                 args: vec![inside.clone()],
                 auth: String::new(),
+                pass_env: Vec::new(),
             }],
             extras: crate::versions::DocExtras {
                 ai_answers: vec![answer],

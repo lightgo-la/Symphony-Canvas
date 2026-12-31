@@ -386,13 +386,14 @@ fn r23_u4_menu_on_a_hidden_row() {
         .as_mut()
         .unwrap();
     t.rows = vec![
-        vec!["품".into(), "값".into()],
-        vec!["가".into(), "1".into()],
-        vec!["나".into(), "2".into()],
+        vec!["품".into(), "값".into()].into(),
+        vec!["가".into(), "1".into()].into(),
+        vec!["나".into(), "2".into()].into(),
     ];
     t.filter = Some(crate::node::TableFilter {
+        typed: None,
         col: 0,
-        value: "가".into(),
+        values: ["가".into()].into(),
     });
     let n = a.undo.len();
     a.table_op_n(id, [2, 0], crate::state::TableOp::DelRow, 1);
@@ -557,16 +558,17 @@ fn the_table_menu_takes_the_last_row_in_sight() {
     let t = a.notes.iter_mut().find(|n| n.id == id).unwrap();
     let t = t.table.as_mut().unwrap();
     t.rows = [["품", "값"], ["가", "1"], ["나", "2"]]
-        .map(|r| r.map(String::from).to_vec())
+        .map(|r| r.map(String::from).to_vec().into())
         .to_vec();
     t.filter = Some(crate::node::TableFilter {
+        typed: None,
         col: 0,
-        value: "가".into(),
+        values: ["가".into()].into(),
     });
     let pick = crate::tableview::TablePick::Op(crate::state::TableOp::DelRow);
     a.apply_table_pick(&ctx, id, pick, None);
     let table = a.notes.iter().find(|n| n.id == id).unwrap().table.clone();
-    let rows = table.unwrap().rows;
+    let rows = &table.as_ref().unwrap().rows;
     let left: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
     assert_eq!(left, ["품", "나"]);
 }

@@ -188,8 +188,20 @@ impl App {
         // A suite's rows too: a run between two of them was graded as a row (12-22, R4).
         let batch_running = matches!(self.batch, crate::state::BatchState::Running { .. })
             || self.suite_drive.is_some();
-        if !batch_running && self.config.schedule.tick(chrono::Local::now()) {
-            self.status = t(lang, "예약 시각이 되어 전체 실행을 시작합니다.").to_string();
+        let now = chrono::Local::now();
+        let due = self
+            .config
+            .schedule
+            .next_due(now)
+            .filter(|_| !batch_running);
+        if !batch_running && self.config.schedule.tick(now) {
+            // Long past its time: the PC slept through it.
+            let slept = due.filter(|due| now - *due > chrono::TimeDelta::minutes(10));
+            self.status = match slept {
+                Some(due) => t(lang, "PC가 잠들어 지나간 예약({at})을 지금 시작합니다.")
+                    .replace("{at}", &due.format("%m-%d %H:%M").to_string()),
+                None => t(lang, "예약 시각이 되어 전체 실행을 시작합니다.").to_string(),
+            };
             // A one-shot schedule just switched itself off: persist that, or it fires again next launch.
             self.mark_dirty();
             self.runctl.unattended = true;
@@ -199,6 +211,8 @@ impl App {
         }
         // Per-node schedules: run due nodes one at a time.
         self.tick_node_schedules();
+        self.poll_asked();
+        self.poll_bundle();
         self.tick_file_watch();
         self.poll_kb_job();
         self.poll_newer(ctx);
@@ -568,16 +582,22 @@ impl App {
 pub(crate) mod tests {
     mod assistant;
     mod autoweb1227;
+    mod better1231;
     mod bug1227;
     mod bugs1222;
     mod canvas_images;
     mod canvas_shot;
     mod canvas_tables;
+    mod checks1230;
     mod eleven;
+    mod fix1231;
     mod fresh1227;
     mod keys;
     mod legal1226;
+    mod live5000;
+    mod markdown_notes;
     mod merge1228;
+    mod more1231;
     mod newnode1226;
     mod notelinks;
     mod notesel;
@@ -593,6 +613,7 @@ pub(crate) mod tests {
     mod textalign1226;
     mod voicefile;
     mod webvideo1226;
+    mod wide1231;
     mod widget1226;
     mod widget1228;
 
@@ -3213,7 +3234,7 @@ pub(crate) mod tests {
             None,
             crate::liveai::MenuAct::Ai(crate::liveai::Kind::Summary),
         );
-        assert!(app.status.contains("실패 먼저"), "{}", app.status);
+        assert!(app.status.contains("앞부분만 읽었습니다"), "{}", app.status);
         live_ai_to_end(&mut app);
         let asked = &app.live_ai.answers[0].asked;
         assert!(
@@ -3286,6 +3307,68 @@ pub(crate) mod tests {
         }
     }
 
+    /// 2026-12-31: a stop while a report that stands is reviewed keeps the report; a second
+    /// one lets go of it.
+    #[test]
+    fn a_stop_in_a_review_waits_for_the_report() {
+        let ctx = egui::Context::default();
+        let (mut app, _frame) = headless_app(&ctx);
+        app.config.provider = crate::store::Provider::Mock;
+        app.config.live_ai_web = false;
+        app.start_live_ai(crate::liveai::Kind::Report, "s".into(), "결과 글".into());
+        app.live_ai.job.as_ref().unwrap().report_stands();
+        app.cancel_live_ai();
+        assert!(app.live_ai.job.is_some(), "still coming");
+        assert!(
+            app.status.contains("보고서를 보여 줍니다"),
+            "{}",
+            app.status
+        );
+        app.cancel_live_ai();
+        assert!(app.live_ai.job.is_none());
+        assert_eq!(app.live_ai.draining_len(), 1);
+    }
+
+    /// 2026-12-31: the use of an AI on this PC was told as "a model of unknown price".
+    #[test]
+    fn an_ai_on_this_pc_has_no_unknown_price() {
+        use crate::store::Provider;
+        let used = crate::llm::Usage {
+            input: 1_000,
+            output: 200,
+            calls: 1,
+            ..Default::default()
+        };
+        for (by, stopped, unknown) in [
+            (Provider::Local, false, false),
+            (Provider::Local, true, false),
+            (Provider::OpenAi, false, true),
+            (Provider::OpenAi, true, true),
+        ] {
+            let ctx = egui::Context::default();
+            let (mut app, _frame) = headless_app(&ctx);
+            app.config.provider = Provider::Mock;
+            app.config.live_ai_web = false;
+            app.start_live_ai(crate::liveai::Kind::Summary, "s".into(), "결과 글".into());
+            app.live_ai.job.as_mut().unwrap().ends(by, used);
+            if stopped {
+                app.cancel_live_ai();
+            }
+            app.poll_live_ai();
+            let spent = app.live_ai.spent;
+            assert_eq!(
+                (spent.requests, spent.tokens),
+                (1, 1_200),
+                "{by:?} {stopped}"
+            );
+            assert_eq!(
+                (spent.unpriced, spent.usd),
+                (unknown, 0.0),
+                "{by:?} {stopped}"
+            );
+        }
+    }
+
     /// 2026-12-01 A13: an answer made a node is one undo step.
     #[test]
     fn an_answer_made_a_node_is_one_undo_step() {
@@ -3325,7 +3408,7 @@ pub(crate) mod tests {
         live_ai_to_end(&mut app);
         let first = app.live_ai.answers[0].text.clone();
         let a = app.live_ai.answers[0].clone();
-        app.start_live_ai_full(a.kind, a.subject, a.asked, true, a.follow, Some(a.text));
+        assert!(app.ask_live_ai_again(a));
         live_ai_to_end(&mut app);
         assert_eq!(app.live_ai.answers.len(), 2);
         assert_eq!(
@@ -3381,7 +3464,7 @@ pub(crate) mod tests {
         // automatic one still does not start on that press. (Should it start, it would
         // knock on a closed port of this PC, never on the provider.)
         app.config.endpoint = "http://127.0.0.1:9/v1/chat/completions".to_string();
-        let text = crate::node::fitted_results(&ran, 60_000).0;
+        let text = crate::node::fitted_results(&ran, 60_000).text;
         app.live_ai.unpriced_armed = None;
         app.start_live_ai(crate::liveai::Kind::Summary, "전체 결과".into(), text);
         assert!(app.live_ai.unpriced_armed.is_some(), "{}", app.status);
@@ -3457,7 +3540,10 @@ pub(crate) mod tests {
         );
         live_ai_to_end(&mut app);
         let asked = &app.live_ai.answers[0].asked;
-        assert_eq!(asked, "## 가격\n- 아메리카노 4,000원\n+ 아메리카노 4,500원");
+        assert_eq!(
+            asked,
+            "## 가격\n- (removed) 아메리카노 4,000원\n+ (added) 아메리카노 4,500원"
+        );
         // Nothing changed in node 1: no request, a note instead.
         app.live_menu_act(
             &ctx,
@@ -4416,10 +4502,20 @@ pub(crate) mod tests {
             app.status
         );
         live_ai_to_end(&mut app);
-        // The same results again: the summary on screen is it, nothing is paid twice.
+        // The same results again on a schedule: the summary on screen is it, nothing is paid
+        // twice.
+        app.runctl.unattended = true;
         app.run_batch();
         batch_to_end(&mut app);
         assert!(app.live_ai.job.is_none(), "same results: reused");
+        assert_eq!(app.live_ai.answers.len(), 1);
+        // By hand the analysis begins anew: the one before is gone, this run has its own.
+        app.runctl.unattended = false;
+        app.run_batch();
+        assert!(app.live_ai.answers.is_empty(), "a new start");
+        batch_to_end(&mut app);
+        assert!(app.live_ai.job.is_some(), "a summary of this run");
+        live_ai_to_end(&mut app);
         assert_eq!(app.live_ai.answers.len(), 1);
         app.config.live_ai_auto = false;
         app.run_batch();
@@ -12902,6 +12998,7 @@ for line in sys.stdin:
             command: "python".to_string(),
             args: vec!["-u".to_string(), "-c".to_string(), SERVER.to_string()],
             auth: String::new(),
+            pass_env: Vec::new(),
         };
         let ctx = egui::Context::default();
         let (mut app, _frame) = headless_app(&ctx);
@@ -13203,6 +13300,7 @@ for line in sys.stdin:
                 command: "cmd".to_string(),
                 args: vec![],
                 auth: String::new(),
+                pass_env: Vec::new(),
             }],
             ..Default::default()
         };
@@ -15143,6 +15241,7 @@ for line in sys.stdin:
             command: url.clone(),
             args: vec![],
             auth: token.clone(),
+            pass_env: Vec::new(),
         };
         // The client blocks on each call; the app answers from this thread meanwhile.
         let worker = std::thread::spawn(move || {
@@ -15941,7 +16040,8 @@ for line in sys.stdin:
         app.nodes[0].mode = NodeMode::Template;
         app.nodes[1].mode = NodeMode::Template;
         app.nodes[1].add_input(1);
-        let dir = app.export_canvas_skill("요약 Flow").unwrap();
+        let (dir, keys) = app.export_canvas_skill("요약 Flow").unwrap();
+        assert!(keys.is_empty(), "{keys:?}");
         let md = std::fs::read_to_string(dir.join("SKILL.md")).unwrap();
         assert!(md.contains("2. **뒤** (template), reads: 앞"), "{md}");
         let canvas = std::fs::read_to_string(dir.join("assets/canvas.json")).unwrap();
@@ -16106,6 +16206,7 @@ for line in sys.stdin:
             command: format!("http://127.0.0.1:{port}/mcp"),
             args: vec![],
             auth: server_app.config.mcp_serve_token.clone(),
+            pass_env: Vec::new(),
         };
         let worker = std::thread::spawn(move || {
             let client = crate::mcp::McpClient::connect(&cfg, Duration::from_secs(10)).unwrap();
@@ -20436,6 +20537,7 @@ for line in sys.stdin:
             command: format!("http://127.0.0.1:{port}/mcp"),
             args: vec![],
             auth: app.config.mcp_serve_token.clone(),
+            pass_env: Vec::new(),
         };
         // Runs one waiting canvas_run through a real client whose person answers `answer`.
         let call = |app: &mut App, answer: Option<crate::mcp::InputAnswer>, wait: u64| {
@@ -22467,16 +22569,51 @@ for line in sys.stdin:
             };
             nodes.push(n);
         }
-        let (text, used, total) = crate::node::fitted_results(&nodes, 60_000);
-        assert_eq!(total, 500);
-        assert!(used < total && used > 50, "{used}");
-        assert!(text.starts_with("## n499"), "{}", &text[..40]);
-        assert!(text.chars().count() < 60_000 + 2_000);
-        assert!(text.contains("not included"));
+        let fit = crate::node::fitted_results(&nodes, 60_000);
+        assert_eq!(fit.total, 500);
+        assert!(fit.used < fit.total && fit.used > 50, "{}", fit.used);
+        assert!(fit.text.starts_with("## n499"), "{}", &fit.text[..40]);
+        assert!(fit.text.chars().count() <= 60_000);
+        assert!(fit.text.contains("not included"));
+        assert!(fit.cut());
         let small = &nodes[..3];
-        let (all, u, t) = crate::node::fitted_results(small, 60_000);
-        assert_eq!((u, t), (3, 3));
-        assert_eq!(all, crate::node::combined_results(small));
+        let all = crate::node::fitted_results(small, 60_000);
+        assert_eq!((all.used, all.total, all.cut()), (3, 3, false));
+        assert_eq!(all.text, crate::node::combined_results(small));
+    }
+
+    /// 12-31: what the short results leave goes to the long one, and the text never passes
+    /// the length an analysis reads (it did by the marks of its cuts).
+    #[test]
+    fn a_long_result_gets_the_room_the_short_ones_leave() {
+        let node = |id: usize, chars: usize| {
+            let title = format!("n{id}");
+            let mut n = crate::node::PromptNode::new(id, title, "p".to_string(), true, [0.0, 0.0]);
+            n.output = "가".repeat(chars);
+            n
+        };
+        let nodes = [
+            node(1, 200_000),
+            node(2, 50),
+            node(3, 50),
+            node(4, 50),
+            node(5, 50),
+        ];
+        let fit = crate::node::fitted_results(&nodes, 60_000);
+        assert_eq!((fit.used, fit.total, fit.whole), (5, 5, 200_200));
+        assert!(fit.sent > 59_000, "{}", fit.sent);
+        assert!((59_000..=60_000).contains(&fit.text.chars().count()));
+        for id in 2..=5 {
+            let whole = format!("## n{id}\n{}", "가".repeat(50));
+            assert!(fit.text.contains(&whole), "{id}");
+        }
+        for sizes in [vec![250_000, 250_000], vec![59_990, 1], vec![301; 199]] {
+            let nodes: Vec<_> = (1..).zip(&sizes).map(|(i, n)| node(i, *n)).collect();
+            let fit = crate::node::fitted_results(&nodes, 60_000);
+            let len = fit.text.chars().count();
+            assert!(len <= 60_000, "{sizes:?}: {len}");
+            assert!(fit.cut() && fit.sent <= len, "{sizes:?}: {}", fit.sent);
+        }
     }
 
     /// A rate limit rests the provider: no new call to it starts, its own retry does; HTTP

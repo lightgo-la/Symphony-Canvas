@@ -107,6 +107,8 @@ pub struct NodeGuess {
     pub counted: bool,
     /// Output taken from earlier runs rather than the fixed guess.
     pub from_records: bool,
+    /// Output guessed from how short an answer the prompt asks for.
+    pub from_prompt: bool,
     /// All of it as an earlier run of the node used it: priced by the parts, as a cache
     /// read costs a fraction of a new token.
     pub from_run: Option<Usage>,
@@ -191,7 +193,14 @@ impl Estimate {
         if self.nodes.is_empty() && self.searches == 0 && self.unread == 0 {
             return t(lang, "유료 AI 노드가 없어 비용이 들지 않습니다").to_string();
         }
-        let mut out = t(lang, "예상: 약 {usd} · 약 {tokens}토큰 (유료 노드 {n}개)")
+        // No price is known: "about $0.0000" read as free.
+        let priceless = !self.nodes.is_empty() && self.unpriced() == self.nodes.len();
+        let line = if priceless {
+            t(lang, "예상: 금액 모름 · 약 {tokens}토큰 (유료 노드 {n}개)")
+        } else {
+            t(lang, "예상: 약 {usd} · 약 {tokens}토큰 (유료 노드 {n}개)")
+        };
+        let mut out = line
             .replace("{usd}", &crate::pricing::format_cost(Some(self.usd())))
             .replace("{tokens}", &group(self.tokens()))
             .replace("{n}", &self.paid().to_string());
@@ -201,7 +210,15 @@ impl Estimate {
                 &t(lang, " · 입력 {n}개는 공급자가 셈").replace("{n}", &counted.to_string()),
             );
         }
-        let guessed = self.nodes.iter().filter(|n| !n.from_records).count();
+        let known = |n: &&NodeGuess| n.from_records || n.from_prompt;
+        let short = self.nodes.iter().filter(|n| n.from_prompt).count();
+        if short > 0 {
+            out.push_str(
+                &t(lang, " · 출력 {n}개는 짧은 답을 부탁해 그만큼으로 가정")
+                    .replace("{n}", &short.to_string()),
+            );
+        }
+        let guessed = self.nodes.len() - self.nodes.iter().filter(known).count();
         if guessed > 0 {
             out.push_str(
                 &t(
@@ -212,7 +229,7 @@ impl Estimate {
                 .replace("{guess}", &OUTPUT_GUESS.to_string()),
             );
         }
-        if self.unpriced() > 0 {
+        if self.unpriced() > 0 && !priceless {
             out.push_str(
                 &t(lang, " · {n}개는 가격을 몰라 금액에 없음")
                     .replace("{n}", &self.unpriced().to_string()),

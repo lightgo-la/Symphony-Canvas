@@ -143,6 +143,16 @@ fn fetch(package: &Package, exe: &Path) -> Result<Ready, String> {
     })
 }
 
+/// A version of these bytes, fetched for `exe`.
+#[cfg(all(test, windows))]
+pub(crate) fn ready_for_test(exe: &Path, new: &[u8]) -> Update {
+    Update::Ready(Ready {
+        exe: exe.to_path_buf(),
+        sha256: sha256_hex(new),
+        version: "9.0.0".into(),
+    })
+}
+
 /// The app in the zip: a Windows program for this kind of processor.
 fn exe_in(zip: Vec<u8>) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
@@ -332,6 +342,7 @@ impl App {
         if let Err(why) = swap(&ready)
             && let Some(mark) = failed_mark()
         {
+            let _ = mark.parent().map(std::fs::create_dir_all);
             let _ = std::fs::write(mark, why);
         }
         #[cfg(not(test))]

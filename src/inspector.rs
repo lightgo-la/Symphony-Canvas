@@ -230,7 +230,7 @@ pub(crate) fn mode_fields(
         node.max_steps,
         node.pass_score,
         node.retries,
-        node.escalate,
+        (node.escalate, node.stop_below),
         node.memory_optional,
     );
     let engines = node.engines();
@@ -341,6 +341,11 @@ pub(crate) fn mode_fields(
                 lang,
                 "다시 실행하는 입력 노드가 자기 대체 사슬의 다음 공급자·모델로 답합니다. 입력 노드의 대체 사슬에 더 강한 모델을 순서대로 넣어 두세요",
             ));
+        ui.checkbox(&mut node.stop_below, t(lang, "통과하지 못하면 여기서 멈춤"))
+            .on_hover_text(t(
+                lang,
+                "끝까지 통과 점수에 못 미치면 이 노드를 실패로 끝내고 뒤 노드를 실행하지 않습니다. 끄면 알리기만 하고 계속합니다",
+            ));
     }
     if node.mode == NodeMode::MemoryRead {
         ui.checkbox(
@@ -360,7 +365,7 @@ pub(crate) fn mode_fields(
             node.max_steps,
             node.pass_score,
             node.retries,
-            node.escalate,
+            (node.escalate, node.stop_below),
             node.memory_optional,
         ) != before;
 }

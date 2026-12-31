@@ -348,12 +348,12 @@ pub fn remove_index(name: &str) {
 }
 
 /// What `counts` found, by index file, with the file's stamp.
-type Counts = Option<(usize, usize, String)>;
+pub type Counts = Option<(usize, usize, String, Vec<(String, String)>)>;
 type Counted = std::collections::HashMap<PathBuf, ((u64, u64), Counts)>;
 static COUNTED: std::sync::LazyLock<std::sync::Mutex<Counted>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Files, chunks and model of a base's index, without its vectors. Kept until the file
+/// Files, chunks, model and unread files of a base's index, without its vectors. Kept until the file
 /// changes: the settings asked for all of it, chunks and vectors, every three seconds.
 pub fn counts(name: &str) -> Counts {
     #[derive(serde::Deserialize)]
@@ -362,6 +362,8 @@ pub fn counts(name: &str) -> Counts {
         model: String,
         files: Vec<serde::de::IgnoredAny>,
         chunks: Vec<serde::de::IgnoredAny>,
+        #[serde(default)]
+        skipped: Vec<(String, String)>,
     }
     let path = index_path(name)?;
     let now = stamp(&path)?;
@@ -378,7 +380,7 @@ pub fn counts(name: &str) -> Counts {
             let vectors = std::fs::metadata(path.with_extension("vec")).map_or(0, |m| m.len());
             vectors == (c.chunks.len() * c.dims * 4) as u64
         })
-        .map(|c| (c.files.len(), c.chunks.len(), c.model));
+        .map(|c| (c.files.len(), c.chunks.len(), c.model, c.skipped));
     kept.insert(path, (now, counts.clone()));
     counts
 }
@@ -1254,6 +1256,58 @@ pub struct Hit {
     pub text: String,
 }
 
+/// Endings a Korean noun takes in a sentence, longest first: "환불은" asks about "환불".
+const ENDINGS: &[&str] = &[
+    "에서는",
+    "으로는",
+    "이라는",
+    "까지는",
+    "부터는",
+    "에게는",
+    "에서",
+    "에게",
+    "에는",
+    "으로",
+    "라는",
+    "까지",
+    "부터",
+    "보다",
+    "처럼",
+    "마다",
+    "이나",
+    "이란",
+    "하고",
+    "이랑",
+    "은",
+    "는",
+    "이",
+    "가",
+    "을",
+    "를",
+    "에",
+    "의",
+    "로",
+    "와",
+    "과",
+    "도",
+    "만",
+    "란",
+];
+
+/// A lowercase word and, when it has one, itself without its ending. What is left has two
+/// letters at least: "사이" and "나이" end in what is an ending elsewhere.
+fn forms(word: &str) -> [Option<&str>; 2] {
+    let hangul = word
+        .chars()
+        .last()
+        .is_some_and(|c| ('가'..='힣').contains(&c));
+    let stem = ENDINGS.iter().filter(|_| hangul).find_map(|e| {
+        word.strip_suffix(e)
+            .filter(|rest| rest.chars().count() >= 2)
+    });
+    [Some(word), stem]
+}
+
 /// Lowercase words of two or more characters.
 fn words(text: &str) -> Vec<String> {
     let mut w: Vec<String> = text
@@ -1281,8 +1335,8 @@ pub fn search(index: &Index, query: &str, query_vec: &[f32], k: usize) -> Vec<Hi
             let word = if terms.is_empty() {
                 0.0
             } else {
-                terms.iter().filter(|t| lower.contains(t.as_str())).count() as f32
-                    / terms.len() as f32
+                let there = |t: &&String| forms(t).into_iter().flatten().any(|f| lower.contains(f));
+                terms.iter().filter(there).count() as f32 / terms.len() as f32
             };
             ((1.0 - WORD_WEIGHT) * meaning + WORD_WEIGHT * word, i)
         })
@@ -1361,8 +1415,41 @@ pub fn load_shared(name: &str) -> Result<std::sync::Arc<Index>, String> {
     Ok(index)
 }
 
-/// Loads the base, embeds the query and returns its best chunks as numbered sources.
-pub fn query(name: &str, embedder: &dyn Embedder, text: &str, k: usize) -> Result<String, String> {
+/// The files among `hits` that are not as the index read them any more, by name: changed or
+/// gone. Their passages are of before.
+fn outdated(index: &Index, hits: &[Hit]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for hit in hits {
+        let entry = index.files.iter().find(|f| f.path == hit.path);
+        let same = entry.is_some_and(|f| stamp(Path::new(&f.path)) == Some((f.size, f.modified)));
+        let name = crate::attach::file_name(&hit.path).to_string();
+        if !same && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// What to say below passages (or an answer made of them) whose files changed.
+pub fn outdated_note(lang: crate::i18n::Lang, base: &str, files: &[String]) -> Option<String> {
+    (!files.is_empty()).then(|| {
+        crate::i18n::t(
+            lang,
+            "[지식 묶음 '{name}'을 색인한 뒤에 바뀌거나 없어진 문서입니다: {files}. 위 내용은 바뀌기 전 것일 수 있습니다. 지식 묶음 설정에서 색인을 갱신하세요.]",
+        )
+        .replace("{name}", base)
+        .replace("{files}", &files.join(", "))
+    })
+}
+
+/// Loads the base, embeds the query and returns its best chunks as numbered sources, with
+/// the files among them that changed since.
+pub fn query(
+    name: &str,
+    embedder: &dyn Embedder,
+    text: &str,
+    k: usize,
+) -> Result<(String, Vec<String>), String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("검색할 글이 비어 있습니다".to_string());
@@ -1383,7 +1470,7 @@ pub fn query(name: &str, embedder: &dyn Embedder, text: &str, k: usize) -> Resul
     }
     let v = embedder.embed_query(text)?;
     let hits = search(&index, text, &v, k);
-    Ok(format_hits(&hits))
+    Ok((format_hits(&hits), outdated(&index, &hits)))
 }
 
 /// The `search_knowledge` tool of an agent: one named base, on top of its other tools.
@@ -1433,7 +1520,15 @@ impl crate::agent::ToolBackend for KnowledgeTools<'_> {
         }
         let q = args["query"].as_str().unwrap_or("");
         let k = args["k"].as_u64().unwrap_or(5).clamp(1, 10) as usize;
-        query(&self.base, &*self.embedder, q, k)
+        let (found, old) = query(&self.base, &*self.embedder, q, k)?;
+        Ok(match old.is_empty() {
+            true => found,
+            false => format!(
+                "{found}\n\n(Changed or gone since the index was made, so the passages above may \
+                 be out of date; say so in the answer: {})",
+                old.join(", ")
+            ),
+        })
     }
 }
 
@@ -1599,6 +1694,15 @@ pub(crate) mod tests {
         assert_eq!(index.files.len(), 3);
         assert_eq!(index.skipped.len(), 1, "{:?}", index.skipped);
         assert_eq!(*emb.0.lock().unwrap(), 3);
+        let query = |name: &str, embedder: &dyn Embedder, text: &str, k: usize| {
+            super::query(name, embedder, text, k).map(|(found, _)| found)
+        };
+        // The row of the settings names what could not be read.
+        let unread = counts(&cfg.name).expect("an index").3;
+        assert!(
+            unread[0].0.ends_with("스캔.pdf") && !unread[0].1.is_empty(),
+            "{unread:?}"
+        );
         let hits = query(&cfg.name, &WordEmbedder, "ZETA courier", 1).unwrap();
         assert!(hits.starts_with("[1] 견적.pdf"), "{hits}");
         let hits = query(&cfg.name, &WordEmbedder, "ACME 계약 금액", 1).unwrap();
@@ -1608,6 +1712,13 @@ pub(crate) mod tests {
         assert_eq!(*emb.0.lock().unwrap(), 3);
         std::thread::sleep(Duration::from_millis(1100));
         std::fs::write(dir.join("회의.txt"), "회의가 수요일 오전 열 시로 바뀜").unwrap();
+        // Until the index is made again, an answer from the old text says so.
+        let old = |text: &str| super::query(&cfg.name, &WordEmbedder, text, 1).unwrap().1;
+        assert_eq!(old("다음 회의는 화요일"), ["회의.txt"]);
+        assert!(old("ACME 계약 금액").is_empty());
+        let note = outdated_note(crate::i18n::Lang::Ko, "규정", &["회의.txt".into()]).unwrap();
+        assert!(note.contains("회의.txt") && note.contains("규정"), "{note}");
+        assert!(outdated_note(crate::i18n::Lang::Ko, "규정", &[]).is_none());
         assert_eq!(
             plan(&cfg, load(&cfg.name).ok().as_ref()).unwrap().changed,
             1
@@ -1616,6 +1727,10 @@ pub(crate) mod tests {
         assert_eq!(*emb.0.lock().unwrap(), 4);
         let hits = query(&cfg.name, &WordEmbedder, "회의 수요일", 1).unwrap();
         assert!(hits.contains("수요일"), "{hits}");
+        let old = super::query(&cfg.name, &WordEmbedder, "회의 수요일", 1)
+            .unwrap()
+            .1;
+        assert!(old.is_empty(), "{old:?}");
         // Another model: vectors do not compare, so everything is embedded again.
         cfg.model = "other".to_string();
         build(&cfg, &emb, &none, &|_, _| {}).unwrap();
@@ -1735,7 +1850,7 @@ pub(crate) mod tests {
         );
 
         // The counts of its index, and B11: a base taken away takes its index along.
-        let (files, chunks, _) = counts(&cfg.name).expect("an index");
+        let (files, chunks, ..) = counts(&cfg.name).expect("an index");
         assert_eq!((files, chunks), (BATCH * 3, BATCH * 3));
         let path = index_path(&cfg.name).unwrap();
         remove_index(&cfg.name);
@@ -1864,7 +1979,7 @@ pub(crate) mod tests {
         assert_eq!(*counting.0.lock().unwrap(), 40 - BATCH, "only the rest");
         assert_eq!(full.chunks.len(), 40, "the kept files keep their chunks");
         assert_eq!(full.vectors.len(), 40 * full.dims);
-        let hits = query(&cfg.name, &WordEmbedder, "문서 0번", 1).unwrap();
+        let hits = query(&cfg.name, &WordEmbedder, "문서 0번", 1).unwrap().0;
         assert!(hits.contains("f00.txt"), "{hits}");
         let _ = std::fs::remove_dir_all(dir);
         if let Some(p) = index_path(&cfg.name) {
@@ -1888,6 +2003,44 @@ pub(crate) mod tests {
             "{paths:?}"
         );
         assert!(paths[2].ends_with("a_b.json"), "a safe name keeps its file");
+    }
+
+    /// 12-31: a word of the question is found without the ending the sentence gave it.
+    #[test]
+    fn a_korean_word_is_found_without_its_ending() {
+        let chunk = |n: u32, text: &str| Chunk {
+            file: 0,
+            lines: (n, n),
+            text: text.into(),
+        };
+        let index = Index {
+            version: VERSION,
+            dims: 2,
+            files: vec![FileEntry {
+                path: "a".into(),
+                size: 0,
+                modified: 0,
+                sha: String::new(),
+            }],
+            chunks: vec![
+                chunk(1, "일반적인 이야기"),
+                chunk(2, "환불 기간: 7일, API 키"),
+            ],
+            vectors: vec![1.0, 0.0, 0.95, 0.312],
+            ..Index::default()
+        };
+        for q in [
+            "환불",
+            "환불은 며칠 안에 되나요",
+            "환불까지의 기간은?",
+            "API를 어디서",
+        ] {
+            let hits = search(&index, q, &[10.0, 0.0], 1);
+            assert_eq!(hits[0].lines.0, 2, "{q}");
+        }
+        assert_eq!(forms("환불에서는"), [Some("환불에서는"), Some("환불")]);
+        assert_eq!(forms("사이"), [Some("사이"), None]);
+        assert_eq!(forms("days"), [Some("days"), None]);
     }
 
     #[test]

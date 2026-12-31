@@ -24,6 +24,7 @@ use crate::liveai::Source;
 use crate::llm::{
     ContextBlock, LlmClient, LlmError, LlmOutput, LlmRequest, ToolSpec, ToolStep, ToolTurn, Usage,
 };
+use crate::node::PromptNode;
 use crate::state::App;
 use crate::store::{AppConfig, Provider};
 use crate::web::SearchProvider;
@@ -86,6 +87,12 @@ pub(crate) fn way(cfg: &AppConfig, provider: Provider) -> Way {
     } else {
         Way::Free
     }
+}
+
+/// Whether the AI of `node` searches the web for its answer, and bills for that.
+pub(crate) fn own_search(cfg: &AppConfig, node: &PromptNode, provider: Provider) -> bool {
+    node.mode == crate::node::NodeMode::AiSearch
+        || (node.searches_always() && way(cfg, provider) == Way::Own)
 }
 
 /// `req` with the provider's own search on, and told to use it.
@@ -483,9 +490,20 @@ fn with_foot(text: String, foot: &str) -> String {
     }
 }
 
+/// An answer to a web search with `count` numbered results, and a line under it when it
+/// names a number no result has.
+pub(crate) fn cites_checked(text: String, count: usize, lang: crate::i18n::Lang) -> String {
+    match crate::liveai::unknown_cites(lang, &text, count) {
+        Some(line) => with_foot(text, &line),
+        None => text,
+    }
+}
+
 /// The sources under the answer, by the numbers it names them with: those it names, or all
-/// when it names none. One whose address the answer gives itself is not said twice.
+/// when it names none. One whose address the answer gives itself is not said twice. A number
+/// it names that none of them has is said too.
 fn with_sources(text: String, sources: &[Source], lang: crate::i18n::Lang) -> String {
+    let text = cites_checked(text, sources.len(), lang);
     let unused = crate::liveai::check_cites(&text, sources.len()).unused;
     let none = unused.len() == sources.len();
     let lines: Vec<String> = sources
@@ -813,6 +831,33 @@ mod tests {
         let cut = format!("가 [1]\n\n{}", crate::llm::GEMINI_CUT);
         let cut = with(&cut);
         assert!(cut.ends_with(crate::llm::GEMINI_CUT) && cut.contains("출처:\n1. 쪽 1"));
+    }
+
+    /// A number no source has is said under the answer, in a search node's too.
+    #[test]
+    fn a_made_up_source_number_is_said_under_the_answer() {
+        let one = [Source {
+            title: "쪽".into(),
+            url: "https://e.test/1".into(),
+            excerpt: String::new(),
+            origin: Default::default(),
+            date: None,
+            outside: true,
+        }];
+        let got = with_sources("가 [1], 나 [4]".into(), &one, Lang::Ko);
+        assert!(
+            got.contains("없는 출처 번호 [4]") && got.contains("1. 쪽 — "),
+            "{got}"
+        );
+        let got = with_sources("가 [1]".into(), &one, Lang::Ko);
+        assert!(!got.contains("인용 확인"), "{got}");
+        let hits = "[1] 가\nhttps://a.test\n\n[2] 나\nhttps://b.test\n글 [9]";
+        let count = crate::web::listed_hits(hits);
+        assert_eq!(count, 2);
+        assert!(cites_checked("답 [2]".into(), count, Lang::Ko).ends_with("[2]"));
+        assert!(cites_checked("답 [3]".into(), count, Lang::Ko).contains("없는 출처 번호 [3]"));
+        // Data is left as it is.
+        assert_eq!(cites_checked("[1, 7]".into(), 1, Lang::Ko), "[1, 7]");
     }
 
     /// The demo is not asked to search, and the others only with a key.

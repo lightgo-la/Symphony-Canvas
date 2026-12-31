@@ -24,7 +24,35 @@ pub(crate) struct SuiteDrive {
     pub stop: bool,
     /// Rows a person stopped a node of: not graded.
     pub cut: usize,
+    /// The row whose answer a model is grading now.
+    pub judging: Option<Judging>,
+    /// Rows the model gave no verdict on, and the last reason: not graded either, or a lost
+    /// connection read as a worse canvas.
+    pub ungraded: (usize, String),
 }
+
+/// What the grading model answers, and the tokens of it.
+type Graded = Result<crate::llm::LlmOutput, crate::llm::LlmError>;
+
+/// A row whose other checks passed, with the model deciding on the rest.
+pub(crate) struct Judging {
+    row: RowResult,
+    rules: Vec<String>,
+    model: String,
+    rx: std::sync::mpsc::Receiver<Graded>,
+}
+
+#[cfg(test)]
+impl Judging {
+    /// Waits on `rx` instead: a model that takes its time.
+    pub(crate) fn wait_on(&mut self, rx: std::sync::mpsc::Receiver<Graded>) {
+        self.rx = rx;
+    }
+}
+
+/// Tokens of a grading's answer: a sentence and a verdict for a rule or two, and what the
+/// model thinks first.
+const GRADING_OUTPUT: u64 = 400;
 
 impl crate::node::PromptNode {
     /// What an evaluation's row does not do: send, save, ask a person or wait. Code, tools,
@@ -91,6 +119,7 @@ impl App {
                 c.prev_output = now.prev_output.clone();
                 c.output_edited = now.output_edited;
                 c.kept_edit = now.kept_edit.clone();
+                c.said = now.said.clone();
                 c.run_count = now.run_count;
                 c.last_done = now.last_done;
                 c.last_secs = now.last_secs;
@@ -240,16 +269,32 @@ impl App {
             .replace("{title}", &n.title);
             return;
         }
+        let by_ai = suite
+            .checks
+            .iter()
+            .any(|c| c.unknown.is_none() && c.kind == CheckKind::Ai && !c.value.trim().is_empty());
+        if by_ai && !self.provider_ready(self.config.provider) {
+            self.status = t(
+                lang,
+                "'AI 채점' 검사에는 AI가 필요합니다. 설정 > AI에서 키를 입력하세요.",
+            )
+            .to_string();
+            return;
+        }
         // The whole suite against the limits: one canvas run per row.
         let ids: Vec<usize> = crate::node::runnable_ids(&self.nodes, &[]);
         let est = self.estimate_run(&ids);
-        let total_usd = est.usd() * rows.len() as f64;
+        let grading = (by_ai && self.config.provider.bills())
+            .then(|| self.grading_guess(&suite, &rows[0], target));
+        let grading_usd = grading.as_ref().and_then(|g| g.usd).unwrap_or(0.0);
+        let total_usd = (est.usd() + grading_usd) * rows.len() as f64;
         let armed = self
             .suite_armed
             .take()
             .is_some_and(|(at, when)| at == i && when.elapsed() < crate::run::PRESS_AGAIN);
         if self.config.budget_usd > 0.0 || self.config.budget_tokens > 0 {
-            let total_tokens = est.tokens() * rows.len() as u64;
+            let row_tokens = est.tokens() + grading.as_ref().map_or(0, |g| g.tokens());
+            let total_tokens = row_tokens * rows.len() as u64;
             let over_usd = self.config.budget_usd > 0.0 && total_usd > self.config.budget_usd;
             let over_tok =
                 self.config.budget_tokens > 0 && total_tokens > self.config.budget_tokens;
@@ -265,10 +310,11 @@ impl App {
             }
         }
         // As many paid calls as a run of the canvas asks about, limit or not.
-        let calls = est.paid() * rows.len();
+        let calls = (est.paid() + usize::from(grading.is_some())) * rows.len();
         if calls >= crate::runctl::ASK_FROM && !armed {
             self.suite_armed = Some((i, std::time::Instant::now()));
-            let usd = (est.unpriced() < est.paid()).then_some(total_usd);
+            let priced = est.unpriced() < est.paid() || grading_usd > 0.0;
+            let usd = priced.then_some(total_usd);
             self.status = crate::skillapp::paid_calls_ask(lang, calls as u64, usd);
             return;
         }
@@ -283,6 +329,7 @@ impl App {
                 version,
                 rows: Vec::new(),
                 stopped: false,
+                graded_by: evals::graded_by(&suite.checks),
             },
             suite,
             rows,
@@ -291,6 +338,8 @@ impl App {
             target,
             stop: false,
             cut: 0,
+            judging: None,
+            ungraded: (0, String::new()),
         });
         self.tick_suite();
         // Said after the first row's status, which would hide it.
@@ -302,13 +351,121 @@ impl App {
         }
     }
 
+    /// What grading one row by AI comes to.
+    fn grading_guess(
+        &self,
+        suite: &Suite,
+        row: &evals::Row,
+        target: usize,
+    ) -> crate::estimate::NodeGuess {
+        let model = self.config.model_for(self.config.provider);
+        let rules = evals::ai_rules(&suite.checks, row);
+        let given = self.grounds_of(target, &evals::row_vars(row));
+        let answer = self.nodes.iter().find(|n| n.id == target);
+        let answer = answer.map(|n| n.output.as_str()).unwrap_or_default();
+        let ask = evals::ai_request(row, answer, &rules, given, model.clone(), self.config.lang);
+        crate::estimate::NodeGuess {
+            model,
+            calls: 1,
+            input: crate::estimate::rough_input(&ask),
+            output: GRADING_OUTPUT,
+            ..Default::default()
+        }
+        .priced(chrono::Utc::now())
+    }
+
+    /// Asks the AI of the settings about a row that passed its other checks.
+    fn ask_grader(
+        &self,
+        row: &evals::Row,
+        target: usize,
+        output: &str,
+        rules: Vec<String>,
+        result: RowResult,
+    ) -> Judging {
+        let provider = self.config.provider;
+        let model = self.config.model_for(provider);
+        let given = self.grounds_of(target, &evals::row_vars(row));
+        let ask = evals::ai_request(row, output, &rules, given, model.clone(), self.config.lang);
+        let client = self.client_for(provider);
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Not started, its end of the channel is gone and the row counts as not graded.
+        crate::aside::spawn("suite-grading", move || {
+            let _ = tx.send(client.generate_full(&ask));
+        });
+        Judging {
+            row: result,
+            rules,
+            model,
+            rx,
+        }
+    }
+
+    /// Keeps a graded row, and the file with it: closed on the way, the rows graded (and paid
+    /// for) were lost. The end writes over it.
+    fn keep_row(&mut self, drive: &mut SuiteDrive, row: RowResult) {
+        drive.out.rows.push(row);
+        // As a run that was stopped, until it ends.
+        drive.out.stopped = true;
+        let doc = self.doc_id();
+        let _ = evals::save(&doc, &drive.out);
+    }
+
+    /// The model's verdict on the row being graded, once it is there. False: still waiting.
+    fn take_grading(&mut self, drive: &mut SuiteDrive) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(mut judging) = drive.judging.take() else {
+            return true;
+        };
+        let answer = match judging.rx.try_recv() {
+            Ok(answer) => answer,
+            Err(TryRecvError::Empty) if !drive.stop => {
+                drive.judging = Some(judging);
+                return false;
+            }
+            Err(TryRecvError::Empty) => {
+                drive.cut += 1;
+                return true;
+            }
+            Err(TryRecvError::Disconnected) => Err(crate::llm::LlmError::BadResponse(
+                "작업이 중단되었습니다".to_string(),
+            )),
+        };
+        let used = match &answer {
+            Ok(out) => out.usage,
+            Err(e) => e.billed(),
+        };
+        if let Some(used) = used {
+            let now = chrono::Utc::now();
+            judging.row.tokens += used.prompt() + used.output;
+            judging.row.usd += crate::pricing::cost(&judging.model, &used, now).unwrap_or(0.0);
+        }
+        let fails = match answer {
+            Ok(out) => evals::ai_fails(&out.text, &judging.rules)
+                .ok_or_else(|| "AI의 답에 판정이 없습니다".to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match fails {
+            Ok(fails) => {
+                judging.row.pass = fails.is_empty();
+                judging.row.fails = fails;
+                self.keep_row(drive, judging.row);
+            }
+            Err(e) => {
+                drive.ungraded.0 += 1;
+                drive.ungraded.1 = e;
+            }
+        }
+        true
+    }
+
     /// Called every frame: grades the row whose batch ended and starts the next.
     pub(crate) fn tick_suite(&mut self) {
         let lang = self.config.lang;
         let Some(mut drive) = self.suite_drive.take() else {
             return;
         };
-        if self.batch.is_active() {
+        if self.batch.is_active() || !self.take_grading(&mut drive) {
             self.suite_drive = Some(drive);
             return;
         }
@@ -345,6 +502,7 @@ impl App {
             });
             let fails = evals::grade(&output, failed, &drive.rows[index], &drive.suite.checks);
             let mut row = RowResult::new(index, &output, fails);
+            row.key = evals::row_key(&drive.rows[index]);
             if let Some(rec) = &self.runctl.finished {
                 row.run_id = rec.id.clone();
                 row.usd = rec.nodes.iter().filter_map(|n| n.cost).sum::<f64>() + rec.extra.0;
@@ -359,15 +517,20 @@ impl App {
                     .map(|e| e.saturating_sub(rec.started) as f32)
                     .unwrap_or_default();
             }
-            drive.out.rows.push(row);
-            // Kept row by row, as a run that was stopped: closed on the way, the rows graded
-            // (and paid for) were lost. The end writes over it.
-            drive.out.stopped = true;
-            let doc = self.doc_id();
-            let _ = evals::save(&doc, &drive.out);
+            // The model is asked only about a row the other checks let through: its word could
+            // not change the result of one that failed.
+            let rules = evals::ai_rules(&drive.suite.checks, &drive.rows[index]);
+            if row.pass && !rules.is_empty() {
+                let of = &drive.rows[index];
+                drive.judging = Some(self.ask_grader(of, drive.target, &output, rules, row));
+                self.suite_drive = Some(drive);
+                return;
+            }
+            self.keep_row(&mut drive, row);
         }
         if drive.stop || drive.next >= drive.rows.len() {
-            drive.out.stopped = cut || drive.cut > 0 || drive.next < drive.rows.len();
+            let left = drive.cut + drive.ungraded.0;
+            drive.out.stopped = cut || left > 0 || drive.next < drive.rows.len();
             self.finish_suite(drive);
             return;
         }
@@ -427,6 +590,18 @@ impl App {
                     .replace("{b}", &c.better.len().to_string())
                     .replace("{w}", &c.worse.len().to_string()),
             );
+            for said in compare_notes(lang, &c) {
+                line.push_str(" · ");
+                line.push_str(&said);
+            }
+        }
+        if drive.ungraded.0 > 0 {
+            line.push_str(" · ");
+            line.push_str(
+                &t(lang, "AI가 채점하지 못한 {n}행은 뺌 ({e})")
+                    .replace("{n}", &drive.ungraded.0.to_string())
+                    .replace("{e}", &crate::i18n::translated(lang, &drive.ungraded.1)),
+            );
         }
         if drive.cut > 0 {
             line.push_str(
@@ -463,12 +638,16 @@ impl App {
             let vars = self.active_vars();
             // A message or a request with its inputs in it; a file by its name, then what
             // goes in.
-            let own = if node.fills_places() && !node.prompt.trim().is_empty() {
+            let file = node.mode == crate::node::NodeMode::FileWrite;
+            let own = if !file && node.fills_places() && !node.prompt.trim().is_empty() {
                 crate::exec::render_template_vars(&node.prompt, &inputs, &vars)
                     .unwrap_or_else(|_| node.prompt.clone())
             } else {
-                let name = crate::runctl::fill_vars(&node.prompt, &vars)
-                    .unwrap_or_else(|_| node.prompt.clone());
+                let name = match file {
+                    true => crate::exec::file_name_of(&node.prompt, &inputs, &vars),
+                    false => crate::runctl::fill_vars(&node.prompt, &vars),
+                };
+                let name = name.unwrap_or_else(|_| node.prompt.clone());
                 [name.trim(), given.trim()]
                     .into_iter()
                     .filter(|s| !s.is_empty())
@@ -887,7 +1066,11 @@ fn suite_editor(
                 .show_ui(ui, |ui| {
                     for k in CheckKind::ALL {
                         let on = c.unknown.is_none() && c.kind == k;
-                        if ui.selectable_label(on, t(lang, k.label())).clicked() && !on {
+                        let mut choice = ui.selectable_label(on, t(lang, k.label()));
+                        if let Some(about) = k.about() {
+                            choice = choice.on_hover_text(t(lang, about));
+                        }
+                        if choice.clicked() && !on {
                             c.kind = k;
                             c.unknown = None;
                             changed = true;
@@ -899,7 +1082,7 @@ fn suite_editor(
                     .add(
                         egui::TextEdit::singleline(&mut c.value)
                             .desired_width(220.0)
-                            .hint_text("{{expected}}"),
+                            .hint_text(t(lang, c.kind.hint())),
                     )
                     .own_undo()
                     .changed();
@@ -954,7 +1137,26 @@ fn suite_editor(
     changed
 }
 
-/// The newest run of a suite, against the one before.
+/// What to know before a comparison is believed.
+fn compare_notes(lang: crate::i18n::Lang, c: &evals::Compare) -> Vec<String> {
+    let mut out = Vec::new();
+    if c.new > 0 {
+        out.push(
+            t(lang, "지난번에 없던 행 {n}개는 비교하지 않음").replace("{n}", &c.new.to_string()),
+        );
+    }
+    if c.regraded {
+        out.push(
+            t(
+                lang,
+                "지난번과 검사가 달라, 차이가 답이 아니라 검사에서 왔을 수 있음",
+            )
+            .to_string(),
+        );
+    }
+    out
+}
+
 /// A row's failed checks, in the screen's language.
 fn shown_fails(lang: crate::i18n::Lang, fails: &[String]) -> String {
     fails
@@ -964,6 +1166,7 @@ fn shown_fails(lang: crate::i18n::Lang, fails: &[String]) -> String {
         .join(", ")
 }
 
+/// The newest run of a suite, against the one before.
 fn results_view(
     ui: &mut egui::Ui,
     lang: crate::i18n::Lang,
@@ -993,6 +1196,9 @@ fn results_view(
                 .replace("{w}", &c.worse.len().to_string())
                 .replace("{s}", &c.same.to_string()),
         );
+        for said in compare_notes(lang, &c) {
+            ui.label(subtle(said));
+        }
         for idx in &c.worse {
             if let Some(r) = run.rows.iter().find(|r| r.index == *idx) {
                 ui.label(

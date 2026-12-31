@@ -326,6 +326,7 @@ fn a_network_picture_in_an_opened_file_is_not_followed() {
     let (mut app, _frame) = headless_app(&ctx);
     let mut doc = app.snapshot();
     doc.notes.push(crate::node::CanvasNote {
+        rest: Default::default(),
         id: 1,
         text: String::new(),
         pos: [0.0, 0.0],
@@ -335,8 +336,10 @@ fn a_network_picture_in_an_opened_file_is_not_followed() {
         image: Some(r"\\canvas-test.invalid\share\x.png".to_string()),
         text_box: false,
         table: None,
+        markdown: None,
     });
     doc.notes.push(crate::node::CanvasNote {
+        rest: Default::default(),
         id: 2,
         image: Some("//canvas-test.invalid/share/y.png".to_string()),
         ..doc.notes[0].clone()

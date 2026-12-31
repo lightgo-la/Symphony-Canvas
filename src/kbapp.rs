@@ -17,6 +17,9 @@ use crate::run::{JobError, JobKind, JobResult, PendingJob, spawn_job_pub as spaw
 use crate::state::App;
 
 /// What a background knowledge job reports.
+/// Files that could not be read, shown by name below a base.
+const UNREAD_SHOWN: usize = 50;
+
 pub(crate) enum KbMsg {
     Planned(Result<Plan, String>),
     Progress(usize, usize),
@@ -357,21 +360,37 @@ impl App {
             let effort = node.effort.map(|e| e.key());
             let base = kb.name.clone();
             Box::new(move || {
-                let found = match knowledge::query(&base, &embedder, &query, k) {
+                let (found, old) = match knowledge::query(&base, &embedder, &query, k) {
                     Ok(found) => found,
                     Err(e) => return JobResult::Error(JobError::Other(e)),
                 };
+                let note = knowledge::outdated_note(lang, &base, &old);
                 context.push(ContextBlock::new(format!("knowledge:{base}"), found));
                 let req = LlmRequest::new(prompt, context, model_name)
                     .with_options(temperature, max_tokens, system)
                     .with_effort(effort);
-                JobResult::from_llm(crate::llm::full_retrying(&*client, &req), &req.model)
+                let answer = crate::llm::full_retrying(&*client, &req).map(|mut out| {
+                    if let Some(note) = note {
+                        out.text = format!("{}\n\n{note}", out.text.trim_end());
+                    }
+                    out
+                });
+                JobResult::from_llm(answer, &req.model)
             })
         } else {
             let base = kb.name.clone();
             Box::new(
                 move || match knowledge::query(&base, &embedder, &query, k) {
-                    Ok(found) => JobResult::Text(found),
+                    Ok((found, old)) => {
+                        let note = knowledge::outdated_note(lang, &base, &old);
+                        JobResult::Text(
+                            [Some(found), note]
+                                .into_iter()
+                                .flatten()
+                                .collect::<Vec<_>>()
+                                .join("\n\n"),
+                        )
+                    }
                     Err(e) => JobResult::Error(JobError::Other(e)),
                 },
             )
@@ -504,13 +523,36 @@ impl App {
                             .changed();
                     });
                     match counts.get(i).and_then(Option::as_ref) {
-                        Some((files, chunks, model)) => {
+                        Some((files, chunks, model, unread)) => {
                             ui.label(crate::theme::subtle(
                                 t(lang, "색인: 파일 {f}개 · 조각 {c}개 · {model}")
                                     .replace("{f}", &files.to_string())
                                     .replace("{c}", &chunks.to_string())
                                     .replace("{model}", model),
                             ));
+                            if !unread.is_empty() {
+                                let head = t(lang, "읽지 못한 파일 {n}개")
+                                    .replace("{n}", &unread.len().to_string());
+                                egui::CollapsingHeader::new(crate::theme::subtle(head))
+                                    .id_salt(("kb-unread", i))
+                                    .show(ui, |ui| {
+                                        for (path, why) in unread.iter().take(UNREAD_SHOWN) {
+                                            let why = crate::i18n::translated(lang, why);
+                                            let name = crate::attach::file_name(path);
+                                            ui.label(crate::theme::subtle(format!(
+                                                "{name} — {why}"
+                                            )))
+                                            .on_hover_text(path);
+                                        }
+                                        if unread.len() > UNREAD_SHOWN {
+                                            let more = unread.len() - UNREAD_SHOWN;
+                                            ui.label(crate::theme::subtle(
+                                                t(lang, "외 {n}개")
+                                                    .replace("{n}", &more.to_string()),
+                                            ));
+                                        }
+                                    });
+                            }
                         }
                         None => {
                             ui.label(crate::theme::subtle(t(lang, "아직 색인이 없습니다")));

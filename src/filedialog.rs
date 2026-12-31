@@ -21,6 +21,8 @@ use crate::store::export_to;
 pub(crate) enum FileFor {
     OpenCanvas,
     ExportCanvas,
+    /// The same with the files it uses, in one .zip.
+    ExportBundle,
     /// "Save as": the picked file becomes the document's file. Holds the suggested name.
     SaveAs(String),
     /// The confirm window's "save and start new".
@@ -121,14 +123,32 @@ impl FileFor {
             }
         };
         let json = || new().add_filter("JSON", &["json"]);
+        let ours = crate::recent::EXTENSION;
         let picked = match self {
-            Self::OpenCanvas | Self::ImportBlueprint => json().pick_file(),
+            Self::OpenCanvas => new()
+                .add_filter("Symphony Canvas", &[ours, "json", "zip"])
+                .pick_file(),
+            Self::ImportBlueprint => json().pick_file(),
             Self::ExportCanvas | Self::SaveThenNew | Self::SaveThenOpen(_) => {
                 json().set_file_name("symphony-canvas.json").save_file()
             }
-            Self::ExportBlueprint(name) | Self::SaveAs(name) => {
-                json().set_file_name(name.clone()).save_file()
+            Self::ExportBundle => new()
+                .add_filter("ZIP", &["zip"])
+                .set_file_name("symphony-canvas.zip")
+                .save_file(),
+            Self::SaveAs(name) => {
+                // The type it has first: the dialog adds that to a name typed without one.
+                let mut types = [("Symphony Canvas", ours), ("JSON", "json")];
+                if !name.ends_with(ours) {
+                    types.reverse();
+                }
+                let dialog = new().set_file_name(name.clone());
+                let dialog = types
+                    .iter()
+                    .fold(dialog, |d, (label, ext)| d.add_filter(*label, &[*ext]));
+                dialog.save_file()
             }
+            Self::ExportBlueprint(name) => json().set_file_name(name.clone()).save_file(),
             Self::SaveResults => new()
                 .add_filter("Markdown", &["md"])
                 .add_filter("Text", &["txt"])
@@ -181,7 +201,7 @@ impl FileFor {
             Self::CardImage(_) | Self::CanvasImage(_) | Self::NoteImage(_) => new()
                 .add_filter(
                     t(lang, "이미지"),
-                    &["png", "jpg", "jpeg", "webp", "bmp", "gif"],
+                    &["png", "jpg", "jpeg", "webp", "bmp", "gif", "heic", "heif"],
                 )
                 .pick_file(),
             Self::CanvasVoice(..) => {
@@ -392,6 +412,7 @@ impl App {
                     Err(e) => t(lang, "내보내기 실패: {e}").replace("{e}", &e.to_string()),
                 };
             }
+            FileFor::ExportBundle => self.export_bundle(path),
             FileFor::SaveAs(_) => self.save_document_aside(path),
             FileFor::SaveThenNew => {
                 // Cancelled in the confirm window while the file dialog was still up.
@@ -491,6 +512,13 @@ impl App {
         if !self.nodes.iter().any(|n| n.id == id) {
             return;
         }
+        let path = match crate::photo::shown(path) {
+            Ok(path) => path,
+            Err(e) => {
+                self.status = crate::i18n::translated(self.config.lang, &e);
+                return;
+            }
+        };
         self.push_undo();
         if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
             n.image_path = Some(path.display().to_string());

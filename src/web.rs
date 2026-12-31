@@ -17,6 +17,10 @@ use reqwest::Url;
 const USER_AGENT: &str = concat!("SymphonyCanvas/", env!("CARGO_PKG_VERSION"), " (+web node)");
 /// Bytes read from one page at most.
 const PAGE_LIMIT: u64 = 2 * 1024 * 1024;
+/// A PDF is read whole or not at all: its index is at its end.
+const PDF_LIMIT: u64 = 20 * 1024 * 1024;
+/// How long one PDF may take to be read.
+const PDF_TIME: Duration = Duration::from_secs(20);
 /// Characters of text kept per page and in total.
 const PAGE_TEXT: usize = 8_000;
 const TOTAL_TEXT: usize = 40_000;
@@ -385,7 +389,6 @@ fn ddg_target(href: &str) -> String {
     }
 }
 
-/// Numbered result list for the node output.
 /// A web address (http or https, any case): the only kind a source links to.
 pub(crate) fn is_web_address(url: &str) -> bool {
     let head: String = url
@@ -397,6 +400,14 @@ pub(crate) fn is_web_address(url: &str) -> bool {
     head.starts_with("https://") || head.starts_with("http://")
 }
 
+/// How many results a `format_hits` text lists: `[1]`, `[2]` … at the start of a line.
+pub fn listed_hits(text: &str) -> usize {
+    text.lines().fold(0, |n, line| {
+        n + usize::from(line.starts_with(&format!("[{}] ", n + 1)))
+    })
+}
+
+/// The numbered list a model and a reader get of search results.
 pub fn format_hits(hits: &[SearchHit]) -> String {
     hits.iter()
         .enumerate()
@@ -1071,6 +1082,13 @@ pub fn read_page(url: &str, timeout: Duration) -> Result<(String, Option<String>
     read_page_landed(url, timeout).map(|(text, date, _)| (text, date))
 }
 
+/// What an address gave.
+enum Body {
+    Html(String),
+    Plain(String),
+    Pdf(Vec<u8>),
+}
+
 /// `read_page`, and the address the page was read at after redirects. A redirect to
 /// another site keeps that site's robots.txt too: only the first site's was asked, and
 /// a short link or an aggregator led past it.
@@ -1088,12 +1106,17 @@ fn read_page_landed_with(
     timeout: Duration,
     allow_private: bool,
 ) -> Result<(String, Option<String>, String), String> {
-    let (raw, is_html, landed) = page_raw(url, timeout, allow_private)?;
+    let (body, landed) = page_raw(url, timeout, allow_private)?;
     let landed = landed.to_string();
-    if !is_html {
-        return Ok((raw.trim().to_string(), None, landed));
-    }
-    Ok((html_to_text(&raw).0, page_date(&raw), landed))
+    Ok(match body {
+        Body::Html(raw) => (html_to_text(&raw).0, page_date(&raw), landed),
+        Body::Plain(raw) => (raw.trim().to_string(), None, landed),
+        Body::Pdf(bytes) => (
+            pdf_words(&crate::pdftext::extract_bytes(&bytes, PDF_TIME)?)?,
+            None,
+            landed,
+        ),
+    })
 }
 
 /// A page's HTML as it came, for what it says about itself, and where it was read.
@@ -1102,7 +1125,41 @@ pub(crate) fn page_html(
     timeout: Duration,
     allow_private: bool,
 ) -> Result<(String, Url), String> {
-    page_raw(url, timeout, allow_private).map(|(raw, _, landed)| (raw, landed))
+    match page_raw(url, timeout, allow_private)? {
+        (Body::Html(raw) | Body::Plain(raw), landed) => Ok((raw, landed)),
+        (Body::Pdf(_), _) => Err("텍스트가 아닌 문서(application/pdf)".to_string()),
+    }
+}
+
+/// A PDF's text as a source is quoted from it: its lines, which end where the page did, put
+/// together again, and its letters checked. A font with no list of its letters comes out as
+/// signs that mean nothing.
+fn pdf_words(text: &str) -> Result<String, String> {
+    let strange = |c: &char| {
+        matches!(*c, '\u{fffd}' | '\u{e000}'..='\u{f8ff}') || (c.is_control() && !c.is_whitespace())
+    };
+    let words = || text.chars().filter(|c| !c.is_whitespace());
+    if words().filter(strange).count() * 5 > words().count() {
+        return Err("PDF의 글자를 읽지 못했습니다(글꼴에 글자 정보가 없습니다)".to_string());
+    }
+    let mut out = String::new();
+    // Whether the line before went on to the next: a long one that ends no sentence, in a
+    // paragraph short enough to be quoted whole.
+    let (mut goes_on, mut long) = (false, 0);
+    for line in text.lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(if goes_on { ' ' } else { '\n' });
+        }
+        let letters = line.chars().count();
+        long = if goes_on { long + letters } else { letters };
+        goes_on = letters >= 25 && long < 500 && !line.ends_with(['.', '!', '?', ':', '。', '”']);
+        out.push_str(&line);
+    }
+    Ok(out)
 }
 
 /// The client for one address, which is one of the open web unless `allow_private`.
@@ -1210,12 +1267,8 @@ pub(crate) fn save_file(
 /// all of it takes. A cancel is seen between two of them, and it was half an hour (12-27, D5).
 const FILE_TIME: Duration = Duration::from_secs(60);
 
-/// One page as text, whether it is HTML, and where it was read. Keeps to robots.txt.
-fn page_raw(
-    url: &str,
-    timeout: Duration,
-    allow_private: bool,
-) -> Result<(String, bool, Url), String> {
+/// What is at an address, and where it was read. Keeps to robots.txt.
+fn page_raw(url: &str, timeout: Duration, allow_private: bool) -> Result<(Body, Url), String> {
     let url = Url::parse(url.trim()).map_err(|e| e.to_string())?;
     let client = one_page(&url, timeout, allow_private)?;
     let origin = url.origin().ascii_serialization();
@@ -1236,14 +1289,35 @@ fn page_raw(
     }
     let ctype = content_type(&resp);
     let is_html = ctype.contains("html") || ctype.is_empty();
+    let long = resp.content_length();
+    let mut resp = resp;
+    let mut bytes = Vec::new();
+    let mut more = |bytes: &mut Vec<u8>, most: u64| {
+        (resp.by_ref().take(most).read_to_end(bytes)).map_err(|e| crate::http::why_read(&e))
+    };
+    // By how it starts: servers also send PDFs as a download with no type of its own.
+    more(&mut bytes, 1024)?;
+    if bytes.windows(5).any(|w| w == b"%PDF-") && !ctype.contains("html") {
+        if long.is_none_or(|n| n <= PDF_LIMIT) {
+            more(&mut bytes, PDF_LIMIT)?;
+        }
+        if long.is_some_and(|n| n > PDF_LIMIT) || bytes.len() as u64 > PDF_LIMIT {
+            let most = PDF_LIMIT / 1024 / 1024;
+            return Err(format!("PDF가 {most}MB보다 큽니다"));
+        }
+        return Ok((Body::Pdf(bytes), landed));
+    }
     if !is_html && !ctype.starts_with("text/") {
         return Err(format!("텍스트가 아닌 문서({ctype})"));
     }
-    let mut bytes = Vec::new();
-    resp.take(PAGE_LIMIT)
-        .read_to_end(&mut bytes)
-        .map_err(|e| crate::http::why_read(&e))?;
-    Ok((decode_body(&bytes, &ctype), is_html, landed))
+    more(&mut bytes, PAGE_LIMIT - 1024)?;
+    let raw = decode_body(&bytes, &ctype);
+    let body = if is_html {
+        Body::Html(raw)
+    } else {
+        Body::Plain(raw)
+    };
+    Ok((body, landed))
 }
 
 /// The publication day a page states (`article:published_time`, JSON-LD `datePublished`,
@@ -1943,6 +2017,88 @@ mod tests {
         // Without intranet access, the local address is refused before any request.
         let shut = read_page_landed(&format!("{here}/go-open"), t).unwrap_err();
         assert!(shut.contains("내부 주소"), "{shut}");
+    }
+
+    /// A server that sends bytes: `answer` says the type and the body of each path.
+    fn local_files(
+        requests: usize,
+        answer: impl Fn(&str) -> (&'static str, Vec<u8>) + Send + 'static,
+    ) -> String {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(requests) {
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (ctype, body) = answer(&path);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&body);
+            }
+        });
+        base
+    }
+
+    /// 2026-12-31: a PDF found on the web is read as a source, also when it comes as a
+    /// download; a damaged one, a file of another kind and a PDF behind robots.txt are not,
+    /// and one too large is not even taken in.
+    #[test]
+    fn a_pdf_on_the_web_is_read_as_a_page() {
+        use crate::pdftext::tests::tiny_pdf;
+        let site = local_files(20, |path| match path {
+            "/robots.txt" => ("text/plain", b"User-agent: *\nDisallow: /shut\n".to_vec()),
+            "/report.pdf" | "/shut.pdf" => ("application/pdf", tiny_pdf("ACME sold 4200 units")),
+            "/download" => ("application/octet-stream", tiny_pdf("ACME sold 5300 units")),
+            "/broken.pdf" => ("application/pdf", b"%PDF-1.7\n1 0 obj << /Type".to_vec()),
+            "/large.pdf" => {
+                let mut large = tiny_pdf("ACME sold 6400 units");
+                large.resize(PDF_LIMIT as usize + 1, b' ');
+                ("application/pdf", large)
+            }
+            "/about" => ("text/html", b"<p>%PDF- is how a PDF starts</p>".to_vec()),
+            _ => ("application/zip", vec![7; 5000]),
+        });
+        let t = Duration::from_secs(10);
+        let read = |path: &str| read_page_landed_with(&format!("{site}{path}"), t, true);
+        let (text, date, landed) = read("/report.pdf").unwrap();
+        assert_eq!((text.as_str(), date), ("ACME sold 4200 units", None));
+        assert_eq!(landed, format!("{site}/report.pdf"));
+        assert_eq!(read("/download").unwrap().0, "ACME sold 5300 units");
+        assert_eq!(read("/about").unwrap().0, "%PDF- is how a PDF starts");
+        assert!(read("/broken.pdf").is_err());
+        assert!(read("/shut.pdf").unwrap_err().contains("robots.txt"));
+        let why = read("/large.pdf").unwrap_err();
+        assert!(why.contains("20MB"), "{why}");
+        let why = read("/other.zip").unwrap_err();
+        assert!(why.contains("텍스트가 아닌 문서(application/zip)"), "{why}");
+        // Where a page's own HTML is asked for (a video's page), a PDF is none.
+        assert!(page_html(&format!("{site}/report.pdf"), t, true).is_err());
+        // Nothing is left behind in the temp folder.
+        let mine = format!("symphony-webpdf-{}-", std::process::id());
+        let left = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten();
+        let left = left.filter(|f| f.file_name().to_string_lossy().starts_with(&mine));
+        assert_eq!(left.count(), 0);
+    }
+
+    /// The text of a PDF is put together line by line; signs in place of letters are no text.
+    #[test]
+    fn the_words_of_a_pdf_are_put_together() {
+        // A blank line after every line, as many PDFs come out, ends no paragraph.
+        let text = "Sales of the spring season\n\nrose by 12%  in\n\nMarch.\n\n\n2024\n\n14.8\n";
+        assert_eq!(
+            pdf_words(text).unwrap(),
+            "Sales of the spring season rose by 12% in\nMarch.\n2024\n14.8"
+        );
+        let signs = "\u{e001}\u{e002}\u{e003} ab \u{fffd}\u{fffd}";
+        assert!(pdf_words(signs).is_err());
+        assert!(pdf_words("매출은 12% 늘었다 \u{fffd}").is_ok());
     }
 
     /// D3, D5, D6, D9 (2026-11-25): a crawl follows a redirect and reads relative links

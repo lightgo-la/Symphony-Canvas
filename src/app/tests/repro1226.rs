@@ -20,7 +20,6 @@ fn grid(rows: &[&[&str]]) -> NoteTable {
             .map(|r| r.iter().map(|c| c.to_string()).collect())
             .collect(),
     )
-    .0
 }
 
 #[test]
@@ -527,7 +526,8 @@ fn r26_24_a_newer_document_is_kept_before_it_is_written_over() {
     assert!(whole, "{kept:?}");
 }
 
-/// C3 for columns, with the colour of the joined cell. C7: words are not cut by joining.
+/// C3 for columns, with the colour of the joined cell. C7: words are not cut by joining,
+/// however long they are together.
 #[test]
 fn r26_25_joined_cells_keep_their_words() {
     let mut t = grid(&[&["분기", "", "값"], &["1", "2", "3"]]);
@@ -536,9 +536,8 @@ fn r26_25_joined_cells_keep_their_words() {
     assert_eq!(t.rows[0], ["분기", "값"]);
     let long = "가".repeat(1_500);
     let mut t = grid(&[&[&long, &long], &["1", "2"]]);
-    let before = t.clone();
-    assert!(!t.merge([0, 0, 0, 1]) && t.too_long_joined([0, 0, 0, 1]));
-    assert_eq!(t, before);
+    assert!(t.merge([0, 0, 0, 1]));
+    assert_eq!(t.rows[0], [format!("{long} {long}"), String::new()]);
     assert!(t.merge([1, 0, 1, 1]));
 }
 
@@ -579,7 +578,7 @@ fn r26_27_a_workbook_says_there_are_more_tables() {
     let count = |text: &str| {
         let f = d.join("b.xlsx");
         std::fs::write(&f, file_of("b.xlsx", text)).unwrap();
-        crate::tables::read_table_file(&f).unwrap().1
+        crate::tables::read_table_file(&f).unwrap().tables
     };
     let got = (count(two), count(one));
     let _ = std::fs::remove_dir_all(&d);

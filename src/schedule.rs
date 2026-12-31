@@ -116,6 +116,27 @@ pub enum SchedIdle {
     Missed,
 }
 
+/// What of a schedule went by while the app was closed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Missed {
+    pub(crate) count: usize,
+    /// The last of them.
+    pub(crate) last: DateTime<Local>,
+}
+
+impl Missed {
+    pub(crate) fn words(&self, lang: crate::i18n::Lang) -> String {
+        let words = if self.count == 1 {
+            "앱이 꺼져 있어 예약을 놓쳤습니다: {at}"
+        } else {
+            "앱이 꺼져 있어 예약 {n}번을 놓쳤습니다 (마지막 {at})"
+        };
+        crate::i18n::t(lang, words)
+            .replace("{n}", &self.count.to_string())
+            .replace("{at}", &self.last.format("%m-%d %H:%M").to_string())
+    }
+}
+
 impl Schedule {
     fn day_on(&self, d: NaiveDate) -> bool {
         !self.repeat.uses_weekdays()
@@ -311,6 +332,25 @@ impl Schedule {
             sim.runs_done = sim.runs_done.saturating_add(1);
         }
         out
+    }
+
+    /// The slots between `seen` and `now` that nobody was there to run: the app was closed.
+    pub(crate) fn missed(&self, seen: DateTime<Local>, now: DateTime<Local>) -> Option<Missed> {
+        /// Counted no further: a slot a minute over a long holiday.
+        const MOST: usize = 1_000;
+        let mut sim = self.clone();
+        (sim.armed_at, sim.last_run) = (Some(seen), None);
+        let mut missed: Option<Missed> = None;
+        while let Some(at) = sim.next_due(now).filter(|at| *at <= now) {
+            let count = missed.map_or(1, |m| m.count + 1);
+            missed = Some(Missed { count, last: at });
+            if sim.repeat == SchedRepeat::Once || count >= MOST {
+                break;
+            }
+            sim.last_run = Some(at);
+            sim.runs_done = sim.runs_done.saturating_add(1);
+        }
+        missed
     }
 
     /// Forgets run history after the settings changed (re-arms from the next tick).
@@ -650,6 +690,36 @@ mod tests {
     }
 
     /// Every 3 days from the start date keeps its rhythm.
+    #[test]
+    fn slots_nobody_was_there_for_are_counted() {
+        let mut s = sched_on(SchedRepeat::Daily, "", "09:00");
+        let (seen, now) = (mon(18, 0), mon(18, 0) + TimeDelta::days(3));
+        let missed = s.missed(seen, now).unwrap();
+        assert_eq!(
+            (missed.count, missed.last),
+            (3, mon(9, 0) + TimeDelta::days(3))
+        );
+        assert!(missed.words(crate::i18n::Lang::Ko).contains("3번"));
+        // Closed after the day's run and open again before the next.
+        assert_eq!(s.missed(seen, mon(23, 0)), None);
+        // Of two runs left, no more than two are missed.
+        (s.max_runs, s.runs_done) = (5, 3);
+        assert_eq!(s.missed(seen, now).unwrap().count, 2);
+        s.enabled = false;
+        assert_eq!(s.missed(seen, now), None);
+        let date = mon(9, 0).format("%Y-%m-%d").to_string();
+        let once = sched_on(SchedRepeat::Once, &date, "09:00");
+        assert_eq!(once.missed(mon(8, 0), now).unwrap().count, 1);
+        assert_eq!(
+            once.missed(mon(10, 0), now),
+            None,
+            "past when it was closed"
+        );
+        let mut often = sched_on(SchedRepeat::Interval, &date, "09:00");
+        (often.interval_hours, often.interval_mins) = (0, 1);
+        assert_eq!(often.missed(seen, now).unwrap().count, 1_000);
+    }
+
     #[test]
     fn every_n_days_counts_from_the_start_date() {
         let mut s = sched_on(SchedRepeat::EveryDays, "2026-11-01", "08:30");

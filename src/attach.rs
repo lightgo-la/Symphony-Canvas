@@ -34,6 +34,9 @@ pub(crate) const MAX_TOTAL_XML_BYTES: usize = if cfg!(test) {
 /// number of cells and pad a row out to 1,024 columns: a 2 KB workbook of one 600 KB string
 /// in 200 cells came to 117 MB of text before the 200,000-character cut applied.
 const MAX_OFFICE_TEXT: usize = 4 * 1024 * 1024;
+/// The same for a sheet that becomes a table on the canvas, which no model has to read:
+/// 60,000 rows of six columns are past what a document is read to.
+const MAX_TABLE_TEXT: usize = 48 * 1024 * 1024;
 
 /// A budget for what a reader builds from input someone else made (an attached file, a
 /// document in a knowledge folder). Such input can be small and still unpack or expand
@@ -104,7 +107,7 @@ const MAX_PDF_BYTES: u64 = 15 * 1024 * 1024;
 pub const PICKER_EXTENSIONS: &[&str] = &[
     "txt", "md", "csv", "tsv", "json", "jsonl", "yaml", "yml", "xml", "html", "htm", "log", "ini",
     "toml", "sql", "py", "rs", "js", "ts", "java", "c", "cpp", "h", "cs", "go", "docx", "xlsx",
-    "pptx", "hwpx", "pdf", "png", "jpg", "jpeg", "gif", "webp",
+    "pptx", "hwpx", "pdf", "png", "jpg", "jpeg", "gif", "webp", "heic", "heif",
 ];
 
 /// Formats that hold no text this app can read, with what to do instead.
@@ -156,7 +159,7 @@ fn kind_of(path: &str) -> Kind {
         "pptx" => Kind::Office(Office::Slides),
         "hwpx" => Kind::Office(Office::Hangul),
         "pdf" => Kind::Pdf,
-        "png" | "jpg" | "jpeg" | "gif" | "webp" => Kind::Image,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "heif" => Kind::Image,
         ext if crate::speech::AUDIO_EXTENSIONS.contains(&ext) => Kind::Audio,
         _ => Kind::Text,
     }
@@ -309,6 +312,54 @@ pub fn text_of(path: &str, bytes: &[u8]) -> Result<String, String> {
     Ok(text)
 }
 
+/// The words of a file of any kind that has some: a text (in the Korean encoding of Excel and
+/// Notepad too), an office document or a PDF.
+pub(crate) fn words_of(path: &Path) -> Result<String, String> {
+    let name = path.to_string_lossy();
+    match kind_of(&name) {
+        Kind::Pdf => crate::pdftext::extract(path),
+        Kind::Office(_) => text_of(&name, &read_capped(path, MAX_OFFICE_BYTES)?),
+        Kind::Image | Kind::Audio => Err("글자로 읽지 않는 형식입니다".to_string()),
+        Kind::Text => match refusal(&name) {
+            Some(why) => Err(why.to_string()),
+            None => decode(&read_capped(path, MAX_TEXT_BYTES)?),
+        },
+    }
+}
+
+/// The text of a PDF, for an AI that takes no such file. The last few are kept: a node that
+/// is asked again, or calls tools, sends the same one each time.
+pub(crate) fn pdf_words(doc: &DocumentInput) -> Result<ContextBlock, String> {
+    use std::hash::{Hash as _, Hasher as _};
+    static READ: std::sync::Mutex<Vec<(u64, String)>> = std::sync::Mutex::new(Vec::new());
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    doc.data.hash(&mut h);
+    let of = h.finish();
+    let kept = READ.lock().ok();
+    let kept = kept.and_then(|r| r.iter().find(|(k, _)| *k == of).map(|(_, t)| t.clone()));
+    let text = match kept {
+        Some(text) => text,
+        None => {
+            let bytes = crate::mcpwire::decode_base64(&doc.data).ok_or("?")?;
+            let text = crate::pdftext::extract_bytes(&bytes, std::time::Duration::from_secs(60))?;
+            if let Ok(mut read) = READ.lock() {
+                read.insert(0, (of, text.clone()));
+                read.truncate(4);
+            }
+            text
+        }
+    };
+    let total = text.chars().count();
+    let mut words: String = text.chars().take(MAX_FILE_CHARS).collect();
+    words.push_str("\n\n[PDF에서 글자만 뽑았습니다: 그림과 표의 모양은 들어 있지 않습니다]");
+    if total > MAX_FILE_CHARS {
+        words.push_str(&format!(
+            "\n[첨부 파일이 잘렸습니다: 전체 {total}자 중 앞 {MAX_FILE_CHARS}자만 포함]"
+        ));
+    }
+    Ok(ContextBlock::new(format!("file:{}", doc.name), words))
+}
+
 fn read(path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("{}: 파일을 읽지 못했습니다 ({e})", file_name(path)))
 }
@@ -455,9 +506,20 @@ fn shared_strings(zip: &mut Zip<'_>, unpacked: &mut Budget) -> Result<Vec<String
     })
 }
 
-/// Each sheet's name and file, in tab order.
-fn sheet_list(zip: &mut Zip<'_>, workbook: &str) -> Vec<(String, Option<String>)> {
+/// A tab of a workbook.
+struct Tab {
+    name: String,
+    /// The part it is in, when the workbook says.
+    target: Option<String>,
+    /// Hidden from the person who opens the workbook.
+    hidden: bool,
+}
+
+/// The workbook's sheets, in tab order.
+fn sheet_list(zip: &mut Zip<'_>, workbook: &str) -> Vec<Tab> {
     static SHEET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<sheet\b[^>]*>").unwrap());
+    static HIDDEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\bstate="(?:hidden|veryHidden)""#).unwrap());
     static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bname="([^"]*)""#).unwrap());
     static RID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\br:id="([^"]*)""#).unwrap());
     // Each sheet's file by its relationship id: chart sheets live elsewhere and tabs can
@@ -471,7 +533,11 @@ fn sheet_list(zip: &mut Zip<'_>, workbook: &str) -> Vec<(String, Option<String>)
             let tag = s.as_str();
             let name = NAME.captures(tag).map(|n| unescape(&n[1]))?;
             let target = RID.captures(tag).and_then(|r| rels.get(&r[1]).cloned());
-            Some((name, target))
+            Some(Tab {
+                name,
+                target,
+                hidden: HIDDEN.is_match(tag),
+            })
         })
         .collect()
 }
@@ -487,13 +553,23 @@ fn sheet_part(i: usize, target: &Option<String>) -> Option<String> {
     }
 }
 
-/// The first worksheet's cells, for a canvas table: a cell's line breaks kept, and a number
-/// as its cell's format shows it (`1,200`, `4,000원`, `12.5%`, a date), not the bare value
-/// the sheet holds (`1200`, `4000`, `0.125`). Rows empty at the end are left out.
-/// With them, how many other sheets have something in them (not the one of an answer's
-/// words, `filegen::WORDS_SHEET`).
-#[allow(clippy::type_complexity)]
-pub(crate) fn excel_table(bytes: &[u8]) -> Result<(Vec<Vec<String>>, usize), String> {
+/// A worksheet read for a canvas table.
+pub(crate) struct SheetTable {
+    pub(crate) rows: Vec<Vec<String>>,
+    /// How many other sheets a person sees have something in them (not the one of an
+    /// answer's words, `filegen::WORDS_SHEET`).
+    pub(crate) others: usize,
+    /// Its joined cells: rows and columns of `rows`, first and last.
+    pub(crate) merges: Vec<[usize; 4]>,
+    /// It was too large: only the rows at its beginning were read.
+    pub(crate) cut: bool,
+}
+
+/// The first worksheet a person sees (a hidden one stood in for it), for a canvas table: a
+/// cell's line breaks kept, and a number as its cell's format shows it (`1,200`, `4,000원`,
+/// `12.5%`, a date), not the bare value the sheet holds (`1200`, `4000`, `0.125`). Rows empty
+/// at the end are left out.
+pub(crate) fn excel_table(bytes: &[u8]) -> Result<SheetTable, String> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|_| "문서를 열지 못했습니다 (암호가 걸렸거나 손상된 파일)".to_string())?;
     let zip = &mut zip;
@@ -505,20 +581,23 @@ pub(crate) fn excel_table(bytes: &[u8]) -> Result<(Vec<Vec<String>>, usize), Str
     let dates = styles.as_deref().map(date_styles).unwrap_or_default();
     let shapes = styles.as_deref().map(number_shapes).unwrap_or_default();
     let base_1904 = workbook.contains("date1904=\"1\"") || workbook.contains("date1904=\"true\"");
-    let mut parts = sheets
+    let mut parts: Vec<(bool, String)> = sheets
         .iter()
         .enumerate()
-        .filter_map(|(i, (_, target))| sheet_part(i, target));
-    let part = parts
-        .next()
-        .ok_or_else(|| "문서에서 시트를 찾지 못했습니다".to_string())?;
+        .filter_map(|(i, tab)| Some((tab.hidden, sheet_part(i, &tab.target)?)))
+        .collect();
+    if parts.is_empty() {
+        return Err("문서에서 시트를 찾지 못했습니다".to_string());
+    }
+    let first = parts.iter().position(|(hidden, _)| !hidden).unwrap_or(0);
+    let (_, part) = parts.remove(first);
     let xml = entry(zip, &part)?;
     unpacked.spend(xml.len())?;
     let filled = |xml: &str| {
         (xml.contains("<v>") || xml.contains("<is>")) && !xml.contains(crate::filegen::WORDS_SHEET)
     };
     let mut others = 0;
-    for part in parts {
+    for (_, part) in parts.into_iter().filter(|(hidden, _)| !hidden) {
         if let Ok(xml) = entry(zip, &part) {
             // Too much to look into: the first sheet comes all the same.
             if unpacked.spend(xml.len()).is_err() {
@@ -527,11 +606,12 @@ pub(crate) fn excel_table(bytes: &[u8]) -> Result<(Vec<Vec<String>>, usize), Str
             others += usize::from(filled(&xml));
         }
     }
-    let mut room = Budget::new(MAX_OFFICE_TEXT);
+    let mut room = Budget::new(MAX_TABLE_TEXT);
     // With the empty rows in it, which part one table from the next: left out, two tables on
     // a sheet were added up as one (12-27, A11).
-    let (rows, _) = sheet_lines(&xml, &shared, &dates, Some(&shapes), base_1904, &mut room);
-    let mut rows: Vec<Vec<String>> = rows
+    let read = sheet_lines(&xml, &shared, &dates, Some(&shapes), base_1904, &mut room);
+    let mut rows: Vec<Vec<String>> = read
+        .rows
         .into_iter()
         .map(|row| {
             row.into_iter()
@@ -549,7 +629,50 @@ pub(crate) fn excel_table(bytes: &[u8]) -> Result<(Vec<Vec<String>>, usize), Str
     {
         rows.pop();
     }
-    Ok((rows, others))
+    let merges = (merged_cells(&xml).into_iter())
+        .filter_map(|m| {
+            let span = rows_of(&read.places, &m);
+            let last = (span.end.min(rows.len())).checked_sub(1)?;
+            // Its first row is where its words are.
+            let there = read.places.get(span.start) == Some(&m.rows.0);
+            (there && span.start <= last).then_some([span.start, m.cols.0, last, m.cols.1])
+        })
+        .filter(|[r0, c0, r1, c1]| r0 != r1 || c0 != c1)
+        .collect();
+    Ok(SheetTable {
+        rows,
+        others,
+        merges,
+        cut: !read.all,
+    })
+}
+
+/// Cells a sheet has joined into one: rows as the sheet numbers them, columns from 0.
+struct Merged {
+    rows: (u64, u64),
+    cols: (usize, usize),
+}
+
+fn merged_cells(xml: &str) -> Vec<Merged> {
+    static MERGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"<mergeCell\b[^>]*\bref="([A-Z]+)(\d+):([A-Z]+)(\d+)""#).unwrap()
+    });
+    MERGE
+        .captures_iter(xml)
+        .filter_map(|c| {
+            let (from, to) = (c[2].parse().ok()?, c[4].parse().ok()?);
+            Some(Merged {
+                rows: (from, to),
+                cols: (column_index(&c[1]), column_index(&c[3])),
+            })
+        })
+        .collect()
+}
+
+/// Where the rows of `m` are among those read, whose numbers on the sheet are `places`.
+fn rows_of(places: &[u64], m: &Merged) -> std::ops::Range<usize> {
+    let from = places.partition_point(|p| *p < m.rows.0);
+    from..places.partition_point(|p| *p <= m.rows.1).max(from)
 }
 
 /// A workbook read back (R2): each sheet's name, whether it is the sheet of an answer's
@@ -570,7 +693,7 @@ pub(crate) fn excel_sheets(bytes: &[u8]) -> Result<Vec<(String, bool, Vec<Vec<St
     let base_1904 = workbook.contains("date1904=\"1\"") || workbook.contains("date1904=\"true\"");
     let mut room = Budget::new(MAX_OFFICE_TEXT);
     let mut out = Vec::new();
-    for (i, (name, target)) in sheets.iter().enumerate() {
+    for (i, Tab { name, target, .. }) in sheets.iter().enumerate() {
         let Some(path) = sheet_part(i, target) else {
             continue;
         };
@@ -611,14 +734,20 @@ fn excel_text(zip: &mut Zip<'_>) -> Result<String, String> {
     let shared = shared_strings(zip, &mut unpacked)?;
     let workbook = entry(zip, "xl/workbook.xml")?;
     let sheets = sheet_list(zip, &workbook);
-    let dates = entry(zip, "xl/styles.xml")
-        .map(|x| date_styles(&x))
-        .unwrap_or_default();
+    let styles = entry(zip, "xl/styles.xml").ok();
+    let dates = styles.as_deref().map(date_styles).unwrap_or_default();
+    // Bare values but for codes: `00000` shows a postcode's zeros, which are part of it.
+    let codes: Vec<Option<NumShape>> = (styles.as_deref().map(number_shapes))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.filter(|s| s.whole > 1 && s.decimals == 0 && !s.grouped && !s.percent))
+        .collect();
     let base_1904 = workbook.contains("date1904=\"1\"") || workbook.contains("date1904=\"true\"");
     let mut out = String::new();
     // What the sheets expand to: every cell that names a shared string copies it.
     let mut room = Budget::new(MAX_OFFICE_TEXT);
-    for (i, (name, target)) in sheets.iter().enumerate() {
+    for (i, tab) in sheets.iter().enumerate() {
+        let (name, target) = (&tab.name, &tab.target);
         let Some(path) = sheet_part(i, target) else {
             continue;
         };
@@ -630,13 +759,15 @@ fn excel_text(zip: &mut Zip<'_>) -> Result<String, String> {
         let words = xml.contains(crate::filegen::WORDS_SHEET);
         let head = if words {
             format!("[글 {name}]\n")
+        } else if tab.hidden {
+            format!("[시트 {name} (숨긴 시트)]\n")
         } else {
             format!("[시트 {name}]\n")
         };
         let mut fitted = room.take(head.len() + 1);
         if fitted {
             out.push_str(&head);
-            let (rows, all) = sheet_rows(&xml, &shared, &dates, base_1904, &mut room);
+            let (rows, all) = sheet_rows(&xml, &shared, &dates, &codes, base_1904, &mut room);
             out.push_str(&rows);
             out.push('\n');
             fitted = all;
@@ -663,8 +794,17 @@ pub(crate) fn cut_notice() -> String {
 
 /// The same notice in the screen's language, for the data analysis report.
 pub(crate) fn cut_notice_in(lang: crate::i18n::Lang) -> String {
+    cut_at(lang, MAX_OFFICE_TEXT)
+}
+
+/// The same for a sheet too large to become a canvas table whole.
+pub(crate) fn table_cut_notice(lang: crate::i18n::Lang) -> String {
+    cut_at(lang, MAX_TABLE_TEXT)
+}
+
+fn cut_at(lang: crate::i18n::Lang, bytes: usize) -> String {
     t(lang, "[문서가 너무 커서 앞 {n}MB만 읽었습니다]")
-        .replace("{n}", &(MAX_OFFICE_TEXT / 1024 / 1024).to_string())
+        .replace("{n}", &(bytes / 1024 / 1024).to_string())
 }
 
 /// Whether `line` is the line a workbook read only in part ends with (`cut_notice`): no row
@@ -869,6 +1009,8 @@ fn number_shapes(xml: &str) -> Vec<Option<NumShape>> {
 struct NumShape {
     before: String,
     after: String,
+    /// The digits shown before the point at the least: five for `00000`, with zeros in front.
+    whole: usize,
     decimals: usize,
     /// Of the decimals, the last ones shown only where they are not zeros (`0.0##`).
     optional: usize,
@@ -880,7 +1022,7 @@ impl NumShape {
     fn parse(code: &str) -> Option<NumShape> {
         let (mut before, mut after) = (String::new(), String::new());
         let (mut decimals, mut grouped, mut percent) = (0_usize, false, false);
-        let mut optional = 0_usize;
+        let (mut optional, mut whole) = (0_usize, 0_usize);
         // In the digits; past them; after the decimal point.
         let (mut digits, mut past, mut point) = (false, false, false);
         let mut chars = code.chars().peekable();
@@ -911,6 +1053,8 @@ impl NumShape {
                         }
                         decimals += 1;
                         optional = if c == '#' { optional + 1 } else { 0 };
+                    } else if c == '0' {
+                        whole = (whole + 1).min(30);
                     }
                     None
                 }
@@ -950,6 +1094,7 @@ impl NumShape {
         digits.then_some(NumShape {
             before,
             after,
+            whole,
             decimals,
             optional,
             grouped,
@@ -964,6 +1109,7 @@ impl NumShape {
         let v = (v.abs() * scale).round() / scale * v.signum();
         let text = format!("{:.*}", self.decimals, v.abs());
         let (int, frac) = text.split_once('.').unwrap_or((&text, ""));
+        let int = &format!("{int:0>width$}", width = self.whole);
         let least = frac.len().saturating_sub(self.optional);
         let frac = &frac[..frac.trim_end_matches('0').len().max(least)];
         let int = if self.grouped {
@@ -1057,18 +1203,54 @@ fn excel_date(serial: f64, base_1904: bool) -> Option<String> {
     })
 }
 
+/// The words of cells joined down a column, in each of their rows: `서울` beside the first of
+/// its three shops was the group of that one only. A number is not repeated: it would be
+/// added up as often.
+fn fill_down(read: &mut SheetLines, xml: &str, room: &mut Budget) {
+    for m in merged_cells(xml).iter().filter(|m| m.rows.0 < m.rows.1) {
+        let (span, col) = (rows_of(&read.places, m), m.cols.0);
+        let first = read.rows.get(span.start).and_then(|r| r.get(col)).cloned();
+        let Some(words) = first.filter(|_| read.places[span.start] == m.rows.0) else {
+            continue;
+        };
+        if words.trim().is_empty() || crate::dataprof::number(&words).is_some() {
+            continue;
+        }
+        for row in &mut read.rows[span.start + 1..span.end] {
+            if row.is_empty() || row.get(col).is_some_and(|c| !c.is_empty()) {
+                continue;
+            }
+            if !room.take(words.len() + col) {
+                return;
+            }
+            if row.len() <= col {
+                row.resize(col + 1, String::new());
+            }
+            row[col].clone_from(&words);
+        }
+    }
+}
+
 /// The sheet's rows as tab-separated lines, as far as `room` allows; false with them when
-/// it ran out (the rest of the sheet is not read).
+/// it ran out (the rest of the sheet is not read). The empty rows between them stay, as many
+/// as `sheet_lines` gives: they part two tables on one sheet.
 fn sheet_rows(
     xml: &str,
     shared: &[String],
     dates: &[Shown],
+    codes: &[Option<NumShape>],
     base_1904: bool,
     room: &mut Budget,
 ) -> (String, bool) {
-    let (rows, all) = sheet_cells(xml, shared, dates, None, base_1904, room);
+    let mut read = sheet_lines(xml, shared, dates, Some(codes), base_1904, room);
+    fill_down(&mut read, xml, room);
+    let all = read.all;
     let mut out = String::new();
-    for line in rows {
+    for line in read.rows {
+        if line.is_empty() {
+            out.push('\n');
+            continue;
+        }
         // A line break (Alt+Enter) or tab in a cell would split the row or its columns
         // in this tab text: a space keeps the cell where it is.
         let line: Vec<String> = line
@@ -1103,9 +1285,35 @@ fn sheet_cells(
     base_1904: bool,
     room: &mut Budget,
 ) -> (Vec<Vec<String>>, bool) {
-    let (mut rows, all) = sheet_lines(xml, shared, dates, shapes, base_1904, room);
-    rows.retain(|r| !r.is_empty());
-    (rows, all)
+    let mut read = sheet_lines(xml, shared, dates, shapes, base_1904, room);
+    read.rows.retain(|r| !r.is_empty());
+    (read.rows, read.all)
+}
+
+/// A number as the file has it, without what its 17 digits add: Excel shows 15, and 1.1 was
+/// read as `1.1000000000000001`.
+fn plain_number(raw: &str) -> String {
+    let digits = raw.bytes().filter(u8::is_ascii_digit).count();
+    let long = raw.contains('.') && digits > 15;
+    if !long && !raw.contains(['e', 'E']) {
+        return raw.to_string();
+    }
+    let shown = raw.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    let shown = shown.and_then(|v| format!("{v:.14e}").parse::<f64>().ok());
+    match shown {
+        Some(v) if v == 0.0 || (1e-9..1e21).contains(&v.abs()) => v.to_string(),
+        _ => raw.to_string(),
+    }
+}
+
+/// What a sheet was read to.
+struct SheetLines {
+    /// Its rows of cells, empty ones between them.
+    rows: Vec<Vec<String>>,
+    /// Each one's number on the sheet.
+    places: Vec<u64>,
+    /// False when the room ran out: the rest was not read.
+    all: bool,
 }
 
 /// `sheet_cells` with the empty rows between them: as many as there are, up to two (two part
@@ -1117,7 +1325,9 @@ fn sheet_lines(
     shapes: Option<&[Option<NumShape>]>,
     base_1904: bool,
     room: &mut Budget,
-) -> (Vec<Vec<String>>, bool) {
+) -> SheetLines {
+    static FORMULA: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<f\b[^>]*?(?:/>|>(.*?)</f>)").unwrap());
     static ROW: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?s)<row\b([^>]*?)(?:/>|>(.*?)</row>)").unwrap());
     static PLACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\br="(\d+)""#).unwrap());
@@ -1129,6 +1339,7 @@ fn sheet_lines(
     static VALUE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?s)<v\b[^>]*>(.*?)</v>").unwrap());
     let mut out: Vec<Vec<String>> = Vec::new();
+    let mut places: Vec<u64> = Vec::new();
     // The number of the last row with something in it, and of the row being read.
     let (mut last, mut at) = (0_u64, 0_u64);
     for row in ROW.captures_iter(xml) {
@@ -1155,9 +1366,31 @@ fn sheet_lines(
                 _ => body.len(),
             };
             if !room.take(size + pad + 1) {
-                return (out, false);
+                return SheetLines {
+                    rows: out,
+                    places,
+                    all: false,
+                };
             }
+            // A formula whose result the file does not hold (a program wrote it and no
+            // spreadsheet has opened it since) is shown as what it is: as an empty cell,
+            // nobody knew that something was missing.
+            let formula = (raw.is_none() && kind.as_deref() != Some("inlineStr"))
+                .then(|| FORMULA.captures(body))
+                .flatten()
+                .map(|f| {
+                    let words = f.get(1).map_or(String::new(), |m| unescape(m.as_str()));
+                    format!(
+                        "={}",
+                        if words.trim().is_empty() {
+                            "…"
+                        } else {
+                            &words
+                        }
+                    )
+                });
             let value = match kind.as_deref() {
+                _ if formula.is_some() => formula.unwrap_or_default(),
                 Some("s") => shared_one().cloned().unwrap_or_default(),
                 Some("inlineStr") => string_text(body),
                 Some("b") => match raw.as_deref() {
@@ -1183,7 +1416,7 @@ fn sheet_lines(
                         Shown::Date => value.and_then(|v| excel_date(v, base_1904)),
                         Shown::Elapsed => value.and_then(elapsed),
                     }
-                    .unwrap_or(raw)
+                    .unwrap_or_else(|| plain_number(&raw))
                 }
                 _ => raw.unwrap_or_default(),
             };
@@ -1199,12 +1432,18 @@ fn sheet_lines(
             if !out.is_empty() {
                 let empty = at.saturating_sub(last + 1).min(2);
                 out.extend((0..empty).map(|_| Vec::new()));
+                places.extend((1..=empty).map(|n| last + n));
             }
             last = at;
             out.push(line);
+            places.push(at);
         }
     }
-    (out, true)
+    SheetLines {
+        rows: out,
+        places,
+        all: true,
+    }
 }
 
 /// 0 for A, 25 for Z, 26 for AA. Capped, so a bad file can't ask for a huge row.

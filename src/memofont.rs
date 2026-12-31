@@ -529,6 +529,10 @@ impl MemoFonts {
     }
 }
 
+fn note_bar_id() -> egui::Id {
+    egui::Id::unique("note-bar")
+}
+
 /// Which lines the buttons on the bar put on a side.
 const LINES_TIP: &str = "커서가 있는 줄이나 선택한 줄을 정렬합니다.";
 
@@ -744,8 +748,13 @@ pub fn compose_on_side(visuals: &mut egui::Visuals, style: &MemoStyle) {
 /// egui has no font weights and many Korean fonts have no bold face, so bold is the text drawn
 /// again, nudged by a fraction of its size. Hangul that falls back to another font thickens too.
 pub fn paint_bold(painter: &egui::Painter, pos: egui::Pos2, galley: Arc<egui::Galley>, px: f32) {
-    let nudge = (px * 0.05).max(0.5);
-    painter.galley(pos + egui::vec2(nudge, 0.0), galley, Color32::PLACEHOLDER);
+    // Words are painted on whole pixels: nudged by less than one, those of some columns fell
+    // on themselves and were not bold.
+    use egui::emath::GuiRounding as _;
+    let pixels = painter.pixels_per_point();
+    let nudge = (px * 0.05 * pixels).round().max(1.0) / pixels;
+    let pos = egui::pos2(pos.x.round_to_pixels(pixels) + nudge, pos.y);
+    painter.galley(pos, galley, Color32::PLACEHOLDER);
 }
 
 fn font_key(name: &str) -> String {
@@ -1015,6 +1024,14 @@ impl App {
         self.mark_dirty();
     }
 
+    /// Whether `p` is on the bar beside note `id`.
+    pub(crate) fn on_note_bar(&self, ctx: &egui::Context, id: usize, p: egui::Pos2) -> bool {
+        self.note_bar == Some(id)
+            && ctx
+                .memory(|m| m.area_rect(note_bar_id()))
+                .is_some_and(|bar| bar.contains(p))
+    }
+
     /// Font and size controls beside the note being typed in. egui takes the keyboard from a
     /// text box at any press elsewhere, so the bar outlives the box's focus and hands the
     /// keyboard back once a control has done its work.
@@ -1036,7 +1053,16 @@ impl App {
         let count = line_count(&note.text);
         let picked = MemoTarget::Note(id).selection(ctx);
         let lines = picked.map_or([0, count - 1], |range| touched_lines(range, &note.text));
-        let bar = egui::Id::unique("note-bar");
+        // A table's cells have sides of their own: the buttons are about the ones picked or
+        // typed in, or with the table picked as a whole, all of them.
+        let cells = self.table_of(id).map(|table| {
+            let all = [0, 0, table.rows.len().max(1) - 1, table.cols().max(1) - 1];
+            let (range, [r, c]) = self.table_worked_in(id).unwrap_or((all, [0, 0]));
+            let [r, c] = table.anchor(r, c);
+            (range, table.side_of(r, c))
+        });
+        let mut cell_side = None;
+        let bar = note_bar_id();
         let bar_rect = ctx.memory(|m| m.area_rect(bar));
         let pressed_away = ctx.input(|i| i.pointer.any_pressed())
             && ctx
@@ -1087,7 +1113,12 @@ impl App {
                         used |= fonts.font_combo(ui, lang, &mut style);
                         used |= MemoFonts::size_row(ui, lang, &mut style);
                         let (what, now) = (t(lang, "정렬"), style.side_of(lines));
-                        if let Some(to) = align_buttons(ui, lang, what, now, t(lang, LINES_TIP)) {
+                        if let Some((_, now)) = cells {
+                            cell_side = crate::tableview::cell_side_buttons(ui, lang, Some(now));
+                            used |= cell_side.is_some();
+                        } else if let Some(to) =
+                            align_buttons(ui, lang, what, now, t(lang, LINES_TIP))
+                        {
                             style.align_lines(lines, count, to);
                             used = true;
                         }
@@ -1099,11 +1130,23 @@ impl App {
                 });
             });
         self.apply_memo_style(ctx, MemoTarget::Note(id), style);
+        if let (Some((range, _)), Some(to)) = (cells, cell_side) {
+            self.table_side(id, range, to);
+        }
         if full {
             self.memo_format = Some(MemoTarget::Note(id));
         }
         if used || full {
-            let field = egui::Id::unique(("note-text", id));
+            let field = if cells.is_some() {
+                // Cells picked, or the table, have the keys without a text box.
+                let Some((_, r, c)) = self.note_cell.filter(|cell| cell.0 == id) else {
+                    return;
+                };
+                self.note_cell_focus = true;
+                egui::Id::unique(("note-cell", id, r, c))
+            } else {
+                egui::Id::unique(("note-text", id))
+            };
             // What was selected is selected again, for the next button.
             if let Some(range) = picked
                 && let Some(mut state) = egui::TextEdit::load_state(ctx, field)
@@ -1180,6 +1223,43 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bold is bold wherever the words stand: painted on whole pixels, the second time is
+    /// beside the first at every place, size and screen scale.
+    #[test]
+    fn bold_never_falls_on_itself() {
+        use egui::emath::GuiRounding as _;
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            for px in [7.0, 13.0, 22.0, 60.0] {
+                let places: Vec<f32> = (0..20).map(|i| 30.0 + i as f32 * 0.17).collect();
+                let out = crate::theme::test_pass(&ctx, egui::RawInput::default(), |ctx| {
+                    let p = ctx.debug_painter();
+                    assert_eq!(p.pixels_per_point(), scale);
+                    for x in &places {
+                        let g = p.layout_no_wrap("a".into(), egui::FontId::default(), Color32::RED);
+                        paint_bold(&p, egui::pos2(*x, 40.0), g, px);
+                    }
+                });
+                let second = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.pos.round_to_pixels(scale).x),
+                    _ => None,
+                });
+                let second: Vec<f32> = second.collect();
+                assert_eq!(second.len(), places.len());
+                for (x, second) in places.iter().zip(second) {
+                    let first = egui::pos2(*x, 0.0).round_to_pixels(scale).x;
+                    let by = (second - first) * scale;
+                    let most = (px * 0.05 * scale).round().max(1.0);
+                    assert!(
+                        (by - most).abs() < 0.01,
+                        "{px} at {x}, {scale}: {by} pixels"
+                    );
+                }
+            }
+        }
+    }
 
     /// The format window's font list and the editing bar's can be open at once: their
     /// search boxes are two widgets, not one id drawn twice.

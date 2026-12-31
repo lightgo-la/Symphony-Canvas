@@ -90,6 +90,15 @@ impl Desk {
             .collect()
     }
 
+    /// A note's `text` as it was painted: whole, or (shown as Markdown) a line at a time.
+    fn painted_lines(&mut self, text: &str) -> Vec<Painted> {
+        let whole = self.painted(text);
+        if !whole.is_empty() {
+            return whole;
+        }
+        text.lines().flat_map(|line| self.painted(line)).collect()
+    }
+
     /// The memo paper drawn on a card: the smallest filled box around `at`.
     fn paper(&mut self, at: Pos2) -> egui::Rect {
         let input = frame_input(screen_rect(), vec![]);
@@ -157,14 +166,18 @@ fn lines_sit_on_their_side() {
                 d.note(text_box, WORDS, align);
                 d.app.notes[0].style.bold = bold;
                 d.idle();
-                let drawn = d.painted(WORDS);
-                assert_eq!(drawn.len(), if bold { 2 } else { 1 });
-                // The body's margin of 6 and the box's own 4.
-                sits(&drawn[0].rows(), align, 310.0, 550.0);
-                if bold {
-                    let nudge = drawn[1].at - drawn[0].at;
-                    assert_eq!(nudge.y, 0.0);
-                    assert!((0.4..2.0).contains(&nudge.x), "{align:?}: {nudge:?}");
+                let drawn = d.painted_lines(WORDS);
+                let texts = if text_box { 3 } else { 1 };
+                let each = if bold { 2 } else { 1 };
+                assert_eq!(drawn.len(), texts * each);
+                for one in drawn.chunks(each) {
+                    // The body's margin of 6 and the box's own 4.
+                    sits(&one[0].rows(), align, 310.0, 550.0);
+                    if bold {
+                        let nudge = one[1].at - one[0].at;
+                        assert_eq!(nudge.y, 0.0);
+                        assert!((0.4..2.0).contains(&nudge.x), "{align:?}: {nudge:?}");
+                    }
                 }
             }
         }
@@ -250,7 +263,11 @@ fn the_menu_sets_the_side() {
         d.named("정렬: 오른쪽");
         assert_eq!(d.app.notes[0].style.align, Right);
         assert!(!egui::Popup::is_any_open(&d.ctx), "the menu closed");
-        sits(&d.painted(WORDS)[0].rows(), Right, 310.0, 550.0);
+        let drawn = d.painted_lines(WORDS);
+        assert_eq!(drawn.len(), if text_box { 3 } else { 1 });
+        for one in &drawn {
+            sits(&one.rows(), Right, 310.0, 550.0);
+        }
         d.app.undo();
         assert_eq!(d.app.notes[0].style.align, Left);
     }

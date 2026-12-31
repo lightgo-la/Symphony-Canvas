@@ -16,8 +16,9 @@ pub(crate) struct Place {
 /// What was found in a form.
 pub(crate) struct Seen {
     pub(crate) places: Vec<Place>,
-    /// With what the node gets now: filled, or why not. None: nothing comes in yet.
-    pub(crate) filled: Option<Result<(), String>>,
+    /// With what the node gets now: filled, with the places that stay blank, or why not.
+    /// None: nothing comes in yet.
+    pub(crate) filled: Option<Result<Vec<String>, String>>,
 }
 
 type Found = Arc<Result<Seen, String>>;
@@ -179,7 +180,7 @@ fn look(
     design: &crate::reportdesign::Design,
 ) -> Result<Seen, String> {
     let places = places_in(&crate::formfill::form_words(path)?);
-    let filled = input.map(|text| crate::formfill::fill_file(path, &text, design).map(|_| ()));
+    let filled = input.map(|text| crate::formfill::fill_file(path, &text, design).map(|f| f.blank));
     Ok(Seen { places, filled })
 }
 
@@ -353,10 +354,20 @@ pub(crate) fn form_ui(
             let text = t(lang, "채울 자리: {names}").replace("{names}", &listed(&seen.places));
             ui.add(egui::Label::new(crate::theme::subtle(text)).wrap());
             match &seen.filled {
-                Some(Ok(())) => {
-                    let ok = t(lang, "지금 들어오는 글로 모두 채워집니다");
-                    ui.label(egui::RichText::new(ok).color(crate::theme::ok_ink()));
-                }
+                Some(Ok(blank)) => match crate::formfill::blank_line(lang, blank) {
+                    None => {
+                        let ok = t(lang, "지금 들어오는 글로 모두 채워집니다");
+                        ui.label(egui::RichText::new(ok).color(crate::theme::ok_ink()));
+                    }
+                    // Green for a form with nothing in "penalty" said it was ready to send.
+                    Some(line) => {
+                        let line = egui::RichText::new(line).color(crate::theme::warn_ink(ui));
+                        ui.add(egui::Label::new(line).wrap()).on_hover_text(t(
+                            lang,
+                            "들어오는 글에 값이 없는 자리입니다. 파일에는 빈칸으로 남습니다",
+                        ));
+                    }
+                },
                 Some(Err(e)) => bad(ui, e),
                 None => {}
             }

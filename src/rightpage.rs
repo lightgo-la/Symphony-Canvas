@@ -651,6 +651,7 @@ impl App {
         let mut heights: Vec<(usize, f32)> = Vec::new();
         let mut target_listed = false;
         let mut write_on: Option<(usize, bool)> = None;
+        let mut put_back: Option<usize> = None;
         let mut zoom_to: Option<usize> = None;
         egui::ScrollArea::vertical()
             .id_salt("results-panel-scroll")
@@ -662,10 +663,7 @@ impl App {
                     .iter()
                     .filter(|n| match filter {
                         ResultsFilter::All => true,
-                        ResultsFilter::Failed => matches!(
-                            outcome(lang, &n.output),
-                            Outcome::Error | Outcome::NotRun(_)
-                        ),
+                        ResultsFilter::Failed => crate::cards::went_wrong(lang, n),
                         ResultsFilter::Running => self.pending.contains_key(&n.id),
                     })
                     .filter(|n| search.as_ref().is_none_or(|(_, ids)| ids.contains(&n.id)))
@@ -752,6 +750,10 @@ impl App {
                             {
                                 write_on = Some((node.id, on));
                             }
+                            crate::checked::notice_row(ui, lang, node, busy || waiting);
+                            if crate::checked::tidied_row(ui, lang, node, busy || waiting) {
+                                put_back = Some(node.id);
+                            }
                             // The picked node's row comes into view.
                             if self.scroll_results_to == Some(node.id) {
                                 row.response.scroll_to_me(Some(egui::Align::TOP));
@@ -812,6 +814,9 @@ impl App {
                     heights.push((node.id, (ui.cursor().min.y - top).max(1.0)));
                 }
             });
+        if let Some(id) = put_back {
+            self.put_back_whole(id);
+        }
         match write_on {
             Some((id, true)) => self.write_on(id),
             Some((id, false)) => self.stop_write_on(id),
@@ -981,7 +986,7 @@ impl App {
                         self.live_ai.open_window();
                     }
                 }
-                self.render_away(ui);
+
                 let changes = self.nodes.iter().any(crate::liveground::may_have_changes);
                 let mut kinds = vec![
                     crate::liveai::Kind::Report,

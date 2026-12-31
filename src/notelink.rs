@@ -16,9 +16,9 @@ use std::sync::Arc;
 /// far past any node's (`store` brings larger ones near).
 const NOTE_LINK: usize = usize::MAX / 2;
 
-/// The largest text file a drop makes a note of, in characters.
-const MAX_NOTE_CHARS: usize = 50_000;
-/// The largest spreadsheet a drop reads there and then, to see whether it fits a table.
+/// The largest spreadsheet a drop reads there and then to make a table of; a larger one goes
+/// to a data analysis node, which reads it on a thread. The canvas menu's "table from a file"
+/// takes a larger one too.
 const MAX_TABLE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Note `id` as a link source.
@@ -37,8 +37,9 @@ pub struct NoteFeed {
     pub id: usize,
     /// What the node calls it: "Table 2".
     pub title: String,
-    /// Its words (a table as Markdown); empty for a picture.
-    pub text: String,
+    /// Its words (a table as Markdown); empty for a picture. Shared: a big table's were
+    /// copied every frame.
+    pub text: Arc<String>,
     /// A picture's file; empty when it was not kept.
     pub image: Option<String>,
 }
@@ -55,16 +56,16 @@ impl NoteFeed {
             "메모지"
         };
         let text = match &note.table {
-            _ if note.is_image() => String::new(),
+            _ if note.is_image() => Arc::default(),
             Some(tb) if note.is_table() => {
                 let blank = tb.rows.iter().flatten().all(|c| c.trim().is_empty());
                 if blank {
-                    String::new()
+                    Arc::default()
                 } else {
-                    markdown_of(note.id, tb)
+                    markdown_of(note.id, tb, lang)
                 }
             }
-            _ => note.text.clone(),
+            _ => Arc::new(note.text.clone()),
         };
         NoteFeed {
             id: note.id,
@@ -77,23 +78,23 @@ impl NoteFeed {
 
 /// A table as Markdown, made again only when the table changed: asked for every frame and
 /// for each node that starts, a big one took 1.4 ms each time.
-fn markdown_of(id: usize, table: &crate::node::NoteTable) -> String {
-    type Made = std::collections::HashMap<usize, (crate::node::NoteTable, String)>;
+fn markdown_of(id: usize, table: &crate::node::SharedTable, lang: Lang) -> Arc<String> {
+    type Made = std::collections::HashMap<(usize, Lang), (crate::node::SharedTable, Arc<String>)>;
     thread_local! {
         static MADE: std::cell::RefCell<Made> = Default::default();
     }
     MADE.with_borrow_mut(|made| {
-        if let Some((of, text)) = made.get(&id)
+        if let Some((of, text)) = made.get(&(id, lang))
             && of == table
         {
-            return text.clone();
+            return Arc::clone(text);
         }
         // Tables of canvases long closed do not stay.
         if made.len() >= 64 {
             made.clear();
         }
-        let text = table.to_markdown();
-        made.insert(id, (table.clone(), text.clone()));
+        let text = Arc::new(table.with_total(lang).to_markdown());
+        made.insert((id, lang), (table.clone(), Arc::clone(&text)));
         text
     })
 }
@@ -135,7 +136,7 @@ impl PromptNode {
             .filter(|f| !f.text.trim().is_empty())
             .map(|f| crate::exec::InputDoc {
                 title: f.title.clone(),
-                text: f.text.clone(),
+                text: f.text.to_string(),
             })
     }
 
@@ -230,8 +231,8 @@ impl App {
         })
     }
 
-    /// A spreadsheet file dropped on the empty canvas as a table, when all of it fits one;
-    /// false for one too large, or of several sheets or tables (those are analyzed instead).
+    /// A spreadsheet file dropped on the empty canvas as a table; false for one too large to
+    /// read at once, or of several sheets or tables (those are analyzed instead).
     pub(crate) fn drop_as_table(&mut self, path: &str, at: Option<[f32; 2]>) -> bool {
         let file = std::path::Path::new(path);
         let lower = path.to_lowercase();
@@ -248,17 +249,10 @@ impl App {
                 return false;
             }
         }
-        let Ok((rows, 1)) = crate::tables::read_table_file(file) else {
+        if !crate::tables::read_table_file(file).is_ok_and(|read| read.tables == 1) {
             return false;
-        };
-        let fits = rows.len() <= crate::node::TABLE_MAX_ROWS
-            && rows.iter().all(|r| {
-                r.len() <= crate::node::TABLE_MAX_COLS
-                    && r.iter()
-                        .all(|c| c.chars().count() <= crate::node::TABLE_CELL_MAX)
-            });
-        let name = crate::attach::file_name(path);
-        fits && self.add_table_from_rows(rows, at, &name).is_some()
+        }
+        self.import_table_file(file, at).is_some()
     }
 
     /// A text or document file dropped on the canvas: onto a node that takes files it is
@@ -278,13 +272,7 @@ impl App {
             let limit = crate::attach::max_bytes(&path);
             crate::attach::read_capped(std::path::Path::new(&path), limit)
                 .and_then(|b| crate::attach::text_of(&path, &b))
-                .and_then(|text| {
-                    if text.chars().count() > MAX_NOTE_CHARS {
-                        Err("파일이 너무 큽니다".to_string())
-                    } else {
-                        Ok(text.replace("\r\n", "\n"))
-                    }
-                })
+                .map(|text| text.replace("\r\n", "\n"))
         };
         if cfg!(test) {
             self.note_from_file(&name, read(), at);
@@ -313,6 +301,11 @@ impl App {
                 if let Some(n) = self.notes.iter_mut().find(|n| n.id == id) {
                     n.text = text;
                     n.size = [320.0, 220.0];
+                    // Written in Markdown, it is shown so.
+                    let lower = name.to_lowercase();
+                    if lower.ends_with(".md") || lower.ends_with(".markdown") {
+                        n.markdown = Some(true);
+                    }
                 }
                 self.note_focus = None;
                 self.status =

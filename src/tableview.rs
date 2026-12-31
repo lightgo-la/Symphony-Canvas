@@ -1,18 +1,23 @@
 //! A table note on the canvas: its cells drawn, picked and typed in, its edges and its menu.
 //! What the menu does to the table is in `tables`.
 
+use std::ops::Range;
+use std::rc::Rc;
+
 use eframe::egui::{self, Color32, Id, Sense};
 
 use crate::app::App;
 use crate::cards::{CARD_BG_PRESETS, LeftDrag as _, menu_check, menu_item};
 use crate::filedialog::FileFor;
 use crate::i18n::{Lang, t};
-use crate::node::{CellAlign, MemoStyle, NoteTable, short_title};
+use crate::node::{
+    CellAlign, CellMerge, MemoStyle, NoteTable, SharedTable, TextAlign, short_title,
+};
 use crate::state::TableSel;
 use crate::theme::*;
 
 /// What a table note's menu picked (its cell menu and its header's).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TablePick {
     Op(crate::state::TableOp),
     /// The row down (true) or up, the column right (true) or left.
@@ -34,6 +39,10 @@ pub(crate) enum TablePick {
     /// Largest first (true) or smallest first.
     Sort(bool),
     Filter,
+    /// One value of the column more or less among those shown.
+    FilterValue(String),
+    /// All of them, or none.
+    FilterAll(bool),
     Unfilter,
     Header,
     Wrap,
@@ -85,11 +94,13 @@ pub(crate) struct TableMenuInfo {
     value: String,
     /// The one card selected: the table can go into its prompt.
     card: Option<String>,
+    /// Shared, not copied: its column's values are listed when that menu is opened.
+    table: crate::node::SharedTable,
 }
 
 impl TableMenuInfo {
     pub(crate) fn of(
-        t: &crate::node::NoteTable,
+        t: &crate::node::SharedTable,
         cell: [usize; 2],
         picked: Option<[usize; 4]>,
         card: Option<String>,
@@ -99,6 +110,7 @@ impl TableMenuInfo {
         let picked = picked
             .filter(|p| cell[0] >= p[0] && cell[0] <= p[2] && cell[1] >= p[1] && cell[1] <= p[3]);
         TableMenuInfo {
+            table: t.clone(),
             rows,
             cols,
             cell,
@@ -120,8 +132,15 @@ impl TableMenuInfo {
             side: {
                 let side = t.side_of(cell[0], cell[1]);
                 let [r0, c0, r1, c1] = picked.unwrap_or([cell[0], cell[1], cell[0], cell[1]]);
-                let one = (r0..=r1)
-                    .all(|r| (c0..=c1).all(|c| t.covered(r, c) || t.side_of(r, c) == side));
+                // With no cell on a side of its own the columns say it all: asked cell by
+                // cell, a big table picked whole held its menu up.
+                let one = if t.sides.is_empty() && t.merges.is_empty() {
+                    (c0..=c1).all(|c| t.col_align(c) == side)
+                } else {
+                    let joined = t.merge_map();
+                    (r0..=r1)
+                        .all(|r| (c0..=c1).all(|c| joined.covered(r, c) || t.side_of(r, c) == side))
+                };
                 one.then_some(side)
             },
             value: t
@@ -143,12 +162,11 @@ impl TableMenuInfo {
 
 /// A table note's menu items.
 pub(crate) fn table_menu(ui: &mut egui::Ui, lang: Lang, info: &TableMenuInfo) -> Option<TablePick> {
-    use crate::node::{CellAlign, TABLE_MAX_COLS, TABLE_MAX_ROWS, TableTotal};
+    use crate::node::{CellAlign, TableTotal};
     use crate::state::TableOp as O;
     let mut pick = None;
     let (n_rows, n_cols) = info.counts();
     let (rows, cols) = (info.rows, info.cols);
-    let (more_rows, more_cols) = (rows < TABLE_MAX_ROWS, cols < TABLE_MAX_COLS);
     let many = |one: &'static str, several: &'static str, n: usize| {
         if n > 1 {
             t(lang, several).replace("{n}", &n.to_string())
@@ -159,17 +177,9 @@ pub(crate) fn table_menu(ui: &mut egui::Ui, lang: Lang, info: &TableMenuInfo) ->
     // First what is done to the cells picked: where their words sit, and joining them.
     ui.horizontal(|ui| {
         ui.label(subtle(t(lang, "칸 맞춤")));
-        for (name, a) in [
-            ("왼쪽", CellAlign::Left),
-            ("가운데", CellAlign::Center),
-            ("오른쪽", CellAlign::Right),
-            ("자동 (숫자는 오른쪽)", CellAlign::Auto),
-        ] {
-            let name = format!("{}: {}", t(lang, "칸 맞춤"), t(lang, name));
-            if side_button(ui, &name, a, info.side == Some(a)).clicked() {
-                pick = Some(TablePick::Side(a));
-                ui.close();
-            }
+        if let Some(a) = cell_side_buttons(ui, lang, info.side) {
+            pick = Some(TablePick::Side(a));
+            ui.close();
         }
     });
     let several = n_rows * n_cols > 1;
@@ -211,37 +221,23 @@ pub(crate) fn table_menu(ui: &mut egui::Ui, lang: Lang, info: &TableMenuInfo) ->
         ui.label(subtle(t(lang, "오른쪽 버튼으로 칸을 끌어도 고릅니다")));
     });
     ui.separator();
-    for (enabled, one, several, n, op) in [
+    for (one, several, n, op) in [
+        ("위에 행 추가", "위에 행 {n}개 추가", n_rows, O::RowAbove),
         (
-            more_rows,
-            "위에 행 추가",
-            "위에 행 {n}개 추가",
-            n_rows,
-            O::RowAbove,
-        ),
-        (
-            more_rows,
             "아래에 행 추가",
             "아래에 행 {n}개 추가",
             n_rows,
             O::RowBelow,
         ),
+        ("왼쪽에 열 추가", "왼쪽에 열 {n}개 추가", n_cols, O::ColLeft),
         (
-            more_cols,
-            "왼쪽에 열 추가",
-            "왼쪽에 열 {n}개 추가",
-            n_cols,
-            O::ColLeft,
-        ),
-        (
-            more_cols,
             "오른쪽에 열 추가",
             "오른쪽에 열 {n}개 추가",
             n_cols,
             O::ColRight,
         ),
     ] {
-        if menu_item(ui, enabled, many(one, several, n), "") {
+        if menu_item(ui, true, many(one, several, n), "") {
             pick = Some(TablePick::Op(op));
         }
     }
@@ -347,6 +343,15 @@ pub(crate) fn table_menu(ui: &mut egui::Ui, lang: Lang, info: &TableMenuInfo) ->
         if menu_item(ui, on_body && !info.joins_rows, label, "") {
             pick = Some(TablePick::Filter);
         }
+        ui.add_enabled_ui(!info.joins_rows, |ui| {
+            // Several are ticked one after another: the list stays.
+            let stays = egui::containers::menu::MenuConfig::new()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            let values = t(lang, "여러 값으로 거르기");
+            egui::containers::menu::SubMenuButton::new(values)
+                .config(stays)
+                .ui(ui, |ui| pick = value_ticks(ui, lang, info).or(pick.take()));
+        });
         if menu_item(ui, info.filtered, t(lang, "거르기 해제"), "") {
             pick = Some(TablePick::Unfilter);
         }
@@ -425,6 +430,74 @@ pub(crate) fn table_menu(ui: &mut egui::Ui, lang: Lang, info: &TableMenuInfo) ->
     pick
 }
 
+/// The most values of a column listed to tick.
+const MOST_VALUES: usize = 200;
+
+/// The values of the column the menu was opened on, each to tick: the rows of those are shown.
+fn value_ticks(ui: &mut egui::Ui, lang: Lang, info: &TableMenuInfo) -> Option<TablePick> {
+    let mut pick = None;
+    let col = info.cell[1];
+    let (values, more) = info.table.column_values(col, MOST_VALUES);
+    let filter = info.table.filter.as_ref().filter(|f| f.col == col);
+    ui.horizontal(|ui| {
+        for (key, on) in [("모두 켜기", true), ("모두 끄기", false)] {
+            if ui.small_button(t(lang, key)).clicked() {
+                pick = Some(TablePick::FilterAll(on));
+            }
+        }
+    });
+    egui::ScrollArea::vertical()
+        .max_height(280.0)
+        .show(ui, |ui| {
+            for value in values {
+                let mut on = filter.is_none_or(|f| f.values.contains(value));
+                let mut words = one_line(value, 40);
+                if words.is_empty() {
+                    words = t(lang, "(빈 칸)").to_string();
+                }
+                if ui.checkbox(&mut on, words).changed() {
+                    pick = Some(TablePick::FilterValue(value.to_string()));
+                }
+            }
+        });
+    if more {
+        ui.label(subtle(
+            t(lang, "값이 많아 {n}개까지만 보입니다").replace("{n}", &MOST_VALUES.to_string()),
+        ));
+    }
+    pick
+}
+
+fn one_line(text: &str, most: usize) -> String {
+    let line = text.trim().lines().next().unwrap_or_default();
+    let mut words: String = line.chars().take(most).collect();
+    if words.len() < text.trim().len() {
+        words.push('…');
+    }
+    words
+}
+
+/// Where the words of a table's cells sit, on `now` (None: on several). The side clicked.
+pub(crate) fn cell_side_buttons(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    now: Option<CellAlign>,
+) -> Option<CellAlign> {
+    let mut used = None;
+    for (name, side) in [
+        ("왼쪽", CellAlign::Left),
+        ("가운데", CellAlign::Center),
+        ("오른쪽", CellAlign::Right),
+        ("자동 (숫자는 오른쪽)", CellAlign::Auto),
+    ] {
+        let name = format!("{}: {}", t(lang, "칸 맞춤"), t(lang, name));
+        if side_button(ui, &name, side, now == Some(side)).clicked() {
+            used = Some(side);
+        }
+    }
+    used
+}
+
 /// A button with the lines of a paragraph set to that side (`Auto`: an "A" for automatic).
 pub(crate) fn side_button(
     ui: &mut egui::Ui,
@@ -482,6 +555,38 @@ fn take_key(i: &mut egui::InputState, mods: egui::Modifiers, key: egui::Key) -> 
     at.is_some()
 }
 
+/// The start of `text` that can reach across `width` in letters `px` high, and whether some
+/// was left out. The narrowest letters are over a tenth of their height wide: words past it
+/// are out of sight, and a cell of a million letters is not laid out for them.
+fn within(text: &str, width: f32, px: f32) -> (&str, bool) {
+    let most = (width / (px * 0.1).max(0.1)) as usize + 64;
+    match text.char_indices().nth(most) {
+        Some((end, _)) => (&text[..end], true),
+        None => (text, false),
+    }
+}
+
+/// About how wide `line` is, in hundredths of its letters' height: enough to tell the longest
+/// lines of a column without laying all of them out. No further than `most`.
+pub(crate) fn about_wide(line: &str, most: u32) -> u32 {
+    let mut wide = 0;
+    for c in line.chars() {
+        wide += match c {
+            'i' | 'j' | 'l' | 'f' | 't' | 'I' | ' ' | '.' | ',' | ':' | ';' | '|' | '!' | '\'' => {
+                30
+            }
+            'm' | 'w' | 'M' | 'W' | '@' | '%' => 90,
+            'a'..='z' | '0'..='9' => 56,
+            c if c.is_ascii() => 66,
+            _ => 100,
+        };
+        if wide >= most {
+            break;
+        }
+    }
+    wide
+}
+
 /// A cell's words in `inner`, placed by `align`: each line cut at the cell's edge with "…",
 /// or with `wrap` carried on to the next line, the lines that do not fit left off. True when
 /// some of the words could not be shown.
@@ -504,16 +609,25 @@ fn paint_cell_text(
         CellAlign::Center => egui::Align::Center,
         _ => egui::Align::LEFT,
     };
+    let row_h = ui.fonts_mut(|f| f.row_height(&format.font_id)).max(1.0);
+    let fits = ((inner.height() / row_h).floor() as usize).max(1);
+    let mut elided = false;
     let galleys: Vec<std::sync::Arc<egui::Galley>> = if wrap {
-        let row_h = ui.fonts_mut(|f| f.row_height(&format.font_id)).max(1.0);
+        let (text, cut) = within(text, width * fits as f32, format.font_id.size);
+        elided = cut;
         let mut job = crate::memofont::memo_job(text, format.clone(), width);
-        job.wrap.max_rows = ((inner.height() / row_h).floor() as usize).max(1);
+        job.wrap.max_rows = fits;
         job.wrap.overflow_character = Some('…');
         job.halign = halign;
         vec![ui.fonts_mut(|f| f.layout_job(job))]
     } else {
+        // The lines past the cell's height are not laid out; two more keep the words at its
+        // top, as all of them would.
         text.split('\n')
+            .take(fits + 2)
             .map(|line| {
+                let (line, cut) = within(line, width, format.font_id.size);
+                elided |= cut;
                 let mut job = crate::memofont::memo_job(line, format.clone(), width);
                 // One line, cut at the cell's edge: laid out in full, a 2,000-character cell
                 // made 1.7 million vertices, and a cut word read as another ("수량" as "수링").
@@ -532,7 +646,6 @@ fn paint_cell_text(
         CellAlign::Center => inner.center().x,
         _ => inner.min.x,
     };
-    let mut elided = false;
     for (i, g) in galleys.iter().enumerate() {
         elided |= g.elided;
         if i > 0 && y + g.size().y > inner.max.y + 1.0 {
@@ -633,18 +746,190 @@ fn cell_above(
     Some(table.anchor(row, c))
 }
 
+/// What drawing needs of a table, worked out once for each state of it: over the rows of a
+/// big one, every frame spent more on this than on drawing.
+pub(crate) struct TableFacts {
+    /// The table it is of (`SharedTable::mark`).
+    of: std::sync::Weak<NoteTable>,
+    /// The rows a filter leaves.
+    shown: Vec<usize>,
+    /// Where each of them starts, in parts of the height all rows have, and where the last
+    /// one ends. Rows a filter hides take none, and the rows under them move up.
+    starts: Vec<f64>,
+    col_shares: Vec<f32>,
+}
+
+/// The total row's words, by column.
+type SumWords = Vec<Option<String>>;
+
+/// A table's total row. Of a big table it is worked out beside the window (2.6 million cells
+/// took two seconds, at every letter typed), and what was last worked out is shown meanwhile.
+struct Sums {
+    words: Rc<SumWords>,
+    kind: crate::node::TableTotal,
+    /// The table they are of.
+    of: std::sync::Weak<NoteTable>,
+    coming: Option<ComingSums>,
+}
+
+struct ComingSums {
+    of: std::sync::Weak<NoteTable>,
+    from: std::sync::mpsc::Receiver<SumWords>,
+}
+
+impl Sums {
+    /// Tables of no more cells than this are summed up at once.
+    const AT_ONCE: usize = 20_000;
+
+    /// Brings `sums` up to `table`, as far as they are known.
+    fn follow(sums: &mut Option<Sums>, ctx: &egui::Context, table: &SharedTable) {
+        let Some(kind) = table.total else {
+            *sums = None;
+            return;
+        };
+        let cols = table.cols();
+        if sums
+            .as_ref()
+            .is_some_and(|s| s.kind != kind || s.words.len() != cols)
+        {
+            *sums = None;
+        }
+        if sums.as_ref().is_some_and(|s| table.is_marked(&s.of)) {
+            return;
+        }
+        let now = |table: &NoteTable| Sums {
+            words: Rc::new(table.totals().unwrap_or_default()),
+            kind,
+            of: std::sync::Weak::new(),
+            coming: None,
+        };
+        if table.rows.len() * cols <= Self::AT_ONCE {
+            *sums = Some(Sums {
+                of: table.mark(),
+                ..now(table)
+            });
+            return;
+        }
+        let s = sums.get_or_insert_with(|| Sums {
+            words: Rc::new(vec![Some("…".to_string()); cols]),
+            kind,
+            of: std::sync::Weak::new(),
+            coming: None,
+        });
+        if let Some(coming) = &s.coming {
+            match coming.from.try_recv() {
+                Ok(words) => {
+                    s.words = Rc::new(words);
+                    s.of = coming.of.clone();
+                    s.coming = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => s.coming = None,
+            }
+        }
+        // Changed while it was worked out, or not begun yet: once more, one at a time.
+        if s.coming.is_none() && !table.is_marked(&s.of) {
+            let (send, from) = std::sync::mpsc::channel();
+            let (its, ctx) = (table.clone(), ctx.clone());
+            let begun = crate::aside::spawn("table-totals", move || {
+                let _ = send.send(its.totals().unwrap_or_default());
+                ctx.request_repaint();
+            });
+            if begun {
+                s.coming = Some(ComingSums {
+                    of: table.mark(),
+                    from,
+                });
+            } else {
+                *s = Sums {
+                    of: table.mark(),
+                    ..now(table)
+                };
+            }
+        }
+    }
+}
+
+/// What is kept of a table note from frame to frame.
+struct KeptTable {
+    facts: Rc<TableFacts>,
+    sums: Option<Sums>,
+}
+
+thread_local! {
+    static KEPT: std::cell::RefCell<std::collections::HashMap<usize, KeptTable>> =
+        Default::default();
+}
+
+/// The total row of note `id`'s table, when it is known as the table is now.
+fn known_sums(id: usize, table: &SharedTable) -> Option<Rc<SumWords>> {
+    KEPT.with_borrow(|kept| {
+        let sums = kept.get(&id)?.sums.as_ref()?;
+        (table.is_marked(&sums.of) && Some(sums.kind) == table.total)
+            .then(|| Rc::clone(&sums.words))
+    })
+}
+
+impl TableFacts {
+    fn of(table: &SharedTable) -> TableFacts {
+        let shown = table.shown_rows();
+        let shares = table.row_shares();
+        let mut starts = Vec::with_capacity(shown.len() + 1);
+        let mut at = 0.0_f64;
+        starts.push(at);
+        for &r in &shown {
+            at += f64::from(shares[r]);
+            starts.push(at);
+        }
+        TableFacts {
+            of: table.mark(),
+            shown,
+            starts,
+            col_shares: table.shares(),
+        }
+    }
+
+    /// The facts of note `id`'s table, kept from the last frame while it is the same, and its
+    /// total row.
+    fn kept(
+        ctx: &egui::Context,
+        id: usize,
+        table: &SharedTable,
+    ) -> (Rc<TableFacts>, Option<Rc<SumWords>>) {
+        KEPT.with_borrow_mut(|kept| {
+            // Tables of canvases long closed do not stay.
+            if kept.len() >= 256 && !kept.contains_key(&id) {
+                kept.clear();
+            }
+            let its = kept.entry(id).or_insert_with(|| KeptTable {
+                facts: Rc::new(TableFacts::of(table)),
+                sums: None,
+            });
+            if !table.is_marked(&its.facts.of) {
+                its.facts = Rc::new(TableFacts::of(table));
+            }
+            Sums::follow(&mut its.sums, ctx, table);
+            let sums = its.sums.as_ref().map(|s| Rc::clone(&s.words));
+            (Rc::clone(&its.facts), sums)
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most cells a table drawn had in sight since a test set this to 0.
+    pub(crate) static MOST_SEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where a table note's cells are on the screen.
 struct Grid<'a> {
     table: &'a NoteTable,
+    shared: &'a SharedTable,
+    facts: Rc<TableFacts>,
+    sums: Option<Rc<SumWords>>,
     body: egui::Rect,
     rows: usize,
     cols: usize,
-    /// The rows a filter leaves.
-    shown: Vec<usize>,
-    /// Each shown row's top. Rows a filter hides have none, and the rows under them move
-    /// up: they keep their own height.
-    tops: Vec<Option<f32>>,
-    heights: Vec<f32>,
     /// The columns' edges, the table's own two with them.
     xs: Vec<f32>,
     rows_end: f32,
@@ -652,54 +937,184 @@ struct Grid<'a> {
     foot_h: f32,
     /// The height all rows share out, without the total row's.
     data_px: f32,
-    row_shares: Vec<f32>,
-    col_shares: Vec<f32>,
+    /// The rows (by their place among those shown) and the columns in sight: only they are
+    /// drawn and asked about, however many there are.
+    seen: Range<usize>,
+    seen_cols: Range<usize>,
+    /// The joined cells that reach into them.
+    near: Vec<CellMerge>,
+    /// Where the header row is shown while its own place is above the view: its top and end.
+    pinned: Option<(f32, f32)>,
 }
 
 impl<'a> Grid<'a> {
-    fn new(table: &'a NoteTable, body: egui::Rect) -> Self {
+    fn new(
+        shared: &'a SharedTable,
+        (facts, sums): (Rc<TableFacts>, Option<Rc<SumWords>>),
+        body: egui::Rect,
+        clip: egui::Rect,
+    ) -> Self {
+        let table: &NoteTable = shared;
         let (rows, cols) = (table.rows.len(), table.cols());
-        let shown = table.shown_rows();
         let total_row = table.total.is_some();
         // The rows' height; a total row under them is one average row more.
         let data_px = body.height() * rows as f32 / (rows + usize::from(total_row)) as f32;
-        let row_shares = table.row_shares();
-        let heights: Vec<f32> = row_shares.iter().map(|s| s * data_px).collect();
-        let mut tops: Vec<Option<f32>> = vec![None; rows];
-        let mut y = body.min.y;
-        for &r in &shown {
-            tops[r] = Some(y);
-            y += heights[r];
-        }
         let foot_h = if total_row {
             data_px / rows as f32
         } else {
             0.0
         };
-        let col_shares = table.shares();
         let mut xs = Vec::with_capacity(cols + 1);
-        let mut x = body.min.x;
-        xs.push(x);
-        for s in &col_shares {
-            x += s * body.width();
-            xs.push(x);
+        let mut x = f64::from(body.min.x);
+        xs.push(body.min.x);
+        for s in &facts.col_shares {
+            x += f64::from(*s) * f64::from(body.width());
+            xs.push(x as f32);
         }
         xs[cols] = body.max.x;
-        Grid {
+        let mut g = Grid {
             table,
+            shared,
+            facts,
+            sums,
             body,
             rows,
             cols,
-            shown,
-            tops,
-            heights,
             xs,
-            rows_end: y,
+            rows_end: 0.0,
             foot_h,
             data_px,
-            row_shares,
-            col_shares,
+            seen: 0..0,
+            seen_cols: 0..0,
+            near: Vec::new(),
+            pinned: None,
+        };
+        let shown = g.facts.shown.len();
+        g.rows_end = g.y(shown);
+        // `clip` in sight: from the first row that ends in it to the last that starts in it.
+        let from = g.facts.starts[1..].partition_point(|s| g.y_of(*s) < clip.min.y);
+        let to = g.facts.starts[..shown].partition_point(|s| g.y_of(*s) <= clip.max.y);
+        g.seen = from.min(to)..to;
+        let from = g.xs[1..].partition_point(|x| *x < clip.min.x);
+        let to = g.xs[..cols].partition_point(|x| *x <= clip.max.x);
+        g.seen_cols = from.min(to)..to;
+        if let (Some(&first), Some(&last)) = (
+            g.facts.shown.get(g.seen.start),
+            g.facts.shown[..g.seen.end].last(),
+        ) {
+            let cols = g.seen_cols.clone();
+            let into = |m: &CellMerge| {
+                m.r <= last && m.r + m.rows > first && m.c < cols.end && m.c + m.cols > cols.start
+            };
+            g.near = table.merges.iter().copied().filter(into).collect();
         }
+        #[cfg(test)]
+        MOST_SEEN.set(MOST_SEEN.get().max(g.seen.len() * g.seen_cols.len()));
+        g
+    }
+
+    /// Keeps the header row at the top of `clip` while the rows under it are read.
+    fn pin_header(&mut self, clip: egui::Rect) {
+        let joined = || self.table.merges.iter().any(|m| m.r == 0 && m.rows > 1);
+        if !self.table.header || self.shown().len() < 2 || joined() {
+            return;
+        }
+        let high = self.y(1) - self.y(0);
+        let top = clip.min.y;
+        // Not where it would take most of the view, nor under the last row's end.
+        if self.y(0) < top - 0.5 && high <= clip.height() * 0.4 && self.rows_end > top + high * 1.5
+        {
+            self.pinned = Some((top, top + high));
+        }
+    }
+
+    /// Whether the header kept in sight is at `p`.
+    fn on_pinned(&self, p: egui::Pos2) -> bool {
+        self.pinned
+            .is_some_and(|(top, end)| p.y >= top && p.y < end)
+    }
+
+    /// The header's cells in sight where it is kept: their columns and places.
+    fn pinned_cells(&self) -> Vec<(usize, egui::Rect)> {
+        let Some((top, end)) = self.pinned else {
+            return Vec::new();
+        };
+        let mut cells: Vec<(usize, egui::Rect)> = Vec::new();
+        for c in self.seen_cols.clone() {
+            let (c, wide) = self.table.merge_at(0, c).map_or((c, 1), |m| (m.c, m.cols));
+            if cells.last().is_none_or(|(last, _)| *last != c) {
+                let x = egui::Rangef::new(self.xs[c], self.xs[c + wide]);
+                cells.push((c, egui::Rect::from_x_y_ranges(x, top..=end)));
+            }
+        }
+        cells
+    }
+
+    /// Where a part of the rows' height is: added up in f64, or the rows far down a long
+    /// table stood unevenly.
+    fn y_of(&self, part: f64) -> f32 {
+        (f64::from(self.body.min.y) + part * f64::from(self.data_px)) as f32
+    }
+
+    /// Where the `at`th row shown starts.
+    fn y(&self, at: usize) -> f32 {
+        self.y_of(self.facts.starts[at])
+    }
+
+    /// Row `r`'s place among those shown.
+    fn place(&self, r: usize) -> Option<usize> {
+        if self.facts.shown.len() == self.rows {
+            (r < self.rows).then_some(r)
+        } else {
+            self.facts.shown.binary_search(&r).ok()
+        }
+    }
+
+    /// The rows shown.
+    fn shown(&self) -> &[usize] {
+        &self.facts.shown
+    }
+
+    /// The rows in sight.
+    fn seen_rows(&self) -> &[usize] {
+        &self.facts.shown[self.seen.clone()]
+    }
+
+    /// Whether cell (`r`, `c`) is in a row and a column in sight.
+    fn sees(&self, r: usize, c: usize) -> bool {
+        self.seen_cols.contains(&c) && self.place(r).is_some_and(|k| self.seen.contains(&k))
+    }
+
+    /// The cells in sight that hold words of their own: those of the rows and columns in
+    /// sight, and the joined ones that reach into them from outside.
+    fn seen_cells(&self) -> impl Iterator<Item = [usize; 2]> + '_ {
+        let inside = self
+            .seen_rows()
+            .iter()
+            .flat_map(|&r| self.seen_cols.clone().map(move |c| [r, c]))
+            .filter(|&[r, c]| self.merge_at(r, c).is_none_or(|m| (m.r, m.c) == (r, c)));
+        let from_outside = self
+            .near
+            .iter()
+            .map(|m| [m.r, m.c])
+            .filter(|&[r, c]| !self.sees(r, c));
+        inside.chain(from_outside)
+    }
+
+    /// The joined cells cell (`r`, `c`) is part of. In sight, only the ones there are looked
+    /// through.
+    fn merge_at(&self, r: usize, c: usize) -> Option<CellMerge> {
+        if self.table.merges.is_empty() {
+            return None;
+        }
+        let near = self.near.iter().copied().find(|m| m.contains(r, c));
+        near.or_else(|| {
+            if self.sees(r, c) {
+                None
+            } else {
+                self.table.merge_at(r, c)
+            }
+        })
     }
 
     /// The rows shown and the total row under them.
@@ -710,21 +1125,21 @@ impl<'a> Grid<'a> {
         )
     }
 
-    fn top(&self, r: usize) -> f32 {
-        self.tops[r].unwrap_or(self.body.min.y)
+    fn height(&self, r: usize) -> f32 {
+        self.place(r).map_or(0.0, |k| self.y(k + 1) - self.y(k))
     }
 
     fn cell_rect(&self, r: usize, c: usize) -> Option<egui::Rect> {
-        let top = self.tops.get(r).copied().flatten()?;
+        let k = self.place(r)?;
         Some(egui::Rect::from_min_max(
-            egui::pos2(self.xs[c], top),
-            egui::pos2(self.xs[c + 1], top + self.heights[r]),
+            egui::pos2(self.xs[c], self.y(k)),
+            egui::pos2(self.xs[c + 1], self.y(k + 1)),
         ))
     }
 
     /// A cell with the cells joined to it.
     fn span_rect(&self, r: usize, c: usize) -> Option<egui::Rect> {
-        match self.table.merge_at(r, c) {
+        match self.merge_at(r, c) {
             Some(m) => {
                 let a = self.cell_rect(m.r, m.c)?;
                 let b = self.cell_rect(m.r + m.rows - 1, m.c + m.cols - 1)?;
@@ -739,23 +1154,23 @@ impl<'a> Grid<'a> {
         if !self.body.contains(p) || p.y >= self.rows_end {
             return None;
         }
-        let r = self
-            .shown
-            .iter()
-            .copied()
-            .find(|&r| self.tops[r].is_some_and(|top| p.y < top + self.heights[r]))
-            .or(self.shown.last().copied())?;
-        let c = self.xs[1..]
-            .iter()
-            .position(|edge| p.x < *edge)
-            .unwrap_or(self.cols - 1);
-        Some(self.table.anchor(r, c))
+        let last = self.shown().len().checked_sub(1)?;
+        let k = self.facts.starts[1..].partition_point(|s| self.y_of(*s) <= p.y);
+        let r = if self.on_pinned(p) {
+            0
+        } else {
+            self.shown()[k.min(last)]
+        };
+        let c = self.xs[1..].partition_point(|edge| *edge <= p.x);
+        Some(self.table.anchor(r, c.min(self.cols - 1)))
     }
 
     /// The cell at `p`, or the nearest one to it outside the cells.
     fn cell_near(&self, p: egui::Pos2) -> Option<[usize; 2]> {
         let (x0, x1) = (self.body.min.x, self.body.max.x);
-        let (y0, y1) = (self.body.min.y, self.rows_end.min(self.body.max.y));
+        // Not the header kept over the rows: a drag up to it took all the rows out of sight.
+        let y0 = self.pinned.map_or(self.body.min.y, |(_, end)| end);
+        let y1 = self.rows_end.min(self.body.max.y);
         self.cell_at(egui::pos2(
             p.x.max(x0).min(x1 - 0.1),
             p.y.max(y0).min(y1 - 0.1),
@@ -769,18 +1184,24 @@ impl<'a> Grid<'a> {
     fn col_edge(&self, p: egui::Pos2) -> Option<usize> {
         // Never more than a quarter of the column: zoomed out, one is a few pixels.
         let reach = |i: usize| EDGE_NEAR.min((self.xs[i] - self.xs[i - 1]) * 0.25);
-        (1..=self.cols)
+        (self.seen_cols.start.max(1)..=self.seen_cols.end)
             .find(|&i| (p.x - self.xs[i]).abs() <= reach(i))
             .map(|i| i - 1)
     }
 
     /// The row whose lower edge `p` is on.
     fn row_edge(&self, p: egui::Pos2) -> Option<usize> {
-        self.shown.iter().copied().find(|&r| {
-            self.tops[r].is_some_and(|top| {
-                (p.y - (top + self.heights[r])).abs() <= EDGE_NEAR.min(self.heights[r] * 0.25)
+        if self.on_pinned(p) {
+            return None;
+        }
+        // The row over the first in sight too: its lower edge is at the top of the view.
+        let from = self.seen.start.saturating_sub(1);
+        (from..self.seen.end)
+            .find(|&k| {
+                let (top, end) = (self.y(k), self.y(k + 1));
+                (p.y - end).abs() <= EDGE_NEAR.min((end - top) * 0.25)
             })
-        })
+            .map(|k| self.shown()[k])
     }
 }
 
@@ -788,6 +1209,9 @@ impl<'a> Grid<'a> {
 fn pick_drag_id(id: usize) -> Id {
     Id::unique(("note-table-pick", id))
 }
+
+/// The most lines of a column laid out to fit it to its words.
+const FIT_MEASURED: usize = 200;
 
 /// How near an edge a double click is on it.
 const EDGE_NEAR: f32 = 4.0;
@@ -807,18 +1231,22 @@ struct Paper {
     /// The header row: halfway between the paper and its lines; the total row a little.
     head: Color32,
     foot: Color32,
-    /// The cells' own colours.
-    own: std::rc::Rc<crate::node::FillMap>,
+    /// The colours of the cells in sight that have their own.
+    own: Rc<crate::node::FillMap>,
 }
 
 impl Paper {
-    fn new(fill: Color32, edge: Color32, table: &NoteTable) -> Self {
+    fn new(fill: Color32, edge: Color32, g: &Grid<'_>) -> Self {
+        let outside: std::collections::HashSet<(usize, usize)> =
+            g.near.iter().map(|m| (m.r, m.c)).collect();
+        let wanted =
+            |r, c| g.sees(r, c) || outside.contains(&(r, c)) || r == 0 && g.pinned.is_some();
         Paper {
             fill,
             edge,
             head: mix(fill, edge, 0.5),
             foot: mix(fill, edge, 0.3),
-            own: std::rc::Rc::new(table.fill_map()),
+            own: Rc::new(g.table.fill_map(wanted)),
         }
     }
 
@@ -843,7 +1271,7 @@ struct Words {
     body: egui::TextFormat,
     head: egui::TextFormat,
     foot: egui::TextFormat,
-    own: std::rc::Rc<crate::node::FillMap>,
+    own: Rc<crate::node::FillMap>,
 }
 
 impl Words {
@@ -911,20 +1339,47 @@ fn paint_lines(p: &egui::Painter, g: &Grid<'_>, paper: &Paper, ui_z: f32) {
     {
         p.rect_filled(a.union(b), 0.0, paper.head);
     }
-    for f in &table.fills {
-        if let Some(rect) = g.span_rect(f.r, f.c)
-            && rect.intersects(p.clip_rect())
-        {
-            p.rect_filled(rect, 0.0, rgb(f.rgb));
+    if !table.fills.is_empty() {
+        // Rows thinner than a pixel: one of those on the same pixel stands for them.
+        let high = (g.y(g.seen.end) - g.y(g.seen.start)) / g.seen.len().max(1) as f32;
+        let step = (1.0 / high.max(1e-3)).ceil() as usize;
+        for k in g.seen.clone().step_by(step.max(1)) {
+            let r = g.shown()[k];
+            let (top, end) = (g.y(k), g.y((k + step).min(g.seen.end)));
+            // Cells of one colour side by side are one piece.
+            let mut run: Option<(egui::Rect, [u8; 3])> = None;
+            for c in g.seen_cols.clone() {
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2(g.xs[c], top),
+                    egui::pos2(g.xs[c + 1], end),
+                );
+                let own = paper.own.get(r, c).map(|rgb| (rgb, rect));
+                match (&mut run, own) {
+                    (Some((all, of)), Some((rgb, rect))) if *of == rgb => *all = all.union(rect),
+                    (_, own) => {
+                        if let Some((all, of)) = run.take() {
+                            p.rect_filled(all, 0.0, rgb(of));
+                        }
+                        run = own.map(|(rgb, rect)| (rect, rgb));
+                    }
+                }
+            }
+            if let Some((all, of)) = run {
+                p.rect_filled(all, 0.0, rgb(of));
+            }
         }
     }
     let line = egui::Stroke::new(1.0_f32, paper.edge);
-    for &r in g.shown.iter().skip(1) {
-        let y = g.top(r);
-        p.line_segment(
-            [egui::pos2(g.body.min.x, y), egui::pos2(g.body.max.x, y)],
-            line,
-        );
+    // Lines closer than this run into one grey: zoomed far out they are left off.
+    let apart = |from: f32, to: f32, n: usize| n > 0 && (to - from) / n as f32 >= 2.0;
+    if apart(g.y(g.seen.start), g.y(g.seen.end), g.seen.len()) {
+        for k in g.seen.start.max(1)..g.seen.end {
+            let y = g.y(k);
+            p.line_segment(
+                [egui::pos2(g.body.min.x, y), egui::pos2(g.body.max.x, y)],
+                line,
+            );
+        }
     }
     if table.total.is_some() {
         let foot = egui::Rect::from_min_max(
@@ -943,17 +1398,20 @@ fn paint_lines(p: &egui::Painter, g: &Grid<'_>, paper: &Paper, ui_z: f32) {
             );
         }
     }
-    for &x in &g.xs[1..g.cols] {
-        p.line_segment(
-            [
-                egui::pos2(x, g.body.min.y),
-                egui::pos2(x, g.rows_end + g.foot_h),
-            ],
-            line,
-        );
+    let cols = g.seen_cols.clone();
+    if apart(g.xs[cols.start], g.xs[cols.end], cols.len()) {
+        for &x in &g.xs[cols.start.max(1)..cols.end.max(1)] {
+            p.line_segment(
+                [
+                    egui::pos2(x, g.body.min.y),
+                    egui::pos2(x, g.rows_end + g.foot_h),
+                ],
+                line,
+            );
+        }
     }
     // Joined cells are one cell: the lines inside them are covered.
-    for m in &table.merges {
+    for m in &g.near {
         if let Some(rect) = g.span_rect(m.r, m.c) {
             p.rect_filled(rect.shrink(0.5), 0.0, paper.of(table, m.r, m.c));
         }
@@ -961,20 +1419,80 @@ fn paint_lines(p: &egui::Painter, g: &Grid<'_>, paper: &Paper, ui_z: f32) {
     p.rect_stroke(g.all(), 0.0, line, egui::StrokeKind::Inside);
     // The column a filter is on: a small funnel in its header.
     if let Some(f) = &table.filter
-        && let Some(head) = g.cell_rect(g.shown.first().copied().unwrap_or(0), f.col)
+        && let Some(head) = g.cell_rect(g.shown().first().copied().unwrap_or(0), f.col)
     {
-        let s = (5.0 * ui_z).max(3.0);
-        let tip = egui::pos2(head.max.x - s * 1.6, head.center().y + s * 0.6);
-        p.add(egui::Shape::convex_polygon(
-            vec![
-                egui::pos2(tip.x - s, tip.y - s * 1.2),
-                egui::pos2(tip.x + s, tip.y - s * 1.2),
-                tip,
-            ],
-            BLUE,
-            egui::Stroke::NONE,
-        ));
+        paint_funnel(p, head, ui_z);
     }
+}
+
+fn paint_funnel(p: &egui::Painter, head: egui::Rect, ui_z: f32) {
+    let s = (5.0 * ui_z).max(3.0);
+    let tip = egui::pos2(head.max.x - s * 1.6, head.center().y + s * 0.6);
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(tip.x - s, tip.y - s * 1.2),
+            egui::pos2(tip.x + s, tip.y - s * 1.2),
+            tip,
+        ],
+        BLUE,
+        egui::Stroke::NONE,
+    ));
+}
+
+/// The header row over the rows read under it. Gives back the cells whose words did not fit.
+fn paint_pinned(
+    ui: &egui::Ui,
+    g: &Grid<'_>,
+    words: &Words,
+    paper: &Paper,
+    clip: egui::Rect,
+) -> Vec<(egui::Rect, [usize; 2])> {
+    let Some((top, end)) = g.pinned else {
+        return Vec::new();
+    };
+    let table = g.table;
+    let whole = egui::Rect::from_x_y_ranges(g.body.x_range(), top..=end);
+    let p = ui
+        .painter()
+        .with_clip_rect(whole.expand(1.0).intersect(clip));
+    let line = egui::Stroke::new(1.0_f32, paper.edge);
+    p.rect_filled(whole, 0.0, paper.head);
+    let mut cut_cells = Vec::new();
+    for (c, rect) in g.pinned_cells() {
+        if let Some(own) = paper.own.get(0, c) {
+            p.rect_filled(rect, 0.0, rgb(own));
+        }
+        if c > 0 {
+            p.vline(rect.min.x, rect.y_range(), line);
+        }
+        let text = &table.rows[0][c];
+        let inner = p.with_clip_rect(rect.shrink(1.0).intersect(clip));
+        if !text.is_empty()
+            && paint_cell_text(
+                ui,
+                &inner,
+                text,
+                &words.of(table, 0, c),
+                rect.shrink2(egui::vec2(words.inset, 1.0)),
+                table.align(0, c, text),
+                table.wrap,
+                true,
+                words.font.size,
+            )
+        {
+            cut_cells.push((rect, [0, c]));
+        }
+        if table.filter.as_ref().is_some_and(|f| f.col == c) {
+            paint_funnel(&p, rect, words.z);
+        }
+    }
+    p.rect_stroke(whole, 0.0, line, egui::StrokeKind::Inside);
+    p.hline(
+        whole.x_range(),
+        end - 0.5,
+        egui::Stroke::new(2.0_f32, paper.edge),
+    );
+    cut_cells
 }
 
 /// The cells' words. Gives back the cells whose words did not all fit, for the tooltip.
@@ -984,45 +1502,36 @@ fn paint_words(
     words: &Words,
     clip: egui::Rect,
     editing: Option<[usize; 2]>,
-) -> Vec<(egui::Rect, String)> {
+) -> Vec<(egui::Rect, [usize; 2])> {
     let table = g.table;
     let mut cut_cells = Vec::new();
-    let tall = |r: usize| table.merges.iter().any(|m| m.r == r && m.rows > 1);
-    for &r in &g.shown {
-        let top = g.top(r);
-        if top > clip.max.y || (top + g.heights[r] < clip.min.y && !tall(r)) {
+    for [r, c] in g.seen_cells() {
+        let text = &table.rows[r][c];
+        if text.is_empty() || editing == Some([r, c]) {
             continue;
         }
-        for (c, text) in table.rows[r].iter().enumerate() {
-            if text.is_empty() || editing == Some([r, c]) || table.covered(r, c) {
-                continue;
-            }
-            let Some(rect) = g.span_rect(r, c) else {
-                continue;
-            };
-            if !rect.intersects(clip) {
-                continue;
-            }
-            let head = table.is_head(r);
-            let f = words.of(table, r, c);
-            let p = ui
-                .painter()
-                .with_clip_rect(rect.shrink(1.0).intersect(clip));
-            let inner = rect.shrink2(egui::vec2(words.inset, 1.0));
-            // The header row stands out; a bold table is bold throughout.
-            if paint_cell_text(
-                ui,
-                &p,
-                text,
-                &f,
-                inner,
-                table.align(r, c, text),
-                table.wrap,
-                head || words.style.bold,
-                words.font.size,
-            ) {
-                cut_cells.push((rect, text.clone()));
-            }
+        let Some(rect) = g.span_rect(r, c).filter(|rect| rect.intersects(clip)) else {
+            continue;
+        };
+        let head = table.is_head(r);
+        let f = words.of(table, r, c);
+        let p = ui
+            .painter()
+            .with_clip_rect(rect.shrink(1.0).intersect(clip));
+        let inner = rect.shrink2(egui::vec2(words.inset, 1.0));
+        // The header row stands out; a bold table is bold throughout.
+        if paint_cell_text(
+            ui,
+            &p,
+            text,
+            &f,
+            inner,
+            table.align(r, c, text),
+            table.wrap,
+            head || words.style.bold,
+            words.font.size,
+        ) {
+            cut_cells.push((rect, [r, c]));
         }
     }
     cut_cells
@@ -1031,7 +1540,7 @@ fn paint_words(
 /// The total row's words.
 fn paint_totals(ui: &egui::Ui, lang: Lang, g: &Grid<'_>, words: &Words, clip: egui::Rect) {
     let table = g.table;
-    if let Some(sums) = table.totals() {
+    if let Some(sums) = &g.sums {
         let label = t(
             lang,
             if table.total == Some(crate::node::TableTotal::Average) {
@@ -1041,14 +1550,22 @@ fn paint_totals(ui: &egui::Ui, lang: Lang, g: &Grid<'_>, words: &Words, clip: eg
             },
         );
         for (c, sum) in sums.iter().enumerate() {
+            if !g.seen_cols.contains(&c) {
+                continue;
+            }
             let rect = egui::Rect::from_min_max(
                 egui::pos2(g.xs[c], g.rows_end),
                 egui::pos2(g.xs[c + 1], g.rows_end + g.foot_h),
             );
-            let (text, align) = match sum {
+            // On the column's side, as the cells over it.
+            let (text, auto) = match sum {
                 Some(v) => (v.as_str(), CellAlign::Right),
                 None if c == 0 => (label, CellAlign::Left),
                 None => continue,
+            };
+            let align = match table.col_align(c) {
+                CellAlign::Auto => auto,
+                set => set,
             };
             let p = ui
                 .painter()
@@ -1070,7 +1587,7 @@ fn paint_totals(ui: &egui::Ui, lang: Lang, g: &Grid<'_>, words: &Words, clip: eg
 
 /// How many rows the filter hides, said under the ones it leaves.
 fn paint_hidden(ui: &egui::Ui, lang: Lang, g: &Grid<'_>, words: &Words, clip: egui::Rect) {
-    let hidden = g.rows - g.shown.len();
+    let hidden = g.rows - g.shown().len();
     let px = words.font.size;
     if hidden > 0 && g.all().max.y + px < g.body.max.y {
         // One line, ended with "…" where a narrow table cuts it.
@@ -1110,30 +1627,31 @@ fn paint_picked(painter: &egui::Painter, g: &Grid<'_>, [r0, c0, r1, c1]: [usize;
 }
 
 /// For a screen reader: the painted words are no widgets, so each cell in view is told as a
-/// cell of its row and column (only built while one is listening).
+/// cell of its row and column (only built while one is listening). Zoomed far out over a big
+/// table, the first few thousand of them.
 fn tell_cells(ctx: &egui::Context, id: usize, g: &Grid<'_>, clip: egui::Rect) {
-    for &r in &g.shown {
-        for c in 0..g.cols {
-            if g.table.covered(r, c) {
-                continue;
-            }
-            let Some(rect) = g.span_rect(r, c).filter(|rc| rc.intersects(clip)) else {
-                continue;
-            };
-            let text = &g.table.rows[r][c];
-            ctx.accesskit_node_builder(Id::unique(("note-cell-a11y", id, r, c)), |node| {
-                node.set_role(egui::accesskit::Role::Cell);
-                node.set_label(text.as_str());
-                node.set_row_index(r);
-                node.set_column_index(c);
-                node.set_bounds(egui::accesskit::Rect {
-                    x0: rect.min.x.into(),
-                    y0: rect.min.y.into(),
-                    x1: rect.max.x.into(),
-                    y1: rect.max.y.into(),
-                });
+    let pinned = g.pinned_cells();
+    let under = g.seen_cells().filter(|[r, _]| pinned.is_empty() || *r > 0);
+    let heads = pinned.iter().map(|(c, _)| [0, *c]);
+    for [r, c] in heads.chain(under).take(5_000) {
+        let kept = pinned.iter().find(|(at, _)| r == 0 && *at == c);
+        let rect = kept.map(|(_, rect)| *rect).or_else(|| g.span_rect(r, c));
+        let Some(rect) = rect.filter(|rc| rc.intersects(clip)) else {
+            continue;
+        };
+        let text = &g.table.rows[r][c];
+        ctx.accesskit_node_builder(Id::unique(("note-cell-a11y", id, r, c)), |node| {
+            node.set_role(egui::accesskit::Role::Cell);
+            node.set_label(text.as_str());
+            node.set_row_index(r);
+            node.set_column_index(c);
+            node.set_bounds(egui::accesskit::Rect {
+                x0: rect.min.x.into(),
+                y0: rect.min.y.into(),
+                x1: rect.max.x.into(),
+                y1: rect.max.y.into(),
             });
-        }
+        });
     }
 }
 
@@ -1154,34 +1672,44 @@ fn cell_keys(ctx: &egui::Context, g: &Grid<'_>, [r, c]: [usize; 2], cell_id: Id)
         (true, true)
     };
     let filtered = g.table.filter.is_some();
+    let of_lines = lines || g.table.wrap;
     ctx.input_mut(|i| {
-        // A range copied from a spreadsheet fills the cells from here, not this one.
+        // A range copied from a spreadsheet fills the cells from here, not this one. One cell
+        // of it, which comes with a line break of its own, goes in where the cursor is, as
+        // words do: it took the place of what was typed there.
         if let Some(at) = i
             .events
             .iter()
             .position(|e| matches!(e, egui::Event::Paste(s) if s.contains(['\t', '\n', '\r'])))
             && let egui::Event::Paste(s) = i.events.remove(at)
         {
-            k.paste = Some(s);
+            let one = match crate::node::parse_tsv(&s).as_slice() {
+                [row] if row.len() == 1 => Some(crate::node::clean_cell(&row[0])),
+                _ => None,
+            };
+            match one.filter(|cell| of_lines || !cell.contains('\n')) {
+                Some(cell) => i.events.insert(at, egui::Event::Paste(cell)),
+                None => k.paste = Some(s),
+            }
         }
         let none = egui::Modifiers::NONE;
         if take_key(i, egui::Modifiers::SHIFT, egui::Key::Tab) {
-            k.go = cell_before(g.table, &g.shown, r, c);
+            k.go = cell_before(g.table, g.shown(), r, c);
         } else if take_key(i, none, egui::Key::Tab) {
-            k.go = cell_after(g.table, &g.shown, r, c);
+            k.go = cell_after(g.table, g.shown(), r, c);
             // Past the last cell, as in a word processor: a new row.
             k.grow = k.go.is_none() && !filtered;
         } else if take_key(i, egui::Modifiers::ALT, egui::Key::Enter) {
             k.new_line = true;
         } else if take_key(i, egui::Modifiers::SHIFT, egui::Key::Enter) {
-            k.go = cell_above(g.table, &g.shown, r, c);
+            k.go = cell_above(g.table, g.shown(), r, c);
         } else if take_key(i, none, egui::Key::Enter) {
-            k.go = cell_below(g.table, &g.shown, r, c);
+            k.go = cell_below(g.table, g.shown(), r, c);
             k.finish = k.go.is_none();
         } else if first_line && take_key(i, none, egui::Key::ArrowUp) {
-            k.go = cell_above(g.table, &g.shown, r, c);
+            k.go = cell_above(g.table, g.shown(), r, c);
         } else if last_line && take_key(i, none, egui::Key::ArrowDown) {
-            k.go = cell_below(g.table, &g.shown, r, c);
+            k.go = cell_below(g.table, g.shown(), r, c);
         }
     });
     k
@@ -1221,13 +1749,42 @@ impl App {
             self.fit_table_rows(ui.ctx(), id, None, false, false);
             ui.ctx().request_repaint();
         }
+        // The one row typed in: all of a big table's took their time at every letter.
+        for (tid, r) in std::mem::take(&mut self.table_fit_row) {
+            if tid == id {
+                self.fit_table_rows(ui.ctx(), id, Some(r), false, false);
+                ui.ctx().request_repaint();
+            } else {
+                self.table_fit_row.push((tid, r));
+            }
+        }
+        // The row typed in stays in sight whatever its cell says by now, until it is left. One
+        // that was out of sight already is not brought back.
+        let typed = self.note_cell.filter(|c| c.0 == id).map(|c| c.1);
+        let shown = |r: &usize| (self.notes[idx].table.as_ref()).is_some_and(|t| t.shows_row(*r));
+        let typed = typed.filter(shown);
+        let filter = |n: &crate::node::CanvasNote| Some(n.table.as_ref()?.filter.as_ref()?.typed);
+        if filter(&self.notes[idx]).is_some_and(|was| was != typed)
+            && let Some(f) = (self.notes[idx].table.as_mut()).and_then(|t| t.filter.as_mut())
+        {
+            f.typed = typed;
+        }
+        // Shared, not copied; while it is held, what is written to the note's makes a new one.
         let Some(table) = self.notes[idx].table.clone() else {
             return out;
         };
         if table.rows.is_empty() || table.cols() == 0 || body.width() < 2.0 || body.height() < 2.0 {
             return out;
         }
-        let g = Grid::new(&table, body);
+        let facts = TableFacts::kept(ui.ctx(), id, &table);
+        let mut g = Grid::new(&table, facts, body, clip);
+        // Not over the header itself while it is typed in, nor in a picture of the canvas.
+        let on_head = self
+            .note_cell
+            .is_some_and(|(cid, r, _)| (cid, r) == (id, 0));
+        if z >= crate::node::LAYOUT_ZOOM_FLOOR && !on_head && !self.shooting {
+            g.pin_header(clip);
+        }
         let at = Place {
             idx,
             id,
@@ -1239,7 +1796,7 @@ impl App {
         // in; joined cells may have covered it.
         if let Some((cid, r, c)) = self.note_cell
             && cid == id
-            && (r >= g.rows || c >= g.cols || g.tops[r].is_none() || g.table.covered(r, c))
+            && (c >= g.cols || g.place(r).is_none() || g.table.covered(r, c))
         {
             self.note_cell = None;
         }
@@ -1256,7 +1813,7 @@ impl App {
             .note_cell
             .filter(|(cid, ..)| *cid == id)
             .map(|(_, r, c)| [r, c]);
-        let paper = Paper::new(fill, edge, g.table);
+        let paper = Paper::new(fill, edge, &g);
         let painter = ui
             .painter()
             .with_clip_rect(g.all().expand(1.0).intersect(clip));
@@ -1272,10 +1829,23 @@ impl App {
         if let Some(range) = picked_cells.filter(|_| !self.shooting) {
             paint_picked(&painter, &g, range);
         }
+        cut_cells.extend(paint_pinned(ui, &g, &words, &paper, clip));
+        // What of the rows is under the header kept in sight is not to be seen or grabbed.
+        let under = match g.pinned {
+            Some((_, end)) => {
+                let below = |r: egui::Rect| r.with_min_y(r.min.y.max(end));
+                Place {
+                    clip: below(clip),
+                    hit: below(hit),
+                    ..at
+                }
+            }
+            None => at,
+        };
         tell_cells(ui.ctx(), id, &g, clip);
         let mut did = self.table_pointer(ui, at, &g, editing, picked_cells, &cut_cells, &mut out);
         self.table_col_edges(ui, at, &g, &mut did);
-        self.table_row_edges(ui, at, &g, &mut did);
+        self.table_row_edges(ui, under, &g, &mut did);
         if let Some(c) = did.fit_col {
             self.fit_table_cols(ui.ctx(), id, Some(c), true);
         }
@@ -1283,7 +1853,7 @@ impl App {
             self.fit_table_rows(ui.ctx(), id, Some(r), true, true);
         }
         if let Some(cell) = editing.filter(|_| at.shows_text()) {
-            self.table_cell(ui, at, &g, cell, &words, &paper, did.cell);
+            self.table_cell(ui, under, &g, cell, &words, &paper, did.cell);
         } else if let Some(to) = did.cell {
             self.pick_cell(ui.ctx(), id, to);
         }
@@ -1305,7 +1875,7 @@ impl App {
             z: ui_z,
             font,
             style,
-            own: std::rc::Rc::clone(&paper.own),
+            own: Rc::clone(&paper.own),
         }
     }
 
@@ -1319,7 +1889,7 @@ impl App {
         g: &Grid<'_>,
         editing: Option<[usize; 2]>,
         picked_cells: Option<[usize; 4]>,
-        cut_cells: &[(egui::Rect, String)],
+        cut_cells: &[(egui::Rect, [usize; 2])],
         out: &mut TableOut,
     ) -> Pressed {
         let lang = self.config.lang;
@@ -1341,8 +1911,10 @@ impl App {
         });
         // A cell's words that did not fit: all of them, under the pointer.
         if let Some(p) = body_resp.hover_pos()
-            && let Some((_, text)) = cut_cells.iter().find(|(r, _)| r.contains(p))
+            && let Some((_, [r, c])) = (cut_cells.iter())
+                .find(|(rect, [r, _])| rect.contains(p) && (*r == 0 || !g.on_pinned(p)))
         {
+            let text = &g.table.rows[*r][*c];
             body_resp =
                 body_resp.on_hover_text_at_pointer(text.chars().take(600).collect::<String>());
         }
@@ -1423,20 +1995,23 @@ impl App {
                 if self.table_sel.is_some_and(|s| s.id == id) {
                     self.table_sel = None;
                 }
-                let on_edge = body_resp
-                    .interact_pointer_pos()
-                    .is_some_and(|p| g.col_edge(p).is_some() || g.row_edge(p).is_some());
-                if !on_edge {
+                // The header kept in sight is no place to type in: its own is out of view.
+                let elsewhere = body_resp.interact_pointer_pos().is_some_and(|p| {
+                    g.col_edge(p).is_some() || g.row_edge(p).is_some() || g.on_pinned(p)
+                });
+                if !elsewhere {
                     did.cell = Some(cell);
                 }
             }
         }
-        // A press elsewhere lets the cells picked go (not one in this table's menu).
+        // A press elsewhere lets the cells picked go (not one in this table's menu, nor on the
+        // bar over it, whose buttons are about them).
         if picking.is_none()
             && self.table_sel.is_some_and(|s| s.id == id)
             && ui.input(|i| i.pointer.primary_pressed())
             && !body_resp.contains_pointer()
             && !egui::Popup::is_any_open(ui.ctx())
+            && !(ui.ctx().pointer_interact_pos()).is_some_and(|p| self.on_note_bar(ui.ctx(), id, p))
         {
             self.table_sel = None;
         }
@@ -1484,7 +2059,7 @@ impl App {
                     .ctx()
                     .data(|d| d.get_temp::<[usize; 2]>(menu_key))
                     .unwrap_or([0, 0]);
-                let info = TableMenuInfo::of(g.table, cell, picked_now, card.clone());
+                let info = TableMenuInfo::of(g.shared, cell, picked_now, card.clone());
                 // Longer than a low window, it scrolls: its last rows were out of reach.
                 let high = (ui.ctx().content_rect().height() - 24.0).max(80.0);
                 let pick = egui::ScrollArea::vertical()
@@ -1504,7 +2079,12 @@ impl App {
     /// The columns' edges, over the cells.
     fn table_col_edges(&mut self, ui: &egui::Ui, at: Place, g: &Grid<'_>, did: &mut Pressed) {
         // Column edges, over the cells: dragged, the columns on both sides share the room.
-        for i in 1..g.cols {
+        // Those in sight, and the one being dragged wherever it is.
+        let held_key = Id::unique(("note-col-edge-held", at.id));
+        let held = ui.ctx().data(|d| d.get_temp::<usize>(held_key));
+        let seen = g.seen_cols.start.max(1)..(g.seen_cols.end + 1).min(g.cols);
+        let away = held.filter(|i| !seen.contains(i) && (1..g.cols).contains(i));
+        for i in seen.chain(away) {
             let x = g.xs[i];
             let grip = egui::Rect::from_min_max(
                 egui::pos2(x - 3.0, g.body.min.y),
@@ -1525,14 +2105,16 @@ impl App {
             }
             if er.left_drag_started() {
                 self.push_undo_gesture();
+                ui.ctx().data_mut(|d| d.insert_temp(held_key, i));
             }
+            let shares = &g.facts.col_shares;
             if er.left_dragged() && er.drag_delta().x != 0.0 {
-                let (a, b) = (g.col_shares[i - 1], g.col_shares[i]);
+                let (a, b) = (shares[i - 1], shares[i]);
                 let least = (crate::node::TABLE_COL_MIN * at.z / g.body.width())
                     .min(a)
                     .min(b);
                 let d = (er.drag_delta().x / g.body.width()).clamp(least - a, b - least);
-                let mut widths = g.col_shares.clone();
+                let mut widths = shares.clone();
                 widths[i - 1] = a + d;
                 widths[i] = b - d;
                 if let Some(t) = self.notes[at.idx].table.as_mut() {
@@ -1540,8 +2122,11 @@ impl App {
                 }
                 self.dirty = true;
             }
-            if er.left_drag_stopped() && g.table.wrap {
-                self.table_fit.push(at.id);
+            if er.left_drag_stopped() {
+                ui.ctx().data_mut(|d| d.remove::<usize>(held_key));
+                if g.table.wrap {
+                    self.table_fit.push(at.id);
+                }
             }
         }
     }
@@ -1552,20 +2137,24 @@ impl App {
         // line of its words.
         let row_least =
             crate::node::table_row_min(crate::tables::text_px(&self.notes[at.idx])) * at.z;
-        for pair in g.shown.windows(2) {
-            let (r, next) = (pair[0], pair[1]);
-            let joined_over = g
-                .table
-                .merges
-                .iter()
-                .any(|m| m.r <= r && m.r + m.rows > next);
+        // Those in sight (the edge at the top of the view with them), and the one dragged.
+        let held_key = Id::unique(("note-row-edge-held", at.id));
+        let held = ui.ctx().data(|d| d.get_temp::<usize>(held_key));
+        let last = g.shown().len().saturating_sub(1);
+        let seen = g.seen.start.saturating_sub(1)..g.seen.end.min(last);
+        let away = held
+            .and_then(|r| g.place(r))
+            .filter(|k| !seen.contains(k) && *k < last);
+        for k in seen.chain(away) {
+            let (r, next) = (g.shown()[k], g.shown()[k + 1]);
+            let joined_over = g.near.iter().any(|m| m.r <= r && m.r + m.rows > next);
             // Zoomed out (rows a few pixels high), the grips would cover the cells and take
             // the click that types in one: the lens, at a readable size, has them.
-            let roomy = at.shows_text() && g.heights[r] >= 12.0 && g.heights[next] >= 12.0;
+            let roomy = at.shows_text() && g.height(r) >= 12.0 && g.height(next) >= 12.0;
             if next != r + 1 || joined_over || !roomy {
                 continue;
             }
-            let y = g.top(r) + g.heights[r];
+            let y = g.y(k + 1);
             let grip = egui::Rect::from_min_max(
                 egui::pos2(g.body.min.x, y - 3.0),
                 egui::pos2(g.body.max.x, y + 3.0),
@@ -1583,12 +2172,16 @@ impl App {
             }
             if er.left_drag_started() {
                 self.push_undo_gesture();
+                ui.ctx().data_mut(|d| d.insert_temp(held_key, r));
+            }
+            if er.left_drag_stopped() {
+                ui.ctx().data_mut(|d| d.remove::<usize>(held_key));
             }
             if er.left_dragged() && er.drag_delta().y != 0.0 {
-                let (a, b) = (g.row_shares[r], g.row_shares[next]);
+                let mut hs = g.table.row_shares();
+                let (a, b) = (hs[r], hs[next]);
                 let least = (row_least / g.data_px).min(a).min(b);
                 let d = (er.drag_delta().y / g.data_px).clamp(least - a, b - least);
-                let mut hs = g.row_shares.clone();
                 hs[r] = a + d;
                 hs[next] = b - d;
                 if let Some(t) = self.notes[at.idx].table.as_mut() {
@@ -1625,7 +2218,7 @@ impl App {
             state.store(ui.ctx(), cell_id);
         }
         let focused = ui.ctx().memory(|m| m.has_focus(cell_id));
-        let now = g.table.rows[r][c].clone();
+        let now = &g.table.rows[r][c];
         let lines = now.contains('\n');
         let mut k = if focused {
             cell_keys(ui.ctx(), g, [r, c], cell_id)
@@ -1643,39 +2236,47 @@ impl App {
         let f = words.of(g.table, r, c);
         let ink = f.color;
         let wrap = g.table.wrap;
+        let (align, side) = match g.table.align(r, c, now) {
+            CellAlign::Right => (egui::Align2::RIGHT_CENTER, TextAlign::Right),
+            CellAlign::Center => (egui::Align2::CENTER_CENTER, TextAlign::Center),
+            _ => (egui::Align2::LEFT_CENTER, TextAlign::Left),
+        };
+        // The box moves its words as one piece: of several lines each is on its side by the
+        // layout, or the shorter ones left it for as long as they were typed in.
+        let side = if wrap || lines { side } else { TextAlign::Left };
         let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
             let width = if wrap { width } else { f32::INFINITY };
-            let job = crate::memofont::memo_job(text.as_str(), f.clone(), width);
+            let job = crate::memofont::aligned_job(text.as_str(), f.clone(), width, side, true);
             ui.fonts_mut(|fonts| fonts.layout_job(job))
         };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell));
         child.set_clip_rect(cell.intersect(at.clip).intersect(at.hit));
         child.visuals_mut().text_cursor.stroke.color = ink;
-        let align = match g.table.align(r, c, &now) {
-            CellAlign::Right => egui::Align2::RIGHT_CENTER,
-            CellAlign::Center => egui::Align2::CENTER_CENTER,
-            _ => egui::Align2::LEFT_CENTER,
-        };
+        // As in a memo (`compose_on_side`).
+        child.visuals_mut().ime_composition.legacy_visuals |= !side.is_left();
         let resp = {
-            let Some(text) = self.notes[at.idx]
+            // Typed in a copy, put back when it changed: lent to the box itself, the table
+            // was another one every frame and all that is worked out from it made anew.
+            let Some(was) = self.notes[at.idx]
                 .table
-                .as_mut()
-                .and_then(|t| t.rows.get_mut(r))
-                .and_then(|row| row.get_mut(c))
+                .as_ref()
+                .and_then(|t| t.rows.get(r)?.get(c))
             else {
                 return;
             };
+            let mut text = was.clone();
             // One line scrolls sideways to keep the cursor in sight; several lines (or
             // words wrapped in the cell) are a box of lines. Same id: the cursor carries
             // over when a line break turns one into the other.
             let edit = if wrap || text.contains('\n') {
-                egui::TextEdit::multiline(text)
+                egui::TextEdit::multiline(&mut text)
                     .return_key(None)
                     .desired_rows(1)
             } else {
-                egui::TextEdit::singleline(text)
+                egui::TextEdit::singleline(&mut text)
             };
-            edit.id(cell_id)
+            let resp = edit
+                .id(cell_id)
                 .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(
                     words.inset.round().clamp(0.0, 40.0) as i8,
                     0,
@@ -1683,7 +2284,6 @@ impl App {
                 .font(words.font.clone())
                 .text_color(ink)
                 .layouter(&mut layouter)
-                .char_limit(crate::node::TABLE_CELL_MAX)
                 // Tab and the up and down arrows move between cells; Esc stops typing.
                 .event_filter(egui::EventFilter {
                     tab: true,
@@ -1695,7 +2295,13 @@ impl App {
                 .desired_width(cell.width())
                 .min_size(cell.size())
                 .show(&mut child)
-                .response
+                .response;
+            if text != *was
+                && let Some(t) = self.notes[at.idx].table.as_mut()
+            {
+                t.rows[r][c] = text;
+            }
+            resp
         };
         ui.painter().with_clip_rect(at.clip).rect_stroke(
             cell,
@@ -1728,10 +2334,24 @@ impl App {
             ui.ctx().memory_mut(|m| m.surrender_focus(cell_id));
             return;
         }
-        if std::mem::take(&mut self.note_cell_focus) {
+        let asked = std::mem::take(&mut self.note_cell_focus);
+        if asked {
             resp.request_focus();
         }
-        let mut arm = resp.gained_focus();
+        // A press on the bar or for the header's menu takes the keyboard for something about
+        // this cell: it stays the one worked in until a press elsewhere, Esc, or the bar goes.
+        let waited = self.note_cell_waits && !resp.has_focus();
+        if resp.gained_focus()
+            || self.note_bar != Some(at.id)
+            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.note_cell_waits = false;
+        } else if ui.input(|i| i.pointer.any_pressed()) {
+            self.note_cell_waits = self.press_for_cell(ui.ctx(), at, g, waited);
+        }
+        // Asked for on the bar, the keyboard had not left yet: what is typed next is a step of
+        // its own all the same.
+        let mut arm = asked || resp.gained_focus();
         if arm && std::mem::take(&mut self.table_typed) {
             arm = false;
         }
@@ -1740,13 +2360,15 @@ impl App {
             self.dirty = true;
             // A cell of several lines, or words wrapped, may need its row higher.
             if wrap || lines {
-                self.table_fit.push(at.id);
+                self.table_fit_row.push((at.id, r));
             }
         }
         // Not from `focused`: as a click elsewhere ends, the cell still had the keyboard at
         // the frame's start, and the bar the press had put away came back.
         if resp.has_focus() {
             self.note_bar = Some(at.id);
+            let memo = crate::memofont::MemoTarget::Note(at.id);
+            crate::memofont::keep_selection(ui, memo, &resp);
         }
         if let Some(text) = k.paste.take() {
             self.table_cell_paste(ui.ctx(), at, [r, c], cell_id, &text);
@@ -1761,10 +2383,20 @@ impl App {
         }
         if let Some(to) = k.go.or(picked) {
             self.pick_cell(ui.ctx(), at.id, to);
+            if k.go.is_some() {
+                self.follow_cell(at.id, to);
+            }
         } else if k.finish {
+            // The cell stays the one worked in, as after Esc: with none, what the bar did next
+            // was done to the whole table.
             self.note_cell = None;
+            self.table_sel = Some(TableSel {
+                id: at.id,
+                a: [r, c],
+                b: [r, c],
+            });
             ui.ctx().memory_mut(|m| m.surrender_focus(cell_id));
-        } else if resp.lost_focus() && !k.grow {
+        } else if (resp.lost_focus() || waited) && !self.note_cell_waits && !k.grow {
             self.note_cell = None;
             // Esc leaves the cell picked: Delete then empties it, Ctrl+C copies it.
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1775,6 +2407,26 @@ impl App {
                 });
             }
         }
+    }
+
+    /// Whether this frame's press leaves the cell typed in the one worked in, though its box
+    /// loses the keyboard: on the note's bar, or by the right button on its header, it is for
+    /// what is done to the cell next. `waited`: an earlier one did, and a list or a menu that
+    /// is open may have this one.
+    fn press_for_cell(&self, ctx: &egui::Context, at: Place, g: &Grid<'_>, waited: bool) -> bool {
+        let (press, right) = ctx.input(|i| {
+            let p = &i.pointer;
+            let right = p.button_pressed(egui::PointerButton::Secondary);
+            (p.press_origin().or(p.interact_pos()), right)
+        });
+        let Some(press) = press else {
+            return false;
+        };
+        let (_, note) = self.note_on_screen(&self.notes[at.idx]);
+        let on_header = note.contains(press) && press.y < g.body.min.y;
+        self.on_note_bar(ctx, at.id, press)
+            || right && on_header
+            || waited && egui::Popup::is_any_open(ctx)
     }
 
     /// Alt+Enter: a line break in the cell, where the cursor is.
@@ -1791,7 +2443,6 @@ impl App {
             .as_mut()
             .and_then(|t| t.rows.get_mut(r))
             .and_then(|row| row.get_mut(c))
-            && text.chars().count() < crate::node::TABLE_CELL_MAX
         {
             let len = text.chars().count();
             let range = state
@@ -1813,7 +2464,7 @@ impl App {
             state.store(ctx, cell_id);
             self.settle_text_undo(false, true);
             self.dirty = true;
-            self.table_fit.push(at.id);
+            self.table_fit_row.push((at.id, r));
         }
     }
 
@@ -1866,8 +2517,9 @@ impl App {
             .map(|n| n.title.clone())
     }
 
-    /// Does what a table menu picked, on the cell it was opened on (from the header: the cell
-    /// being typed in, else the last cell), or on the cells picked when it was opened on them.
+    /// Does what a table menu picked, on the cell it was opened on (from the header: the cells
+    /// picked or the one typed in, else the last cell), or on the cells picked when it was
+    /// opened on them.
     pub(crate) fn apply_table_pick(
         &mut self,
         ctx: &egui::Context,
@@ -1884,7 +2536,7 @@ impl App {
         // The last row in sight, not one a filter hides.
         let last = table.shown_rows().last().copied().unwrap_or(rows - 1);
         let at = cell
-            .or_else(|| self.note_cell.filter(|c| c.0 == id).map(|(_, r, c)| [r, c]))
+            .or_else(|| self.table_worked_in(id).map(|(_, first)| first))
             .unwrap_or([last, cols - 1]);
         let at = table.anchor(at[0].min(rows - 1), at[1].min(cols - 1));
         let picked = self
@@ -1936,6 +2588,8 @@ impl App {
                 let value = table.rows[at[0]][at[1]].clone();
                 self.table_filter(id, at[1], value);
             }
+            TablePick::FilterValue(value) => self.table_filter_tick(id, at[1], &value),
+            TablePick::FilterAll(on) => self.table_filter_all(id, at[1], on),
             TablePick::Unfilter => self.table_unfilter(id),
             TablePick::Header => self.table_header(id),
             TablePick::Wrap => self.table_wrap(id),
@@ -1943,12 +2597,12 @@ impl App {
             TablePick::EqualWidths => self.table_equal_widths(id),
             TablePick::FitWidths => self.fit_table_cols(ctx, id, None, true),
             TablePick::CopyTsv => {
-                ctx.copy_text(table.to_tsv());
+                ctx.copy_text(table.with_total(lang).to_tsv());
                 self.status =
                     t(lang, "표를 복사했습니다. 엑셀에 붙여 넣을 수 있습니다.").to_string();
             }
             TablePick::CopyMarkdown => {
-                ctx.copy_text(table.to_markdown());
+                ctx.copy_text(table.with_total(lang).to_markdown());
                 self.status = t(lang, "표를 Markdown으로 복사했습니다.").to_string();
             }
             TablePick::SaveCsv | TablePick::SaveXlsx => {
@@ -1978,9 +2632,13 @@ impl App {
             }
             TablePick::Format | TablePick::Duplicate | TablePick::Delete => {}
         }
+        // The header's menu had the keyboard of the cell typed in: that goes on.
+        if cell.is_none() && self.note_cell.is_some_and(|c| c.0 == id) {
+            self.note_cell_focus = true;
+        }
     }
 
-    /// Makes column `col` (or every column) as wide as its widest words, within limits. The
+    /// Makes column `col` (or every column) as wide as its widest words, within bounds. The
     /// table widens or narrows by the difference: the other columns keep their size.
     pub(crate) fn fit_table_cols(
         &mut self,
@@ -2002,34 +2660,40 @@ impl App {
             .memo_fonts
             .font_id(ctx, &style, crate::node::NOTE_TEXT_SIZE, 1.0);
         let mut widths: Vec<f32> = table.shares().iter().map(|s| s * inner).collect();
-        let sums = table.totals().unwrap_or_default();
+        let sums =
+            known_sums(id, &table).unwrap_or_else(|| Rc::new(table.totals().unwrap_or_default()));
         let cols: Vec<usize> = match col {
             Some(c) if c < table.cols() => vec![c],
             Some(_) => return,
             None => (0..table.cols()).collect(),
         };
+        let joined = table.merge_map();
+        // Past the widest a column gets, how much longer a line is does not matter.
+        let enough = (TABLE_COL_FIT_MAX / font.size.max(1.0) * 150.0) as u32;
         for c in cols {
-            let mut most = 0.0_f32;
-            let mut measure = |text: &str| {
-                for line in text.split('\n') {
-                    let w = ctx.fonts_mut(|f| {
-                        f.layout_no_wrap(line.to_string(), font.clone(), Color32::BLACK)
-                            .size()
-                            .x
-                    });
-                    most = most.max(w);
-                }
-            };
-            for r in 0..table.rows.len() {
-                // Words of cells joined across columns are not this column's alone.
-                if table.merge_at(r, c).is_some_and(|m| m.cols > 1) {
-                    continue;
-                }
-                measure(&table.rows[r][c]);
+            // Words of cells joined across columns are not this column's alone.
+            let alone = (0..table.rows.len())
+                .filter(|&r| joined.at(r, c).is_none_or(|m| m.cols < 2))
+                .map(|r| table.rows[r][c].as_str());
+            let sum = sums.get(c).and_then(|s| s.as_deref());
+            let mut lines: Vec<&str> = alone.chain(sum).flat_map(|t| t.split('\n')).collect();
+            // Of many lines, only those that look the longest are laid out: each of 100,000
+            // rows was, for seconds.
+            if lines.len() > FIT_MEASURED {
+                let mut by_look: Vec<(u32, &str)> = lines
+                    .iter()
+                    .map(|line| (about_wide(line, enough), *line))
+                    .collect();
+                by_look
+                    .select_nth_unstable_by_key(FIT_MEASURED, |(wide, _)| std::cmp::Reverse(*wide));
+                lines = by_look[..FIT_MEASURED].iter().map(|(_, l)| *l).collect();
             }
-            if let Some(Some(sum)) = sums.get(c) {
-                measure(sum);
-            }
+            let most = lines.into_iter().fold(0.0_f32, |most, line| {
+                let (line, _) = within(line, TABLE_COL_FIT_MAX, font.size);
+                let line = line.to_string();
+                let laid = ctx.fonts_mut(|f| f.layout_no_wrap(line, font.clone(), Color32::BLACK));
+                most.max(laid.size().x)
+            });
             // Room for the bold header and the cell's margins.
             widths[c] =
                 (most + 2.0 * TABLE_CELL_INSET + 3.0).clamp(TABLE_COL_MIN, TABLE_COL_FIT_MAX);
@@ -2092,14 +2756,15 @@ impl App {
             None => (0..table.rows.len()).collect(),
         };
         let mut changed = false;
+        let joined = table.merge_map();
         for r in which {
             let mut lines = 1_usize;
             for c in 0..table.cols() {
                 let text = &table.rows[r][c];
-                if text.is_empty() || table.covered(r, c) {
+                if text.is_empty() || joined.covered(r, c) {
                     continue;
                 }
-                let span = table.merge_at(r, c);
+                let span = joined.at(r, c);
                 // Words in cells joined over several rows have those rows' room.
                 if span.is_some_and(|m| m.rows > 1) {
                     continue;
@@ -2107,7 +2772,12 @@ impl App {
                 let width: f32 = span.map_or(shares[c], |m| shares[m.c..m.c + m.cols].iter().sum())
                     * inner
                     - 2.0 * TABLE_CELL_INSET;
-                let count = if table.wrap {
+                // Words far shorter than the cell are one line without being laid out.
+                let one_line = |t: &str| {
+                    let about = about_wide(t, 100_000) as f32 / 100.0 * px;
+                    t.len() < 400 && !t.contains('\n') && about * 2.0 < width
+                };
+                let count = if table.wrap && !one_line(text) {
                     let job = crate::memofont::memo_job(
                         text,
                         egui::TextFormat::simple(font.clone(), Color32::BLACK),
@@ -2132,7 +2802,7 @@ impl App {
         if undo {
             self.push_undo();
         }
-        let sum: f32 = hs.iter().sum();
+        let sum = hs.iter().map(|h| f64::from(*h)).sum::<f64>() as f32;
         if let Some(n) = self.notes.iter_mut().find(|n| n.id == id) {
             if let Some(t) = n.table.as_mut() {
                 t.heights = hs;

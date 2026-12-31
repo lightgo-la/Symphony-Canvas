@@ -357,6 +357,7 @@ impl NodeMode {
             // A new file in the folder the person chose, never over another.
             NodeMode::FileWrite => Traits {
                 leaves: Leaves::Files,
+                places: true,
                 ..STEP
             },
             NodeMode::SystemWrite => Traits {
@@ -787,6 +788,7 @@ mod tests {
         is(
             &|n| n.fills_places(),
             &[
+                M::FileWrite,
                 M::Http,
                 M::Template,
                 M::Notify,

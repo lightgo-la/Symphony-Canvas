@@ -1480,6 +1480,7 @@ impl Book {
             .values()
             .any(|c| attr(&c.attrs, "t") == Some("s"));
         if items.is_empty() {
+            report.blank(&list, None);
             let template = self.sheets[i].rows[&t].clone();
             for (col, w) in &words {
                 if w.contains("{{") {

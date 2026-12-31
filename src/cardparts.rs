@@ -740,6 +740,10 @@ pub(crate) fn output_stats(
     if let Some(on) = crate::writeon::cut_row(ui, lang, node, going_on, look.busy) {
         wants.actions.push((node.id, NodeAction::WriteOn(on)));
     }
+    crate::checked::notice_row(ui, lang, node, look.busy);
+    if crate::checked::tidied_row(ui, lang, node, look.busy) {
+        wants.actions.push((node.id, NodeAction::PutBackWhole));
+    }
 }
 
 /// The answer in its box, with what is coming in while it runs above it and the one before

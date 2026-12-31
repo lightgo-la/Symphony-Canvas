@@ -215,9 +215,7 @@ pub fn tables_from_text(lang: Lang, name: &str, text: &str, strict: bool) -> Vec
     // The sheet of an answer's words may have been moved to the front.
     if text.starts_with("[시트 ") || text.starts_with("[글 ") {
         for (sheet, body) in sheets(text) {
-            if let Some(t) = sheet_table(lang, &format!("{name} · {sheet}"), &body) {
-                found.push(t);
-            }
+            found.extend(sheet_tables(lang, &format!("{name} · {sheet}"), &body));
         }
     } else if let Some(tables) = json_tables(lang, name, text) {
         found = tables;
@@ -582,29 +580,159 @@ fn parted(records: &[Vec<String>]) -> Vec<Vec<Vec<usize>>> {
 }
 
 fn records_table(lang: Lang, name: &str, mut records: Vec<Vec<String>>) -> Option<Table> {
+    let title = title_rows(&mut records);
     // Rows of another width than the header: more than a fifth and it is no table.
     if !even(&records) {
         return None;
     }
     let header = records.remove(0);
-    Some(shaped(lang, name, header, records))
+    Some(shaped(lang, &titled(name, &title), header, records))
 }
 
-/// A workbook sheet as `attach` writes it: a row a line, cells by tabs, the empty cells at
-/// a row's end left off. Every row is a row whatever its width (short rows are padded),
-/// and a cell starting with `"` is text: read as delimited text, a mostly empty last
-/// column dropped the whole sheet, and a quote merged rows.
-fn sheet_table(lang: Lang, name: &str, body: &str) -> Option<Table> {
-    let mut records: Vec<Vec<String>> = body
+/// Takes the lines over a table (`2026년 매출 보고서`, `(단위: 만 원)`) off its rows: one cell
+/// with words in each, and under them a row of names, two at least. Taken for the header,
+/// a title left every column without its name.
+fn title_rows(records: &mut Vec<Vec<String>>) -> Vec<String> {
+    let filled = |r: &Vec<String>| r.iter().filter(|c| !c.trim().is_empty()).count();
+    let over = records.iter().take_while(|r| filled(r) == 1).count();
+    let names = records.get(over).is_some_and(|r| {
+        let numbers: Vec<f64> = r.iter().filter_map(|c| number(c)).collect();
+        numbers.is_empty() || (numbers.len() < filled(r) && number_labels(&numbers))
+    });
+    // A table of one column has a name of one cell, too.
+    if over == 0 || over > 5 || !names || records.len() < over + 2 {
+        return Vec::new();
+    }
+    let titles = records.drain(..over).flatten();
+    titles.filter(|c| !c.trim().is_empty()).collect()
+}
+
+/// A table's name with the lines over it, which say what it is and in what unit.
+fn titled(name: &str, title: &[String]) -> String {
+    let mut out = name.to_string();
+    for line in title {
+        out.push_str(&format!(" · {}", short(line, 60)));
+    }
+    out
+}
+
+/// The tables of a workbook sheet as `attach` writes it: a row a line, cells by tabs, the
+/// empty cells at a row's end left off, blank lines where the sheet has empty rows. Every
+/// row is a row whatever its width (short rows are padded), and a cell starting with `"` is
+/// text: read as delimited text, a mostly empty last column dropped the whole sheet, and a
+/// quote merged rows. More than one table where empty rows part them (`parted`): read as
+/// one, the amounts of two were added up.
+fn sheet_tables(lang: Lang, name: &str, body: &str) -> Vec<Table> {
+    let records: Vec<Vec<String>> = body
         .lines()
         .map(|l| l.split('\t').map(str::to_string).collect())
-        .filter(|r: &Vec<String>| r.iter().any(|c| !c.trim().is_empty()))
         .collect();
-    if records.is_empty() {
-        return None;
+    // A title by itself over a blank row goes with the table under it.
+    let mut title: Vec<String> = Vec::new();
+    let mut found: Vec<(Vec<String>, Vec<Vec<String>>)> = Vec::new();
+    for places in tables_of(&records) {
+        let mut rows: Vec<Vec<String>> = places.iter().map(|&i| records[i].clone()).collect();
+        if let [row] = rows.as_slice() {
+            title.extend(row.iter().filter(|c| !c.trim().is_empty()).cloned());
+            continue;
+        }
+        title.extend(title_rows(&mut rows));
+        found.push((std::mem::take(&mut title), rows));
     }
-    let header = records.remove(0);
-    Some(shaped(lang, name, header, records))
+    let many = found.len() > 1;
+    (found.into_iter().enumerate())
+        .map(|(i, (title, mut rows))| {
+            let header = rows.remove(0);
+            let name = titled(&part_name(lang, name, i, many), &title);
+            shaped(lang, &name, header, rows)
+        })
+        .collect()
+}
+
+/// Whether a row's words call it the total, or the average, of others.
+fn total_word(cell: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "합계",
+        "총계",
+        "총합계",
+        "총합",
+        "소계",
+        "누계",
+        "계",
+        "평균",
+        "전체합계",
+        "total",
+        "totals",
+        "grandtotal",
+        "subtotal",
+        "sum",
+        "average",
+        "mean",
+        "合計",
+        "総計",
+        "小計",
+        "合计",
+        "总计",
+        "小计",
+        "總計",
+        "平均",
+    ];
+    let word: String = cell
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, ':' | '：' | '-'))
+        .collect();
+    WORDS.contains(&word.to_lowercase().as_str())
+}
+
+/// `서울 소계`, `East Total`: the total of one group, when its number bears it out.
+fn group_total_word(cell: &str) -> bool {
+    const ENDS: &[&str] = &[
+        " 소계",
+        " 합계",
+        " 계",
+        " 요약",
+        " total",
+        " subtotal",
+        " 小計",
+        " 小计",
+    ];
+    let cell = cell.trim().to_lowercase();
+    ENDS.iter().any(|e| cell.ends_with(e))
+}
+
+/// The rows of `rows` that are totals or averages of the others. Counted with them, a sum
+/// came out twice what it is. None when nothing would be left.
+fn total_rows(rows: &[Vec<String>]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    // The numbers of each column since the last total.
+    let mut since: Vec<Vec<f64>> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let words = row.iter().take_while(|c| number(c).is_none());
+        let adds_up = || {
+            row.iter().enumerate().any(|(c, cell)| {
+                let (Some(n), Some(its)) = (number(cell), since.get(c)) else {
+                    return false;
+                };
+                its.len() > 1 && (its.iter().sum::<f64>() - n).abs() <= n.abs() * 1e-9
+            })
+        };
+        let has_number = row.iter().any(|c| number(c).is_some());
+        if has_number && words.clone().any(|w| total_word(w))
+            || words.clone().any(|w| group_total_word(w)) && adds_up()
+        {
+            out.push(i);
+            since.clear();
+            continue;
+        }
+        since.resize_with(since.len().max(row.len()), Vec::new);
+        for (c, cell) in row.iter().enumerate() {
+            since[c].extend(number(cell));
+        }
+    }
+    if out.len() == rows.len() {
+        out.clear();
+    }
+    out
 }
 
 fn parse_records(text: &str, delim: char) -> Vec<Vec<String>> {
@@ -893,12 +1021,21 @@ impl Kind {
     }
 }
 
-/// A column's kind: every value that is not blank parses as it.
+/// Whether a column of `filled` cells, `odd` of them no numbers, is a number column all the
+/// same: one in twenty, or a single one among eight and more. The report names what it left
+/// out (`odd_cells`); a single "미정" made the whole column text, and its sum went unsaid.
+fn mostly_numbers(filled: usize, odd: usize) -> bool {
+    odd * 20 <= filled || (odd == 1 && filled >= 8)
+}
+
+/// A column's kind: every value that is not blank parses as it, but for the few cells a
+/// number column may have (`mostly_numbers`).
 pub fn kind_of(values: &[&str]) -> Kind {
     let filled: Vec<&str> = values.iter().copied().filter(|v| !blank(v)).collect();
+    let odd = filled.iter().filter(|v| number(v).is_none()).count();
     if filled.is_empty() {
         Kind::Empty
-    } else if filled.iter().all(|v| number(v).is_some()) {
+    } else if mostly_numbers(filled.len(), odd) {
         Kind::Number
     } else if filled.iter().all(|v| date(v).is_some()) {
         Kind::Date
@@ -1001,6 +1138,42 @@ fn short(s: &str, max: usize) -> String {
     }
 }
 
+/// The line on the cells of number column `name` that are no numbers: how many, which, and
+/// whether one of them may be a loss, which the sum lacks then.
+fn odd_cells(lang: Lang, name: &str, values: &[&str]) -> Option<String> {
+    let odd: Vec<&str> = values
+        .iter()
+        .copied()
+        .filter(|v| !blank(v) && number(v).is_none())
+        .collect();
+    if odd.is_empty() {
+        return None;
+    }
+    let mut kinds: Vec<String> = Vec::new();
+    for v in &odd {
+        let shown = short(&cell(v.trim()), 30);
+        if !kinds.contains(&shown) {
+            kinds.push(shown);
+        }
+    }
+    let kinds: Vec<&str> = kinds.iter().map(String::as_str).collect();
+    let mut line = t(
+        lang,
+        "- {col}: 숫자가 아닌 칸 {n}개({values})는 계산에서 뺐습니다",
+    )
+    .replace("{n}", &odd.len().to_string())
+    .replace("{values}", &crate::state::some_names(&kinds))
+    .replace("{col}", &cell(name));
+    if odd.iter().any(|v| unsure_sign(v)) {
+        line.push_str(" ⚠ ");
+        line.push_str(t(
+            lang,
+            "뺀 칸에 음수일 수 있는 값이 있어 합계가 실제와 다를 수 있습니다",
+        ));
+    }
+    Some(line)
+}
+
 /// Finds a column by the name a person typed (case and spaces aside).
 fn column(table: &Table, name: &str) -> Option<usize> {
     let want = name.trim().to_lowercase();
@@ -1021,6 +1194,29 @@ fn section(title: &str, columns: &[&str]) -> String {
 
 /// The report on one table, in markdown, in the screen's language `lang`.
 pub fn report(lang: Lang, table: &Table, spec: &Spec) -> String {
+    let totals = total_rows(&table.rows);
+    if totals.is_empty() {
+        return report_rows(lang, table, spec, &[]);
+    }
+    let first_words = |r: &Vec<String>| {
+        let words = r.iter().find(|c| total_word(c) || group_total_word(c));
+        short(words.map_or("", String::as_str), 30)
+    };
+    let names: Vec<String> = totals
+        .iter()
+        .map(|&i| first_words(&table.rows[i]))
+        .collect();
+    let mut left = table.clone();
+    let mut i = 0;
+    left.rows.retain(|_| {
+        i += 1;
+        !totals.contains(&(i - 1))
+    });
+    report_rows(lang, &left, spec, &names)
+}
+
+/// `report` on a table whose total rows, `totals` by name, were taken off.
+fn report_rows(lang: Lang, table: &Table, spec: &Spec, totals: &[String]) -> String {
     let rows = table.rows.len();
     let mut out = format!(
         "## {}: {}\n{}\n",
@@ -1030,6 +1226,18 @@ pub fn report(lang: Lang, table: &Table, spec: &Spec) -> String {
             .replace("{rows}", &rows.to_string())
             .replace("{cols}", &table.header.len().to_string())
     );
+    if !totals.is_empty() {
+        let mut names = totals.to_vec();
+        names.dedup();
+        let more = names.len() > 5;
+        names.truncate(5);
+        out.push_str(
+            &t(lang, "[합계·평균 행 {n}개는 계산에서 뺐습니다: {names}]")
+                .replace("{n}", &totals.len().to_string())
+                .replace("{names}", &(names.join(", ") + if more { "…" } else { "" })),
+        );
+        out.push('\n');
+    }
     if table.cut_from > 0 {
         out.push_str(
             &t(
@@ -1113,6 +1321,13 @@ pub fn report(lang: Lang, table: &Table, spec: &Spec) -> String {
                 fmt_num(s.median),
                 s.std.map_or("-".to_string(), fmt_num),
             ));
+        }
+        let left: Vec<String> = num_cols
+            .iter()
+            .filter_map(|&c| odd_cells(lang, &table.header[c], &values(c)))
+            .collect();
+        if !left.is_empty() {
+            out.push_str(&format!("\n{}\n", left.join("\n")));
         }
     }
     let date_cols: Vec<usize> = picked
@@ -1250,6 +1465,13 @@ pub fn report(lang: Lang, table: &Table, spec: &Spec) -> String {
                 out.push_str(line);
                 out.push('\n');
             }
+            out.push_str(&format!(
+                "{}\n",
+                t(
+                    lang,
+                    "(상관은 원인이 아닙니다. 행이 적거나 열이 많으면 우연히 높게 나올 수 있습니다)",
+                )
+            ));
         }
     }
 
@@ -1379,6 +1601,74 @@ fn group_report(
 
 #[cfg(test)]
 mod tests {
+
+    /// One cell that is no number made the column text: no sum, no mean, and nothing said.
+    #[test]
+    fn a_number_column_keeps_its_sum_past_a_stray_cell() {
+        let table = |cells: &[&str]| Table {
+            name: "t".to_string(),
+            header: vec!["월".to_string(), "매출".to_string()],
+            rows: cells
+                .iter()
+                .enumerate()
+                .map(|(i, c)| vec![format!("m{i}"), c.to_string()])
+                .collect(),
+            cut_from: 0,
+        };
+        let mut cells = vec!["100"; 39];
+        cells.push("미정");
+        let made = report(Lang::Ko, &table(&cells), &Spec::default());
+        assert!(
+            made.contains("| 매출 | 39 | 0 |") && made.contains("| 3900 |"),
+            "{made}"
+        );
+        assert!(
+            made.contains("- 매출: 숫자가 아닌 칸 1개(미정)는 계산에서 뺐습니다"),
+            "{made}"
+        );
+        assert!(!made.contains("음수"), "{made}");
+        // A cell that may be a loss is said to be missing from the sum.
+        cells[39] = "▲500";
+        let made = report(Lang::Ko, &table(&cells), &Spec::default());
+        assert!(
+            made.contains("(▲500)") && made.contains("음수일 수 있는"),
+            "{made}"
+        );
+        // Nothing left out, nothing said.
+        cells[39] = "100원";
+        let made = report(Lang::Ko, &table(&cells), &Spec::default());
+        assert!(!made.contains("숫자가 아닌 칸"), "{made}");
+        // Few cells, or many that are none: text as before.
+        let kinds = |cells: &[&str]| kind_of(cells);
+        assert_eq!(kinds(&["1", "2", "3", "미정"]), Kind::Text);
+        assert_eq!(
+            kinds(&["1", "2", "3", "4", "5", "6", "7", "미정"]),
+            Kind::Number
+        );
+        let mut half = vec!["1"; 20];
+        half.extend(["가", "나"]);
+        assert_eq!(kinds(&half), Kind::Text, "two in 22");
+        assert_eq!(kinds(&["", "-"]), Kind::Empty);
+    }
+
+    /// A correlation is shown with what it does not say.
+    #[test]
+    fn a_correlation_is_said_to_be_no_cause() {
+        let rows = (1..=6)
+            .map(|i| vec![i.to_string(), (i * 2).to_string()])
+            .collect();
+        let table = Table {
+            name: "t".to_string(),
+            header: vec!["a".to_string(), "b".to_string()],
+            rows,
+            cut_from: 0,
+        };
+        let made = report(Lang::Ko, &table, &Spec::default());
+        assert!(
+            made.contains("r = 1.000") && made.contains("상관은 원인이 아닙니다"),
+            "{made}"
+        );
+    }
     /// F2: a workbook read only in part: the line saying so was a row of its last sheet (a
     /// row more, a column read as text), and the figures read as the whole workbook's.
     #[test]

@@ -52,7 +52,9 @@ fn rows(app: &App, id: usize) -> Vec<Vec<String>> {
         .as_ref()
         .unwrap()
         .rows
-        .clone()
+        .iter()
+        .map(|r| r.to_vec())
+        .collect()
 }
 
 #[test]

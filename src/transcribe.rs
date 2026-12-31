@@ -169,6 +169,31 @@ const OPENAI_PIECE_BYTES: u64 = 24 * 1024 * 1024;
 /// USD a minute of `gpt-transcribe` (2026-12-12).
 pub const OPENAI_USD_PER_MIN: f64 = 0.0045;
 
+/// Transcripts of the pieces of a recording whose later piece failed, with what each was
+/// billed for: the same node run again asks for the missing ones only. A long recording's
+/// last piece failing threw away all that was paid for before it.
+static KEPT_PIECES: std::sync::Mutex<Vec<(String, KeptPiece)>> = std::sync::Mutex::new(Vec::new());
+const KEPT_PIECES_MOST: usize = 64;
+
+/// A piece's words, and its length when that is known.
+type KeptPiece = (String, Option<f64>);
+
+fn kept_pieces() -> std::sync::MutexGuard<'static, Vec<(String, KeptPiece)>> {
+    KEPT_PIECES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The fields that tell OpenAI's models what words to expect.
+fn openai_words(model: &str, keywords: &[String]) -> Vec<(&'static str, String)> {
+    if keywords.is_empty() || model.contains("diarize") {
+        // The model that tells speakers apart takes none.
+        return Vec::new();
+    }
+    if model.starts_with("gpt-transcribe") {
+        return keywords.iter().map(|k| ("keywords[]", k.clone())).collect();
+    }
+    vec![("prompt", keywords.join(", "))]
+}
+
 fn openai(
     ctx: &Ctx<'_>,
     base: &str,
@@ -209,7 +234,7 @@ fn openai(
                 "{name}: 이 WAV 형식(코드 {code})은 나눌 수 없습니다 — 25MB 이하로 줄이거나 RTZR·CLOVA·Gemini 엔진을 쓰세요"
             )));
         }
-        speech::wav_pieces(&info, OPENAI_PIECE_BYTES)
+        speech::wav_pieces_at_pauses(path, &info, OPENAI_PIECE_BYTES)
             .into_iter()
             .map(|(at, n)| {
                 let secs = n as f64 / (f64::from(info.rate) * f64::from(info.block_align));
@@ -229,10 +254,32 @@ fn openai(
         speech::upload_time(OPENAI_MAX_BYTES) + speech::answer_time(longest),
     )
     .map_err(JobError::Network)?;
+    let words = openai_words(model, &ctx.keywords);
+    // What a piece's words depend on: the file as it is now, the model and what it is told.
+    let stamp = crate::runctl::FileStamp::of(path).key();
+    let about = format!(
+        "{}|{stamp}|{base}|{model}|{lang:?}|{words:?}",
+        path.display()
+    );
+    let name_of = |i: usize| {
+        let at = pieces[i].0.as_ref().map(|(_, at, n)| (*at, *n));
+        format!("{about}|{at:?}")
+    };
     let mut texts = Vec::new();
+    // What this run is billed for.
+    let mut asked = 0u64;
     let mut seconds = 0.0;
     let mut all_known = true;
     for (i, (piece, secs)) in pieces.iter().enumerate() {
+        let its_name = name_of(i);
+        let kept = kept_pieces()
+            .iter()
+            .find(|(k, _)| *k == its_name)
+            .map(|(_, v)| v.0.clone());
+        if let Some(text) = kept {
+            texts.push(text);
+            continue;
+        }
         (ctx.progress)(if pieces.len() > 1 {
             format!("{name} · OpenAI · {}/{}", i + 1, pieces.len())
         } else {
@@ -255,6 +302,9 @@ fn openai(
             if let Some(l) = &lang {
                 mp = mp.text("language", l);
             }
+            for (field, word) in &words {
+                mp = mp.text(field, word);
+            }
             let (ctype, body) = mp.body()?;
             Ok(client
                 .post(&url)
@@ -266,12 +316,12 @@ fn openai(
         let v = match sent {
             Ok(v) => v,
             // The pieces before it were billed: their minutes stay on the card.
-            Err(e) if i > 0 => {
+            Err(e) if asked > 0 => {
                 let priced = model == "gpt-transcribe" && all_known;
                 return Err(JobError::SpentPriced(
                     Box::new(e),
                     Usage {
-                        calls: i as u64,
+                        calls: asked,
                         ..Usage::default()
                     },
                     priced.then_some(seconds / 60.0 * OPENAI_USD_PER_MIN),
@@ -279,16 +329,27 @@ fn openai(
             }
             Err(e) => return Err(e),
         };
-        texts.push(v["text"].as_str().unwrap_or("").trim().to_string());
+        asked += 1;
+        let text = v["text"].as_str().unwrap_or("").trim().to_string();
         let used = (v["usage"]["type"] == "duration")
             .then(|| v["usage"]["seconds"].as_f64())
             .flatten()
             .or(*secs);
+        if pieces.len() > 1 {
+            let mut kept = kept_pieces();
+            if kept.len() >= KEPT_PIECES_MOST {
+                kept.remove(0);
+            }
+            kept.push((its_name, (text.clone(), used)));
+        }
+        texts.push(text);
         match used {
             Some(s) => seconds += s,
             None => all_known = false,
         }
     }
+    // Whole now: run again, the recording is listened to again.
+    kept_pieces().retain(|(k, _)| !k.starts_with(&about));
     let priced = model == "gpt-transcribe" && all_known;
     Ok(Heard {
         text: texts
@@ -299,7 +360,7 @@ fn openai(
         seconds: all_known.then_some(seconds),
         cost: priced.then_some(seconds / 60.0 * OPENAI_USD_PER_MIN),
         usage: Some(Usage {
-            calls: pieces.len() as u64,
+            calls: asked,
             ..Usage::default()
         }),
         ..Heard::default()
@@ -3791,6 +3852,79 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(fake.requests().len(), 2);
+    }
+
+    /// 12-31: run again after its last piece failed, a long recording asks for that piece
+    /// only, is billed for that one, and the words of the first are there.
+    #[test]
+    fn openai_goes_on_where_a_long_recording_failed() {
+        let dir = TempDir::new("openai_go_on");
+        let long = dir.file("long.wav", &wav(16_000, 840.0));
+        let broken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let its = broken.clone();
+        let fake = Fake::start(move |r| {
+            let n = r.part_bytes("file").map_or(0, |b| b.len());
+            let last = (n as u64) < OPENAI_PIECE_BYTES / 2;
+            if last && its.load(std::sync::atomic::Ordering::SeqCst) {
+                return Reply::json(400, json!({"error":{"message":"bad piece"}}));
+            }
+            let text = if last { "뒷부분" } else { "앞부분" };
+            Reply::json(
+                200,
+                json!({"text": text, "usage":{"type":"duration","seconds":60.0}}),
+            )
+        });
+        let mut j = job(SttEngine::OpenAi);
+        j.openai_endpoint = format!("{}/v1/responses", fake.base);
+        j.keywords = vec!["심포니".into(), "RTZR".into()];
+        error_of(j.run(std::slice::from_ref(&long), &|| false, &|_| {}));
+        assert_eq!(fake.requests().len(), 2);
+        broken.store(false, std::sync::atomic::Ordering::SeqCst);
+        match j.run(std::slice::from_ref(&long), &|| false, &|_| {}) {
+            JobResult::Priced { text, cost, .. } => {
+                assert_eq!(text, "앞부분\n뒷부분");
+                assert!(
+                    (cost.unwrap() - OPENAI_USD_PER_MIN).abs() < 1e-9,
+                    "{cost:?}"
+                );
+            }
+            other => panic!("{}", text_of(other)),
+        }
+        assert_eq!(
+            fake.requests().len(),
+            3,
+            "the first piece was asked for again"
+        );
+        // Once it is whole, a new run listens to all of it.
+        text_of(j.run(&[long], &|| false, &|_| {}));
+        assert_eq!(fake.requests().len(), 5);
+        // The words to expect go with every piece.
+        for r in fake.requests() {
+            let body = String::from_utf8_lossy(&r.body).to_string();
+            assert_eq!(body.matches("name=\"keywords[]\"").count(), 2);
+            assert!(body.contains("심포니") && body.contains("RTZR"));
+        }
+    }
+
+    /// 12-31: each of OpenAI's models is told the words to expect the way it takes them.
+    #[test]
+    fn openai_is_told_the_words_to_expect() {
+        let words = ["심포니".to_string(), "RTZR".to_string()];
+        assert_eq!(
+            openai_words("gpt-transcribe", &words),
+            [
+                ("keywords[]", "심포니".to_string()),
+                ("keywords[]", "RTZR".to_string())
+            ]
+        );
+        for model in ["whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"] {
+            assert_eq!(
+                openai_words(model, &words),
+                [("prompt", "심포니, RTZR".to_string())]
+            );
+        }
+        assert!(openai_words("gpt-4o-transcribe-diarize", &words).is_empty());
+        assert!(openai_words("gpt-transcribe", &[]).is_empty());
     }
 
     /// V6: a second recording that fails keeps the length of the first on the card.

@@ -498,6 +498,7 @@ for line in sys.stdin:
         command: "python".to_string(),
         args: vec!["-u".to_string(), "-c".to_string(), SERVER.to_string()],
         auth: String::new(),
+        pass_env: Vec::new(),
     }
 }
 
@@ -581,7 +582,7 @@ fn the_colour_map_says_what_the_list_says() {
     t.set_fill([0, 0, 0, 3], Some([1, 2, 3]));
     t.set_fill([2, 1, 4, 2], Some([9, 9, 9]));
     t.set_fill([3, 1, 3, 1], None);
-    let map = t.fill_map();
+    let map = t.fill_map(|_, _| true);
     let mut coloured = 0;
     for r in 0..t.rows.len() + 1 {
         for c in 0..t.cols() + 1 {
@@ -590,7 +591,9 @@ fn the_colour_map_says_what_the_list_says() {
         }
     }
     assert_eq!(coloured, 4 + 5);
-    assert_eq!(crate::node::NoteTable::new(2, 2).fill_map().get(0, 0), None);
+    // Only the cells asked for are in it.
+    let some = t.fill_map(|r, _| r == 0);
+    assert!(some.get(0, 0).is_some() && some.get(2, 1).is_none());
 }
 
 /// B13: "clear all" takes two presses, as each memory does.

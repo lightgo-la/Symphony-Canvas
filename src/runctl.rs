@@ -123,6 +123,28 @@ pub(crate) struct WholeRun {
 
 type WholePair = (Option<RunRecord>, Option<RunRecord>);
 
+/// How long a run held at its start will roughly take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Pace {
+    /// Calls the settings let go out at once.
+    pub(crate) at_once: usize,
+    pub(crate) secs: f64,
+    /// With as many at once as the app allows, when that is a good deal less.
+    pub(crate) faster: Option<f64>,
+}
+
+/// What the run going on will have cost at its end, and how long it still takes: worked out
+/// from what is done of it, now and then.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Outlook {
+    pub(crate) begun: Option<std::time::Instant>,
+    /// Nodes done when it was first looked at (a resumed run's).
+    pub(crate) from: usize,
+    pub(crate) done: usize,
+    pub(crate) at: Option<std::time::Instant>,
+    pub(crate) text: Option<String>,
+}
+
 /// A batch the cost estimate held back, kept so "run anyway" can start it as asked.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BlockedStart {
@@ -149,6 +171,9 @@ pub(crate) struct BlockedStart {
     pub(crate) carry: (f64, u64),
     /// It is a row of an evaluation suite: whether it only pretends to send and save.
     pub(crate) suite: Option<bool>,
+    pub(crate) pace: Option<Pace>,
+    /// Half the price is offered for it: most of it can wait for a discount batch.
+    pub(crate) cheaper: bool,
 }
 
 /// Paid nodes in one run started by hand from which it is asked about first: with no limit
@@ -273,6 +298,12 @@ pub(crate) struct RunCtl {
     pub(crate) history_job: Option<std::sync::mpsc::Receiver<Vec<std::sync::Arc<RunRecord>>>>,
     pub(crate) history_whole: Option<WholeRun>,
     pub(crate) history_open: bool,
+    /// What is looked for in the list, and whether only runs with a failure are listed.
+    pub(crate) history_find: String,
+    pub(crate) history_failed: bool,
+    pub(crate) history_hits: Option<HistoryHits>,
+    /// The rows of the opened run that fit both, for that run and that search.
+    pub(crate) history_rows: Option<(HistoryRowsOf, Vec<usize>)>,
     /// The runs ticked in the list, by id.
     pub(crate) history_marked: HashSet<String>,
     /// "Delete" pressed once, for all of them or the ticked ones, and when: a second press
@@ -346,6 +377,8 @@ pub(crate) struct RunCtl {
     /// Places for a text of the person's that a start was held for (card, place), and when
     /// it was last pressed (`App::held_for_blanks`).
     pub(crate) blanks_held: Option<(std::time::Instant, Vec<(usize, String)>)>,
+    /// Cards held because an input of theirs failed, each with that input.
+    pub(crate) failed_held: Option<(std::time::Instant, Vec<(usize, usize)>)>,
     /// Those that were run as they are: not asked about again.
     pub(crate) blanks_ok: HashSet<(usize, String)>,
     /// Another program starts the run (`canvas_run`): there is no one to press again.
@@ -360,6 +393,7 @@ pub(crate) struct RunCtl {
     pub(crate) replay_offline: bool,
     /// A batch whose estimate was over the limits, waiting for "run anyway".
     pub(crate) blocked: Option<BlockedStart>,
+    pub(crate) outlook: Outlook,
     /// The next batch starts whatever its estimate ("run anyway").
     pub(crate) over_ok: bool,
     /// The last estimate shown in the run menu, and the provider count still coming in
@@ -529,7 +563,8 @@ impl RunCtl {
     }
 
     fn hand(&mut self, write: RecordWrite) {
-        if cfg!(test) {
+        #[cfg(test)]
+        if !ASIDE.load(std::sync::atomic::Ordering::Relaxed) {
             write.run();
             return;
         }
@@ -566,6 +601,11 @@ impl RunCtl {
         }
     }
 }
+
+/// Tests write in the frame that asks, to read it back; one that measures frames writes as
+/// the app does.
+#[cfg(test)]
+pub(crate) static ASIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// One write for the record thread.
 enum RecordWrite {
@@ -732,6 +772,17 @@ pub fn file_stamps(dir: &Path, spec: &str) -> Vec<FileStamp> {
 
 // ── Run variables ───────────────────────────────────────────────
 
+/// The day and the time, under the names no variable has to be made for.
+pub(crate) fn of_the_moment(name: &str) -> Option<String> {
+    let form = match name.trim() {
+        "오늘" | "today" => "%Y-%m-%d",
+        "지금" | "now" => "%Y-%m-%d %H:%M",
+        "시각" | "time" => "%H-%M",
+        _ => return None,
+    };
+    Some(chrono::Local::now().format(form).to_string())
+}
+
 /// Fills every `{{var.name}}` with its value. Values go in as written and are not read
 /// again, so a value cannot name another variable. Err(name) for one that does not exist.
 pub fn fill_vars(text: &str, vars: &[RunVar]) -> Result<String, String> {
@@ -745,11 +796,10 @@ pub fn fill_vars(text: &str, vars: &[RunVar]) -> Result<String, String> {
             return Ok(out);
         };
         let name = after[..end].trim();
-        let var = vars
-            .iter()
-            .find(|v| v.name.trim() == name)
-            .ok_or_else(|| name.to_string())?;
-        out.push_str(&var.value);
+        match vars.iter().find(|v| v.name.trim() == name) {
+            Some(var) => out.push_str(&var.value),
+            None => out.push_str(&of_the_moment(name).ok_or_else(|| name.to_string())?),
+        }
         rest = &after[end + 2..];
     }
     out.push_str(rest);
@@ -1380,6 +1430,22 @@ fn kept_records(
     // Files gone (pruned) or past `max` are let go.
     kept.retain(|p, _| listed.contains(p));
     out
+}
+
+/// The run, the words looked for and whether only failures are shown.
+pub(crate) type HistoryRowsOf = (String, String, bool);
+
+/// The runs that hold the words looked for in the history.
+pub(crate) struct HistoryHits {
+    /// In small letters.
+    pub(crate) text: String,
+    /// The list it is of: how many, and the newest.
+    pub(crate) of: (usize, Option<String>),
+    pub(crate) ids: HashSet<String>,
+    pub(crate) since: Instant,
+    /// The answers, read aside from their files one run after another: None for one without.
+    pub(crate) rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    pub(crate) begun: bool,
 }
 
 /// Up to `max` records, newest first, each node's output left out, read again only when

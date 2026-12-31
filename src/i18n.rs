@@ -1345,10 +1345,6 @@ const EN_RUNTIME: &[(&str, &str)] = &[
         "'{name}': 파일이 너무 큽니다 (2MB까지)",
         "'{name}': the file is too large (2 MB at most)",
     ),
-    (
-        "'{name}': UTF-8 글 파일이 아닙니다",
-        "'{name}': not a UTF-8 text file",
-    ),
     ("저장 실패: {e}", "Save failed: {e}"),
     (
         "같은 이름의 파일이 너무 많습니다",
@@ -1413,16 +1409,8 @@ const EN_RUNTIME: &[(&str, &str)] = &[
     ("요청 시간이 초과되었습니다", "The request timed out"),
     ("API 오류({status}): {msg}", "API error ({status}): {msg}"),
     (
-        "{}은(는) PDF를 직접 읽지 못합니다 — 이 노드의 AI를 Claude나 Gemini로 바꾸세요",
-        "{} cannot read PDFs directly: switch this node's AI to Claude or Gemini",
-    ),
-    (
         "{}: png·jpg·gif·webp만 보낼 수 있습니다",
         "{}: only png, jpg, gif and webp can be sent",
-    ),
-    (
-        "{}: 이미지가 5MB보다 큽니다",
-        "{}: the image is larger than 5 MB",
     ),
     (
         "이 공급자는 네이티브 도구 호출을 지원하지 않습니다",
@@ -1984,6 +1972,287 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("앞의 답 · {n}자", "Previous answer · {n} characters"),
     ("복사한 글 · {n}자", "Copied text · {n} characters"),
     ("그림 {w}×{h}", "Picture {w}×{h}"),
+    // 12-29: Markdown on the canvas, tables of any size
+    ("마크다운으로 보기", "Show as Markdown"),
+    (
+        "엑셀 시트는 {r}행 × {c}열까지라 이 표를 담을 수 없습니다. CSV로 저장하세요.",
+        "An Excel sheet holds up to {r} rows × {c} columns, so it cannot hold this table. Save it as CSV.",
+    ),
+    (
+        "엑셀 칸 하나에는 {n}자까지 들어가 넘는 글은 잘랐습니다. CSV에는 모두 들어갑니다.",
+        "An Excel cell holds up to {n} characters, so longer text was cut. A CSV file keeps all of it.",
+    ),
+    // 12-30: what the AI checks looked at, and what they left out
+    (
+        "[오류] 평가 {score}점이 통과 점수 {pass}점에 못 미쳐 여기서 멈췄습니다",
+        "[error] The score {score} is below the pass score {pass}, so it stopped here",
+    ),
+    (
+        "평가 {score}점 — 통과 점수 {pass}점에 못 미침",
+        "Score {score}: below the pass score {pass}",
+    ),
+    (
+        "점수를 받지 못한 후보 {n}개: {names}",
+        "Candidates without a score ({n}): {names}",
+    ),
+    ("빈 항목 {n}개: {names}", "Empty fields ({n}): {names}"),
+    (
+        "형식이 다른 항목 {n}개: {names}",
+        "Fields of another type ({n}): {names}",
+    ),
+    (
+        "- {col}: 숫자가 아닌 칸 {n}개({values})는 계산에서 뺐습니다",
+        "- {col}: {n} cells that are not numbers ({values}) were left out of the figures",
+    ),
+    (
+        "뺀 칸에 음수일 수 있는 값이 있어 합계가 실제와 다를 수 있습니다",
+        "one of them may be a negative number, so the sum may be off",
+    ),
+    (
+        "(상관은 원인이 아닙니다. 행이 적거나 열이 많으면 우연히 높게 나올 수 있습니다)",
+        "(Correlation is not cause. With few rows or many columns it can be high by chance)",
+    ),
+    ("숫자 (오차 허용)", "Number (with tolerance)"),
+    ("JSON 필수 항목", "Required JSON fields"),
+    ("AI 채점", "AI grading"),
+    ("이름, 금액", "name, amount"),
+    (
+        "답이 '{{expected}}'와(과) 같은 뜻이다",
+        "The answer means the same as {{expected}}",
+    ),
+    (
+        "대소문자와 '1,200'·'1200'의 차이는 무시하고, '150'에 '15'가 들어 있다고 보지 않습니다",
+        "Ignores capitals and the difference between '1,200' and '1200', and does not find '15' in '150'",
+    ),
+    (
+        "설정의 AI가 질문·근거와 함께 보고 뜻으로 판정합니다. 다른 검사를 통과한 행마다 한 번씩 부릅니다",
+        "The AI in Settings judges by meaning, with the question and sources. Asked once for each row that passed the other checks",
+    ),
+    (
+        "(더 긴 낱말이나 수의 일부로만 있음)",
+        "(only inside a longer word or number)",
+    ),
+    ("(답이 JSON이 아님)", "(the answer is not JSON)"),
+    (
+        "(검사 값이 수가 아님)",
+        "(the value to check is not a number)",
+    ),
+    ("(정규식이 잘못됨)", "(the pattern is broken)"),
+    (
+        "글이 길어 앞 {n}자만 보았습니다 (전체 {total}자).",
+        "The text is long: only its first {n} characters were read (of {total}).",
+    ),
+    (
+        "AI가 주장을 고르지 못해 제목으로 찾은 출처와 견주었습니다.",
+        "The AI picked no claims, so it was compared with sources found by the title.",
+    ),
+    (
+        "중요한 주장 {n}개만 골라 확인했습니다. 나머지는 확인하지 않은 것입니다.",
+        "Only {n} key claims were picked and checked. The rest were not checked.",
+    ),
+    (
+        "맞음 {a}개 · 다름 {b}개 · 확인 불가 {c}개",
+        "confirmed {a} · contradicted {b} · unverified {c}",
+    ),
+    (
+        "AI가 따온 문장이 출처에 없는 {n}개는 '확인 불가'로 바꿨습니다.",
+        "{n} verdicts whose quote is not in the source were changed to 'unverified'.",
+    ),
+    ("따온 문장이 출처에 없음", "the quote is not in the source"),
+    (
+        "검색하지 못해 찾아보지 않았습니다: {e}",
+        "Not looked up, the search could not be made: {e}",
+    ),
+    (
+        "주장 {n}개는 검색이 되지 않아 찾아보지 못했습니다. 출처에 없다는 뜻이 아닙니다.",
+        "Claims not looked up because their search failed: {n}. It does not mean that no source has them.",
+    ),
+    ("숫자를 검산하는 중…", "Checking the figures…"),
+    (
+        "검색어 {n}개 중 {m}개는 검색되지 않았습니다: {e}",
+        "{m} of {n} searches could not be made: {e}",
+    ),
+    ("숫자 검산", "Figures checked"),
+    (
+        "앱이 글의 숫자 {n}곳을 다시 계산했고 모두 맞습니다.",
+        "The app recalculated the text's figures ({n}) and all of them are right.",
+    ),
+    (
+        "앱이 글의 숫자를 다시 계산하니 {n}곳이 맞지 않습니다.",
+        "The app recalculated the text's figures and some do not add up ({n}).",
+    ),
+    ("순서 확인 ⚠", "check the order ⚠"),
+    ("계산한 항목", "What was calculated"),
+    ("앱의 계산", "The app's calculation"),
+    ("글에 적힌 값", "Stated in the text"),
+    ("모자람 ⚠", "runs short ⚠"),
+    ("빠진 근거를 더 찾는 중…", "Looking for missing evidence…"),
+    (
+        "그래프로 보일 숫자를 고르는 중…",
+        "Choosing the numbers for a chart…",
+    ),
+    ("보고서를 다시 검토하는 중…", "Reviewing the report…"),
+    (
+        "검토에서 찾은 곳을 고쳐 쓰는 중…",
+        "Correcting what the review found…",
+    ),
+    (
+        "이 보고서는 다시 검토하지 못했습니다: {e}",
+        "This report could not be reviewed: {e}",
+    ),
+    (
+        "검토한 AI의 답을 읽지 못했습니다",
+        "The reviewing AI's answer could not be read",
+    ),
+    (
+        "다시 검토한 AI: {model} · 고칠 곳을 찾지 못했습니다.",
+        "Reviewed by {model} · nothing to correct was found.",
+    ),
+    ("다시 검토한 AI: {model}", "Reviewed by {model}"),
+    (
+        "다시 검토한 AI: {model} · {n}곳을 고쳤습니다.",
+        "Reviewed by {model} · corrections made: {n}.",
+    ),
+    ("검토에서 찾은 점", "Review findings"),
+    ("빠짐", "Missing"),
+    ("틀림", "Wrong"),
+    ("근거 없음", "No basis"),
+    ("검토 전과 비교", "Compare with the draft"),
+    (
+        "검토를 멈추고 보고서를 보여 줍니다.",
+        "The review is stopped and the report is shown.",
+    ),
+    (
+        "보고서를 다시 검토하고 고치기",
+        "Review and correct reports",
+    ),
+    (
+        "AI 보고서를 보여 주기 전에 빠진 것·틀린 것·근거 없는 것을 찾아 고쳐 씁니다. 호출이 두 번 늘어납니다.",
+        "Before an AI report is shown, what is missing, wrong or without a basis is found and corrected. It takes two more calls.",
+    ),
+    ("검토는 다른 AI에게 맡기기", "Have another AI do the review"),
+    (
+        "키를 넣은 다른 공급자의 AI가 검토합니다. 결과와 보고서가 그 공급자에게도 갑니다. 다른 AI가 없으면 같은 AI가 검토합니다.",
+        "An AI of another provider whose key is entered does the review. The result and the report go to that provider too. With no other AI, the same one reviews.",
+    ),
+    (
+        "PDF의 글자를 읽지 못했습니다(글꼴에 글자 정보가 없습니다)",
+        "The PDF's text could not be read (its fonts hold no character information)",
+    ),
+    ("그래프", "Charts"),
+    (
+        "확인하지 않음: 견줄 출처가 없습니다 ({why})",
+        "Not checked: there is no source to compare with ({why})",
+    ),
+    (
+        "들어오는 글에 값이 없는 자리입니다. 파일에는 빈칸으로 남습니다",
+        "The incoming text has no value for these places. They stay blank in the file",
+    ),
+    ("빈 자리 {n}개: {names}", "Blank places ({n}): {names}"),
+    (
+        "통과하지 못하면 여기서 멈춤",
+        "Stop here if it does not pass",
+    ),
+    (
+        "끝까지 통과 점수에 못 미치면 이 노드를 실패로 끝내고 뒤 노드를 실행하지 않습니다. 끄면 알리기만 하고 계속합니다",
+        "If the score stays below the pass score, this node fails and the nodes after it do not run. Off: it only says so and goes on",
+    ),
+    (
+        "두 답을 견준 AI: {model} (A를 쓴 AI)",
+        "Compared by: {model} (the AI that wrote A)",
+    ),
+    (
+        "견줄 출처가 없어 두 답이 맞는지는 확인하지 않았습니다. 같은 말을 했다고 맞는 것은 아닙니다.",
+        "There was no source to compare with, so neither answer was checked. Saying the same thing does not make it right.",
+    ),
+    (
+        "판정의 근거 문장이 출처에 있는지는 앱이 확인하지 못했습니다.",
+        "The app could not check that the quoted sentences are in the sources.",
+    ),
+    (
+        "앱의 규칙에 없는 오류입니다. 아래 설명은 오류 글만 보고 짐작한 것입니다.",
+        "The app's rules do not know this error. What follows is a guess from the error text alone.",
+    ),
+    (
+        "공급자가 그림을 받지 않았습니다: 크기나 용량을 줄이거나 PNG·JPEG로 바꾸세요.",
+        "The provider did not accept the picture: make it smaller, or convert it to PNG or JPEG.",
+    ),
+    (
+        "요청한 답의 틀(항목 목록·JSON 스키마)을 공급자가 받지 않았습니다: 항목 수를 줄이거나 더 단순하게 쓰세요.",
+        "The provider did not accept the requested answer format (field list or JSON schema): use fewer fields or a simpler one.",
+    ),
+    (
+        "이 모델이 받지 않는 온도 값입니다: 노드의 온도를 비우세요.",
+        "This model does not accept that temperature: clear the node's temperature.",
+    ),
+    (
+        "공급자의 안전 필터나 모델이 답을 거절했습니다: 프롬프트나 입력의 표현을 바꾸거나 다른 모델을 쓰세요.",
+        "The provider's safety filter or the model refused to answer: reword the prompt or input, or use another model.",
+    ),
+    (
+        "답이 요청한 모양(JSON)이 아닙니다: 다시 실행하거나, 틀을 지키는 모델(Claude·OpenAI·Gemini)을 고르세요.",
+        "The answer is not in the requested form (JSON): run it again, or pick a model that keeps to a format (Claude, OpenAI, Gemini).",
+    ),
+    (
+        "정규식이 잘못됐습니다: 괄호의 짝과 역슬래시를 확인하세요.",
+        "The regular expression is broken: check its brackets and backslashes.",
+    ),
+    (
+        "디스크에 빈 자리가 없습니다: 공간을 비운 뒤 다시 실행하세요.",
+        "The disk is full: free some space and run it again.",
+    ),
+    (
+        "파일을 쓸 권한이 없거나 다른 프로그램이 열어 두었습니다: 그 파일을 닫거나 다른 폴더를 고르세요.",
+        "The file cannot be written, or another program has it open: close it or pick another folder.",
+    ),
+    (
+        "파일이나 폴더가 그 자리에 없습니다: 경로를 확인하세요. 옮기거나 지웠을 수 있습니다.",
+        "The file or folder is not there: check the path. It may have been moved or deleted.",
+    ),
+    (
+        "잔액이나 사용 한도를 다 썼습니다. 키는 맞고, 기다려도 풀리지 않습니다: 공급자 사이트에서 충전하거나 한도를 올리거나, 다른 공급자를 고르세요.",
+        "The balance or usage limit is used up. The key is fine and waiting does not help: top up or raise the limit on the provider's site, or pick another provider.",
+    ),
+    (
+        "공급자가 이 지역에서는 서비스하지 않습니다. 키를 바꿔도 같습니다: 다른 공급자를 고르세요.",
+        "The provider does not serve this region. Another key does not help: pick another provider.",
+    ),
+    (
+        "공급자에 그런 모델이 없습니다: 노드와 설정의 모델 이름을 확인하거나 목록에서 다시 고르세요.",
+        "The provider has no such model: check the model name in the node and in Settings, or pick one from the list.",
+    ),
+    (
+        "모델이 빈 답을 냈습니다: 다시 실행해 보고, 되풀이되면 프롬프트를 더 분명하게 쓰거나 다른 모델을 고르세요.",
+        "The model gave an empty answer: run it again, and if it keeps happening, make the prompt clearer or pick another model.",
+    ),
+    (
+        "고장이 아니라 평가 점수가 통과 점수보다 낮아 멈춘 것입니다: 평가 의견을 보고 앞 노드의 프롬프트를 고치거나, 통과 점수·재시도를 바꾸세요.",
+        "Nothing broke: it stopped because the score is below the pass score. Read the judge's comments and fix the prompt of the node before it, or change the pass score or retries.",
+    ),
+    (
+        "'AI 채점' 검사에는 AI가 필요합니다. 설정 > AI에서 키를 입력하세요.",
+        "The 'AI grading' check needs an AI. Enter a key in Settings > AI.",
+    ),
+    (
+        "AI의 답에 판정이 없습니다",
+        "The AI's answer has no verdict",
+    ),
+    (
+        "AI가 채점하지 못한 {n}행은 뺌 ({e})",
+        "{n} rows the AI could not grade are left out ({e})",
+    ),
+    (
+        "지난번에 없던 행 {n}개는 비교하지 않음",
+        "{n} rows that were not there last time are not compared",
+    ),
+    (
+        "지난번과 검사가 달라, 차이가 답이 아니라 검사에서 왔을 수 있음",
+        "The checks differ from last time, so a difference may come from them and not from the answers",
+    ),
+    (
+        "되풀이되면 공급자 사이트에서 남은 한도와 결제 상태를 확인하세요.",
+        "If it keeps happening, check the remaining quota and the billing on the provider's site.",
+    ),
     // 12-24: the assistant, unused files, a newer version, the demo's word, suites
     ("메모", "Memo"),
     ("켜짐", "On"),
@@ -2481,10 +2750,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     (
         "복사한 노드가 너무 많습니다: {n}개 (한 번에 {max}개까지)",
         "Too many copied nodes: {n} (up to {max} at once)",
-    ),
-    (
-        "유료 노드가 많아 시작 전에 확인합니다. {line} · 동시에 {c}개까지. 메뉴 → 실행에서 '그래도 실행'을 누르세요.",
-        "Many paid nodes, so please confirm first. {line} · up to {c} at once. Press 'Run anyway' in Menu → Run.",
     ),
     (
         "시작 전 확인을 기다리는 실행이 있습니다",
@@ -3044,10 +3309,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("행을 아래로", "Move row down"),
     ("행을 위로", "Move row up"),
     (
-        "칸 하나에는 {n}자까지 들어갑니다. 넘는 글은 잘랐습니다.",
-        "A cell holds up to {n} characters. The rest was cut.",
-    ),
-    (
         "캔버스 이미지를 이미 저장하는 중입니다.",
         "A canvas picture is already being saved.",
     ),
@@ -3407,10 +3668,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     (
         "붙여 넣었습니다: {r}행 × {c}열",
         "Pasted: {r} rows × {c} columns",
-    ),
-    (
-        "표는 {r}행 × {c}열까지입니다.",
-        "A table holds up to {r} rows × {c} columns.",
     ),
     ("표 {c}열 × {r}행", "Table: {c} columns × {r} rows"),
     ("크기를 고르세요", "Pick a size"),
@@ -4151,8 +4408,8 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("고정", "Pin"),
     ("고정 풀기", "Unpin"),
     (
-        "고정한 답은 최근 {n}개 한도에서 빠지지 않습니다.",
-        "A pinned answer is kept past the limit of the latest {n}.",
+        "고정한 답은 최근 {n}개 한도에서 빠지지 않고, 전체 실행을 새로 하거나 앱을 다시 켜도 남습니다.",
+        "A pinned answer is kept past the limit of the latest {n}. It also stays when you run everything anew or restart the app.",
     ),
     (
         "인용 확인: 없는 출처 번호 {nums} — 그 부분은 근거가 없습니다",
@@ -5058,12 +5315,462 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("지우기 확인", "Confirm clear"),
     ("한 번 더 누르면 지워집니다.", "Press again to clear."),
     (
-        "이전 AI 답 {n}개 다시 보기",
-        "Show {n} earlier AI answers again",
+        "앞 노드 '{title}'이(가) 실패해 넘겨받을 답이 없습니다.",
+        "The node '{title}' before this one failed, so there is no answer to take from it.",
+    ),
+    ("목록 {n}개 중 {m}개 실패", "{m} of {n} list items failed"),
+    (
+        "[합계·평균 행 {n}개는 계산에서 뺐습니다: {names}]",
+        "[{n} total or average rows were left out of the calculation: {names}]",
     ),
     (
-        "전체 실행을 새로 시작하거나 결과가 모두 없어지면 AI 답을 비웁니다. 고정한 답은 남고, 비운 답은 앱을 끌 때까지 다시 볼 수 있습니다.",
-        "AI answers are cleared when you start running everything anew, or when no result is left. Pinned answers stay, and cleared ones can be shown again until you close the app.",
+        "가져올 수 없는 파일입니다: {names}",
+        "These files cannot be brought in: {names}",
+    ),
+    (
+        "PDF를 첨부한 노드를 만들었습니다. 물어볼 말을 적고 실행하세요.",
+        "A node with the PDF attached was made. Write what to ask and run it.",
+    ),
+    (
+        "두 번째 AI는 이 PC 밖의 {ai}입니다. 이 글을 보내려면 한 번 더 누르세요.",
+        "The second AI is {ai}, outside this PC. Press once more to send this text.",
+    ),
+    (
+        "캔버스 파일이 아닌 JSON입니다. 표로 쓰려면 창에 끌어다 놓으세요",
+        "This JSON is not a canvas file. To use it as a table, drop it on the window",
+    ),
+    (
+        "에이전트가 도구 '{tool}'을(를) 써도 되는지 묻습니다 — 창에서 답하세요.",
+        "The agent asks whether it may use the tool '{tool}'. Answer in the window.",
+    ),
+    (
+        "에이전트가 도구를 쓰려고 합니다",
+        "The agent wants to use a tool",
+    ),
+    (
+        "부르기 전에 묻도록 한 도구입니다. 넘기는 값을 확인하세요:",
+        "You chose to be asked before this tool is called. Check what it is given:",
+    ),
+    ("이번만 허용", "Allow this once"),
+    (
+        "이 도구는 앞으로 묻지 않기",
+        "Do not ask again for this tool",
+    ),
+    (
+        "MCP 설정의 도구 목록에서 언제든 다시 묻게 할 수 있습니다",
+        "You can have it ask again at any time in the tool list of the MCP settings",
+    ),
+    (
+        "위젯 단축키 {key}은(는) 다른 프로그램이 쓰고 있어 듣지 못합니다. 위젯 설정에서 다른 키를 고르세요.",
+        "The widget key {key} is used by another program and does not work here. Choose another key in the widget settings.",
+    ),
+    (
+        "예상: 금액 모름 · 약 {tokens}토큰 (유료 노드 {n}개)",
+        "Estimate: price unknown · about {tokens} tokens ({n} paid nodes)",
+    ),
+    ("읽지 못한 파일 {n}개", "{n} files could not be read"),
+    (
+        "[지식 묶음 '{name}'을 색인한 뒤에 바뀌거나 없어진 문서입니다: {files}. 위 내용은 바뀌기 전 것일 수 있습니다. 지식 묶음 설정에서 색인을 갱신하세요.]",
+        "[These documents changed or were removed after the knowledge base '{name}' was indexed: {files}. What is above may be from before the change. Update the index in the knowledge base settings.]",
+    ),
+    (
+        "결과가 길어 {total}개 중 {used}개를 읽었고, 긴 것은 앞부분만 읽었습니다 (전체 {whole}자 중 {sent}자).",
+        "The results are long: {used} of {total} were read, and only the beginning of the long ones ({sent} of {whole} characters).",
+    ),
+    ("질문", "Question"),
+    (
+        "진행 중이던 AI 분석을 멈췄습니다 (이미 보낸 요청의 요금은 듭니다)",
+        "Stopped the AI analysis that was going on (requests already sent are still billed)",
+    ),
+    (
+        "진행 중이던 AI 분석을 멈췄습니다",
+        "Stopped the AI analysis that was going on",
+    ),
+    (
+        "내 문서는 검색하지 못해 보지 않았습니다: {e}",
+        "Your documents could not be searched and were not looked at: {e}",
+    ),
+    (
+        "[기억 하나에는 {most}자까지 들어갑니다. 앞의 {n}자는 버리고 뒤만 남겼습니다.]",
+        "[A memory holds up to {most} characters. The first {n} were dropped and the end was kept.]",
+    ),
+    (
+        "노드에 추론 깊이를 정하면 그것을 따릅니다: low는 추론 없이, medium과 high는 high로, max는 max로 보냅니다.",
+        "A reasoning depth set on a node comes first: low sends no reasoning, medium and high are sent as high, max as max.",
+    ),
+    (
+        "켜도 부르기 전에 하나씩 묻습니다. 묻지 않을 도구는 아래 도구 목록에서 고르세요",
+        "When on, it still asks before each call; choose the tools it need not ask about in the tool list below",
+    ),
+    (
+        "환경 변수의 키 {n}/{all}",
+        "Keys in environment variables {n}/{all}",
+    ),
+    (
+        "이 서버에 넘길 키만 고르세요. 다음에 연결할 때부터 넘깁니다.",
+        "Choose only the keys this server is to get. They are passed from the next connection on.",
+    ),
+    (
+        "이 PC의 환경 변수에 든 API 키는 고른 것만 서버에 넘깁니다",
+        "Of the API keys in this PC's environment variables, a server gets only those you choose",
+    ),
+    (
+        "환경 변수의 키 {n}개는 이 서버에 넘기지 않았습니다. 서버에 필요한 키라면 위에서 고르고 다시 연결하세요.",
+        "{n} keys in environment variables were not passed to this server. If it needs one, choose it above and connect again.",
+    ),
+    (
+        "에이전트가 도구를 어떻게 쓸지 하나씩 고를 수 있습니다.",
+        "You can choose for each tool how the agent uses it.",
+    ),
+    ("바로 씀", "Use freely"),
+    ("물어보고 씀", "Ask first"),
+    ("쓰지 않음", "Do not use"),
+    (
+        "파괴적 도구를 쓰게 허용해야 고를 수 있습니다",
+        "Can be chosen once destructive tools are allowed",
+    ),
+    (
+        "API 키가 맞지 않습니다 (서버 응답 {code}). AI·키 설정에서 키를 확인하세요.",
+        "The API key is not right (server answer {code}). Check the key in the AI and key settings.",
+    ),
+    (
+        "필요할 때 웹을 검색하는 노드 {n}개는 할인 실행에서는 검색 없이 답합니다 (꼭 검색할 노드는 항상 검색하게 바꾸세요)",
+        "{n} nodes that search the web when needed answer without searching in a discount run (set nodes that must search to always search)",
+    ),
+    (
+        "[오류] {ai}가 {n}분 넘게 '요청 한도 초과'로만 답해 보내지 않았습니다. 한도가 풀린 뒤 실패한 노드만 다시 실행하세요.",
+        "[Error] {ai} answered only 'request limit exceeded' for more than {n} minutes, so this was not sent. Once the limit is over, run only the failed nodes again.",
+    ),
+    (
+        "이 답을 만든 뒤에 결과가 바뀌었습니다. 다시 만들면 지금 결과로 답합니다.",
+        "The results changed after this answer was made. Made again, it answers from the results as they are now.",
+    ),
+    (
+        "이 답을 만든 뒤에 결과가 바뀌어, 고른 부분이 지금 결과에는 없습니다.",
+        "The results changed after this answer was made, and the part you picked is no longer in them.",
+    ),
+    (
+        "옛 형식(.{old})으로는 저장할 수 없습니다. 파일 이름을 .{new}로 쓰세요",
+        "The old format (.{old}) cannot be written. Name the file .{new}",
+    ),
+    (
+        "글이 이 모델이 한 번에 읽는 양보다 깁니다 ({asked}토큰, 최대 {most}토큰). 넣는 글을 줄이거나 더 긴 글을 읽는 모델을 고르세요",
+        "The text is longer than this model reads at once ({asked} tokens, at most {most}). Give it less text or choose a model that reads longer texts",
+    ),
+    (
+        "PC가 잠들어 지나간 예약({at})을 지금 시작합니다.",
+        "The PC was asleep at the scheduled time ({at}): starting that run now.",
+    ),
+    (
+        "표 추가: {r}행 × {c}열",
+        "Table added: {r} rows × {c} columns",
+    ),
+    ("메모 추가: {text}", "Note added: {text}"),
+    (
+        "표 고침: {r}행 × {c}열",
+        "Table changed: {r} rows × {c} columns",
+    ),
+    ("메모 고침: {text}", "Note changed: {text}"),
+    (
+        "답이 말한 메모·표가 캔버스에 없습니다.",
+        "The note or table the answer names is not on the canvas.",
+    ),
+    (
+        "AI가 전부 읽지 않았거나 그 사이에 바뀐 메모·표는 고치지 않았습니다.",
+        "Notes and tables the AI did not read in full, or that changed meanwhile, were left as they are.",
+    ),
+    (
+        "캔버스와 파일을 묶는 중…",
+        "Packing the canvas and its files…",
+    ),
+    (
+        "캔버스와 파일 {n}개를 묶어 내보냈습니다.",
+        "Exported the canvas packed with {n} files.",
+    ),
+    (
+        "⚠ 읽지 못했거나 너무 커서 빠진 파일: {names}",
+        "⚠ Files left out because they could not be read or are too large: {names}",
+    ),
+    (
+        "묶음 안의 파일이 너무 큽니다",
+        "A file in the bundle is too large",
+    ),
+    (
+        "묶음을 새 문서로 열었습니다. 저장하면 이름을 묻습니다.",
+        "Opened the bundle as a new document. Saving asks for a name.",
+    ),
+    (
+        "그림·첨부까지 묶어 내보내기 (.zip)",
+        "Export packed with pictures and attachments (.zip)",
+    ),
+    (
+        "캔버스와 거기 쓰인 그림·소리·첨부 파일을 한 파일로 묶습니다. 받은 사람은 열기에서 그 .zip을 고르면 됩니다. 키·토큰·기억은 빠집니다",
+        "Packs the canvas and the pictures, sounds and attachments it uses into one file. Whoever gets it picks that .zip in Open. Keys, tokens and memories are left out",
+    ),
+    (
+        "노드 {n}개와 메모·표·그림 {m}개를 선택했습니다.",
+        "Selected {n} nodes and {m} notes, tables or pictures.",
+    ),
+    (
+        "노드 {n}개와 메모·표·그림 {m}개를 모두 선택했습니다.",
+        "Selected all {n} nodes and {m} notes, tables or pictures.",
+    ),
+    (
+        "노드 {n}개와 메모·표·그림 {m}개를 복사했습니다.",
+        "Copied {n} nodes and {m} notes, tables or pictures.",
+    ),
+    (
+        "노드 {n}개와 메모·표·그림 {m}개를 붙여 넣었습니다.",
+        "Pasted {n} nodes and {m} notes, tables or pictures.",
+    ),
+    (
+        "노드 {n}개와 메모·표·그림 {m}개를 삭제했습니다.",
+        "Deleted {n} nodes and {m} notes, tables or pictures.",
+    ),
+    (
+        "노드 {n}개와 메모·표·그림 {m}개를 복제했습니다.",
+        "Duplicated {n} nodes and {m} notes, tables or pictures.",
+    ),
+    (
+        "붙여 넣은 칸으로 표를 만들었습니다: {r}행 × {c}열",
+        "Made a table of the pasted cells: {r} rows × {c} columns",
+    ),
+    ("모든 행을 보입니다.", "All rows are shown."),
+    (
+        "고른 값 {k}개의 행만 보입니다 ({n}행 숨김). 표 메뉴의 «거르기 해제»로 모두 봅니다.",
+        "Only the rows with the {k} chosen values are shown ({n} rows hidden). «Clear filter» in the table menu shows all.",
+    ),
+    ("여러 값으로 거르기", "Filter by several values"),
+    (
+        "값이 많아 {n}개까지만 보입니다",
+        "Many values: only the first {n} are listed",
+    ),
+    (
+        "찾기: 노드 이름·답·변수·날짜",
+        "Find: node name, answer, variable, date",
+    ),
+    ("실패만", "Failed only"),
+    (
+        "실패한 노드가 있는 실행과 그 노드만 보입니다",
+        "Shows only the runs with a failed node, and those nodes",
+    ),
+    ("{n}개 중 {m}개", "{m} of {n}"),
+    ("찾는 실행이 없습니다.", "No run matches."),
+    (
+        "숫자만 달라고 했는데 다른 글이 섞여 있습니다",
+        "Only a number was asked for, but there is other text with it",
+    ),
+    (
+        "JSON만 달라고 했는데 JSON으로 읽히지 않습니다",
+        "Only JSON was asked for, but this does not read as JSON",
+    ),
+    (
+        "부탁한 대로 JSON만 남겼습니다",
+        "Only the JSON was kept, as asked",
+    ),
+    (
+        "부탁한 대로 숫자만 남겼습니다",
+        "Only the number was kept, as asked",
+    ),
+    ("AI가 쓴 그대로", "As the AI wrote it"),
+    (
+        "앞뒤에 있던 글까지 되돌리고, 이 노드의 답은 다음부터 정리하지 않습니다",
+        "Brings back the text around it, and leaves this node's answers alone from now on",
+    ),
+    (
+        "AI가 쓴 답으로 되돌렸습니다. 이 노드의 답은 이제 정리하지 않습니다.",
+        "Back to the answer the AI wrote. This node's answers are no longer tidied.",
+    ),
+    (
+        "답에서 숫자·JSON만 남기기",
+        "Keep only the number or JSON of the answer",
+    ),
+    (
+        "프롬프트가 숫자만 또는 JSON만 달라고 할 때, AI가 앞뒤에 덧붙인 풀이나 ``` 표시를 앱이 떼어 냅니다. 어느 것이 답인지 분명하지 않으면 그대로 둡니다",
+        "When the prompt asks for only a number or only JSON, the app takes off the working or the ``` marks the AI put around it. If it is not clear which part is the answer, it is left as it is",
+    ),
+    (
+        " · 출력 {n}개는 짧은 답을 부탁해 그만큼으로 가정",
+        " · {n} outputs assumed short, as the prompt asks for a short answer",
+    ),
+    (
+        "유료 노드가 많아 시작 전에 확인합니다. {line} · 한 번에 {c}개씩 약 {time}. 메뉴 → 실행에서 '그래도 실행'을 누르세요.",
+        "Many paid nodes, so please confirm first. {line} · {c} at a time, about {time}. Press 'Run anyway' in Menu → Run.",
+    ),
+    (
+        "끝까지 약 {usd} · 약 {time} 남음",
+        "about {usd} by the end · about {time} left",
+    ),
+    ("끝까지 약 {usd}", "about {usd} by the end"),
+    ("약 {time} 남음", "about {time} left"),
+    (
+        "끝난 노드들이 쓴 비용과 시간으로 어림한 값입니다",
+        "Estimated from the cost and time of the nodes that have finished",
+    ),
+    (
+        "한 번에 {n}개로 올리고 실행 (약 {time})",
+        "Raise to {n} at a time and run (about {time})",
+    ),
+    (
+        "설정 → AI의 동시 실행 상한과 AI 공급자별 수를 {n}개로 바꾸고 시작합니다. 요청 한도에 걸리면 앱이 한 번에 보내는 수를 저절로 줄입니다",
+        "Sets the concurrency limit and the limits per AI provider in Settings → AI to {n}, then starts. If a rate limit is hit, the app sends fewer at a time by itself",
+    ),
+    (
+        "할인 실행 (절반 요금, 최대 하루)",
+        "Discount run (half price, up to a day)",
+    ),
+    (
+        "결과 {total}개를 {parts}묶음으로 나눠 모두 읽었습니다 (전체 {whole}자).",
+        "Read all {total} results in {parts} parts ({whole} characters in all).",
+    ),
+    (
+        "결과를 {parts}묶음으로 나눠 읽었지만 {unread}묶음은 읽지 못했습니다 (전체 {whole}자 중 {sent}자).",
+        "Read the results in {parts} parts, but {unread} parts could not be read ({sent} of {whole} characters).",
+    ),
+    (
+        "모두 읽고 다시 (요청 {n}번쯤 더, 약 {usd})",
+        "Read everything and answer again (about {n} more requests, about {usd})",
+    ),
+    (
+        "모두 읽고 다시 (요청 {n}번쯤 더)",
+        "Read everything and answer again (about {n} more requests)",
+    ),
+    (
+        "지금 답은 결과의 일부만 읽었습니다. 결과를 나눠 묶음마다 요점을 적고, 그 요점으로 다시 답합니다.",
+        "This answer read only a part of the results. The results are split, each part is noted down, and the answer is written again from those notes.",
+    ),
+    ("결과를 나눠 읽는 중…", "Reading the results in parts…"),
+    ("두 번째 AI", "Second AI"),
+    (
+        "교차 확인과 '검토는 다른 AI에게 맡기기'에서 쓸 AI입니다. 자동이면 키를 넣은 다른 공급자 가운데 Claude, Gemini, OpenAI, DeepSeek, Meta, 이 PC의 AI 순서로 고릅니다.",
+        "The AI used for cross-checking and for 'Have another AI do the review'. Automatic picks another provider that has a key, in this order: Claude, Gemini, OpenAI, DeepSeek, Meta, the AI on this PC.",
+    ),
+    ("결과의 그림도 보기", "Look at the results' pictures too"),
+    (
+        "이미지 노드가 만든 그림을 결과와 함께 AI에게 보냅니다 (최대 4장). 그림을 보지 못하는 AI에게는 보내지 않습니다.",
+        "Sends the pictures made by image nodes to the AI with the results (4 at most). They are not sent to an AI that cannot see pictures.",
+    ),
+    (
+        "고른 두 번째 AI({ai})를 지금 쓸 수 없습니다. 설정 > AI에서 키를 넣거나, AI 분석 설정에서 다른 AI를 고르세요.",
+        "The second AI you chose ({ai}) cannot be used now. Enter its key in Settings > AI, or choose another AI in the AI analysis settings.",
+    ),
+    (
+        "⚠ 이 AI는 그림을 보지 못해 결과의 그림 {total}장은 보지 않았습니다.",
+        "⚠ This AI cannot see pictures, so the {total} pictures in the results were not looked at.",
+    ),
+    (
+        "결과의 그림 {total}장도 보고 답했습니다.",
+        "Answered after looking at the {total} pictures in the results too.",
+    ),
+    (
+        "⚠ 결과의 그림 {total}장 중 {n}장만 보고 답했습니다.",
+        "⚠ Answered after looking at only {n} of the {total} pictures in the results.",
+    ),
+    ("다른 캔버스를 열기 전", "Before another canvas was opened"),
+    ("저장하기 전", "Before a save"),
+    ("읽지 못한 파일", "File that could not be read"),
+    ("새 버전의 파일", "File of a newer version"),
+    (
+        "앱이 꺼졌을 때의 캔버스",
+        "Canvas as it was when the app closed",
+    ),
+    (
+        "이미 열려 있는 문서입니다.",
+        "That document is already open.",
+    ),
+    ("최근 파일", "Recent files"),
+    (
+        "파일이 없어 목록에서 뺐습니다: {path}",
+        "The file is gone, so it was taken off the list: {path}",
+    ),
+    ("목록에서 빼기", "Take off the list"),
+    ("복구용 사본", "Recovery copies"),
+    (
+        "다른 캔버스를 열거나 저장하기 전, 파일을 읽지 못했을 때 앱이 남겨 둔 사본입니다. 열면 저장하지 않은 새 문서가 됩니다",
+        "Copies the app kept before another canvas was opened or a file was saved, and when a file could not be read. Opening one makes a new, unsaved document",
+    ),
+    (
+        "아직 남겨 둔 사본이 없습니다.",
+        "No copies have been kept yet.",
+    ),
+    (
+        "사본을 새 문서로 열었습니다. 저장하면 이름을 묻습니다.",
+        "Opened the copy as a new document. Saving asks for a name.",
+    ),
+    (
+        "앱이 꺼져 있는 동안 지나간 예약입니다. 앱이 켜져 있어야 예약이 실행됩니다",
+        "A scheduled run that went by while the app was closed. The app has to be open for a schedule to run",
+    ),
+    ("지금 실행", "Run now"),
+    ("넘어가기", "Skip"),
+    (
+        "앱이 꺼져 있어 예약을 놓쳤습니다: {at}",
+        "A scheduled run was missed because the app was closed: {at}",
+    ),
+    (
+        "앱이 꺼져 있어 예약 {n}번을 놓쳤습니다 (마지막 {at})",
+        "{n} scheduled runs were missed because the app was closed (the last at {at})",
+    ),
+    ("Windows와 함께 쓰기", "Use with Windows"),
+    (
+        "캔버스 파일(.symphony)을 두 번 눌러 열기",
+        "Open canvas files (.symphony) with a double click",
+    ),
+    (
+        "탐색기에서 .symphony 파일을 두 번 누르면 이 앱이 엽니다. 켜 두면 새 문서를 .symphony로 저장합니다. .json 파일은 오른쪽 단추 → 연결 프로그램에서 이 앱을 고를 수 있습니다.",
+        "Double-clicking a .symphony file in File Explorer opens it in this app. While this is on, new documents are saved as .symphony. For .json files, choose this app under right click → Open with.",
+    ),
+    ("Windows가 시작될 때 함께 시작", "Start when Windows starts"),
+    (
+        "로그인하면 앱이 최소화된 채 켜져 예약과 파일 감시가 이어집니다.",
+        "The app starts minimized when you sign in, so schedules and watched files keep going.",
+    ),
+    (
+        "Windows 설정을 바꿨습니다.",
+        "The Windows setting was changed.",
+    ),
+    (
+        "Windows 설정을 바꾸지 못했습니다: {e}",
+        "Could not change the Windows setting: {e}",
+    ),
+    (
+        "이 모델의 가격을 앱이 모릅니다. 가격을 넣어야 비용과 예산 한도가 계산됩니다.",
+        "The app does not know this model's price. Enter it so that cost and budget limits can be worked out.",
+    ),
+    ("모델 가격 직접 넣기", "Enter model prices yourself"),
+    (
+        "토큰 100만 개당 달러입니다. 여기 넣은 가격이 앱의 가격표보다 먼저 쓰입니다.",
+        "US dollars per million tokens. Prices entered here are used before the app's own price list.",
+    ),
+    ("{model} 가격 넣기", "Enter the price of {model}"),
+    ("설치된 모델", "Installed models"),
+    (
+        "날짜는 변수를 만들지 않아도 됩니다: {{var.오늘}} 2026-12-31 · {{var.지금}} 날짜와 시각 · {{var.시각}} 14-05. 파일 이름에도 쓸 수 있습니다: 보고서 {{var.오늘}}.md",
+        "Dates need no variable of your own: {{var.today}} 2026-12-31 · {{var.now}} date and time · {{var.time}} 14-05. They work in file names too: report {{var.today}}.md",
+    ),
+    (
+        "카드 이미지와 연결된 노드의 이미지를 함께 보냅니다 (최대 4장, 5MB가 넘으면 줄여서) — Claude·Gemini·deepseek-flash",
+        "Sends the card's image and the images of linked nodes (4 at most; over 5 MB they are made smaller) — Claude, Gemini, deepseek-flash",
+    ),
+    (
+        "실행할 때 AI에게 함께 보내 분석하게 합니다. 글·CSV·코드·docx·xlsx·pptx·hwpx·PDF·이미지, 최대 10개입니다. PDF는 Claude와 Gemini가 그대로 읽고, 다른 AI에는 글자만 뽑아 보냅니다",
+        "Sent to the AI for analysis when the node runs. Text, CSV, code, docx, xlsx, pptx, hwpx, PDF and images, 10 at most. Claude and Gemini read a PDF as it is; other AIs get only its text",
+    ),
+    (
+        "{}은(는) PDF를 직접 읽지 못하고, 글자만 뽑지도 못했습니다: {why} — 이 노드의 AI를 Claude나 Gemini로 바꾸세요",
+        "{} cannot read PDFs directly, and the text could not be taken out either: {why}. Switch this node's AI to Claude or Gemini",
+    ),
+    (
+        "이미지가 {most}MB보다 큽니다",
+        "The image is larger than {most} MB",
+    ),
+    (
+        "이미지를 줄이지 못했습니다",
+        "The image could not be made smaller",
+    ),
+    (
+        "아이폰 사진(HEIC)을 읽을 수 없습니다 — Microsoft Store의 'HEIF 이미지 확장'과 'HEVC 비디오 확장'을 설치하거나 JPG로 저장해 넣으세요",
+        "This iPhone photo (HEIC) cannot be read: install 'HEIF Image Extensions' and 'HEVC Video Extensions' from the Microsoft Store, or save it as JPG",
     ),
     ("전체 삭제", "Delete all"),
     (
@@ -5095,10 +5802,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     ("제목·메모 검색", "Search titles & memos"),
     ("메모:", "Memo:"),
     ("파일 추가", "Add files"),
-    (
-        "실행할 때 AI에게 함께 보내 분석하게 합니다. 글·CSV·코드·docx·xlsx·pptx·hwpx·이미지(최대 10개), PDF는 Claude·Gemini",
-        "Sent to the AI with the prompt for analysis. Text, CSV, code, docx, xlsx, pptx, hwpx, images (up to 10); PDF on Claude and Gemini",
-    ),
     ("분석할 수 있는 파일", "Files it can analyze"),
     ("모든 파일", "All files"),
     (
@@ -5835,10 +6538,6 @@ const EN_TABLE: &[(&str, &str)] = &[
         "e.g. Today's summary: {{input}}",
     ),
     ("이미지도 보내기 (비전)", "Send images too (vision)"),
-    (
-        "카드 이미지와 연결된 노드의 이미지를 함께 보냅니다 (최대 4장·5MB) — Claude·Gemini·deepseek-flash",
-        "Sends the card's image and the linked nodes' images (up to 4, 5 MB each) — Claude, Gemini, deepseek-flash",
-    ),
     ("글 보기", "Text view"),
     ("표 보기", "Table view"),
     (
@@ -6043,10 +6742,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     (
         "유료 호출 약 {n}번 · {usd}. 시작하려면 한 번 더 누르세요.",
         "About {n} paid calls · {usd}. Press again to start.",
-    ),
-    (
-        "합친 글이 한 칸에 들어가는 {n}자를 넘어 합칠 수 없습니다.",
-        "The joined text is over the {n} characters a cell holds, so the cells were not joined.",
     ),
     ("스킬로 저장했습니다: {dir}", "Saved as a skill: {dir}"),
     (
@@ -7149,10 +7844,6 @@ const EN_TABLE: &[(&str, &str)] = &[
     (
         "실패·건너뜀 결과를 표로 복사했습니다.",
         "Copied the failed and skipped results as a table.",
-    ),
-    (
-        "결과가 길어 {used}/{total}개를 실패 먼저, 각 앞부분만 보냈습니다.",
-        "The results are long: {used}/{total} sent, failures first, each from its start.",
     ),
     ("실패 {n}", "Failed {n}"),
     ("전체 {n}", "All {n}"),
@@ -8259,6 +8950,7 @@ mod tests {
         const FOR_THE_MODEL: &[&str] = &[
             "[{}] {} · {}–{}줄 · {:.2}\n{}",
             "\n\n[첨부 파일이 잘렸습니다: 전체 {total}자 중 앞 {room}자만 포함]",
+            "\n[첨부 파일이 잘렸습니다: 전체 {total}자 중 앞 {MAX_FILE_CHARS}자만 포함]",
             "[이 스킬의 다음 절은 길이 한도로 빠졌습니다: {}]\n",
         ];
         // Not a message: text read back as it is (an attached workbook's sheet marker, a
@@ -8266,6 +8958,7 @@ mod tests {
         // start, below) the XML of a generated file and the demo model's answer.
         const NOT_A_MESSAGE: &[&str] = &[
             "[시트 {name}]\n",
+            "[시트 {name} (숨긴 시트)]\n",
             "[글 {name}]\n",
             "화자 {n}: {t}",
             // A number format of a workbook.

@@ -39,6 +39,11 @@ const SEARCH_LIST_H: f32 = 240.0;
 /// where the note is; what kind it is; the line found.
 type NoteHit = (Option<(usize, usize, usize)>, [f32; 2], String, String);
 
+/// A line found, as much of it as a row and its tooltip show.
+fn shown_line(line: &str) -> String {
+    line.trim().chars().take(400).collect()
+}
+
 impl MenuPage {
     /// The rail's order (Alt+1 to Alt+5). Making and editing are on the node page: their
     /// own pages held three actions each.
@@ -484,6 +489,8 @@ impl App {
         {
             self.new_confirm_open = true;
         }
+        self.copy_rows(ui, pal);
+        self.recent_rows(ui, pal);
         menu_section(ui, t(lang, "공유"));
         // "Import" was the same as "open" under another name.
         if MenuRow::new(Icon::Share, t(lang, "공유용 내보내기 (키 제외)"))
@@ -495,6 +502,16 @@ impl App {
             .clicked()
         {
             self.file_dialogs.ask(FileFor::ExportCanvas, lang);
+        }
+        if MenuRow::new(Icon::Share, t(lang, "그림·첨부까지 묶어 내보내기 (.zip)"))
+            .tip(t(
+                lang,
+                "캔버스와 거기 쓰인 그림·소리·첨부 파일을 한 파일로 묶습니다. 받은 사람은 열기에서 그 .zip을 고르면 됩니다. 키·토큰·기억은 빠집니다",
+            ))
+            .show(ui, pal)
+            .clicked()
+        {
+            self.file_dialogs.ask(FileFor::ExportBundle, lang);
         }
         if MenuRow::new(Icon::Picture, t(lang, "캔버스 이미지 저장"))
             .tip(t(
@@ -1063,8 +1080,8 @@ impl App {
         }
     }
 
-    /// The cards with `q` in their title or memo, then those with it in the prompt, each with
-    /// what its row says. Looked for a few times a second at most on a big canvas: the
+    /// The cards with `q` in their title or memo, then those with it in the prompt, then those
+    /// with it in the result, each with what its row says. Looked for a few times a second at most on a big canvas: the
     /// prompts of 5,000 cards are a million letters.
     fn card_hits(&self, ctx: &egui::Context, q: &str) -> std::sync::Arc<Vec<(usize, String)>> {
         const EVERY: f64 = 0.3;
@@ -1081,61 +1098,100 @@ impl App {
             return hits;
         }
         let has = |text: &str| crate::node::find_words(text, q).is_some();
-        let (mut hits, mut inside) = (Vec::new(), Vec::new());
+        let around = |text: &str, at: usize| {
+            let from = text[..at].rfind('\n').map_or(0, |i| i + 1);
+            let line = text[from..].lines().next().unwrap_or("");
+            // A long line is shown from a little before the word: its beginning alone looked
+            // like no hit at all.
+            let before = text[from..at].chars().count();
+            let skip = if before > 40 { before - 20 } else { 0 };
+            let shown: String = line.chars().skip(skip).take(200).collect();
+            shown.trim().to_string()
+        };
+        let result = t(self.config.lang, "결과");
+        let (mut hits, mut inside, mut answers) = (Vec::new(), Vec::new(), Vec::new());
         for n in &self.nodes {
             if has(&n.title) || has(&n.memo) {
                 hits.push((n.id, n.title.clone()));
             } else if let Some(at) = crate::node::find_words(&n.prompt, q) {
-                let from = n.prompt[..at.start].rfind('\n').map_or(0, |i| i + 1);
-                let line: String = n.prompt[from..].lines().next().unwrap_or("").to_string();
-                let line: String = line.trim().chars().take(200).collect();
+                let line = around(&n.prompt, at.start);
                 inside.push((n.id, format!("{}: {line}", n.title)));
+            } else if let Some(at) = crate::node::find_words(&n.output, q) {
+                let line = around(&n.output, at.start);
+                answers.push((n.id, format!("{} · {result}: {line}", n.title)));
             }
         }
         hits.append(&mut inside);
+        hits.append(&mut answers);
         let hits = std::sync::Arc::new(hits);
         let kept: Kept = (q.to_string(), self.nodes.len(), now, hits.clone());
         ctx.data_mut(|d| d.insert_temp(id, kept));
         hits
     }
 
-    /// What the search box finds: cards by title, memo or prompt, then notes and table cells.
-    fn search_hits_ui(&mut self, ui: &mut egui::Ui) {
+    /// The notes and table cells with `q` in them: the first `SEARCH_ROWS`, and how many there
+    /// are. A table's hits are its cells, each taken to; a note's, the line found. When that
+    /// took long (tables and texts have no limit), it is not done again at every frame.
+    fn note_hits(&self, ctx: &egui::Context, q: &str) -> std::sync::Arc<(Vec<NoteHit>, usize)> {
+        /// Seconds: looking that takes less is done anew.
+        const SLOW: f64 = 0.005;
+        type Kept = (String, f64, std::sync::Arc<(Vec<NoteHit>, usize)>);
+        let id = egui::Id::unique("menu-search-note-hits");
+        let now = ctx.input(|i| i.time);
+        if let Some((of, until, hits)) = ctx.data(|d| d.get_temp::<Kept>(id))
+            && of == q
+            && now < until
+        {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+            return hits;
+        }
+        let start = Instant::now();
         let lang = self.config.lang;
-        let q = self.search.trim().to_lowercase();
-        let hits = self.card_hits(ui.ctx(), &q);
-        // A table's hits are its cells, each taken to; a note's, the line found.
-        let mut note_hits: Vec<NoteHit> = Vec::new();
+        let has = |text: &str| crate::node::find_words(text, q).is_some();
+        let (mut hits, mut found) = (Vec::<NoteHit>::new(), 0);
         for n in &self.notes {
             if let Some(table) = n.table.as_ref().filter(|_| n.is_table()) {
                 for (r, row) in table.rows.iter().enumerate() {
-                    for (c, cell) in row.iter().enumerate() {
-                        if cell.to_lowercase().contains(&q) {
-                            let line = cell
-                                .lines()
-                                .find(|l| l.to_lowercase().contains(&q))
-                                .unwrap_or(cell);
-                            note_hits.push((
-                                Some((n.id, r, c)),
-                                n.pos,
-                                t(lang, "표:").to_string(),
-                                line.to_string(),
-                            ));
+                    for (c, cell) in row.iter().enumerate().filter(|(_, cell)| has(cell)) {
+                        found += 1;
+                        if hits.len() < SEARCH_ROWS {
+                            let line = cell.lines().find(|l| has(l)).unwrap_or(cell);
+                            let kind = t(lang, "표:").to_string();
+                            hits.push((Some((n.id, r, c)), n.pos, kind, shown_line(line)));
                         }
                     }
                 }
                 continue;
             }
-            let words = n.words();
-            if let Some(line) = words.lines().find(|l| l.to_lowercase().contains(&q)) {
+            if let Some(line) = n.text.lines().find(|l| has(l)) {
                 let kind = if n.is_text_box() {
                     "텍스트:"
                 } else {
                     "메모:"
                 };
-                note_hits.push((None, n.pos, t(lang, kind).to_string(), line.to_string()));
+                found += 1;
+                if hits.len() < SEARCH_ROWS {
+                    hits.push((None, n.pos, t(lang, kind).to_string(), shown_line(line)));
+                }
             }
         }
+        let hits = std::sync::Arc::new((hits, found));
+        let took = start.elapsed().as_secs_f64();
+        if took > SLOW {
+            let kept: Kept = (q.to_string(), now + took * 20.0, hits.clone());
+            ctx.data_mut(|d| d.insert_temp(id, kept));
+        } else {
+            ctx.data_mut(|d| d.remove::<Kept>(id));
+        }
+        hits
+    }
+
+    /// What the search box finds: cards by title, memo, prompt or result, then notes and table cells.
+    fn search_hits_ui(&mut self, ui: &mut egui::Ui) {
+        let lang = self.config.lang;
+        let q = self.search.trim().to_lowercase();
+        let hits = self.card_hits(ui.ctx(), &q);
+        let (note_hits, in_notes) = &*self.note_hits(ui.ctx(), &q);
         let room = SEARCH_ROWS.saturating_sub(hits.len());
         egui::ScrollArea::vertical()
             .id_salt("menu-search-hits")
@@ -1165,7 +1221,7 @@ impl App {
                     }
                 }
             });
-        let found = hits.len() + note_hits.len();
+        let found = hits.len() + in_notes;
         if found == 0 {
             ui.label(subtle(t(lang, "일치하는 항목 없음")));
         } else if found > SEARCH_ROWS {

@@ -845,14 +845,13 @@ impl App {
             || (picked == 0).then(|| t(lang, "먼저 노드를 선택하세요 (Shift+클릭·Shift+드래그)."));
         match cmd {
             Cmd::RunSelected
-            | Cmd::Duplicate
             | Cmd::Toggle
             | Cmd::Simple
             | Cmd::Picture
             | Cmd::ImageOnly
             | Cmd::Group
             | Cmd::SlotSave(_) => none(),
-            Cmd::Delete => none().filter(|_| self.note_sel.is_none()),
+            Cmd::Delete | Cmd::Duplicate => none().filter(|_| self.notes_picked().is_empty()),
             Cmd::Rename
             | Cmd::EditPrompt
             | Cmd::RunFrom
@@ -973,8 +972,7 @@ impl App {
                 self.add_video_node("", None);
             }
             Cmd::Duplicate => {
-                let ids = self.selected_in_order();
-                self.clone_nodes(&ids);
+                self.clone_picked();
             }
             Cmd::Rename => {
                 self.editing_title = one();

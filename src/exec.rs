@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 /// `{`) or one field per line: `name: what it is`, optionally typed as
 /// `name (number|integer|boolean|list): what it is`; `items[].name` is a field of each item
 /// of a list. Every field is required and nothing else is allowed, which is what Claude's
-/// and Gemini's schema modes expect.
+/// and Gemini's schema modes expect; a number or a yes/no may be null (`may_be_absent`).
 pub fn field_schema(spec: &str) -> Result<Value, String> {
     let spec = spec.trim();
     if spec.starts_with(['{', '[']) {
@@ -56,11 +56,47 @@ pub fn field_schema(spec: &str) -> Result<Value, String> {
             _ => fields.put(name, field),
         }
     }
-    let schema = fields.done();
+    let mut schema = fields.done();
     if schema["required"] == json!([]) {
         return Err("추출할 필드를 한 줄에 하나씩 쓰세요 (예: 회사명: 계약 상대 회사)".to_string());
     }
+    may_be_absent(&mut schema, &mut 0);
     Ok(schema)
+}
+
+/// Most fields of a schema that may be null: Claude takes 16 fields with more than one type.
+const NULLABLE_FIELDS: usize = 16;
+/// Most fields a schema may leave out: Claude takes 24.
+const OPTIONAL_FIELDS: usize = 24;
+
+/// Lets a number and a yes/no be null. An empty text or list says that there is nothing; a
+/// number had only 0 to say it with, and a missing deposit came out as a deposit of 0. Past
+/// the sixteenth the field may be left out instead (`extract_answer` puts the null in).
+fn may_be_absent(object: &mut Value, seen: &mut usize) {
+    let names: Vec<String> = object["properties"]
+        .as_object()
+        .map(|p| p.keys().cloned().collect())
+        .unwrap_or_default();
+    for name in names {
+        let field = &mut object["properties"][name.as_str()];
+        match field["type"].as_str() {
+            Some("array") if field["items"]["properties"].is_object() => {
+                may_be_absent(&mut field["items"], seen);
+            }
+            Some("number" | "integer" | "boolean") => {
+                *seen += 1;
+                if *seen <= NULLABLE_FIELDS {
+                    let own = field["type"].take();
+                    field["type"] = json!([own, "null"]);
+                } else if *seen <= NULLABLE_FIELDS + OPTIONAL_FIELDS
+                    && let Some(required) = object["required"].as_array_mut()
+                {
+                    required.retain(|r| r.as_str() != Some(&name));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// An object with these fields, all of them and no other, in the order they are put in.
@@ -108,8 +144,9 @@ impl ClosedObject {
 pub fn extract_prompt(spec: &str) -> String {
     format!(
         "Extract the fields below from the reference data you were given. Use only what the \
-         data says; when a field is not there, use an empty value (\"\", 0, false or []).\n\
-         Fields:\n{}",
+         data says. When the data does not say a field, answer null for a number or a yes/no, \
+         \"\" for a text and [] for a list. Never write 0 or false for something that is not \
+         there: they are values too.\nFields:\n{}",
         spec.trim()
     )
 }
@@ -125,6 +162,133 @@ pub fn json_answer(text: &str) -> Result<String, String> {
     let value: Value =
         serde_json::from_str(candidate).map_err(|e| format!("답의 JSON을 읽지 못했습니다: {e}"))?;
     serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+}
+
+/// `json_answer` of an extraction, held against the fields it was asked for: one that is not
+/// there is null, and a number or a yes/no written as text (from a provider that does not
+/// keep to a schema) is read as one.
+pub fn extract_answer(spec: &str, text: &str) -> Result<String, String> {
+    let json = json_answer(text)?;
+    // A schema a person wrote says itself what may be left out.
+    if spec.trim_start().starts_with('{') {
+        return Ok(json);
+    }
+    let (Ok(schema), Ok(mut value)) = (field_schema(spec), serde_json::from_str(&json)) else {
+        return Ok(json);
+    };
+    settle(&schema, &mut value);
+    serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+}
+
+/// The types a field may have (`"type": "number"` or `"type": ["number", "null"]`).
+fn types_of(field: &Value) -> Vec<&str> {
+    match &field["type"] {
+        Value::String(one) => vec![one],
+        Value::Array(many) => many.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Words a model writes for "there is none" where it had to write a text.
+const NONE_WORDS: &[&str] = &["", "null", "none", "n/a", "-", "없음", "해당 없음"];
+
+fn settle(schema: &Value, value: &mut Value) {
+    let Some(fields) = schema["properties"].as_object() else {
+        return;
+    };
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    for (name, field) in fields {
+        let types = types_of(field);
+        let Some(got) = object.get_mut(name) else {
+            object.insert(name.clone(), Value::Null);
+            continue;
+        };
+        if let Some(items) = got.as_array_mut() {
+            items.iter_mut().for_each(|i| settle(&field["items"], i));
+        }
+        settle(field, got);
+        let wants_text = types.is_empty() || types.contains(&"string");
+        // A text field was told to stay empty, and got the word instead.
+        if wants_text && got.as_str().is_some_and(|s| s.trim() == "null") {
+            *got = Value::String(String::new());
+        }
+        let Some(written) = got.as_str().filter(|_| !wants_text) else {
+            continue;
+        };
+        let word = written.trim().to_lowercase();
+        let number = word.replace(',', "").parse::<f64>().ok();
+        let number = number.filter(|n| n.is_finite());
+        if NONE_WORDS.contains(&word.as_str()) {
+            *got = Value::Null;
+        } else if types.contains(&"boolean") && matches!(word.as_str(), "true" | "false") {
+            *got = Value::Bool(word == "true");
+        } else if let Some(n) = number {
+            if types.contains(&"integer") && n.fract() == 0.0 && n.abs() < 9e15 {
+                *got = json!(n as i64);
+            } else if types.contains(&"number") {
+                *got = json!(n);
+            }
+        }
+    }
+}
+
+/// The fields an extraction left empty, and those that are not of the type asked for. A
+/// field of a list's items is named once, whichever items lack it.
+pub fn extract_gaps(spec: &str, output: &str) -> (Vec<String>, Vec<String>) {
+    let (mut empty, mut odd) = (Vec::new(), Vec::new());
+    if let (Ok(schema), Some(value)) = (field_schema(spec), json_value(output)) {
+        gaps(&schema, &value, "", &mut empty, &mut odd);
+    }
+    (empty, odd)
+}
+
+fn gaps(schema: &Value, value: &Value, of: &str, empty: &mut Vec<String>, odd: &mut Vec<String>) {
+    let Some(fields) = schema["properties"].as_object() else {
+        return;
+    };
+    let note = |list: &mut Vec<String>, name: String| {
+        if !list.contains(&name) {
+            list.push(name);
+        }
+    };
+    for (name, field) in fields {
+        let full = format!("{of}{name}");
+        let required = schema["required"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|r| r.as_str() == Some(name)));
+        let got = match value.get(name) {
+            Some(got) => got,
+            None if required => &Value::Null,
+            None => continue,
+        };
+        let types = types_of(field);
+        let is = |kind: &str| match got {
+            Value::Null => kind == "null",
+            Value::Bool(_) => kind == "boolean",
+            Value::Number(n) => {
+                kind == "number"
+                    || (kind == "integer" && n.as_f64().is_some_and(|n| n % 1.0 == 0.0))
+            }
+            Value::String(_) => kind == "string",
+            Value::Array(_) => kind == "array",
+            Value::Object(_) => kind == "object",
+        };
+        match got {
+            Value::Null => note(empty, full),
+            Value::String(s) if s.trim().is_empty() => note(empty, full),
+            Value::Array(items) if items.is_empty() => note(empty, full),
+            _ if !types.is_empty() && !types.iter().any(|k| is(k)) => note(odd, full),
+            Value::Array(items) => {
+                for item in items {
+                    gaps(&field["items"], item, &format!("{full}[]."), empty, odd);
+                }
+            }
+            Value::Object(_) => gaps(field, got, &format!("{full}."), empty, odd),
+            _ => {}
+        }
+    }
 }
 
 // ── Inputs ──────────────────────────────────────────────────────
@@ -208,8 +372,10 @@ fn render_vars_apart(
         let var = name
             .strip_prefix("var.")
             .and_then(|v| vars.iter().find(|r| r.name.trim() == v.trim()));
+        let day = || crate::runctl::of_the_moment(name.strip_prefix("var.")?);
         match var
             .map(|r| Ok(var_escape(&r.value)))
+            .or_else(|| Some(Ok(var_escape(&day()?))))
             .unwrap_or_else(|| placeholder(name, inputs).map(|text| escape(&text)))
         {
             Ok(text) => out.push_str(&text),
@@ -500,13 +666,11 @@ pub fn read_files(dir: &std::path::Path, spec: &str) -> Result<String, String> {
     let mut parts = Vec::new();
     for name in &names {
         let path = safe_path(dir, name)?;
-        let meta = std::fs::metadata(&path).map_err(|e| format!("'{name}': {e}"))?;
-        if meta.len() > FILE_MAX_BYTES {
+        // Of an office file or a PDF, its words count and not its size.
+        let text = crate::attach::words_of(&path).map_err(|e| format!("'{name}': {e}"))?;
+        if text.len() as u64 > FILE_MAX_BYTES {
             return Err(format!("'{name}': 파일이 너무 큽니다 (2MB까지)"));
         }
-        let bytes = std::fs::read(&path).map_err(|e| format!("'{name}': {e}"))?;
-        let text =
-            String::from_utf8(bytes).map_err(|_| format!("'{name}': UTF-8 글 파일이 아닙니다"))?;
         parts.push(if names.len() == 1 {
             text
         } else {
@@ -518,11 +682,57 @@ pub fn read_files(dir: &std::path::Path, spec: &str) -> Result<String, String> {
 
 /// Writes `content` to `rel` inside `dir`. An existing file is never replaced: the new
 /// one gets ` (2)`, ` (3)`, … before its extension. Returns the path written.
+/// The file name a "save to file" card gives on its first line, `{{1}}`, `{{input}}` and the
+/// run variables in it filled in: what they hold is a part of one name, so what a name cannot
+/// have goes and a long text is cut.
+pub fn file_name_of(
+    spec: &str,
+    inputs: &[InputDoc],
+    vars: &[crate::store::RunVar],
+) -> Result<String, String> {
+    let line = spec.lines().next().unwrap_or("");
+    if !line.contains("{{") {
+        return Ok(line.to_string());
+    }
+    // What came in names the file and never its kind: a web page's "x.bat" made a program.
+    let kind = line.rsplit_once("}}").is_some_and(|(_, tail)| {
+        tail.trim_end()
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| !ext.is_empty())
+    });
+    let named = render_with_vars(line, inputs, vars, &|s: &str| {
+        let first = s
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        let part: String = first
+            .trim_start_matches(['#', ' '])
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
+                c if c.is_control() => ' ',
+                c => c,
+            })
+            .take(80)
+            .collect();
+        let part = part.split_whitespace().collect::<Vec<_>>().join(" ");
+        part.trim_matches(['.', ' ']).to_string()
+    })?;
+    Ok(if kind {
+        named
+    } else {
+        format!("{}.md", named.trim_end())
+    })
+}
+
+/// `write_bytes` for a text.
+#[cfg(test)]
 pub fn write_file(dir: &std::path::Path, rel: &str, content: &str) -> Result<String, String> {
     write_bytes(dir, rel, content.as_bytes())
 }
 
-/// `write_file` for any bytes (files a hosted skill made).
+/// Writes a new file under `dir`, whatever it holds.
 pub fn write_bytes(dir: &std::path::Path, rel: &str, content: &[u8]) -> Result<String, String> {
     write_new(&safe_path(dir, rel)?, content)
 }
@@ -687,7 +897,10 @@ pub fn render_http_vars(
         out.push_str(&render_with_vars(headers, inputs, vars, &one_line)?);
     }
     if let Some(body) = body {
-        let json = body.trim_start().starts_with(['{', '[']);
+        // A place to be filled (`{{input}}`) is no JSON of its own: an input that is JSON was
+        // sent with every quote of it escaped.
+        let start = body.trim_start();
+        let json = start.starts_with(['{', '[']) && !start.starts_with("{{");
         let filled = if json {
             render_with_vars(body, inputs, vars, &|s: &str| {
                 let quoted = serde_json::to_string(s).unwrap_or_default();
@@ -800,6 +1013,15 @@ pub fn split_items(text: &str) -> Vec<String> {
     let t = text.trim();
     let list = |t: &str| match serde_json::from_str::<Value>(t) {
         Ok(Value::Array(items)) if t.starts_with('[') => Some(items),
+        // `{"items": […]}`: asked for JSON, most AIs name the list. One with no list, or with
+        // several, is one item: written over several lines, each line was one.
+        Ok(Value::Object(fields)) => {
+            let mut lists = fields.values().filter_map(Value::as_array);
+            match (lists.next(), lists.next()) {
+                (Some(items), None) => Some(items.clone()),
+                _ => Some(vec![Value::Object(fields)]),
+            }
+        }
         _ => None,
     };
     // Asked for JSON, an AI writes it in a code block as often as not: its lines were the
@@ -815,8 +1037,8 @@ pub fn split_items(text: &str) -> Vec<String> {
             .collect();
     }
     let marker = regex::Regex::new(r"^(?:[-*•]\s+|\d{1,3}[.)]\s+)").expect("static regex");
-    let shape =
-        regex::Regex::new(r"^(?:#{1,6}(?:\s|$)|(?:[-*_]\s*){3,}$|```|~~~)").expect("static regex");
+    let shape = regex::Regex::new(r"^(?:#{1,6}(?:\s|$)|(?:[-*_]\s*){3,}$|```[^`]*$|~~~)")
+        .expect("static regex");
     // `|---|:--:|`: pipes, dashes, colons and spaces only.
     let table_rule = |l: &str| {
         l.contains('|') && l.contains('-') && l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
@@ -834,7 +1056,7 @@ fn only_block(text: &str) -> Option<&str> {
     let mut marks = Vec::new();
     let mut at = 0;
     for line in text.split_inclusive('\n') {
-        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+        if crate::filegen::opens_code(line) || line.trim_start().starts_with("~~~") {
             marks.push((at, at + line.len()));
         }
         at += line.len();
@@ -876,19 +1098,26 @@ pub fn map_output(items: &[String], results: &[Result<String, String>]) -> Strin
 }
 
 /// How `map_output` starts a failed item's body.
-const MAP_ITEM_ERROR: &str = "[오류] ";
+pub(crate) const MAP_ITEM_ERROR: &str = "[오류] ";
 
-/// A map output with an item that failed (a heading line followed by the error mark). An
-/// answer that itself starts so is taken as failed too, which only costs a reuse.
-pub fn map_has_failed_item(output: &str) -> bool {
+/// The items of a map output, and how many of them failed (a heading line followed by the
+/// error mark). An answer that itself starts so is taken as failed too, which only costs a
+/// reuse.
+pub fn map_items(output: &str) -> (usize, usize) {
+    let (mut items, mut failed) = (0_usize, 0);
     let mut after_heading = false;
     for line in output.lines() {
-        if after_heading && crate::node::is_error_output(line) {
-            return true;
-        }
-        after_heading = line.starts_with("### ");
+        failed += usize::from(after_heading && crate::node::is_error_output(line));
+        // Its own headings, `### 1. …`: an answer has some too.
+        let number = line.strip_prefix("### ").and_then(|l| l.split_once(". "));
+        after_heading = number.is_some_and(|(n, _)| n.parse() == Ok(items + 1));
+        items += usize::from(after_heading);
     }
-    false
+    (items, failed)
+}
+
+pub fn map_has_failed_item(output: &str) -> bool {
+    map_items(output).1 > 0
 }
 
 // ── Branch ──────────────────────────────────────────────────────
@@ -1070,8 +1299,14 @@ pub fn judge_schema() -> Value {
 
 /// The instruction a judge node sends: criteria plus how to answer. With no criteria of
 /// its own the defaults are in the screen's language (`Lang::instruction`), and so are
-/// the analysis and reasons; criteria written in the node set their language.
-pub fn judge_prompt(lang: crate::i18n::Lang, criteria: &str, count: usize) -> String {
+/// the analysis and reasons; criteria written in the node set their language. `grounds` is
+/// what the candidates were asked and given (`checked::grounds`).
+pub fn judge_prompt(
+    lang: crate::i18n::Lang,
+    criteria: &str,
+    count: usize,
+    grounds: &[crate::llm::ContextBlock],
+) -> String {
     let (criteria, language) = if criteria.trim().is_empty() {
         let defaults = lang.instruction(
             JUDGE_DEFAULT_CRITERIA,
@@ -1085,10 +1320,11 @@ pub fn judge_prompt(lang: crate::i18n::Lang, criteria: &str, count: usize) -> St
             "the language of the criteria".to_string(),
         )
     };
+    let how = crate::checked::grounds_note(grounds);
     format!(
         "You are a strict, impartial judge. The reference data holds {count} candidate answers, \
          labelled \"candidate N\". Score each one from 0 to 10 against these criteria:\n{criteria}\n\
-         Judge the content, not the length or the order. Answer with a JSON object: \"analysis\" \
+         {how}Judge the content, not the length or the order. Answer with a JSON object: \"analysis\" \
          (a short comparison), \"scores\" (one entry per candidate: \"candidate\" number, \"reason\" \
          with concrete fixes, \"score\"), then \"winner\" (the best candidate's number). Write the \
          analysis and reasons in {language}."
@@ -1119,11 +1355,9 @@ pub struct Verdict {
 }
 
 impl Verdict {
+    /// The winner's score, which is the highest given (`judge_verdict`).
     pub fn best_score(&self) -> f64 {
-        self.grades
-            .iter()
-            .find(|g| g.candidate == self.winner)
-            .map_or(0.0, |g| g.score)
+        self.grades.iter().map(|g| g.score).fold(0.0, f64::max)
     }
 
     /// The node output: the verdict plus the winning text, as JSON so later nodes can read
@@ -1142,7 +1376,13 @@ impl Verdict {
                 })
             })
             .collect();
-        let out = json!({
+        let left: Vec<&str> = inputs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.grades.iter().any(|g| g.candidate == i + 1))
+            .map(|(_, d)| d.title.as_str())
+            .collect();
+        let mut out = json!({
             "winner": self.winner,
             "winner_title": best.map(|b| b.title.clone()).unwrap_or_default(),
             "score": self.best_score(),
@@ -1150,13 +1390,29 @@ impl Verdict {
             "scores": scores,
             "best_output": best.map(|b| b.text.clone()).unwrap_or_default(),
         });
+        if !left.is_empty() {
+            out["unscored"] = json!(left);
+        }
         serde_json::to_string_pretty(&out).unwrap_or_default()
     }
 }
 
+/// A score as it was written: a number, or text that starts with one (`"9"`, `"9/10"`).
+fn score_of(v: &Value) -> Option<f64> {
+    let Value::String(s) = v else {
+        return v.as_f64();
+    };
+    let s = s.trim();
+    let end = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
+        .unwrap_or(s.len());
+    s[..end].parse().ok()
+}
+
 /// Reads a judge answer against its inputs. Scores are clamped to 0-10; candidates the
-/// judge skipped get no grade; a winner that is out of range or missing becomes the best
-/// scored candidate, so a sloppy answer still names an existing input.
+/// judge skipped get no grade; a winner that is out of range, missing or scored below another
+/// becomes the best scored candidate, so a sloppy answer still names an existing input and
+/// the score that is held against the pass mark is the highest one given.
 pub fn judge_verdict(text: &str, inputs: &[InputDoc]) -> Result<Verdict, String> {
     let v = json_value(text).ok_or_else(|| "평가 답에 JSON이 없습니다".to_string())?;
     let analysis = v.get("analysis").map(value_text).unwrap_or_default();
@@ -1174,7 +1430,10 @@ pub fn judge_verdict(text: &str, inputs: &[InputDoc]) -> Result<Verdict, String>
         if n == 0 || n > inputs.len() || grades.iter().any(|g| g.candidate == n) {
             continue;
         }
-        let score = item.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+        // A score that is not there is no 0: that candidate was not graded.
+        let Some(score) = item.get("score").and_then(score_of) else {
+            continue;
+        };
         grades.push(Grade {
             candidate: n,
             title: inputs[n - 1].title.clone(),
@@ -1189,17 +1448,16 @@ pub fn judge_verdict(text: &str, inputs: &[InputDoc]) -> Result<Verdict, String>
     if grades.is_empty() {
         return Err("평가 답에 후보 점수가 없습니다".to_string());
     }
+    let top = grades.iter().map(|g| g.score).fold(0.0, f64::max);
+    let is_top = |g: &&Grade| g.score >= top;
     let named = v
         .get("winner")
         .and_then(Value::as_u64)
-        .map(|w| w as usize)
-        .filter(|w| grades.iter().any(|g| g.candidate == *w));
-    let winner = named.unwrap_or_else(|| {
-        grades
-            .iter()
-            .max_by(|a, b| a.score.total_cmp(&b.score))
-            .map_or(1, |g| g.candidate)
-    });
+        .and_then(|w| grades.iter().find(|g| g.candidate as u64 == w))
+        .filter(is_top);
+    let winner = named
+        .or_else(|| grades.iter().find(is_top))
+        .map_or(1, |g| g.candidate);
     Ok(Verdict {
         analysis,
         grades,
@@ -1226,6 +1484,12 @@ pub fn output_feedback(output: &str, n: usize) -> Option<String> {
     }
     let out = out.trim().to_string();
     (!out.is_empty()).then_some(out)
+}
+
+/// The candidates a saved verdict gave no score.
+pub fn unscored(output: &str) -> Vec<String> {
+    let names = json_value(output).and_then(|v| Some(v.get("unscored")?.as_array()?.clone()));
+    names.iter().flatten().map(value_text).collect()
 }
 
 /// Best score in a judge node's saved output (None when it is not a verdict).
@@ -1340,7 +1604,8 @@ mod tests {
         assert_eq!(s["type"], "object");
         assert_eq!(s["additionalProperties"], false);
         assert_eq!(s["required"], json!(["회사명", "금액", "조항"]));
-        assert_eq!(s["properties"]["금액"]["type"], "number");
+        assert_eq!(s["properties"]["금액"]["type"], json!(["number", "null"]));
+        assert_eq!(s["properties"]["조항"]["type"], "array");
         assert_eq!(s["properties"]["조항"]["items"]["type"], "string");
         assert_eq!(s["properties"]["회사명"]["description"], "계약 상대");
     }
@@ -1402,6 +1667,16 @@ mod tests {
         assert_eq!(v.best_score(), 10.0);
         assert!(judge_verdict(r#"{"scores":[]}"#, &inputs).is_err());
         assert!(judge_verdict("no json", &inputs).is_err());
+        // Scores written as text are read; one that is missing is no 0.
+        let v = judge_verdict(
+            r#"{"scores":[{"candidate":1,"score":"9/10"},{"candidate":2,"score":null}],"winner":2}"#,
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!((v.grades.len(), v.winner, v.best_score()), (1, 1, 9.0));
+        assert_eq!(unscored(&v.to_output(&inputs)), ["B"]);
+        let none = r#"{"scores":[{"candidate":1,"score":"좋음"}],"winner":1}"#;
+        assert!(judge_verdict(none, &inputs).is_err());
     }
 
     #[test]
@@ -1412,14 +1687,79 @@ mod tests {
         assert!(pos("analysis") < pos("winner"));
         assert!(pos("scores") < pos("winner"));
         use crate::i18n::Lang;
-        assert!(judge_prompt(Lang::Ko, "", 2).contains(JUDGE_DEFAULT_CRITERIA));
-        assert!(judge_prompt(Lang::Ko, "", 3).contains("3 candidate"));
+        assert!(judge_prompt(Lang::Ko, "", 2, &[]).contains(JUDGE_DEFAULT_CRITERIA));
+        assert!(judge_prompt(Lang::Ko, "", 3, &[]).contains("3 candidate"));
         // I3: the defaults and the reasons follow the screen, own criteria their own words.
-        let de = judge_prompt(Lang::De, "", 2);
+        let de = judge_prompt(Lang::De, "", 2, &[]);
         assert!(de.contains("accuracy, completeness, clarity") && de.contains("in German."));
         assert!(!de.contains(JUDGE_DEFAULT_CRITERIA), "{de}");
-        let own = judge_prompt(Lang::De, "Kürze", 2);
+        let own = judge_prompt(Lang::De, "Kürze", 2, &[]);
         assert!(own.contains("Kürze") && own.contains("the language of the criteria"));
+    }
+
+    /// The score held against the pass mark is the best one given, not that of the candidate
+    /// the judge called the winner.
+    #[test]
+    fn a_verdict_goes_by_its_best_score() {
+        let inputs = docs(&[("가", "1"), ("나", "2"), ("다", "3")]);
+        let said = r#"{"analysis":"","scores":[{"candidate":1,"score":9,"reason":""},{"candidate":2,"score":3,"reason":""}],"winner":2}"#;
+        let verdict = judge_verdict(said, &inputs).unwrap();
+        assert_eq!(verdict.winner, 1);
+        let kept = verdict.to_output(&inputs);
+        assert_eq!(output_score(&kept), Some(9.0), "{kept}");
+        assert_eq!(unscored(&kept), ["다"], "{kept}");
+        // Two at the top: the judge's own pick of them stands.
+        let said = said.replace("\"score\":3", "\"score\":9");
+        assert_eq!(judge_verdict(&said, &inputs).unwrap().winner, 2);
+    }
+
+    /// A field that is not in the text comes back empty, not as 0 or "no".
+    #[test]
+    fn an_extraction_keeps_what_is_not_there_apart_from_zero() {
+        let spec = "이름\n위약금 (number)\n재방문 (boolean)\n품목 (list)";
+        let schema = field_schema(spec).unwrap();
+        assert_eq!(
+            schema["properties"]["위약금"]["type"],
+            serde_json::json!(["number", "null"])
+        );
+        assert_eq!(schema["properties"]["이름"]["type"], "string");
+        assert!(extract_prompt(spec).contains("null"));
+        let read = |text: &str| -> Value {
+            serde_json::from_str(&extract_answer(spec, text).unwrap()).unwrap()
+        };
+        let got = read(r#"{"이름":"김","위약금":null,"재방문":false,"품목":[]}"#);
+        assert_eq!(
+            (&got["위약금"], &got["재방문"]),
+            (&Value::Null, &Value::Bool(false))
+        );
+        // From an AI that does not keep to a schema: words for a number, or left out.
+        let got = read(r#"{"이름":"김","위약금":"1,200","재방문":"없음"}"#);
+        assert_eq!(got["위약금"].as_f64(), Some(1200.0), "{got}");
+        assert_eq!(got["재방문"], Value::Null, "{got}");
+        assert!(got.as_object().unwrap().contains_key("품목"), "{got}");
+        // The word in a text field is an empty field, and "none" said in the data stays.
+        let got = read(r#"{"이름":"null","위약금":null,"재방문":null,"품목":["없음"]}"#);
+        assert_eq!(
+            (&got["이름"], &got["품목"][0]),
+            (&json!(""), &json!("없음"))
+        );
+        let (empty, odd) = extract_gaps(
+            spec,
+            r#"{"이름":"","위약금":0,"재방문":"아마","품목":["a"]}"#,
+        );
+        assert_eq!(
+            (empty, odd),
+            (vec!["이름".to_string()], vec!["재방문".to_string()])
+        );
+
+        // Claude takes at most 16 fields of two types in one request.
+        let many: Vec<String> = (0..30).map(|i| format!("값{i} (number)")).collect();
+        let schema = field_schema(&many.join("\n")).unwrap();
+        let fields = schema["properties"].as_object().unwrap();
+        let two = fields.values().filter(|f| f["type"].is_array()).count();
+        assert_eq!((fields.len(), two), (30, 16));
+        let required = schema["required"].as_array().unwrap().len();
+        assert!(30 - required <= 24, "{required}");
     }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -1487,8 +1827,28 @@ mod tests {
             "## sub/메모.txt\n첫 글\n\n## sub/메모 (2).txt\n둘째 글"
         );
         assert!(read_files(&dir, "없는.txt").is_err());
-        std::fs::write(dir.join("bin.dat"), [0xff, 0xfe, 0x00]).unwrap();
-        assert!(read_files(&dir, "bin.dat").unwrap_err().contains("UTF-8"));
+        std::fs::write(dir.join("bin.dat"), [0x01, 0x00, 0x00]).unwrap();
+        let why = read_files(&dir, "bin.dat").unwrap_err();
+        assert!(why.contains("글자 파일이 아니라서"), "{why}");
+        // What Excel and Notepad write in Korean, an office file and a PDF: their words.
+        let (korean, _, _) = encoding_rs::EUC_KR.encode("이름,값\n서울,3");
+        std::fs::write(dir.join("표.csv"), &korean).unwrap();
+        assert_eq!(read_files(&dir, "표.csv").unwrap(), "이름,값\n서울,3");
+        let word = crate::filegen::render(
+            crate::i18n::Lang::Ko,
+            std::path::Path::new("보고서.docx"),
+            "매출은 42억 원이다.",
+            "보고서",
+            &crate::reportdesign::Design::auto(&crate::theme::palette(crate::theme::Theme::Light)),
+        )
+        .unwrap();
+        std::fs::write(dir.join("보고서.docx"), word).unwrap();
+        assert!(read_files(&dir, "보고서.docx").unwrap().contains("42억 원"));
+        let pdf = crate::pdftext::tests::tiny_pdf("Sales rose");
+        std::fs::write(dir.join("a.pdf"), pdf).unwrap();
+        assert!(read_files(&dir, "a.pdf").unwrap().contains("Sales rose"));
+        std::fs::write(dir.join("a.png"), b"x").unwrap();
+        assert!(read_files(&dir, "a.png").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1671,7 +2031,7 @@ mod tests {
         let inputs = docs(&[("A", "a"), ("B", "b")]);
         use crate::llm::LlmClient as _;
         let req = crate::llm::LlmRequest::new(
-            judge_prompt(crate::i18n::Lang::Ko, "", 2),
+            judge_prompt(crate::i18n::Lang::Ko, "", 2, &[]),
             vec![],
             "mock".to_string(),
         )
@@ -1707,6 +2067,44 @@ mod tests {
     /// A value filled into the address is percent-encoded: `&`, `#`, `+` and `../` in an
     /// answer stayed live and added parameters, cut the address or climbed the path. A
     /// placeholder that is the whole address (a link from the input) is kept as it is.
+    /// 12-31: the name of the file to save takes what came in as a part of one name.
+    #[test]
+    fn a_file_name_is_filled_with_a_safe_part() {
+        let doc = |title: &str, text: &str| InputDoc {
+            title: title.into(),
+            text: text.into(),
+        };
+        let inputs = [
+            doc("제목", "\n## 3분기 보고: 매출/비용\n둘째 줄"),
+            doc("웹", "..\\..\\x.bat"),
+        ];
+        let vars = [crate::store::RunVar {
+            name: "날짜".into(),
+            value: "2026/12".into(),
+        }];
+        let name = |spec: &str| file_name_of(spec, &inputs, &vars);
+        assert_eq!(name("결과/요약.md\n둘째").unwrap(), "결과/요약.md");
+        assert_eq!(
+            name("결과/{{1}}.docx").unwrap(),
+            "결과/3분기 보고 매출 비용.docx"
+        );
+        assert_eq!(
+            name("{{제목}} {{var.날짜}}.md").unwrap(),
+            "3분기 보고 매출 비용 2026 12.md"
+        );
+        assert_eq!(name("{{2}}").unwrap(), "x.bat.md");
+        assert_eq!(name("{{2}}.txt").unwrap(), "x.bat.txt");
+        let long = [doc("긴", &"가".repeat(500))];
+        assert_eq!(
+            file_name_of("{{1}}.md", &long, &[])
+                .unwrap()
+                .chars()
+                .count(),
+            83
+        );
+        assert!(name("{{9}}.md").unwrap_err().contains("{{9}}"));
+    }
+
     #[test]
     fn values_in_the_address_are_percent_encoded() {
         let inputs = [InputDoc {

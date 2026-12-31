@@ -13,6 +13,7 @@ $keys = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $dir = Join-Path ([IO.Path]::GetTempPath()) "symphony-setup-$PID"
 $link = Join-Path ([Environment]::GetFolderPath('Programs')) "$Name.lnk"
 $data = Join-Path $env:APPDATA 'PromptCanvas'
+$trial = 'HKCU:\Software\SymphonyCanvasSetupTrial'
 
 # What Windows lists under Settings > Apps.
 function Get-Listed {
@@ -47,6 +48,22 @@ try {
     $listed = @(Get-Listed)
     Assert-That ($listed.Count -eq 1) 'listed once among the apps'
     if ($Version) { Assert-That ($listed[0].DisplayVersion -eq $Version) "as version $Version" }
+    # What the app writes when it is to open its files and start with Windows. Only a trial
+    # setup keeps it apart from where Windows looks. One entry is of another copy of the app.
+    if ($Name -like '*(setup trial)') {
+        $own = "`"$dir\SymphonyCanvas.exe`""
+        foreach ($entry in @(
+                @('Microsoft\Windows\CurrentVersion\Run', 'Symphony Canvas', "$own --minimized"),
+                @('Microsoft\Windows\CurrentVersion\Run', 'Another', '"C:\another.exe"'),
+                @('Classes\.symphony', '(default)', 'SymphonyCanvas.Document'),
+                @('Classes\.json\OpenWithProgids', 'SymphonyCanvas.Document', ''),
+                @('Classes\.json\OpenWithProgids', 'Another.Document', ''),
+                @('Classes\SymphonyCanvas.Document\shell\open\command', '(default)', "$own `"%1`""))) {
+            $key = "$trial\$($entry[0])"
+            if (-not (Test-Path $key)) { New-Item $key -Force | Out-Null }
+            Set-ItemProperty $key $entry[1] $entry[2]
+        }
+    }
 } finally {
     # The uninstaller runs from a copy of itself, which the first process does not wait for.
     Start-Process "$dir\unins000.exe" -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
@@ -55,6 +72,16 @@ try {
 Assert-That (-not (Test-Path $dir)) 'the folder is gone'
 Assert-That (-not (Test-Path $link)) 'the Start menu entry is gone'
 Assert-That (-not (Get-Listed)) 'no longer listed'
+if (Test-Path $trial) {
+    $run = Get-ItemProperty "$trial\Microsoft\Windows\CurrentVersion\Run"
+    $json = Get-ItemProperty "$trial\Classes\.json\OpenWithProgids"
+    $kinds = (Test-Path "$trial\Classes\.symphony") -or (Test-Path "$trial\Classes\SymphonyCanvas.Document")
+    $left = $run.PSObject.Properties['Symphony Canvas'] -or $json.PSObject.Properties['SymphonyCanvas.Document'] -or $kinds
+    $others = $run.PSObject.Properties['Another'] -and $json.PSObject.Properties['Another.Document']
+    Remove-Item $trial -Recurse
+    Assert-That (-not $left) 'it no longer starts with Windows or opens .symphony files'
+    Assert-That $others 'what other programs wrote stays'
+}
 $after = Get-DataStamp
 if ($mark) {
     Assert-That ((Test-Path $mark) -and (Get-Content $mark) -eq 'kept') 'a file of the app stays'

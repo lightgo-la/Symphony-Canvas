@@ -343,7 +343,7 @@ fn a_range_pasted_in_a_cell_fills_the_cells_from_there_as_one_step() {
     assert_eq!(table(&app, id).rows[1][1], "ax");
     app.undo();
     app.undo();
-    assert_eq!(table(&app, id), before.table.as_ref().unwrap());
+    assert_eq!(table(&app, id), &**before.table.as_ref().unwrap());
     assert_eq!(app.notes[0].size, before.size);
 }
 
@@ -356,7 +356,7 @@ fn the_cell_menu_adds_and_takes_out_rows_and_columns_beside_the_cell() {
     let words: Vec<Vec<String>> = (0..3)
         .map(|r| (0..3).map(|c| format!("{r}{c}")).collect())
         .collect();
-    app.notes[0].table.as_mut().unwrap().rows = words.clone();
+    app.notes[0].table.as_mut().unwrap().rows = words.iter().cloned().map(Into::into).collect();
     app.note_cell = None;
     settle(&mut app, &mut frame, &ctx);
     let start = app.notes[0].clone();
@@ -411,8 +411,8 @@ fn the_table_is_copied_for_a_spreadsheet_and_as_markdown() {
     run_frame(&mut app, &mut frame, &ctx, vec![]);
     let id = app.add_table_note(Some(spot(&app, 160.0, 140.0)), 2, 2);
     app.notes[0].table.as_mut().unwrap().rows = vec![
-        vec!["항목".into(), "금액".into()],
-        vec!["=1+1".into(), "1,500".into()],
+        vec!["항목".into(), "금액".into()].into(),
+        vec!["=1+1".into(), "1,500".into()].into(),
     ];
     app.note_cell = None;
     settle(&mut app, &mut frame, &ctx);
@@ -456,11 +456,12 @@ fn text_and_tables_are_saved_and_a_memo_writes_neither_field() {
     assert_eq!(back.notes[2].table, app.notes[2].table);
     // A hand-edited file with ragged rows is made whole when it is opened.
     let mut doc = app.snapshot();
-    doc.notes[2].table = Some(NoteTable {
-        rows: vec![vec!["a".into()], vec!["b".into(), "c".into()]],
+    let ragged = NoteTable {
+        rows: vec![vec!["a".into()].into(), vec!["b".into(), "c".into()].into()],
         widths: vec![1.0],
         ..NoteTable::default()
-    });
+    };
+    doc.notes[2].table = Some(ragged.into());
     app.note_cell = Some((id, 5, 5));
     app.apply_doc(doc);
     let t = table(&app, id);
@@ -683,18 +684,17 @@ fn a_paste_says_which_limit_cut_it_and_a_tidy_one_is_not_cut() {
     app.paste_into_table(id, 0, 0, "값 \t\"두\n줄\"\r\n");
     assert_eq!(app.status, "붙여 넣었습니다: 1행 × 2열");
     assert_eq!(table(&app, id).rows[0], vec!["값", "두\n줄"]);
-    // A cell past its limit, inside the table.
-    let long = "가".repeat(crate::node::TABLE_CELL_MAX + 5);
+    // However long a cell is, and however many rows and columns come, all of it is kept.
+    let long = "가".repeat(20_000);
     app.paste_into_table(id, 1, 1, &long);
-    assert_eq!(
-        app.status,
-        "칸 하나에는 2000자까지 들어갑니다. 넘는 글은 잘랐습니다."
-    );
-    // Columns past the table's limit.
-    let wide = vec!["x"; 30].join("\t");
+    assert_eq!(app.status, "붙여 넣었습니다: 1행 × 1열");
+    assert_eq!(table(&app, id).rows[1][1], long);
+    let wide = vec![vec!["x"; 40].join("\t"); 1_500].join("\n");
     app.paste_into_table(id, 0, 0, &wide);
-    assert_eq!(app.status, "표는 200행 × 26열까지입니다.");
-    assert_eq!(table(&app, id).cols(), crate::node::TABLE_MAX_COLS);
+    assert_eq!(app.status, "붙여 넣었습니다: 1500행 × 40열");
+    let t = table(&app, id);
+    assert_eq!((t.rows.len(), t.cols()), (1_500, 40));
+    assert!(t.rows.iter().flatten().all(|c| c == "x"));
 }
 
 /// Injection T7 (12-20): a ragged table in the saved file (edited by hand) is made whole
@@ -704,11 +704,15 @@ fn a_ragged_table_in_the_saved_file_is_made_whole_at_start() {
     let ctx = egui::Context::default();
     let (mut app, _frame) = headless_app(&ctx);
     let id = app.add_table_note(Some([0.0, 0.0]), 2, 2);
-    app.notes.iter_mut().find(|n| n.id == id).unwrap().table = Some(NoteTable {
-        rows: vec![vec!["a".into()], vec!["b".into(), "c".into(), "d".into()]],
+    let ragged = NoteTable {
+        rows: vec![
+            vec!["a".into()].into(),
+            vec!["b".into(), "c".into(), "d".into()].into(),
+        ],
         widths: vec![1.0],
         ..NoteTable::default()
-    });
+    };
+    app.notes.iter_mut().find(|n| n.id == id).unwrap().table = Some(ragged.into());
     assert!(app.save_now(), "{}", app.status);
     let (mut back, _frame) = headless_app(&ctx);
     back.note_cell = Some((id, 5, 5));

@@ -723,18 +723,17 @@ fn b35_a_question_about_an_outside_answer_is_outside_too() {
     let first = a.live_ai.answers[0].clone();
     assert!(first.outside(), "setup");
     a.config.live_ai_web = false;
-    a.start_live_ai_full(
-        crate::liveai::Kind::FollowUp,
-        "s".into(),
-        first.asked.clone(),
-        false,
-        Some(crate::liveai::Follow {
+    a.ask_live_ai(crate::liveai::Ask {
+        kind: crate::liveai::Kind::FollowUp,
+        subject: "s".into(),
+        text: first.asked.clone(),
+        follow: Some(crate::liveai::Follow {
             earlier: first.text.clone(),
             question: "더?".into(),
             ..Default::default()
         }),
-        None,
-    );
+        ..Default::default()
+    });
     live_ai_to_end(&mut a);
     let next = &a.live_ai.answers[0];
     assert!(next.follow.is_some(), "setup");
@@ -852,7 +851,8 @@ fn b40_two_tables_on_a_sheet_are_two() {
     )
     .unwrap();
     let of = |p: &std::path::Path| {
-        let (rows, n) = crate::tables::read_table_file(p).unwrap();
+        let read = crate::tables::read_table_file(p).unwrap();
+        let (rows, n) = (read.rows, read.tables);
         (rows.len(), n)
     };
     assert_eq!(of(&c), (3, 2), "setup: the same as CSV");

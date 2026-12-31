@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::agent::{AgentTool, McpBackend, run_agent};
+use crate::agent::{AgentTool, McpBackend, ToolRule, run_agent};
 use crate::i18n::{Lang, t, translated};
 use crate::llm::{
     ClaudeClient, ContextBlock, GeminiClient, LlmClient, LlmError, LlmRequest, MetaClient,
@@ -69,6 +69,15 @@ impl JobError {
             JobError::Network(e) => {
                 t(lang, "네트워크 오류: {e}").replace("{e}", &translated(lang, e))
             }
+            JobError::ApiStatus(code, body)
+                if crate::retry::wrong_key(body) && !crate::retry::hinted(body) =>
+            {
+                t(
+                    lang,
+                    "API 키가 맞지 않습니다 (서버 응답 {code}). AI·키 설정에서 키를 확인하세요.",
+                )
+                .replace("{code}", &code.to_string())
+            }
             JobError::ApiStatus(code, body) | JobError::Throttled(code, body, _) => {
                 // The body is the server's, or the app's hint before it ("RTZR 사용량 한도를
                 // 넘었습니다 (…)"), which reads in the screen's language.
@@ -125,6 +134,14 @@ impl JobError {
         matches!(self, JobError::Timeout) || self.passes().is_some()
     }
 
+    /// The answer did not come in time. What was asked for may have been done and billed.
+    pub(crate) fn timed_out(&self) -> bool {
+        match self {
+            JobError::Spent(inner, _) | JobError::SpentPriced(inner, _, _) => inner.timed_out(),
+            _ => matches!(self, JobError::Timeout),
+        }
+    }
+
     /// A rate limit or an overload, whether or not the server said how long to wait: no fault
     /// of the request, and the same for every request to that provider. Only a `Retry-After`
     /// told it, so a limit answered without one got neither the extra tries nor the pause of
@@ -149,7 +166,9 @@ impl JobError {
             JobError::Refused(_) => true,
             JobError::MissingKey | JobError::Network(_) | JobError::Throttled(..) => true,
             JobError::ApiStatus(401 | 402 | 403 | 404 | 408 | 429 | 500..=599, _) => true,
-            JobError::ApiStatus(_, body) => crate::retry::spent_up(body),
+            JobError::ApiStatus(_, body) => {
+                crate::retry::spent_up(body) || crate::retry::wrong_key(body)
+            }
             JobError::Parse(msg) => msg.contains("(refusal)"),
             _ => false,
         }
@@ -197,8 +216,9 @@ impl JobError {
 /// Idempotency keys remembered (with the run each started).
 const HOOK_KEYS: usize = 200;
 
-/// Tries a rate-limited call gets on top of the node's own retry count.
-pub(crate) const THROTTLE_EXTRA_TRIES: u32 = 2;
+/// Tries a rate-limited call gets on top of the node's own retry count. Nothing is billed for
+/// them, and with thousands of nodes one meets the limit several times by chance.
+pub(crate) const THROTTLE_EXTRA_TRIES: u32 = 4;
 /// Marks a replay key that knows all a node's answer depends on (`App::replay_keys`).
 const REPLAY_KEY: &str = "2:";
 
@@ -976,6 +996,11 @@ pub(crate) fn python_keeps_env(name: &str) -> bool {
         && !crate::store::may_be_secret(name)
 }
 
+/// How the settings name a server's tool (`AppConfig::agent_tools`).
+pub(crate) fn tool_key(server: &str, tool: &str) -> String {
+    format!("{server}/{tool}")
+}
+
 fn run_python_file(
     code: &str,
     inputs: &std::path::Path,
@@ -1466,6 +1491,8 @@ pub(crate) struct LocalCtx {
     pub(crate) lang: Lang,
     /// A file node's company form and the report design for the tables it gets.
     pub(crate) form: Option<(String, crate::reportdesign::Design)>,
+    /// How the documents it saves look.
+    pub(crate) design: crate::reportdesign::Design,
     /// An AI wrote some of what the step is given: a file made of it says so.
     pub(crate) ai: bool,
 }
@@ -1513,8 +1540,38 @@ impl LocalCtx {
             vars: Vec::new(),
             lang: cfg.lang,
             form: None,
+            design: crate::reportdesign::current(
+                &cfg.report_design,
+                &crate::theme::palette(cfg.theme),
+            ),
             ai: false,
         }
+    }
+}
+
+/// The bytes of a file named `rel` that holds `text`. A Word name got the bare text, which
+/// Word does not open: a document's name makes a document. Every other name keeps the text as
+/// it is.
+fn made_for(rel: &str, text: &str, ctx: &LocalCtx) -> Result<Vec<u8>, String> {
+    let path = std::path::Path::new(rel.trim());
+    let ext = ext_of(rel).to_ascii_lowercase();
+    match ext.trim_start_matches('.') {
+        "docx" | "xlsx" | "pptx" | "hwpx" | "pdf" | "rtf" => {
+            let title = path.file_stem().map(|s| s.to_string_lossy().to_string());
+            let title = title.unwrap_or_default();
+            crate::filegen::render_as_text(ctx.lang, path, text, &title, &ctx.design)
+        }
+        old @ ("doc" | "xls" | "ppt" | "hwp") => {
+            let new = if old == "hwp" {
+                "hwpx".to_string()
+            } else {
+                format!("{old}x")
+            };
+            Err(format!(
+                "옛 형식(.{old})으로는 저장할 수 없습니다. 파일 이름을 .{new}로 쓰세요"
+            ))
+        }
+        _ => Ok(text.as_bytes().to_vec()),
     }
 }
 
@@ -1557,13 +1614,20 @@ pub(crate) fn run_local(
                     "저장할 입력이 없습니다. 앞 노드를 연결하고 먼저 실행하세요".to_string(),
                 ));
             }
-            let rel = spec.lines().next().unwrap_or("");
+            let named = match crate::exec::file_name_of(spec, inputs, &ctx.vars) {
+                Ok(named) => named,
+                Err(e) => return JobResult::Error(JobError::Other(e)),
+            };
+            let rel = named.as_str();
+            let mut blank = None;
             let written = match &ctx.form {
                 Some((form, design))
                     if crate::formfill::fills(form, std::path::Path::new(rel.trim())) =>
                 {
-                    crate::formfill::fill_file(form, &content, design)
-                        .and_then(|bytes| crate::exec::write_bytes(&ctx.file_dir, rel, &bytes))
+                    crate::formfill::fill_file(form, &content, design).and_then(|filled| {
+                        blank = crate::formfill::blank_line(ctx.lang, &filled.blank);
+                        crate::exec::write_bytes(&ctx.file_dir, rel, &filled.bytes)
+                    })
                 }
                 Some((form, _)) => {
                     let ext = format!(".{}", crate::formfill::made_extension(form));
@@ -1571,13 +1635,22 @@ pub(crate) fn run_local(
                         "양식({ext})에 맞는 저장 파일이 없습니다. 저장할 파일 이름을 {ext}로 쓰세요"
                     ))
                 }
-                None if ctx.ai => {
-                    let file = crate::aimark::marked(&ext_of(rel), content.into_bytes());
+                None => made_for(rel, &content, ctx).and_then(|file| {
+                    let file = match ctx.ai {
+                        true => crate::aimark::marked(&ext_of(rel), file),
+                        false => file,
+                    };
                     crate::exec::write_bytes(&ctx.file_dir, rel, &file)
-                }
-                None => crate::exec::write_file(&ctx.file_dir, rel, &content),
+                }),
             };
-            done(written.map(|path| t(ctx.lang, "[저장됨] {path}").replace("{path}", &path)))
+            done(written.map(|path| {
+                let saved = t(ctx.lang, "[저장됨] {path}").replace("{path}", &path);
+                [Some(saved), blank]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }))
         }
         NodeMode::Http => {
             // The spec is filled before it is read, so a message quoting a line or the
@@ -2334,6 +2407,7 @@ impl App {
         req.lang = lang;
         // Extraction: the prompt is a field list, sent as a schema plus an instruction.
         let extract = node.mode == NodeMode::Extract;
+        let spec = node.prompt.clone();
         let schema = if extract {
             Some(crate::exec::field_schema(&node.prompt))
         } else {
@@ -2485,7 +2559,7 @@ impl App {
             match out {
                 // The answer must be the JSON object, whatever the provider wrapped it in.
                 JobResult::Llm { text, usage, model } if extract => {
-                    match crate::exec::json_answer(&text) {
+                    match crate::exec::extract_answer(&spec, &text) {
                         Ok(json) => JobResult::Llm {
                             text: json,
                             usage,
@@ -2569,12 +2643,12 @@ impl App {
             }
         };
         let (endpoint, _, _) = self.config.connection_for(Provider::Claude);
-        let client = ClaudeClient::new(
-            endpoint,
-            self.key_for(Provider::Claude),
-            self.node_timeout(&node),
-        )
-        .with_cache(self.config.claude_cache);
+        // Container work runs longer than a plain answer. The connection waits as long as the
+        // job may take: cut at a plain answer's time, a deck was thrown away half made, and
+        // begun again.
+        let limit = self.node_timeout(&node).saturating_mul(4);
+        let client = ClaudeClient::new(endpoint, self.key_for(Provider::Claude), limit)
+            .with_cache(self.config.claude_cache);
         let mut context = ancestor_context(&node, &self.nodes);
         context.extend(node.context.iter().cloned());
         push_feedback(&node, &mut context);
@@ -2667,8 +2741,7 @@ impl App {
                 rx,
                 progress: Some(prx),
                 started: Instant::now(),
-                // Container work runs longer than a plain answer.
-                timeout: self.node_timeout(&node).saturating_mul(4),
+                timeout: limit,
                 kind: JobKind::Generate,
                 cancel: Some(cancel),
             },
@@ -2696,26 +2769,20 @@ impl App {
             return;
         }
         let client = self.node_client(&node);
-        let context: Vec<ContextBlock> = inputs
-            .iter()
-            .enumerate()
-            .map(|(i, doc)| {
-                ContextBlock::new(
-                    crate::exec::judge_label(i + 1, &doc.title),
-                    doc.text.clone(),
-                )
-            })
-            .collect();
+        let mut context = self.judge_grounds(&node);
+        let asked = crate::exec::judge_prompt(lang, &node.prompt, inputs.len(), &context);
+        context.extend(inputs.iter().enumerate().map(|(i, doc)| {
+            ContextBlock::new(
+                crate::exec::judge_label(i + 1, &doc.title),
+                doc.text.clone(),
+            )
+        }));
         let model_name = self.node_model(&node);
         self.note_model(model_name.clone());
-        let req = LlmRequest::new(
-            crate::exec::judge_prompt(lang, &node.prompt, inputs.len()),
-            context,
-            model_name,
-        )
-        .with_options(node.temperature, node.max_tokens, node.system.clone())
-        .with_effort(node.effort.map(|e| e.key()))
-        .with_schema(crate::exec::judge_schema());
+        let req = LlmRequest::new(asked, context, model_name)
+            .with_options(node.temperature, node.max_tokens, node.system.clone())
+            .with_effort(node.effort.map(|e| e.key()))
+            .with_schema(crate::exec::judge_schema());
         let limit = crate::llm::with_retry_room(&req, self.node_timeout(&node));
         let rx = spawn_job(
             format!("job-judge-{node_id}"),
@@ -2746,6 +2813,52 @@ impl App {
             },
         );
         self.status = t(lang, "노드 '{title}' 평가 중…").replace("{title}", &node.title);
+    }
+
+    /// What judge `node`'s candidates were asked and given (`checked::grounds`).
+    fn judge_grounds(&self, node: &PromptNode) -> Vec<ContextBlock> {
+        let vars = self.active_vars();
+        crate::checked::grounds(node, &self.nodes, &vars, self.config.lang, &|_| None)
+    }
+
+    /// What node `id` was asked and given, with a dataset's row in it: for the model that
+    /// grades its answer.
+    pub(crate) fn grounds_of(&self, id: usize, row: &[crate::store::RunVar]) -> Vec<ContextBlock> {
+        let vars = crate::runctl::merged_vars(&self.vars, row);
+        // A judge of this one answer, which is on no canvas.
+        let mut judge = PromptNode::new(usize::MAX, String::new(), String::new(), true, [0.0; 2]);
+        judge.inputs = vec![id];
+        crate::checked::grounds(&judge, &self.nodes, &vars, self.config.lang, &|_| None)
+    }
+
+    /// Node `id` answered for good: says what is off about the answer (a verdict below the
+    /// pass mark, fields left empty) in the status line and at the batch's end, where a run
+    /// ended as if all had passed. False: the nodes after it must not go on, as a judge set
+    /// to stop there has it.
+    fn say_what_is_off(&mut self, id: usize) -> bool {
+        let lang = self.config.lang;
+        let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) else {
+            return true;
+        };
+        let Some(said) = crate::checked::notice(lang, node) else {
+            return true;
+        };
+        let title = node.title.clone();
+        if let Some(text) = crate::checked::stopped_here(lang, node) {
+            node.output = text;
+            self.status = format!("{title}: {said}");
+            return false;
+        }
+        self.status = format!("{} · {said}", self.status);
+        let note = format!("{title}: {said}");
+        // Every card says its own; the line names the first few.
+        if self.batch.queue().contains(&id)
+            && self.runctl.notes.len() < 6
+            && !self.runctl.notes.contains(&note)
+        {
+            self.runctl.notes.push(note);
+        }
+        true
     }
 
     /// After a judge finished: below its pass score with tries left, sends the inputs that
@@ -3555,6 +3668,7 @@ impl App {
                 .filter_map(|name| self.mcp.get(name).map(|c| (name.clone(), c)))
                 .collect(),
             tools: self.agent_catalog(&self.mcp.connected_names()),
+            ask: self.asked_first(),
             memory: Vec::new(),
             skills: self.skills_by_name(),
             offered: self.skills_for_agents(),
@@ -4110,11 +4224,16 @@ impl App {
                         return JobResult::Error(JobError::Cancelled);
                     }
                     // Results are outside text: they go in as reference data, not instructions.
+                    let count = crate::web::listed_hits(&listed);
                     context.push(ContextBlock::new("web:search", listed));
                     let req = LlmRequest::new(prompt, context, model_name)
                         .with_options(temperature, max_tokens, system)
                         .with_effort(effort);
-                    JobResult::from_llm(crate::llm::full_retrying(&*client, &req), &req.model)
+                    let got = crate::llm::full_retrying(&*client, &req).map(|mut out| {
+                        out.text = crate::autoweb::cites_checked(out.text, count, lang);
+                        out
+                    });
+                    JobResult::from_llm(got, &req.model)
                 });
                 (
                     job,
@@ -4142,14 +4261,44 @@ impl App {
         self.status = label.replace("{title}", &node.title);
     }
 
-    /// Tools the agent is offered: those of the connected servers, without the ones marked
-    /// destructive unless the settings allow them.
+    /// What an agent may do with `tool`: what the person said of it. Of one they said nothing
+    /// of, a tool that deletes or changes things is asked about before each call, and any
+    /// other is used. With such tools not allowed at all, no word opens one.
+    pub(crate) fn agent_rule(&self, tool: &McpTool) -> ToolRule {
+        if tool.destructive && !self.config.agent_destructive {
+            return ToolRule::Never;
+        }
+        let said = self
+            .config
+            .agent_tools
+            .get(&tool_key(&tool.server, &tool.name));
+        said.copied().unwrap_or(if tool.destructive {
+            ToolRule::Ask
+        } else {
+            ToolRule::Free
+        })
+    }
+
+    /// The tools an agent asks about before it calls them.
+    pub(crate) fn asked_first(&self) -> crate::agent::AskFirst {
+        crate::agent::AskFirst {
+            tools: self
+                .mcp_tools
+                .iter()
+                .filter(|tool| self.agent_rule(tool) == ToolRule::Ask)
+                .map(|tool| (tool.server.clone(), tool.name.clone()))
+                .collect(),
+            tx: Some(self.asks.tx.clone()),
+        }
+    }
+
+    /// Tools the agent is offered: those of the connected servers, without the ones it is
+    /// not to use (`agent_rule`).
     pub(crate) fn agent_catalog(&self, connected: &[String]) -> Vec<AgentTool> {
-        let allow_destructive = self.config.agent_destructive;
         self.mcp_tools
             .iter()
             .filter(|tool| connected.contains(&tool.server))
-            .filter(|tool| allow_destructive || !tool.destructive)
+            .filter(|tool| self.agent_rule(tool) != ToolRule::Never)
             .map(|tool| AgentTool {
                 server: tool.server.clone(),
                 name: tool.name.clone(),
@@ -4211,6 +4360,7 @@ impl App {
             .filter_map(|name| self.mcp.get(name).map(|c| (name.clone(), c)))
             .collect();
         let tools = self.agent_catalog(&connected);
+        let (ask, card) = (self.asked_first(), node.title.clone());
         let client = self.agent_client(&node);
         let mut context = ancestor_context(&node, &self.nodes);
         context.extend(node.context.iter().cloned());
@@ -4244,7 +4394,7 @@ impl App {
         self.runctl.acted.insert(node_id, Arc::clone(&acted));
         let (ptx, prx) = mpsc::channel();
         let rx = spawn_job(format!("job-agent-{node_id}"), move || {
-            let mcp = McpBackend::new(pairs, tools);
+            let mcp = McpBackend::new(pairs, tools).asking(ask, &card);
             let skills = crate::agent::SkillBackend::new(&mcp, offered);
             let known = kb.map(|(base, embedder)| crate::knowledge::KnowledgeTools {
                 inner: &skills,
@@ -4393,23 +4543,23 @@ impl App {
             }
         }
         let lang = self.config.lang;
-        // Those that run the nodes after them go in one batch together.
+        // All in one batch together, a node on its own too: started beside the batches, one
+        // that failed was in no record, told nobody, and spent past the limit of a run.
         let mut chain: Vec<usize> = Vec::new();
         let mut chain_titles: Vec<String> = Vec::new();
+        let mut with_next = false;
         for (id, title, downstream) in fired {
-            if downstream {
-                for d in crate::runctl::downstream(&self.nodes, id) {
-                    if !chain.contains(&d) {
-                        chain.push(d);
-                    }
+            let its = match downstream {
+                true => crate::runctl::downstream(&self.nodes, id),
+                false => vec![id],
+            };
+            for d in its {
+                if !chain.contains(&d) {
+                    chain.push(d);
                 }
-                chain_titles.push(title);
-                continue;
             }
-            self.spawn_generate(id);
-            if self.pending.contains_key(&id) {
-                self.status = t(lang, "예약 실행: 노드 '{title}'").replace("{title}", &title);
-            }
+            with_next |= downstream;
+            chain_titles.push(title);
         }
         // Only a start tried now: called every frame, it kept clearing the chain of a run the
         // estimate held back and alarmed every frame while that offer stood.
@@ -4428,8 +4578,11 @@ impl App {
             }
         }
         if started {
-            self.status = t(lang, "예약 실행: 노드 '{title}'와 그 뒤 노드")
-                .replace("{title}", &chain_titles.join("', '"));
+            let said = match with_next {
+                true => "예약 실행: 노드 '{title}'와 그 뒤 노드",
+                false => "예약 실행: 노드 '{title}'",
+            };
+            self.status = t(lang, said).replace("{title}", &chain_titles.join("', '"));
         }
     }
 
@@ -4677,7 +4830,7 @@ impl App {
         let by_hand = !(self.runctl.unattended || self.runctl.called || self.runctl.suite_row)
             && self.runctl.replay.is_none()
             && scope != BatchScope::Compare;
-        if by_hand && self.held_for_blanks(&targets) {
+        if by_hand && (self.held_for_failed(&targets) || self.held_for_blanks(&targets)) {
             return false;
         }
         // Under a cost or token limit, a batch whose estimate is already over it does not
@@ -4716,6 +4869,8 @@ impl App {
                     why: asked.clone(),
                     carry: self.runctl.carried_spent,
                     suite: self.runctl.suite_state(),
+                    pace: by_hand.then(|| self.pace_of(&est)).flatten(),
+                    cheaper: by_hand && self.can_wait(&est, scope),
                 });
                 if asked.is_some() {
                     // Where the question is, with its button.
@@ -4727,9 +4882,12 @@ impl App {
             }
         }
         self.runctl.blocked = None;
-        // Everything anew, by a person: the analysis of the results before goes with them.
-        // Not a run on a schedule or a caller's: nobody is there to miss its answers.
+        self.runctl.outlook = crate::runctl::Outlook::default();
+        // Everything anew, by a person: the analysis of the results before goes with them,
+        // for good. Not on a schedule or a caller's: nobody is there to miss its answers.
+        let mut let_go = None;
         if by_hand && scope == BatchScope::All && !targets.is_empty() {
+            let_go = self.live_ai.stopped_words(lang);
             self.live_ai.start_over(false);
         }
         self.runctl.notes.clear();
@@ -4774,6 +4932,17 @@ impl App {
         self.runctl.last_run_id = Some(record.id.clone());
         self.runctl.record = Some(record);
         self.save_run_record();
+        // With nobody to ask, a node whose input failed before this run is skipped, as it is
+        // when that input fails in it.
+        if !by_hand && self.runctl.replay.is_none() && scope != BatchScope::Compare {
+            for (id, _) in self.failed_before(&targets) {
+                let why = t(lang, "[건너뜀] 연결된 이전 노드가 실패했습니다.");
+                self.fail_node(id, why.to_string());
+            }
+            if !self.batch.is_active() {
+                return true;
+            }
+        }
         // Every mode starts what may start now (`launch_ready` knows the mode): parallel all
         // but what sits under a gate, chain and comparison everything whose inputs are done,
         // sequential the first ready one.
@@ -4793,6 +4962,9 @@ impl App {
         self.finish_batch_if_idle();
         // Done already (every answer reused, only instant steps): its own message stays.
         if !self.batch.is_active() && started > 0 {
+            if let Some(words) = let_go {
+                self.status = format!("{} · {words}", self.status);
+            }
             return true;
         }
         let mode_label = self.run_mode().label(lang);
@@ -4807,6 +4979,9 @@ impl App {
                 msg = t(lang, "AI 비교: {n}개 노드 실행 중").replace("{n}", &started.to_string())
             }
             BatchScope::All => {}
+        }
+        if let Some(words) = let_go {
+            msg = format!("{msg} · {words}");
         }
         self.status = msg;
         true
@@ -5317,7 +5492,7 @@ impl App {
                 return false;
             }
             let same = others().filter(|(_, p)| *p == Some(provider)).count();
-            if same >= self.provider_cap(provider) {
+            if same >= self.runctl.flow.cap_now(&self.config, provider) {
                 return false;
             }
         }
@@ -5721,7 +5896,7 @@ impl App {
             return false;
         };
         let used = self.runctl.attempts.get(&id).copied().unwrap_or(0);
-        // A rate limit is no fault of the request: two more tries than for other errors.
+        // A rate limit is no fault of the request: more tries than for other errors.
         let throttled = e.throttled();
         // Not for a node that acts: a try runs all of it again (a speech-to-text node
         // uploaded, and paid for, every recording again). An agent's rate limit comes only
@@ -5743,6 +5918,12 @@ impl App {
                 0
             };
         if !e.is_retryable() || used >= limit {
+            return false;
+        }
+        // An answer the AI searched the web for is billed by the search, in time or not: sent
+        // again by itself, one slow question was paid for up to three times.
+        if e.timed_out() && crate::autoweb::own_search(&self.config, node, self.node_provider(node))
+        {
             return false;
         }
         let attempt = used + 1;
@@ -5899,6 +6080,9 @@ impl App {
             .find(|n| n.id == id && ok && n.mode.calls_provider())
             .map(|n| self.node_provider(n));
         self.runctl.fallback.remove(&id);
+        if let Some(provider) = asked {
+            self.runctl.flow.heard(provider);
+        }
         self.keep_agent_memory(id, ok);
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
             node.last_fingerprint = if ok { fp } else { None };
@@ -6128,14 +6312,175 @@ impl App {
                 .replace("{title}", title.map_or("?", |n| n.title.as_str())),
             );
         }
-        (est.paid() >= crate::runctl::ASK_FROM).then(|| {
+        let pace = self
+            .pace_of(est)
+            .filter(|_| est.paid() >= crate::runctl::ASK_FROM);
+        pace.map(|pace| {
             t(
                 lang,
-                "유료 노드가 많아 시작 전에 확인합니다. {line} · 동시에 {c}개까지. 메뉴 → 실행에서 '그래도 실행'을 누르세요.",
+                "유료 노드가 많아 시작 전에 확인합니다. {line} · 한 번에 {c}개씩 약 {time}. 메뉴 → 실행에서 '그래도 실행'을 누르세요.",
             )
             .replace("{line}", &est.line(lang))
-            .replace("{c}", &self.config.max_concurrent.to_string())
+            .replace("{c}", &pace.at_once.to_string())
+            .replace("{time}", &crate::speech::duration_text(lang, pace.secs))
         })
+    }
+
+    /// How long the calls of `est` take one after another as the settings let them go out,
+    /// were none to wait for another.
+    fn pace_of(&self, est: &crate::estimate::Estimate) -> Option<crate::runctl::Pace> {
+        // Haiku 5.5 took 1.5 s for 60 tokens (5,000 calls, 12-31).
+        const TOKENS_A_SECOND: f64 = 80.0;
+        let by_id = crate::node::index_by_id(&self.nodes);
+        let mut work: HashMap<Provider, f64> = HashMap::new();
+        for g in &est.nodes {
+            let Some(node) = by_id.get(&g.id).filter(|n| !n.bills_media()) else {
+                continue;
+            };
+            let secs = g.calls.max(1) as f64 + g.output as f64 / TOKENS_A_SECOND;
+            *work.entry(self.node_provider(node)).or_default() += secs;
+        }
+        let all: f64 = work.values().sum();
+        let most = work.iter().max_by(|a, b| a.1.total_cmp(b.1))?.0;
+        let takes = |cfg: &crate::store::AppConfig| {
+            let total = crate::flow::total_cap(cfg);
+            let of = |(p, secs): (&Provider, &f64)| {
+                secs / crate::flow::provider_cap(cfg, *p).min(total) as f64
+            };
+            work.iter().map(of).fold(all / total as f64, f64::max)
+        };
+        let secs = takes(&self.config);
+        let mut wide = self.config.clone();
+        wide.max_concurrent = crate::store::MAX_CONCURRENT;
+        wide.provider_concurrent = crate::store::MAX_CONCURRENT;
+        let faster = takes(&wide);
+        let at_once = crate::flow::provider_cap(&self.config, *most);
+        Some(crate::runctl::Pace {
+            at_once: at_once.min(crate::flow::total_cap(&self.config)),
+            secs,
+            faster: (secs > 60.0 && faster < secs * 0.7).then_some(faster),
+        })
+    }
+
+    /// Whether a discount batch takes most of the paid nodes of `est`, a run by hand of all
+    /// that are on.
+    fn can_wait(&self, est: &crate::estimate::Estimate, scope: BatchScope) -> bool {
+        if scope != BatchScope::All
+            || self.runctl.discount
+            || self.runctl.force_chain
+            || self.runctl.vars_override.is_some()
+            || !self.runctl.reattach.is_empty()
+        {
+            return false;
+        }
+        let on = || self.nodes.iter().filter(|n| n.enabled);
+        if on().any(|n| n.mode.is_gate()) {
+            return false;
+        }
+        let fit = on().filter(|n| self.batchable(n)).count();
+        fit > 0 && fit * 2 >= est.paid()
+    }
+
+    /// Starts the held run with as many calls at once as the app allows, from now on.
+    pub(crate) fn run_faster(&mut self) {
+        if self.runctl.blocked.is_none() {
+            return;
+        }
+        self.config.max_concurrent = crate::store::MAX_CONCURRENT;
+        self.config.provider_concurrent = crate::store::MAX_CONCURRENT;
+        self.mark_dirty();
+        self.run_anyway();
+    }
+
+    /// Starts the held run as a discount batch.
+    pub(crate) fn run_cheaper(&mut self) {
+        let Some(held) = self.runctl.blocked.take() else {
+            return;
+        };
+        // Asked about for its size, which was just answered; a limit on its cost is looked
+        // at again, at half the price.
+        self.runctl.over_ok = held.why.is_some();
+        self.run_discounted();
+        self.runctl.over_ok = false;
+        // It asked to be pressed again, or could not start.
+        if !self.batch.is_active() && self.runctl.blocked.is_none() {
+            self.runctl.blocked = Some(held);
+        }
+    }
+
+    /// What the run going on will have cost at its end: what is done of it, and for each
+    /// paid node still to come what those that ask the same took.
+    pub(crate) fn cost_at_end(&self) -> Option<f64> {
+        /// Paid answers before anything is said: a few tell little.
+        const TELLS: u32 = 10;
+        let queue: HashSet<usize> = self.batch.queue().iter().copied().collect();
+        let done: HashSet<usize> = self.batch.done().iter().copied().collect();
+        let (mut spent, mut seen) = (0.0, 0u32);
+        let mut by_kin: HashMap<u64, (f64, u32)> = HashMap::new();
+        let mut left = Vec::new();
+        for node in self.nodes.iter().filter(|n| queue.contains(&n.id)) {
+            if !node.mode.asks_model() || !self.node_provider(node).bills() {
+                continue;
+            }
+            let kin = crate::ahead::kin(node, &self.node_model(node));
+            if !done.contains(&node.id) {
+                left.push(kin);
+            } else if let (Some(cost), false) = (node.last_cost, node.reused) {
+                spent += cost;
+                seen += 1;
+                let its = by_kin.entry(kin).or_default();
+                *its = (its.0 + cost, its.1 + 1);
+            } else if node.last_usage.is_some() && !node.reused {
+                // A model without a known price.
+                return None;
+            }
+        }
+        if seen < TELLS || left.is_empty() {
+            return None;
+        }
+        let mean = spent / f64::from(seen);
+        let each = |kin: &u64| by_kin.get(kin).map_or(mean, |(c, n)| c / f64::from(*n));
+        Some(spent + left.iter().map(each).sum::<f64>())
+    }
+
+    /// The words beside the progress of a run: what it will have cost at its end and how
+    /// long it still takes, as what is done of it tells.
+    pub(crate) fn run_outlook(&mut self) -> Option<String> {
+        const EVERY: Duration = Duration::from_secs(2);
+        const TELLS: usize = 10;
+        let (done, all) = (self.batch.done_count(), self.batch.queue().len());
+        let now = Instant::now();
+        let look = &mut self.runctl.outlook;
+        let begun = *look.begun.get_or_insert_with(|| {
+            look.from = done;
+            now
+        });
+        let fresh = look.at.is_some_and(|at| now.duration_since(at) < EVERY);
+        if !fresh && look.done != done {
+            look.at = Some(now);
+            look.done = done;
+            let finished = done.saturating_sub(look.from);
+            // The answers of a discount batch all come at once.
+            let tells = finished >= TELLS && done < all && !self.runctl.discount;
+            let rest = tells.then(|| {
+                let each = now.duration_since(begun).as_secs_f64() / finished as f64;
+                crate::speech::duration_text(self.config.lang, each * (all - done) as f64)
+            });
+            let cost = self.cost_at_end();
+            let lang = self.config.lang;
+            let usd = |c| crate::pricing::format_cost(Some(c));
+            self.runctl.outlook.text = match (cost, rest) {
+                (Some(c), Some(rest)) => Some(
+                    t(lang, "끝까지 약 {usd} · 약 {time} 남음")
+                        .replace("{usd}", &usd(c))
+                        .replace("{time}", &rest),
+                ),
+                (Some(c), None) => Some(t(lang, "끝까지 약 {usd}").replace("{usd}", &usd(c))),
+                (None, Some(rest)) => Some(t(lang, "약 {time} 남음").replace("{time}", &rest)),
+                (None, None) => None,
+            };
+        }
+        self.runctl.outlook.text.clone()
     }
 
     /// The characters `node` would be sent, when no model reads that many at once.
@@ -6371,7 +6716,17 @@ impl App {
             more["search"] = json!([self.config.search_provider, self.config.search_max]);
         }
         match node.mode {
-            NodeMode::Judge => more["pass"] = json!(node.pass_score),
+            NodeMode::Judge => {
+                more["pass"] = json!(node.pass_score);
+                if node.stop_below {
+                    more["stop"] = json!(true);
+                }
+                if !before {
+                    let grounds = self.judge_grounds(node);
+                    let grounds: Vec<_> = grounds.iter().map(|b| (&b.source, &b.text)).collect();
+                    more["grounds"] = json!(grounds);
+                }
+            }
             NodeMode::WebSearch | NodeMode::WebAnswer => {
                 more["search"] = json!([self.config.search_provider, self.config.search_max]);
             }
@@ -6398,6 +6753,10 @@ impl App {
                     "destructive": self.config.agent_destructive,
                     "skills": approved(&offered),
                 });
+                // Not when nothing was said of any: the answers of before stay good.
+                if !self.config.agent_tools.is_empty() {
+                    more["tools"]["rules"] = json!(self.config.agent_tools);
+                }
             }
             NodeMode::SubCanvas => {
                 let values: Vec<(&str, &str)> = vars
@@ -6730,15 +7089,34 @@ impl App {
         }
         self.runctl.discount_armed = None;
         self.runctl.discount = true;
+        // "Search if needed" is asked for in the middle of an answer, which a batch has not.
+        let unsearched = enabled
+            .iter()
+            .filter(|n| {
+                n.may_look_up()
+                    && self.batchable(n)
+                    && crate::autoweb::is_on(&self.config, self.node_provider(n))
+            })
+            .count();
         self.run_batch();
         if !self.batch.is_active() {
             self.runctl.discount = false;
-        } else if levels > 1 {
+            return;
+        }
+        if levels > 1 {
             self.status = format!(
                 "{} · {}",
                 self.status,
                 t(lang, "연결 {n}단: 묶음 {n}개를 차례로 보냅니다")
                     .replace("{n}", &levels.to_string())
+            );
+        }
+        if unsearched > 0 {
+            self.status = format!(
+                "{} · {}",
+                self.status,
+                t(lang, "필요할 때 웹을 검색하는 노드 {n}개는 할인 실행에서는 검색 없이 답합니다 (꼭 검색할 노드는 항상 검색하게 바꾸세요)")
+                    .replace("{n}", &unsearched.to_string())
             );
         }
     }
@@ -6753,7 +7131,25 @@ impl App {
         if !spends {
             return None;
         }
-        self.budget_spent()
+        self.budget_spent().or_else(|| self.turned_away(node))
+    }
+
+    /// Why a call of `node` is not sent: its provider has answered nothing but "too many
+    /// requests" for minutes. Each of thousands of nodes waited for all its tries first.
+    fn turned_away(&self, node: &PromptNode) -> Option<String> {
+        if !node.mode.calls_provider() || !node.fallbacks.is_empty() {
+            return None;
+        }
+        let provider = self.node_provider(node);
+        let time = self.runctl.flow.shut_out(provider)?;
+        Some(
+            t(
+                self.config.lang,
+                "[오류] {ai}가 {n}분 넘게 '요청 한도 초과'로만 답해 보내지 않았습니다. 한도가 풀린 뒤 실패한 노드만 다시 실행하세요.",
+            )
+            .replace("{ai}", provider.short())
+            .replace("{n}", &(time.as_secs() / 60).to_string()),
+        )
     }
 
     /// Writes the record now, or (within a second of the last write) once that second is
@@ -6967,7 +7363,25 @@ impl App {
     /// Runs `id` and every node after it.
     pub(crate) fn run_from(&mut self, id: usize) -> bool {
         let wanted = crate::runctl::downstream(&self.nodes, id);
-        self.run_ids(wanted)
+        self.run_linked(wanted)
+    }
+
+    /// `run_ids` for nodes that read one another: each waits for the ones before it. Side by
+    /// side they all started at once and answered from the last run's answers.
+    fn run_linked(&mut self, wanted: Vec<usize>) -> bool {
+        if self.refuse_second_batch() {
+            return false;
+        }
+        match self.config.mode {
+            RunMode::Parallel => {
+                self.runctl.force_chain = true;
+                let started = self.run_ids(wanted);
+                // A batch that already ended inside the start leaves the run mode alone.
+                self.runctl.force_chain = started && self.batch.is_active();
+                started
+            }
+            _ => self.run_ids(wanted),
+        }
     }
 
     /// The videos linked into `ids` that nobody has looked at yet: with nothing told of its
@@ -7015,7 +7429,7 @@ impl App {
     /// Runs every node before `id`, then `id`.
     pub(crate) fn run_up_to(&mut self, id: usize) -> bool {
         let wanted = crate::runctl::upstream(&self.nodes, id);
-        self.run_ids(wanted)
+        self.run_linked(wanted)
     }
 
     /// Runs again the nodes the last batch did not finish well: failed, skipped after a
@@ -7132,10 +7546,18 @@ impl App {
             }
             let scope = self.batch.scope();
             let queue = self.batch.queue().to_vec();
-            let failed_ids = match &self.batch {
+            let mut failed_ids = match &self.batch {
                 BatchState::Running { failed, .. } => failed.clone(),
                 BatchState::Idle => Vec::new(),
             };
+            // A list some of whose items failed went on to the nodes after it, and "all done"
+            // was said of it: it is one to run again.
+            let of_it: HashSet<usize> = queue.iter().copied().collect();
+            for n in self.nodes.iter().filter(|n| of_it.contains(&n.id)) {
+                if crate::checked::map_failures(n).is_some() && !failed_ids.contains(&n.id) {
+                    failed_ids.push(n.id);
+                }
+            }
             // A person's rejection (and what it stopped) is counted apart from errors.
             let outputs: HashMap<usize, &str> = self
                 .nodes
@@ -7515,6 +7937,7 @@ impl App {
             node.prev_output = Some(std::mem::take(&mut node.output));
         }
         node.output_edited = false;
+        node.said = None;
         node.last_done = Some(crate::state::unix_now());
         node.last_usage = None;
         node.last_cost = None;
@@ -7987,7 +8410,16 @@ impl App {
                         node.last_fingerprint = None;
                     }
                     Self::stash_output(node);
-                    node.output = text;
+                    // A number or JSON asked for alone goes on alone: what came with it is
+                    // kept beside it.
+                    let cut = metered.is_some_and(|(u, _)| u.cut > 0);
+                    node.output = match crate::shape::kept(node, &text, cut) {
+                        Some(alone) => {
+                            node.said = Some(text);
+                            alone
+                        }
+                        None => text,
+                    };
                     node.record_run();
                     node.last_secs = Some(elapsed);
                     node.last_usage = metered.map(|(u, _)| u);
@@ -7996,7 +8428,8 @@ impl App {
                     self.mark_dirty();
                 }
                 if !self.judge_retry(id) {
-                    self.cascade_advance(id, true);
+                    let goes_on = self.say_what_is_off(id);
+                    self.cascade_advance(id, goes_on);
                 }
             }
             (JobKind::Media { media }, JobResult::Text(path)) => {
@@ -10304,6 +10737,7 @@ mod tests {
             command: "https://mcp.invalid/x".to_string(),
             args: Vec::new(),
             auth: "mcp-secret-1219".to_string(),
+            pass_env: Vec::new(),
         }];
         app.add_node("map".to_string(), "p".to_string(), true);
         app.nodes[0].mode = NodeMode::Map;
@@ -10755,6 +11189,7 @@ mod tests {
             vars: Vec::new(),
             lang: Lang::Ko,
             form: None,
+            design: crate::reportdesign::Design::plain(),
             ai: false,
         };
         let got = run_local(
@@ -10789,6 +11224,7 @@ mod tests {
             vars: Vec::new(),
             lang,
             form: None,
+            design: crate::reportdesign::Design::plain(),
             ai: false,
         };
         let input = [crate::exec::InputDoc {

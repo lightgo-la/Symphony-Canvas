@@ -15,21 +15,46 @@ use std::time::{Duration, Instant};
 /// retry, which lets others run meanwhile, takes over.
 const LONGEST_WAIT: u64 = 120;
 
-/// Error codes of a spent balance or limit (Anthropic answers these with 400, others with
-/// 429): waiting does not bring them back.
+/// Error codes of a spent balance or limit (Anthropic answers a limit the person set with
+/// 400, and the month's cap of its tier with 429 as others do): waiting does not bring them
+/// back.
 pub(crate) const SPENT_CODES: &[&str] = &[
     "billing_error",
     "credit_balance_exhausted",
+    "enforced_spend_limit_reached",
     "insufficient_quota",
     "spend_limit_exceeded",
     "usage_limit_exceeded",
+    "reached your API usage limits",
     "reached your specified API usage limits",
+    "reached your specified workspace API usage limits",
     "Insufficient Balance",
 ];
 
 /// Whether the body of an error says the balance or the spend limit is used up.
 pub(crate) fn spent_up(body: &str) -> bool {
     SPENT_CODES.iter().any(|c| body.contains(c))
+}
+
+/// What the servers say of a key that is wrong or has run out. Google answers one with 400,
+/// as it does a malformed request.
+const WRONG_KEY: &[&str] = &[
+    "API_KEY_INVALID",
+    "API key not valid",
+    "API key expired",
+    "invalid_api_key",
+    "invalid x-api-key",
+];
+
+/// Whether the body of an error says the key is wrong.
+pub(crate) fn wrong_key(body: &str) -> bool {
+    WRONG_KEY.iter().any(|c| body.contains(c))
+}
+
+/// Whether the app put its own hint before the server's words ("ElevenLabs가 … (…)").
+pub(crate) fn hinted(body: &str) -> bool {
+    let first = body.split(" (").next().unwrap_or("");
+    first.chars().any(|c| ('가'..='힣').contains(&c))
 }
 
 /// Whether a status may pass by itself: too many requests, the server's own time-out, or its
@@ -127,12 +152,12 @@ pub(crate) fn wait_before(n: u32, asked: Option<u64>) -> Duration {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::from(d.subsec_nanos()));
     let wait = crate::runctl::retry_delay(n, asked, seed);
-    // Tests do not sit through the waits nobody asked for.
-    if cfg!(test) && asked.is_none() {
-        wait / 50
-    } else {
-        wait
+    // Tests do not sit through the waits nobody asked for, but where a provider is measured.
+    #[cfg(test)]
+    if asked.is_none() && crate::flow::MOST.load(Ordering::Relaxed) == 0 {
+        return wait / 50;
     }
+    wait
 }
 
 /// Sleeps `wait` in short steps; false as soon as nobody wants it any more.
@@ -247,6 +272,11 @@ pub(crate) fn listen(heard: &Arc<Heard>) {
     NEWS.with(|n| *n.borrow_mut() = Some(Arc::clone(heard)));
 }
 
+/// Where this thread's news goes: for the threads that do a part of its work.
+pub(crate) fn heard() -> Option<Arc<Heard>> {
+    NEWS.with(|n| n.borrow().clone())
+}
+
 /// A piece of an answer came in on this thread.
 pub(crate) fn news() {
     NEWS.with(|n| {
@@ -332,6 +362,15 @@ mod tests {
         // Not worth another call: spent, refused, perhaps billed already, or a long wait.
         for e in [
             LlmError::Api(429, "insufficient_quota".into()),
+            // The month's cap of the key's tier, as documented: a rate limit by its type.
+            LlmError::Api(
+                429,
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"You have reached your API usage limits: your organization has crossed its monthly API usage threshold.","details":{"error_code":"enforced_spend_limit_reached"}}}"#.into(),
+            ),
+            LlmError::Api(
+                429,
+                "You have reached your specified workspace API usage limits.".into(),
+            ),
             LlmError::Api(400, "bad".into()),
             LlmError::Timeout,
             LlmError::Refused("no".into()),
@@ -339,6 +378,31 @@ mod tests {
         ] {
             assert_eq!(tried(e.clone(), 2), 1, "{e:?}");
         }
+    }
+
+    /// 12-31: a wrong Google key is a 400: it read "server error 400: {…" and no fallback
+    /// took over.
+    #[test]
+    fn a_wrong_key_is_said_and_another_provider_takes_over() {
+        let body = r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#;
+        for e in [
+            JobError::ApiStatus(400, body.into()),
+            JobError::ApiStatus(401, "invalid x-api-key".into()),
+        ] {
+            assert!(e.falls_back() && e.passes().is_none() && !e.is_retryable());
+            let said = e.display(crate::i18n::Lang::Ko);
+            assert!(said.starts_with("API 키가 맞지 않습니다"), "{said}");
+        }
+        // A hint of the app's own says more, with the server's words.
+        let own = JobError::ApiStatus(401, "RTZR 키를 확인하세요 (invalid_api_key: no)".into());
+        let said = own.display(crate::i18n::Lang::Ko);
+        assert!(
+            said.contains("RTZR 키를") && said.contains("invalid_api_key"),
+            "{said}"
+        );
+        let other = JobError::ApiStatus(400, "messages: too long".into());
+        assert!(!other.falls_back());
+        assert!(other.display(crate::i18n::Lang::Ko).contains("400"));
     }
 
     #[test]

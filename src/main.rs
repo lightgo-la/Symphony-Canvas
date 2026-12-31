@@ -13,16 +13,20 @@ mod app;
 mod aside;
 mod askui;
 mod assist;
+mod assistnotes;
 mod assistui;
 mod attach;
 mod autoweb;
 mod blueprint;
 #[cfg(test)]
 mod bugs1222;
+mod bundle;
 mod canvasimage;
 mod canvasshot;
 mod cardparts;
 mod cards;
+mod charts;
+mod checked;
 mod closing;
 mod commands;
 mod copytext;
@@ -33,6 +37,8 @@ mod eleven;
 mod estimate;
 mod evals;
 mod exec;
+mod factcheck;
+mod figures;
 mod filedialog;
 mod filegen;
 mod filmframes;
@@ -57,14 +63,17 @@ mod keyui;
 mod knowledge;
 mod liveai;
 mod liveground;
+mod liveparts;
 mod llm;
 mod mcp;
 mod mcpserve;
 mod mcpwire;
+mod mdtext;
 mod media;
 mod memofont;
 mod memory;
 mod menupage;
+mod modelpick;
 mod modes;
 mod newer;
 mod node;
@@ -75,17 +84,22 @@ mod officeread;
 mod otel;
 mod panels;
 mod pdftext;
+mod photo;
 mod phrases;
+mod picked;
 mod picture;
 mod player;
 mod pricing;
 mod proctree;
 #[cfg(test)]
 mod qc;
+mod recent;
 mod reportdesign;
 mod reportview;
+mod research;
 mod resultimage;
 mod retry;
+mod review;
 mod rightpage;
 mod run;
 mod runctl;
@@ -95,8 +109,11 @@ mod sched;
 mod schedule;
 mod secret;
 mod selfupdate;
+mod shape;
 mod share;
 mod sheetcalc;
+#[cfg(windows)]
+mod shellreg;
 mod skillapp;
 mod skills;
 mod speech;
@@ -107,6 +124,7 @@ mod subcanvas;
 mod suiteapp;
 mod symbols;
 mod sysout;
+mod tabledata;
 mod tables;
 mod tableview;
 #[cfg(test)]
@@ -206,6 +224,9 @@ fn main() -> eframe::Result<()> {
                 Some(lock)
             }
             instance::Start::AlreadyRunning => {
+                if let Some(file) = recent::asked_file(&args) {
+                    recent::leave_request(&file);
+                }
                 if !instance::show_other_copy() {
                     instance::say_already_running();
                 }
@@ -233,7 +254,7 @@ fn main() -> eframe::Result<()> {
     let started = eframe::run_native(
         "Symphony Canvas",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             let mut app = app::App::new(cc);
             // The fonts of the saved language (a Chinese or Japanese UI has its own).
             let font_name = fonts::install_for(&cc.egui_ctx, app.config.lang);
@@ -247,6 +268,13 @@ fn main() -> eframe::Result<()> {
                     .send_viewport_cmd(ViewportCommand::InnerSize(size));
                 cc.egui_ctx
                     .send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
+            if let Some(file) = recent::asked_file(&args) {
+                app.open_asked(file);
+            }
+            if args.iter().any(|a| a == recent::MINIMIZED) {
+                let minimized = eframe::egui::ViewportCommand::Minimized(true);
+                cc.egui_ctx.send_viewport_cmd(minimized);
             }
             Ok(Box::new(app))
         }),

@@ -42,6 +42,9 @@ const OWN_SEARCH: u64 = 6_000;
 /// Tokens a tool's answer adds to an agent's conversation, and the call that asked for it.
 const TOOL_ANSWER: u64 = 800;
 const TOOL_CALL: u64 = 120;
+/// Nodes whose text Claude is asked to count, one request each: at 5,000 the counts took
+/// longer than the run.
+const COUNTED: usize = 100;
 /// Biggest canvas file read while the window waits (`read_at_once`).
 const CANVAS_FILE: u64 = 8 * 1024 * 1024;
 
@@ -406,9 +409,69 @@ impl App {
             .to_string();
             return;
         }
-        if !self.held_for_blanks(&[id]) && !self.run_after_videos(&[id]) {
+        if !self.held_for_failed(&[id])
+            && !self.held_for_blanks(&[id])
+            && !self.run_after_videos(&[id])
+        {
             self.spawn_generate(id);
         }
+    }
+
+    /// The cards of `ids` set to be skipped when an input fails, each with an input that
+    /// failed before and is not run with them.
+    pub(crate) fn failed_before(&self, ids: &[usize]) -> Vec<(usize, usize)> {
+        let its: std::collections::HashSet<usize> = ids.iter().copied().collect();
+        let failed: std::collections::HashSet<usize> = self
+            .nodes
+            .iter()
+            .filter(|n| !its.contains(&n.id) && !self.pending.contains_key(&n.id))
+            .filter(|n| crate::node::is_failed_output(&n.output))
+            .map(|n| n.id)
+            .collect();
+        if failed.is_empty() {
+            return Vec::new();
+        }
+        let waits = |n: &&crate::node::PromptNode| {
+            its.contains(&n.id) && n.on_input_failed == crate::node::FailPolicy::Skip
+        };
+        self.nodes
+            .iter()
+            .filter(waits)
+            .filter_map(|n| {
+                let bad = |src: &&usize| failed.contains(src) && !n.error_link(**src);
+                Some((n.id, *n.inputs.iter().find(bad)?))
+            })
+            .collect()
+    }
+
+    /// Holds a start by hand while an input of its cards has a failure to give and no answer:
+    /// the card took the words of the error for its text. Pressed again it starts without.
+    pub(crate) fn held_for_failed(&mut self, ids: &[usize]) -> bool {
+        let bad = self.failed_before(ids);
+        let Some((card, src)) = bad.first().copied() else {
+            self.runctl.failed_held = None;
+            return false;
+        };
+        let again = self.runctl.failed_held.take();
+        let since = again.filter(|(_, was)| *was == bad).map(|(at, _)| at);
+        if since.is_some_and(|at| at.elapsed() >= SAME_PRESS && at.elapsed() < BLANKS_AGAIN) {
+            return false;
+        }
+        self.runctl.failed_held = Some((since.unwrap_or_else(Instant::now), bad));
+        let lang = self.config.lang;
+        let title = self.nodes.iter().find(|n| n.id == src);
+        let title = title.map(|n| n.title.clone()).unwrap_or_default();
+        self.bring_in_sight(card);
+        self.status = format!(
+            "{} · {}",
+            t(
+                lang,
+                "앞 노드 '{title}'이(가) 실패해 넘겨받을 답이 없습니다."
+            )
+            .replace("{title}", &title),
+            t(lang, "그래도 실행하려면 한 번 더 누르세요.")
+        );
+        true
     }
 
     /// The run that is going on comes to node `id` later. Started before that it read the
@@ -434,6 +497,7 @@ impl App {
         let known = Known {
             past: Past::of(&records),
             tools: std::cell::OnceCell::new(),
+            alike: std::cell::OnceCell::new(),
         };
         let mut est = Estimate::default();
         let canvas = Canvas {
@@ -616,6 +680,28 @@ impl App {
             sent.all = all.max(direct) + given;
             sent.there = before.iter().map(|n| rough_tokens(&n.output)).sum::<u64>() + notes;
         }
+        // A judge is also sent what each candidate was asked and given (`checked::grounds`).
+        if node.mode == NodeMode::Judge {
+            let candidates = node.inputs.iter().filter_map(|src| by_id.get(src).copied());
+            let mut asked = 0;
+            let mut given: HashMap<usize, u64> = HashMap::new();
+            for c in candidates {
+                if c.mode.calls_provider() {
+                    asked += rough_tokens(&c.prompt) + rough_tokens(&c.system);
+                    let before =
+                        crate::node::context_sources_in(c, &|id| by_id.get(&id).copied(), &|n| {
+                            hands_on.get(&n.id).is_some_and(|t| *t > 0)
+                                || !n.output.trim().is_empty()
+                        });
+                    given.extend(before.iter().map(|n| (n.id, holds(n))));
+                }
+            }
+            sent.all += asked
+                + given
+                    .values()
+                    .sum::<u64>()
+                    .min(crate::checked::GROUND_CHARS as u64);
+        }
         sent
     }
 
@@ -643,6 +729,12 @@ impl App {
         let whole = past.and_then(|p| p.run(node.id, &node.title));
         let answer = past.and_then(|p| p.output(node.id, &node.title));
         guess.from_records = answer.is_some();
+        let answer = answer.or_else(|| {
+            let (tokens, seen) = self.answer_ahead(canvas, node, &guess.model, known)?;
+            guess.from_records = seen;
+            guess.from_prompt = !seen;
+            Some(tokens)
+        });
         // What its calls sent before is known only from a run: nothing on the card says how
         // many steps an agent takes, or how much a search finds.
         if let (Work::ModelSteps, Some((used, _))) = (traits.work, &whole) {
@@ -706,6 +798,62 @@ impl App {
         }
         guess.unseen = guess.input.saturating_sub(shown);
         guess
+    }
+
+    /// Tokens `node` will roughly answer with when no run of its own tells: what nodes that
+    /// ask the same of something else took (and true), or what an answer as short as its
+    /// prompt asks for takes.
+    fn answer_ahead(
+        &self,
+        canvas: &Canvas<'_>,
+        node: &PromptNode,
+        model: &str,
+        known: &Known<'_>,
+    ) -> Option<(u64, bool)> {
+        // An agent's or a list's tokens are of many calls.
+        if !matches!(node.mode.traits().work, Work::Model | Work::LookUpModel) {
+            return None;
+        }
+        if canvas.inside.is_none() {
+            let alike = known.alike.get_or_init(|| self.answers_alike());
+            if let Some(tokens) = alike.get(&kin(node, model)) {
+                return Some((*tokens, true));
+            }
+        }
+        // One that thinks first is billed for its thoughts, whatever it answers with.
+        let thinks = node.effort.is_some_and(|e| e.key() != "low");
+        if thinks || !node.mode.is_plain_call() {
+            return None;
+        }
+        let alone = node.inputs.is_empty();
+        let tokens = crate::shape::likely_tokens(&node.prompt, alone)
+            .or_else(|| crate::shape::likely_tokens(&node.system, false))?;
+        let most = node.max_tokens.map_or(u64::MAX, u64::from);
+        Some((tokens.min(most), false))
+    }
+
+    /// The middle of what the answered nodes took to answer, for each kind of question.
+    fn answers_alike(&self) -> HashMap<u64, u64> {
+        let mut by_kin: HashMap<u64, Vec<u64>> = HashMap::new();
+        for node in self.nodes.iter().filter(|n| n.mode.asks_model()) {
+            let Some(used) = node.last_usage.filter(|u| u.output > 0) else {
+                continue;
+            };
+            if node.output.trim().is_empty() || crate::node::is_failed_output(&node.output) {
+                continue;
+            }
+            let each = used.output / used.calls.max(1);
+            let its = by_kin.entry(kin(node, &self.node_model(node)));
+            its.or_default().push(each);
+        }
+        let middle = |mut seen: Vec<u64>| {
+            seen.sort_unstable();
+            seen[seen.len() / 2]
+        };
+        by_kin
+            .into_iter()
+            .map(|(k, seen)| (k, middle(seen)))
+            .collect()
     }
 
     /// What goes with a node's text that is not on the card: its files, pictures, skills.
@@ -986,7 +1134,7 @@ impl App {
         }
         self.runctl.estimate = Some(est);
         self.runctl.estimate_job = None;
-        if asks.is_empty() {
+        if asks.is_empty() || asks.len() > COUNTED {
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -1044,6 +1192,20 @@ struct Known<'a> {
     past: Past<'a>,
     /// Tokens the descriptions of an agent's tools take, in every step it makes.
     tools: std::cell::OnceCell<u64>,
+    /// What answered nodes of the canvas took to answer, by what they were asked (`kin`).
+    alike: std::cell::OnceCell<HashMap<u64, u64>>,
+}
+
+/// Nodes that ask one model the same thing of something else: cards made from one list
+/// differ by a number, and their answers are as long as each other.
+pub(crate) fn kin(node: &PromptNode, model: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let begins: String = node.prompt.chars().take(400).collect();
+    let mode = std::mem::discriminant(&node.mode);
+    (model, mode, node.effort.map(|e| e.key()), node.max_tokens).hash(&mut h);
+    crate::shape::alike(&begins).hash(&mut h);
+    h.finish()
 }
 
 /// Tokens a node is handed by the ones before it.

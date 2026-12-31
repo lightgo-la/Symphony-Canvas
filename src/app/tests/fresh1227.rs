@@ -135,15 +135,15 @@ impl Desk {
     }
 }
 
-fn add_card(app: &mut App, title: &str) -> usize {
+pub(super) fn add_card(app: &mut App, title: &str) -> usize {
     app.add_node(title.to_string(), "질문".to_string(), true);
     app.nodes.last().unwrap().id
 }
 
 // ── The AI analysis ──
 
-/// A run of everything by a person: the answers about the last results go, the pinned one
-/// stays, and the others can be shown again.
+/// A run of everything by a person: the answers about the last results go, with no record of
+/// them left; the pinned one stays.
 #[test]
 fn a_run_of_everything_begins_the_analysis_anew() {
     let mut d = Desk::answered(2);
@@ -162,22 +162,66 @@ fn a_run_of_everything_begins_the_analysis_anew() {
         "it runs"
     );
     assert_eq!(d.ids(), [pinned]);
-    assert_eq!(d.app.live_ai.away.len(), 1);
+    assert!(d.app.live_ai.away.is_empty(), "a record of them is left");
     assert!(d.app.live_ai.window, "open for the new answers");
     assert!(d.app.live_ai.follow_open.is_none() && d.app.live_ai.follow_text.is_empty());
     // They are not in the file: a new start is one after the app was closed too.
     assert_eq!(d.app.snapshot().extras.ai_answers.len(), 1);
     d.run_to_end();
-    let button = "이전 AI 답 1개 다시 보기";
-    d.app.live_ai.window = false;
-    d.app.results_open = true;
-    d.app.results_tab = crate::rightpage::RightPage::Ai;
-    d.idle();
-    d.named(button);
-    assert_eq!(d.ids().len(), 2);
-    assert!(d.app.live_ai.away.is_empty());
-    d.idle();
-    assert!(!d.has(button), "nothing is left to show again");
+    // Nor does an undo of something else bring them.
+    d.app.push_undo();
+    d.app.nodes[0].title = "새 이름".into();
+    d.app.undo();
+    assert_eq!(d.ids(), [pinned]);
+}
+
+/// The app started again: the analysis of the time before is not there, but for what was
+/// pinned. Its own file lets go of the others too, and the document is not changed by it.
+#[test]
+fn a_start_of_the_app_has_no_answers_of_the_time_before() {
+    let mut d = Desk::answered(2);
+    d.app.nodes[0].output = "다른 결과".into();
+    d.analyse();
+    let kept = d.app.live_ai.answers[0].text.clone();
+    d.app.live_ai.answers[0].pinned = true;
+    d.app.live_ai.answers[1].subject = "지난 분석".into();
+    assert!(d.app.save_now(), "{}", d.app.status);
+    let path = crate::store::store_path().unwrap();
+    let file = |path: &std::path::Path| std::fs::read_to_string(path).unwrap();
+    assert!(file(&path).contains("지난 분석"), "setup: it was saved");
+    // A file the person saved is opened with all it has.
+    let saved = d.app.snapshot();
+
+    let mut again = Desk::new();
+    // As after the settings were seen once: nothing else is there to be saved.
+    assert!(again.app.restore(), "{}", again.app.status);
+    assert_eq!(again.app.nodes.len(), 2, "the canvas itself is back");
+    assert!(again.app.has_results());
+    let texts: Vec<&str> = (again.app.live_ai.answers.iter().map(|a| a.text.as_str())).collect();
+    assert_eq!(texts, [kept.as_str()]);
+    assert!(again.app.live_ai.away.is_empty());
+    assert!(again.app.copy_behind, "the app's file still holds them");
+    assert!(again.app.save_now(), "{}", again.app.status);
+    assert!(
+        !file(&path).contains("지난 분석"),
+        "its file still has them"
+    );
+
+    again.app.apply_doc(saved);
+    assert_eq!(again.app.live_ai.answers.len(), 2, "a file has its answers");
+}
+
+/// A start that lets go of nothing has nothing to write for it.
+#[test]
+fn a_start_without_answers_writes_nothing_for_them() {
+    let mut d = Desk::answered(1);
+    d.app.live_ai.answers[0].pinned = true;
+    assert!(d.app.save_now(), "{}", d.app.status);
+    let mut again = Desk::new();
+    again.app.copy_behind = false;
+    assert!(again.app.restore(), "{}", again.app.status);
+    assert_eq!(again.ids().len(), 1);
+    assert!(!again.app.copy_behind);
 }
 
 /// Runs that are not a new start keep them: one card, a schedule, an MCP caller, a
@@ -247,47 +291,53 @@ fn the_answers_go_and_come_back_with_the_results() {
     assert!(d.ids().is_empty(), "a rename undone");
 }
 
-/// The same question about the same results after a new start: its answer is there, and is
-/// not asked and paid for again.
+/// The same question about the same results: shown again while its answer is listed, asked
+/// anew after a new start.
 #[test]
-fn an_answer_put_away_is_not_paid_for_twice() {
+fn the_same_question_after_a_new_start_is_asked_anew() {
     let mut d = Desk::answered(2);
     let old = d.ids();
-    let spent = d.app.live_ai.spent.requests;
-    assert!(d.app.live_ai.start_over(false));
     d.app.start_live_ai_all(Kind::Summary);
     assert!(d.app.live_ai.job.is_none(), "nothing is asked");
-    let shown = d.ids();
-    assert_eq!(shown.len(), 1);
-    assert!(old.contains(&shown[0]));
-    assert_eq!(d.app.live_ai.spent.requests, spent);
-    let away: Vec<u64> = d.app.live_ai.away.iter().map(|a| a.id).collect();
-    assert!(!away.contains(&shown[0]), "listed once");
+    assert_eq!(d.ids(), old);
+    assert!(d.app.live_ai.start_over(false));
+    d.app.start_live_ai_all(Kind::Summary);
+    assert!(d.app.live_ai.job.is_some(), "the old answer came back");
+    live_ai_to_end(&mut d.app);
+    assert_eq!(d.ids().len(), 1);
+    assert!(!old.contains(&d.ids()[0]));
 }
 
-/// Shown again on a canvas without results, the answers are not taken away by deleting a
-/// card that had none.
+/// Answers that went with the last result come back with it through steps in between, and no
+/// longer once everything was run anew.
 #[test]
-fn answers_shown_again_stay_when_an_empty_card_goes() {
+fn a_new_run_ends_what_an_undo_could_bring_back() {
     let mut d = Desk::answered(1);
     let first = d.app.nodes[0].id;
-    let empty = add_card(&mut d.app, "빈 카드");
     let answer = d.ids();
     d.app.delete_nodes(&[first]);
-    assert!(d.ids().is_empty());
-    d.app.live_ai.take_back();
-    d.app.delete_nodes(&[empty]);
+    add_card(&mut d.app, "빈 카드");
+    d.app.undo();
+    assert!(d.ids().is_empty(), "there is no result yet");
+    d.app.undo();
     assert_eq!(d.ids(), answer);
+    d.app.delete_nodes(&[first]);
+    add_card(&mut d.app, "새 카드");
+    assert_eq!(d.app.live_ai.away.len(), 1);
+    d.app.run_batch();
+    d.run_to_end();
+    assert!(d.ids().is_empty() && d.app.live_ai.away.is_empty());
 }
 
 /// A new canvas keeps nothing of the last one's analysis.
 #[test]
 fn a_new_canvas_has_no_answers_of_the_last_one() {
     let mut d = Desk::answered(1);
-    d.app.run_batch();
-    d.run_to_end();
+    d.app.delete_nodes(&[d.app.nodes[0].id]);
+    add_card(&mut d.app, "새 카드");
     d.app.nodes[0].output = "새 결과".into();
     d.analyse();
+    d.app.live_ai.answers[0].pinned = true;
     assert_eq!((d.ids().len(), d.app.live_ai.away.len()), (1, 1));
     d.app.live_ai.window = true;
     d.app.live_ai.follow_text = "물을 말".into();
@@ -297,7 +347,7 @@ fn a_new_canvas_has_no_answers_of_the_last_one() {
     d.app.results_open = true;
     d.app.results_tab = crate::rightpage::RightPage::Ai;
     d.idle();
-    assert!(!d.has("이전 AI 답 1개 다시 보기"));
+    assert!(!d.has("AI 답 1개") && !d.has("AI 결과 창 열기"));
 }
 
 /// The request in flight stops with the results it reads; a failed one's words are not kept.
@@ -633,7 +683,12 @@ fn the_bar_puts_one_line_on_its_side() {
     for text_box in [false, true] {
         let mut d = Desk::new();
         let id = note(&mut d, text_box, THREE);
-        let at = d.painted(|s| s == THREE)[0].before(1, 1);
+        // Not typed in, a text box is Markdown: a line at a time.
+        let at = if text_box {
+            d.painted(|s| s == "둘째 줄")[0].before(0, 1)
+        } else {
+            d.painted(|s| s == THREE)[0].before(1, 1)
+        };
         d.click(at);
         let steps = d.app.undo.len();
         d.named("정렬: 오른쪽");
@@ -833,6 +888,22 @@ fn a_wrapped_line_is_on_its_side_all_through() {
     note(&mut d, true, &text);
     d.app.notes[0].style.align_lines([1, 1], 3, Right);
     d.app.notes[0].style.align_lines([0, 0], 3, Center);
+    d.idle();
+    // Shown as Markdown, a line at a time.
+    let [first, middle, last] = ["제목", long.trim_end(), "끝"].map(|line| {
+        let mut all = d.painted(|s| s == line);
+        assert_eq!(all.len(), 1, "{line}");
+        all.remove(0)
+    });
+    on(&first, 0, Center, 310.0, 550.0);
+    let rows = middle.galley.rows.len();
+    assert!(rows > 2);
+    for i in 0..rows {
+        on(&middle, i, Right, 310.0, 550.0);
+    }
+    on(&last, 0, Left, 310.0, 550.0);
+    // As typed, all of it at once.
+    d.app.notes[0].markdown = Some(false);
     d.idle();
     let p = &d.painted(|s| s == text)[0];
     let rows = p.galley.rows.len();

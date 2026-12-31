@@ -259,6 +259,7 @@ fn comparing_an_agent_that_acts_asks_first() {
         command: format!("http://127.0.0.1:{port}/mcp"),
         args: vec![],
         auth: server.config.mcp_serve_token.clone(),
+        pass_env: Vec::new(),
     };
     let worker = std::thread::spawn(move || {
         crate::mcp::McpClient::connect(&cfg, Duration::from_secs(10)).unwrap()
@@ -1480,6 +1481,7 @@ fn a_replay_asks_again_when_a_setting_changed() {
                 command: "c".into(),
                 args: vec![],
                 auth: String::new(),
+                pass_env: Vec::new(),
             })
         }),
         ("destructive", NodeMode::Agent, |a| {
@@ -1648,9 +1650,12 @@ fn a_sandbox_node_waits_for_a_busy_service() {
         ..Default::default()
     };
     for (e, again) in [
-        // A busy service gets two more tries, whether or not it said how long to wait.
-        (busy(), 4),
-        (JobError::Throttled(429, "slow down".into(), 1), 4),
+        // A busy service gets more tries, whether or not it said how long to wait.
+        (busy(), 2 + crate::run::THROTTLE_EXTRA_TRIES),
+        (
+            JobError::Throttled(429, "slow down".into(), 1),
+            2 + crate::run::THROTTLE_EXTRA_TRIES,
+        ),
         (JobError::ApiStatus(429, "insufficient_quota".into()), 0),
         (JobError::ApiStatus(500, "oops".into()), 2),
         (busy().after(Some(billed)), 0),
@@ -1668,7 +1673,7 @@ fn a_sandbox_node_waits_for_a_busy_service() {
         // Asked to: as often as the person said.
         a.runctl.attempts.clear();
         a.nodes[0].auto_retries = Some(0);
-        let extra = again == 4;
+        let extra = again > 2;
         assert_eq!(a.schedule_retry(1, &e), extra, "{e:?}");
     }
 }
@@ -1732,7 +1737,7 @@ fn plain_table(a: &mut App, first: &[&str]) -> usize {
     let t = table(a, id);
     t.header = false;
     for (r, name) in first.iter().enumerate() {
-        t.rows[r] = vec![name.to_string(), r.to_string()];
+        t.rows[r] = vec![name.to_string(), r.to_string()].into();
     }
     a.note_cell = None;
     a.note_cell_focus = false;

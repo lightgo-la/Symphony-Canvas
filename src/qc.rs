@@ -1036,10 +1036,7 @@ fn qc_layout_keeps_columns() {
 
 /// What must hold for every table on the canvas, and for a picture of the canvas.
 pub(crate) fn item_fails(tag: &str, app: &App) -> Vec<String> {
-    use crate::node::{
-        NOTE_HEAD, TABLE_CELL_MAX, TABLE_COL_MIN, TABLE_MAX_COLS, TABLE_MAX_ROWS, TABLE_PAD,
-        TABLE_ROW_H,
-    };
+    use crate::node::{NOTE_HEAD, TABLE_COL_MIN, TABLE_PAD, TABLE_ROW_H};
     let mut out = Vec::new();
     for n in &app.notes {
         if n.table.is_some() && (n.text_box || n.image.is_some()) {
@@ -1052,7 +1049,7 @@ pub(crate) fn item_fails(tag: &str, app: &App) -> Vec<String> {
             continue;
         };
         let (rows, cols) = (t.rows.len(), t.cols());
-        if rows == 0 || rows > TABLE_MAX_ROWS || cols == 0 || cols > TABLE_MAX_COLS {
+        if rows == 0 || cols == 0 {
             out.push(format!("{tag}: table {} is {rows}x{cols}", n.id));
             continue;
         }
@@ -1062,7 +1059,7 @@ pub(crate) fn item_fails(tag: &str, app: &App) -> Vec<String> {
         for cell in t.rows.iter().flatten() {
             // A cell may hold lines (12-20), never tabs or CRs. Spaces at its end are words
             // still being typed.
-            if cell.chars().count() > TABLE_CELL_MAX || cell.contains(['\r', '\t']) {
+            if cell.contains(['\r', '\t']) {
                 out.push(format!(
                     "{tag}: table {} cell {:?}",
                     n.id,
@@ -1199,10 +1196,7 @@ fn kept_cell(cell: &str) -> String {
             c => chars.push(c),
         }
     }
-    let one: String = chars
-        .into_iter()
-        .take(crate::node::TABLE_CELL_MAX)
-        .collect();
+    let one: String = chars.into_iter().collect();
     let lines: Vec<&str> = one.split('\n').map(str::trim_end).collect();
     let mut out = lines.join("\n");
     while out.ends_with('\n') {
@@ -1288,7 +1282,7 @@ fn qc_canvas_items_ten_thousand_ops() {
                 let rows = *rng.pick(&[0, 1, 2, 3, 8, 30, 200, 250]);
                 let id = app.add_table_note(Some(pos), cols, rows);
                 let (r, c) = table_dims(&app, id);
-                if (r, c) != (rows.clamp(1, 200), cols.clamp(1, 26)) {
+                if (r, c) != (rows.max(1), cols.max(1)) {
                     fails.push(format!("{tag}: asked {cols}x{rows}, made {c}x{r}"));
                 }
                 check_undo = true;
@@ -1302,8 +1296,8 @@ fn qc_canvas_items_ten_thousand_ops() {
                 let (r2, c2) = table_dims(&app, id);
                 use crate::state::TableOp;
                 let want = match op {
-                    TableOp::RowAbove | TableOp::RowBelow => ((rows + 1).min(200), cols),
-                    TableOp::ColLeft | TableOp::ColRight => (rows, (cols + 1).min(26)),
+                    TableOp::RowAbove | TableOp::RowBelow => (rows + 1, cols),
+                    TableOp::ColLeft | TableOp::ColRight => (rows, cols + 1),
                     TableOp::DelRow => (rows.saturating_sub(1).max(1), cols),
                     TableOp::DelCol => (rows, cols.saturating_sub(1).max(1)),
                 };
@@ -1335,9 +1329,8 @@ fn qc_canvas_items_ten_thousand_ops() {
                     .unwrap();
                 for (i, line) in cells.iter().enumerate() {
                     for (j, cell) in line.iter().enumerate() {
-                        if let Some(got) = t.rows.get(r + i).and_then(|row| row.get(c + j))
-                            && *got != kept_cell(cell)
-                        {
+                        let got = t.rows.get(r + i).and_then(|row| row.get(c + j));
+                        if got != Some(&kept_cell(cell)) {
                             fails.push(format!(
                                 "{tag}: pasted cell ({},{}) is {got:?}",
                                 r + i,
@@ -1390,7 +1383,7 @@ fn qc_canvas_items_ten_thousand_ops() {
                     .unwrap();
                 // The mark a formula-like cell is written with comes off again (12-24, B2).
                 let back = crate::node::parse_tsv(&t.to_tsv());
-                if back != t.rows {
+                if !t.rows.iter().eq(&back) {
                     fails.push(format!(
                         "{tag}: table {}x{} copied and pasted back is {}x{}",
                         t.cols(),

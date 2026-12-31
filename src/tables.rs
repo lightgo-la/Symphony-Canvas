@@ -3,10 +3,10 @@
 //! from files, cards and AI answers. Drawing and the cell being typed in are in `cards`.
 use crate::i18n::t;
 use crate::node::{
-    CanvasNote, CellAlign, NOTE_HEAD, NOTE_MIN, NOTE_TEXT_SIZE, NoteTable, TABLE_COL_MIN,
-    TABLE_MAX_COLS, TABLE_MAX_ROWS, TABLE_PAD, TableFilter, TableTotal,
+    CanvasNote, CellAlign, NOTE_HEAD, NOTE_MIN, NOTE_TEXT_SIZE, NoteTable, SharedTable,
+    TABLE_COL_MIN, TABLE_PAD, TableFilter, TableTotal,
 };
-use crate::state::{App, TableOp, TableSel, t_max};
+use crate::state::{App, TableOp, TableSel};
 
 /// The height a table note's cells share (canvas units): the note's, less its header strip
 /// and margins.
@@ -51,8 +51,15 @@ pub(crate) fn least_size(n: &CanvasNote) -> [f32; 2] {
         return NOTE_MIN;
     };
     let row_min = crate::node::table_row_min(text_px(n));
-    let shortest = t.row_shares().into_iter().fold(1.0_f32, f32::min).max(1e-3);
     let rows = t.rows.len().max(1) as f32;
+    // A row a file makes next to nothing does not blow the table up. The floor goes with the
+    // rows there are: of 5,000, each one's equal share is less than a thousandth.
+    let floor = (0.01 / rows).min(1e-3);
+    let shortest = t
+        .row_shares()
+        .into_iter()
+        .fold(1.0_f32, f32::min)
+        .max(floor);
     let data = (row_min / shortest).max(rows * row_min);
     let cells = data * (rows + f32::from(u8::from(t.total.is_some()))) / rows;
     [
@@ -73,13 +80,13 @@ impl App {
         self.notes.iter().find(|n| n.id == id && n.is_table())
     }
 
-    /// A copy of table `id`.
-    pub(crate) fn table_of(&self, id: usize) -> Option<NoteTable> {
+    /// Table `id`, shared with the canvas until one of them is changed.
+    pub(crate) fn table_of(&self, id: usize) -> Option<SharedTable> {
         self.table_note(id).and_then(|n| n.table.clone())
     }
 
     /// Changes table `id` as one undo step.
-    fn edit_table<R>(&mut self, id: usize, f: impl FnOnce(&mut NoteTable) -> R) -> Option<R> {
+    fn edit_table<R>(&mut self, id: usize, f: impl FnOnce(&mut SharedTable) -> R) -> Option<R> {
         self.table_note(id)?;
         self.push_undo();
         let n = self.notes.iter_mut().find(|n| n.id == id)?;
@@ -97,22 +104,13 @@ impl App {
     /// The same for `count` rows or columns from cell `at` (the rows or columns of the
     /// cells picked). Rows are counted as shown: a filter's hidden ones are not taken out.
     pub(crate) fn table_op_n(&mut self, id: usize, at: [usize; 2], op: TableOp, count: usize) {
-        let lang = self.config.lang;
         let Some(n) = self.table_note(id) else {
             return;
         };
         let tb = n.table.as_ref().expect("a table note");
         let (rows, cols) = (tb.rows.len(), tb.cols());
-        let full = match op {
-            TableOp::RowAbove | TableOp::RowBelow => rows >= TABLE_MAX_ROWS,
-            TableOp::ColLeft | TableOp::ColRight => cols >= TABLE_MAX_COLS,
-            TableOp::DelRow => rows <= 1,
-            TableOp::DelCol => cols <= 1,
-        };
-        if full {
-            if !matches!(op, TableOp::DelRow | TableOp::DelCol) {
-                self.status = t_max(lang);
-            }
+        // The last row and the last column stay.
+        if op == TableOp::DelRow && rows <= 1 || op == TableOp::DelCol && cols <= 1 {
             return;
         }
         let count = count.max(1);
@@ -133,28 +131,24 @@ impl App {
             .expect("found above");
         let width = n.size[0];
         let tb = n.table.as_mut().expect("a table note");
-        let mut done = 0;
+        let mut done = count;
         let mut taken: Vec<usize> = Vec::new();
         let mut new_data = data;
         match op {
             TableOp::RowAbove | TableOp::RowBelow => {
                 let to = if op == TableOp::RowAbove { r } else { r + 1 };
-                while done < count && tb.insert_row(to) {
-                    // Shown like the rows beside it: an empty one went out of sight at once.
-                    if let Some(f) = tb.filter.clone()
-                        && let Some(cell) = tb.rows[to].get_mut(f.col)
-                    {
-                        *cell = f.value;
+                tb.insert_rows(to, count);
+                // Shown like the rows beside them: empty ones went out of sight at once.
+                if let Some(f) = tb.filter.clone() {
+                    for row in &mut tb.rows[to..to + count] {
+                        row[f.col] = f.new_value();
                     }
-                    done += 1;
                 }
-                new_data += done as f32 * data / rows as f32;
+                new_data += count as f32 * data / rows as f32;
             }
             TableOp::ColLeft | TableOp::ColRight => {
                 let to = if op == TableOp::ColLeft { c } else { c + 1 };
-                while done < count && tb.insert_col(to) {
-                    done += 1;
-                }
+                tb.insert_cols(to, count);
                 // The new columns as wide as an equal share, the others as wide as they were.
                 n.size[0] = inner_w(width) * (cols + done) as f32 / cols as f32 + 2.0 * TABLE_PAD;
             }
@@ -167,30 +161,19 @@ impl App {
                     .collect();
                 done = gone.len();
                 new_data -= gone.iter().map(|x| row_shares[*x]).sum::<f32>() * data;
-                for x in gone.iter().rev() {
-                    tb.remove_row(*x);
-                }
+                tb.remove_rows(&gone);
                 taken = gone;
             }
             TableOp::DelCol => {
                 done = count.min(cols - 1).min(cols - c);
                 let gone: f32 = col_shares[c..c + done].iter().sum();
-                for _ in 0..done {
-                    tb.remove_col(c);
-                }
+                tb.remove_cols(c, done);
                 n.size[0] = (inner_w(width) * (1.0 - gone) + 2.0 * TABLE_PAD).max(NOTE_MIN[0]);
             }
         }
         let (rows, cols) = (tb.rows.len(), tb.cols());
         if matches!(op, TableOp::RowAbove | TableOp::RowBelow | TableOp::DelRow) {
             set_data_h(n, new_data.max(1.0));
-        }
-        let grew = matches!(
-            op,
-            TableOp::RowAbove | TableOp::RowBelow | TableOp::ColLeft | TableOp::ColRight
-        );
-        if grew && done < count {
-            self.status = t_max(lang);
         }
         // The cell being typed in stays on its words, or the nearest cell.
         if let Some((cid, cr, cc)) = self.note_cell
@@ -291,25 +274,33 @@ impl App {
         if cells.is_empty() {
             return;
         }
-        if let Some(s) = self.table_sel.filter(|s| s.id == id)
-            && cells.len() == 1
-            && cells[0].len() == 1
-        {
+        // One cell's words into joined cells: they are one cell, and stay so. Spread over the
+        // cells they are made of, the words came apart into as many copies.
+        let one = matches!(cells.as_slice(), [row] if row.len() == 1);
+        if one {
             let tb = n.table.as_ref().expect("a table note");
-            let [r0, c0, r1, c1] = tb.span(s.a, s.b);
-            if (r0, c0) == (r, c) && (r1 > r0 || c1 > c0) {
+            let picked = (self.table_sel)
+                .filter(|s| s.id == id)
+                .map(|s| tb.span(s.a, s.b))
+                .filter(|p| (p[0], p[1]) == (r, c));
+            let range = picked.unwrap_or_else(|| tb.span([r, c], [r, c]));
+            let joined = tb
+                .merges
+                .iter()
+                .any(|m| crate::node::ranges_meet(m.range(), range));
+            if joined {
+                self.paste_one(id, range, &cells[0][0]);
+                return;
+            }
+            let [r0, c0, r1, c1] = range;
+            if r1 > r0 || c1 > c0 {
                 let one = cells[0][0].clone();
-                let rows = tb.shown_in([r0, c0, r1, c1]).len().max(1);
+                let rows = tb.shown_in(range).len().max(1);
                 cells = vec![vec![one; c1 - c0 + 1]; rows];
             }
         }
         let data = data_h(n);
         let rows_before = n.table.as_ref().map_or(1, |t| t.rows.len().max(1));
-        // The rows shown from there on, and those the table can still grow by.
-        let room = n.table.as_ref().map_or(0, |t| {
-            t.shown_rows().into_iter().filter(|x| *x >= r).count()
-                + TABLE_MAX_ROWS.saturating_sub(t.rows.len())
-        });
         self.push_undo();
         let n = self
             .notes
@@ -318,7 +309,7 @@ impl App {
             .expect("found above");
         let tb = n.table.as_mut().expect("a table note");
         let cols = tb.cols();
-        let cut = tb.paste(r, c, &cells);
+        tb.paste(r, c, &cells);
         let (new_rows, new_cols) = (tb.rows.len(), tb.cols());
         if new_cols > cols {
             // The new columns as wide as an equal share, the others as wide as they were.
@@ -329,24 +320,81 @@ impl App {
             data + (new_rows - rows_before) as f32 * data / rows_before as f32,
         );
         let (h, w) = (cells.len(), cells.iter().map(Vec::len).max().unwrap_or(0));
-        let past_edges = h > room || c + w > TABLE_MAX_COLS;
-        self.status = if cut && past_edges {
-            t_max(lang)
-        } else if cut {
-            // Within the table, a cell's words were cut: say that, not that the table is full.
-            t(
-                lang,
-                "칸 하나에는 {n}자까지 들어갑니다. 넘는 글은 잘랐습니다.",
-            )
-            .replace("{n}", &crate::node::TABLE_CELL_MAX.to_string())
-        } else {
-            t(lang, "붙여 넣었습니다: {r}행 × {c}열")
-                .replace("{r}", &h.to_string())
-                .replace("{c}", &w.to_string())
-        };
+        self.status = t(lang, "붙여 넣었습니다: {r}행 × {c}열")
+            .replace("{r}", &h.to_string())
+            .replace("{c}", &w.to_string());
         // A pasted cell of several lines needs its row higher.
         self.table_fit.push(id);
         self.mark_dirty();
+    }
+
+    /// `words` into each cell of `range` that is shown, joined cells as one.
+    fn paste_one(&mut self, id: usize, range: [usize; 4], words: &str) {
+        let lang = self.config.lang;
+        let words = crate::node::clean_cell(words);
+        let put = self.edit_table(id, |t| {
+            let joined = t.merge_map();
+            let mut put = 0;
+            for r in t.shown_in(range) {
+                for c in range[1]..=range[3] {
+                    if !joined.covered(r, c)
+                        && let Some(cell) = t.rows.get_mut(r).and_then(|row| row.get_mut(c))
+                    {
+                        cell.clone_from(&words);
+                        put += 1;
+                    }
+                }
+            }
+            put
+        });
+        let n = put.unwrap_or(0);
+        self.status = t(lang, "붙여 넣었습니다: {r}행 × {c}열")
+            .replace(
+                "{r}",
+                &if n > 1 { range[2] - range[0] + 1 } else { 1 }.to_string(),
+            )
+            .replace(
+                "{c}",
+                &if n > 1 { range[3] - range[1] + 1 } else { 1 }.to_string(),
+            );
+        self.table_fit.push(id);
+    }
+
+    /// Pans just as far as cell (`r`, `c`) of table `id` needs to be in sight: the keys went
+    /// on to rows under the window's edge, and what was typed there was not seen.
+    pub(crate) fn follow_cell(&mut self, id: usize, [r, c]: [usize; 2]) {
+        // In the lens the table is drawn over the canvas: panning does not move it.
+        let Some(view) = self.central_rect.filter(|_| self.note_lens != Some(id)) else {
+            return;
+        };
+        let Some(n) = self.table_note(id) else {
+            return;
+        };
+        let tb = n.table.as_ref().expect("a table note");
+        let (z, note) = self.note_on_screen(n);
+        let share = |shares: &[f32], of: &mut dyn Iterator<Item = usize>| -> f32 {
+            let part: f64 = of
+                .map(|i| f64::from(shares.get(i).copied().unwrap_or(0.0)))
+                .sum();
+            part as f32
+        };
+        let (rows, cols) = (tb.row_shares(), tb.shares());
+        let over = tb.shown_rows().into_iter().take_while(|x| *x < r);
+        let (high, wide) = (data_h(n) * z, inner_w(n.size[0]) * z);
+        let y0 = note.max.y - (TABLE_PAD + cells_h(n)) * z + share(&rows, &mut { over }) * high;
+        let x0 = note.min.x + TABLE_PAD * z + share(&cols, &mut (0..c)) * wide;
+        let (y1, x1) = (
+            y0 + share(&rows, &mut std::iter::once(r)) * high,
+            x0 + share(&cols, &mut std::iter::once(c)) * wide,
+        );
+        // Its start wins where the whole of it does not fit.
+        let by = |from: f32, to: f32, low: f32, high: f32| {
+            let edge = 24.0_f32.min((high - low) / 4.0);
+            let back = (high - edge - to).min(0.0);
+            back + (low + edge - (from + back)).max(0.0)
+        };
+        self.canvas[0] += by(x0, x1, view[0], view[2]);
+        self.canvas[1] += by(y0, y1, view[1], view[3]);
     }
 
     /// Empties the cells of `range`.
@@ -384,7 +432,7 @@ impl App {
             return;
         }
         if !joined.merge(range) {
-            self.status = not_joined(lang, joined.too_long_joined(range));
+            self.status = t(lang, "다른 합친 칸과 겹쳐 합칠 수 없습니다.").to_string();
             return;
         }
         self.edit_table(id, |t| *t = joined);
@@ -404,9 +452,7 @@ impl App {
             return;
         }
         if !joined.merge_rows(range) {
-            let long =
-                (range[0]..=range[2]).any(|r| joined.too_long_joined([r, range[1], r, range[3]]));
-            self.status = not_joined(lang, long);
+            self.status = t(lang, "다른 합친 칸과 겹쳐 합칠 수 없습니다.").to_string();
             return;
         }
         self.edit_table(id, |t| *t = joined);
@@ -450,9 +496,29 @@ impl App {
         });
     }
 
-    /// Sets where the words of the cells of `range` sit.
+    /// Sets where the words of the cells of `range` sit; nothing to undo if they do already.
     pub(crate) fn table_side(&mut self, id: usize, range: [usize; 4], align: CellAlign) {
-        self.edit_table(id, |t| t.set_side(range, align));
+        let Some(now) = self.table_of(id) else {
+            return;
+        };
+        let mut next = now.clone();
+        next.set_side(range, align);
+        if next.sides != now.sides || next.aligns != now.aligns {
+            self.edit_table(id, |t| *t = next);
+        }
+    }
+
+    /// The cells what is done to table `id` as a whole is about, and the first of them: those
+    /// picked, else the one typed in, else none.
+    pub(crate) fn table_worked_in(&self, id: usize) -> Option<([usize; 4], [usize; 2])> {
+        let typed = self.note_cell.filter(|c| c.0 == id);
+        let (a, b) = self
+            .table_sel
+            .filter(|s| s.id == id)
+            .map(|s| (s.a, s.b))
+            .or(typed.map(|(_, r, c)| ([r, c], [r, c])))?;
+        // Asked of every table in every frame: looked up only for the one worked in.
+        Some((self.table_of(id)?.span(a, b), a))
     }
 
     /// A column's name for a message: its header cell, or its letter.
@@ -463,11 +529,7 @@ impl App {
             .and_then(|r| r.get(c))
             .map(|s| s.lines().next().unwrap_or_default().trim().to_string())
             .filter(|s| t.header && !s.is_empty());
-        head.unwrap_or_else(|| {
-            char::from_u32(u32::from(b'A') + c as u32)
-                .unwrap_or('?')
-                .to_string()
-        })
+        head.unwrap_or_else(|| crate::filegen::column_name(c))
     }
 
     /// Puts the rows in order of column `col`.
@@ -501,30 +563,9 @@ impl App {
     /// an undo step, and not saved.
     pub(crate) fn table_filter(&mut self, id: usize, col: usize, value: String) {
         let lang = self.config.lang;
-        let Some(tb) = self.table_of(id) else {
+        let Some(hidden) = self.keep_values(id, col, [value.clone()].into()) else {
             return;
         };
-        if tb.joins_rows() {
-            self.status = t(lang, "여러 행을 합친 칸이 있으면 거를 수 없습니다.").to_string();
-            return;
-        }
-        let Some(n) = self.notes.iter_mut().find(|n| n.id == id) else {
-            return;
-        };
-        let Some(tb) = n.table.as_mut() else {
-            return;
-        };
-        tb.filter = Some(TableFilter {
-            col,
-            value: value.clone(),
-        });
-        let hidden = tb.rows.len() - tb.shown_rows().len();
-        if let Some((_, r, _)) = self.note_cell.filter(|(cid, ..)| *cid == id)
-            && !tb.shown_rows().contains(&r)
-        {
-            self.note_cell = None;
-        }
-        self.table_sel = None;
         let shown = if value.is_empty() {
             t(lang, "(빈 칸)").to_string()
         } else {
@@ -536,6 +577,79 @@ impl App {
         )
         .replace("{value}", &shown)
         .replace("{n}", &hidden.to_string());
+    }
+
+    /// Shows the rows of one more value of column `col`, or of one less: ticked in a list, of
+    /// which all are on without a filter.
+    pub(crate) fn table_filter_tick(&mut self, id: usize, col: usize, value: &str) {
+        let Some(tb) = self.table_of(id) else {
+            return;
+        };
+        let (all, _) = tb.column_values(col, usize::MAX);
+        let kept = tb.filter.as_ref().filter(|f| f.col == col);
+        let mut on = match kept {
+            Some(f) => f.values.clone(),
+            None => all.iter().map(|v| v.to_string()).collect(),
+        };
+        if !on.remove(value) {
+            on.insert(value.to_string());
+        }
+        if all.iter().all(|v| on.contains(*v)) {
+            self.table_filter_all(id, col, true);
+        } else {
+            self.keep_picked(id, col, on);
+        }
+    }
+
+    /// Ticks every value of column `col`, or none.
+    pub(crate) fn table_filter_all(&mut self, id: usize, col: usize, on: bool) {
+        if on {
+            self.table_unfilter(id);
+            self.status = t(self.config.lang, "모든 행을 보입니다.").to_string();
+        } else {
+            self.keep_picked(id, col, Default::default());
+        }
+    }
+
+    fn keep_picked(&mut self, id: usize, col: usize, on: std::collections::BTreeSet<String>) {
+        let k = on.len();
+        if let Some(hidden) = self.keep_values(id, col, on) {
+            self.status = t(
+                self.config.lang,
+                "고른 값 {k}개의 행만 보입니다 ({n}행 숨김). 표 메뉴의 «거르기 해제»로 모두 봅니다.",
+            )
+            .replace("{k}", &k.to_string())
+            .replace("{n}", &hidden.to_string());
+        }
+    }
+
+    /// Filters a table by the values of a column; how many rows that hides.
+    fn keep_values(
+        &mut self,
+        id: usize,
+        col: usize,
+        values: std::collections::BTreeSet<String>,
+    ) -> Option<usize> {
+        let lang = self.config.lang;
+        if self.table_of(id)?.joins_rows() {
+            self.status = t(lang, "여러 행을 합친 칸이 있으면 거를 수 없습니다.").to_string();
+            return None;
+        }
+        let n = self.notes.iter_mut().find(|n| n.id == id)?;
+        let tb = n.table.as_mut()?;
+        tb.filter = Some(TableFilter {
+            col,
+            values,
+            typed: None,
+        });
+        let hidden = tb.rows.len() - tb.shown_rows().len();
+        if let Some((_, r, _)) = self.note_cell.filter(|(cid, ..)| *cid == id)
+            && !tb.shown_rows().contains(&r)
+        {
+            self.note_cell = None;
+        }
+        self.table_sel = None;
+        Some(hidden)
     }
 
     /// Shows every row again.
@@ -612,7 +726,7 @@ impl App {
         let prompt = format!(
             "{}\n\n{}",
             t(lang, "다음 표를 바탕으로 답하세요."),
-            tb.to_markdown()
+            tb.with_total(lang).to_markdown()
         );
         self.add_prompt_node(title, prompt);
         let Some(card) = self.nodes.last_mut() else {
@@ -633,7 +747,8 @@ impl App {
     /// The table as a Markdown table at the end of card `card`'s prompt.
     pub(crate) fn table_into_prompt(&mut self, id: usize, card: usize) {
         let lang = self.config.lang;
-        let Some(md) = self.table_of(id).map(|t| t.to_markdown()) else {
+        let whole = self.table_of(id).map(|t| t.with_total(lang).to_markdown());
+        let Some(md) = whole else {
             return;
         };
         if !self.nodes.iter().any(|n| n.id == card) {
@@ -668,25 +783,20 @@ impl App {
             self.status = t(lang, "표로 만들 칸이 없습니다.").to_string();
             return None;
         }
-        let (table, cut) = NoteTable::from_rows(rows);
+        let table = NoteTable::from_rows(rows);
         let (cols, n_rows) = (table.cols(), table.rows.len());
         let id = self.add_table_note(at, cols, n_rows);
         if let Some(n) = self.notes.iter_mut().find(|n| n.id == id) {
-            n.table = Some(table);
+            n.table = Some(table.into());
         }
         self.note_cell = None;
         self.note_cell_focus = false;
         self.table_fit_cols.push(id);
         self.table_fit.push(id);
-        let msg = t(lang, "표를 가져왔습니다: {name} ({r}행 × {c}열)")
+        self.status = t(lang, "표를 가져왔습니다: {name} ({r}행 × {c}열)")
             .replace("{name}", name)
             .replace("{r}", &n_rows.to_string())
             .replace("{c}", &cols.to_string());
-        self.status = if cut {
-            format!("{msg} {}", t_max(lang))
-        } else {
-            msg
-        };
         Some(id)
     }
 
@@ -699,12 +809,23 @@ impl App {
         let lang = self.config.lang;
         let name = crate::attach::file_name(&path.to_string_lossy());
         match read_table_file(path) {
-            Ok((rows, tables)) => {
-                let id = self.add_table_from_rows(rows, at, &name);
-                if tables > 1 && id.is_some() {
+            Ok(read) => {
+                let id = self.add_table_from_rows(read.rows, at, &name);
+                if let Some(table) = id
+                    .filter(|_| !read.merges.is_empty())
+                    .and_then(|id| self.notes.iter_mut().find(|n| n.id == id))
+                    .and_then(|n| n.table.as_mut())
+                {
+                    table.join_cells(read.merges);
+                }
+                if read.tables > 1 && id.is_some() {
                     let note = t(lang, "파일에 표가 {n}개 있어 첫 표를 가져왔습니다.")
-                        .replace("{n}", &tables.to_string());
+                        .replace("{n}", &read.tables.to_string());
                     self.status = format!("{} {note}", self.status);
+                }
+                if read.cut && id.is_some() {
+                    let note = crate::attach::table_cut_notice(lang);
+                    self.status = format!("⚠ {} {note}", self.status);
                 }
                 id
             }
@@ -722,6 +843,28 @@ impl App {
         let Some(table) = self.table_of(id) else {
             return;
         };
+        // The app's tables have no limit, a sheet of Excel does: more was left out unsaid.
+        let (rows, cols) = crate::filegen::SHEET_MAX;
+        if kind == TableFile::Xlsx && (table.rows.len() > rows || table.cols() > cols) {
+            self.status = t(
+                lang,
+                "엑셀 시트는 {r}행 × {c}열까지라 이 표를 담을 수 없습니다. CSV로 저장하세요.",
+            )
+            .replace("{r}", &rows.to_string())
+            .replace("{c}", &cols.to_string());
+            return;
+        }
+        let cut = kind == TableFile::Xlsx
+            && table
+                .rows
+                .iter()
+                .flatten()
+                // Counted only when it can be: three bytes a letter at the least of them.
+                .any(|c| {
+                    c.len() > crate::filegen::CELL_UNITS
+                        && c.encode_utf16().count() > crate::filegen::CELL_UNITS
+                });
+        let table = table.with_total(lang);
         let bytes = match kind {
             TableFile::Csv => Ok(table.to_csv().into_bytes()),
             TableFile::Xlsx => crate::filegen::xlsx_of_table(lang, &table, &self.file_design()),
@@ -730,7 +873,19 @@ impl App {
         let saved =
             bytes.and_then(|b| crate::store::replace_file(path, &b).map_err(|e| e.to_string()));
         self.status = match saved {
-            Ok(()) => t(lang, "표를 파일로 저장했습니다: {name}").replace("{name}", &name),
+            Ok(()) => {
+                let done = t(lang, "표를 파일로 저장했습니다: {name}").replace("{name}", &name);
+                if cut {
+                    let more = t(
+                        lang,
+                        "엑셀 칸 하나에는 {n}자까지 들어가 넘는 글은 잘랐습니다. CSV에는 모두 들어갑니다.",
+                    );
+                    let n = crate::filegen::CELL_UNITS.to_string();
+                    format!("{done} {}", more.replace("{n}", &n))
+                } else {
+                    done
+                }
+            }
             Err(e) => t(lang, "표를 저장하지 못했습니다: {e}").replace("{e}", &e),
         };
     }
@@ -921,6 +1076,7 @@ impl App {
                     a: if modifiers.shift { sel.a } else { to },
                     b: to,
                 });
+                self.follow_cell(id, to);
                 break;
             }
         }
@@ -934,8 +1090,15 @@ impl App {
         };
         let tb = n.table.as_ref().expect("a table note");
         let hidden = !tb.shown_rows().contains(&r);
-        let top: f32 = tb.row_shares()[..r.min(tb.rows.len())].iter().sum::<f32>() * data_h(n);
-        let pos = [n.pos[0], n.pos[1] + top];
+        let part = |shares: Vec<f32>, to: usize| -> f32 {
+            let shares = shares.iter().take(to).map(|s| f64::from(*s));
+            shares.sum::<f64>() as f32
+        };
+        let top = part(tb.row_shares(), r) * data_h(n);
+        // A table wider than the window is panned sideways too: the cell was off to the right.
+        let left = part(tb.shares(), c) * inner_w(n.size[0]);
+        let near = left < crate::node::TILE_W;
+        let pos = [n.pos[0] + if near { 0.0 } else { left }, n.pos[1] + top];
         let [ar, ac] = tb.anchor(r, c);
         if hidden {
             self.table_unfilter(id);
@@ -947,19 +1110,42 @@ impl App {
     }
 }
 
-/// The cells of a CSV, TSV or Excel file (its first sheet), and how many tables the file
-/// has: a CSV of several gives its first. Read as one table, the blank rows and the second
-/// header came along as rows of the first (12-24, B3).
-pub(crate) fn read_table_file(path: &std::path::Path) -> Result<(Vec<Vec<String>>, usize), String> {
+/// A file read for a table note.
+pub(crate) struct TableRead {
+    pub(crate) rows: Vec<Vec<String>>,
+    /// How many tables the file has: these are the first one's rows.
+    pub(crate) tables: usize,
+    /// The joined cells of an Excel sheet, as rows and columns of `rows`.
+    pub(crate) merges: Vec<[usize; 4]>,
+    /// The file was too large: only its beginning was read.
+    pub(crate) cut: bool,
+}
+
+/// The cells of a CSV, TSV or Excel file (its first sheet); of several tables, the first's.
+/// Read as one table, the blank rows and the second header came along as rows of the first
+/// (12-24, B3).
+pub(crate) fn read_table_file(path: &std::path::Path) -> Result<TableRead, String> {
     let shown = path.to_string_lossy().to_string();
     let lower = shown.to_lowercase();
     let limit = crate::attach::max_bytes(&shown);
     let bytes = crate::attach::read_capped(path, limit)?;
     if lower.ends_with(".xlsx") {
         // The first sheet, its numbers as Excel shows them and its cells' line breaks kept.
-        let (rows, others) = crate::attach::excel_table(&bytes)?;
-        let (rows, tables) = first_of(rows);
-        return Ok((rows, tables + others));
+        let sheet = crate::attach::excel_table(&bytes)?;
+        let (rows, tables, picked) = first_of(sheet.rows);
+        let merges = (sheet.merges.into_iter())
+            .filter_map(|[r0, c0, r1, c1]| {
+                let from = picked.iter().position(|r| *r == r0)?;
+                let to = picked.iter().rposition(|r| *r <= r1)?;
+                (to >= from).then_some([from, c0, to, c1])
+            })
+            .collect();
+        return Ok(TableRead {
+            rows,
+            tables: tables + sheet.others,
+            merges,
+            cut: sheet.cut,
+        });
     }
     let text = crate::attach::decode(&bytes)?;
     let text = text.trim_start_matches('\u{feff}');
@@ -978,24 +1164,17 @@ pub(crate) fn read_table_file(path: &std::path::Path) -> Result<(Vec<Vec<String>
     {
         rows.pop();
     }
-    Ok(first_of(rows))
+    let (rows, tables, _) = first_of(rows);
+    Ok(TableRead {
+        rows,
+        tables,
+        merges: Vec::new(),
+        cut: false,
+    })
 }
 
-/// Why cells were not joined.
-fn not_joined(lang: crate::i18n::Lang, too_long: bool) -> String {
-    if too_long {
-        t(
-            lang,
-            "합친 글이 한 칸에 들어가는 {n}자를 넘어 합칠 수 없습니다.",
-        )
-        .replace("{n}", &crate::node::TABLE_CELL_MAX.to_string())
-    } else {
-        t(lang, "다른 합친 칸과 겹쳐 합칠 수 없습니다.").to_string()
-    }
-}
-
-/// The first table of a sheet's rows, and how many there are.
-fn first_of(rows: Vec<Vec<String>>) -> (Vec<Vec<String>>, usize) {
+/// The first table of a sheet's rows, how many there are, and which rows it is.
+fn first_of(rows: Vec<Vec<String>>) -> (Vec<Vec<String>>, usize, Vec<usize>) {
     let mut tables = crate::dataprof::tables_of(&rows);
     // A line by itself is a title or a note, no table: beside one table the file comes as it
     // is. Taken for the first table, a title was all that came (12-24).
@@ -1010,9 +1189,10 @@ fn first_of(rows: Vec<Vec<String>>) -> (Vec<Vec<String>>, usize) {
             .iter()
             .map(|&r| rows[r].iter().take(wide).cloned().collect())
             .collect();
-        return (picked, tables.len());
+        return (picked, tables.len(), first.clone());
     }
-    (rows, 1)
+    let every = (0..rows.len()).collect();
+    (rows, 1, every)
 }
 
 #[cfg(test)]
@@ -1025,7 +1205,8 @@ mod tests {
         let path = dir.path().join("a.csv");
         let read = |text: &str| {
             std::fs::write(&path, text).unwrap();
-            super::read_table_file(&path).unwrap()
+            let read = super::read_table_file(&path).unwrap();
+            (read.rows, read.tables)
         };
         let (rows, tables) = read("2026년 매출 보고서\n\n월,매출,비용\n1월,100,50\n2월,120,60\n");
         assert_eq!(tables, 1);

@@ -422,6 +422,8 @@ pub(crate) struct Reply {
     pub(crate) edits: Vec<Edit>,
     pub(crate) links: Vec<Link>,
     pub(crate) vars: Vec<(String, String)>,
+    /// Memos and tables: new ones, and what those there are to say.
+    pub(crate) notes: Vec<crate::assistnotes::NoteSaid>,
     pub(crate) settings: Vec<(String, String)>,
     pub(crate) commands: Vec<String>,
     pub(crate) select: Vec<usize>,
@@ -444,6 +446,7 @@ impl Reply {
             || !self.edits.is_empty()
             || !self.links.is_empty()
             || !self.vars.is_empty()
+            || !self.notes.is_empty()
             || !self.settings.is_empty()
     }
 
@@ -478,6 +481,18 @@ impl Reply {
             .collect();
         self.count_inputs(cards, next);
         self.count_the_rest(cards, next);
+        let made = self.nodes.len();
+        let after = cards.iter().max().map_or(1, |m| m.saturating_add(1));
+        let place = |n: usize| {
+            let from = [next, after, 0].into_iter();
+            let mut places = from.filter_map(|first| n.checked_sub(first));
+            places.find(|p| *p < made)
+        };
+        for id in self.notes.iter_mut().flat_map(|n| &mut n.read_by) {
+            if let Some(p) = place(*id).filter(|_| !cards.contains(id)) {
+                *id = NEW + p;
+            }
+        }
         self.name_makers();
         // `feeds` taken for "is fed by": a card in both would go round, and it was told so.
         for node in &mut self.nodes {
@@ -825,7 +840,11 @@ impl Reply {
         for e in &mut self.edits {
             e.node = real(e.node);
         }
-        for ids in [&mut self.select, &mut self.run_nodes] {
+        let read_by = self.notes.iter_mut().map(|n| &mut n.read_by);
+        for ids in [&mut self.select, &mut self.run_nodes]
+            .into_iter()
+            .chain(read_by)
+        {
             let mut seen = HashSet::new();
             *ids = ids
                 .iter()
@@ -1846,7 +1865,7 @@ pub(crate) fn read_reply(text: &str) -> Result<Reply, Unread> {
         Err(_) => return Err(Unread::Words),
     };
     let known = [
-        "answer", "nodes", "edits", "commands", "look_at", "links", "build",
+        "answer", "nodes", "edits", "commands", "look_at", "links", "build", "notes",
     ];
     let Some(obj) = value
         .as_object()
@@ -1935,6 +1954,8 @@ pub(crate) fn read_reply(text: &str) -> Result<Reply, Unread> {
             .collect()
     };
     let vars = pairs("vars");
+    let notes = list("notes");
+    let notes = notes.iter().filter_map(crate::assistnotes::read).collect();
     let settings = pairs("settings");
     let run_nodes = indices_of(obj.get("run_nodes"), &mut unread);
     let run = match text_of(obj.get("run")).trim().to_lowercase().as_str() {
@@ -1953,6 +1974,7 @@ pub(crate) fn read_reply(text: &str) -> Result<Reply, Unread> {
         edits,
         links,
         vars,
+        notes,
         settings,
         commands: words("commands"),
         select: indices_of(obj.get("select"), &mut unread),
@@ -2116,6 +2138,7 @@ pub(crate) fn reply_schema() -> Value {
         "look_at": ids,
         "next": words,
         "nodes": list(crate::blueprint::any_node_schema()),
+        "notes": list(object(crate::assistnotes::item_fields())),
         "run": {"type": "string", "enum": ["none", "all", "new", "nodes"]},
         "run_nodes": ids,
         "select": ids,
@@ -2488,6 +2511,7 @@ fn system_prompt(env: &crate::blueprint::PlanEnv, lang: Lang) -> String {
          existing_inputs and feeds, not here.\n\
          - A new node has no id yet. Where one is needed (an option of it in edits, select, \
          run_nodes), use the id it will get: the canvas says which.\n\
+         {notes}\n\
          - vars: run variables to set, used in prompts as {{{{var.name}}}}.\n\
          - select: ids to select and show on the canvas.\n\
          - delete: ids to delete. The app asks the person first.\n\
@@ -2505,7 +2529,7 @@ fn system_prompt(env: &crate::blueprint::PlanEnv, lang: Lang) -> String {
          would say them, in their language.\n\
          Use [] or \"\" for what you do not need.\n\
          \n\
-         Examples (what is not named here is [], \"\" or \"none\"):\n{EXAMPLES}\n\
+         Examples (what is not named here is [], \"\" or \"none\"):\n{EXAMPLES}\n{note_example}\n\
          \n\
          How the canvas works:\n\
          - A node runs its prompt in its mode. The answers of the nodes it reads arrive by \
@@ -2543,6 +2567,8 @@ fn system_prompt(env: &crate::blueprint::PlanEnv, lang: Lang) -> String {
          or in an environment variable (SYMPHONY_…), not in a prompt.",
         settings = lines(SETTINGS),
         commands = lines(COMMANDS),
+        notes = crate::assistnotes::MEANING,
+        note_example = crate::assistnotes::EXAMPLE,
     )
 }
 
@@ -2636,6 +2662,8 @@ pub(crate) struct Sent {
     /// Nodes whose prompt and role text went whole, as they are, and what those texts were
     /// (`texts_mark`): one the person changed since is not written over.
     pub(crate) whole: HashMap<usize, u64>,
+    /// The same for memos and tables.
+    pub(crate) notes: HashMap<usize, u64>,
     /// Nodes with something in them that looks like a key: it was hidden, so the model must
     /// not write the text back whole.
     pub(crate) hidden: HashSet<usize>,
@@ -3085,6 +3113,7 @@ impl Known {
         let idle = reply.nodes.is_empty()
             && reply.links.is_empty()
             && reply.vars.is_empty()
+            && reply.notes.is_empty()
             && reply.settings.is_empty()
             && reply.delete.is_empty()
             && same == reply.edits.len()
@@ -3392,7 +3421,7 @@ fn load_talk(doc_id: &str) -> Vec<Turn> {
 
 /// `text` with the app's own keys and whatever looks like a key (by its maker's mark, or
 /// after "Authorization:" and the like) hidden; None when it holds neither.
-fn hide_keys(text: &str, secrets: &[String]) -> Option<String> {
+pub(crate) fn hide_keys(text: &str, secrets: &[String]) -> Option<String> {
     let masked = crate::exec::mask_secrets(text, secrets);
     let hidden = crate::store::CREDENTIAL.replace_all(&masked, "[hidden]");
     (hidden != text).then(|| hidden.into_owned())
@@ -3440,7 +3469,7 @@ impl App {
 
     /// What must not leave with a message: the app's keys and logins, and the values of run
     /// variables whose names say they are secret (a result can repeat one).
-    fn assist_secrets(&self) -> Vec<String> {
+    pub(crate) fn assist_secrets(&self) -> Vec<String> {
         let mut out = self.known_secrets();
         out.extend(
             self.vars
@@ -3957,6 +3986,10 @@ impl App {
         blocks.push(ContextBlock::new("canvas", list));
         if !texts.is_empty() {
             blocks.push(ContextBlock::new("node texts", texts));
+        }
+        let notes = self.assist_notes(&secrets, &mut sent);
+        if !notes.is_empty() {
+            blocks.push(ContextBlock::new("notes", notes));
         }
 
         // ── Results: of the nodes it is about, else of those the canvas ends in ──
@@ -4826,8 +4859,13 @@ impl App {
         works.extend(reply.edits.iter().filter(|e| !names(e)).map(|e| e.node));
         works.retain(|id| changed_cards.contains(id));
 
-        let any =
-            !edited.is_empty() || !vars.is_empty() || !plan.nodes.is_empty() || !linked.is_empty();
+        let said = self.checked_notes(&reply, sent, &mut notes);
+        let any = !edited.is_empty()
+            || !vars.is_empty()
+            || !plan.nodes.is_empty()
+            || !linked.is_empty()
+            || !said.is_empty();
+        let mut note_at = None;
         let mut added: Vec<usize> = Vec::new();
         if any {
             self.push_undo();
@@ -4865,6 +4903,20 @@ impl App {
             did.extend(more);
             added = ids;
             did.extend(link_did);
+            if !said.is_empty() {
+                // Under the nodes that came with them.
+                let spots: Vec<_> = (self.nodes.iter())
+                    .filter(|n| added.contains(&n.id))
+                    .map(|n| n.spot(self.zoom))
+                    .collect();
+                let left = spots.iter().map(|(p, _)| p[0]).reduce(f32::min);
+                let end = spots.iter().map(|(p, s)| p[1] + s[1]).reduce(f32::max);
+                let under = left.zip(end).map(|(x, y)| [x, y + 40.0]);
+                let card = |id| made_id(&plan, &added, id);
+                let (rows, at) = self.take_notes(said, under, card);
+                did.extend(rows);
+                note_at = at;
+            }
             for (name, value) in vars {
                 did.push(var_row(lang, &name, &value));
                 match self.vars.iter_mut().find(|v| v.name == name) {
@@ -4940,6 +4992,9 @@ impl App {
             };
             // The first cards of a canvas: there was nothing else to look at, and at what was
             // left of an earlier zoom they were too small to read (12-24, on a real window).
+            if let Some(at) = note_at.filter(|_| show.is_empty()) {
+                self.reveal(at);
+            }
             let first = !added.is_empty() && added.len() == self.nodes.len();
             if first && self.zoom < 1.0 {
                 self.fit_nodes(&show);
@@ -6246,6 +6301,8 @@ impl App {
         }
         out.extend(links);
         out.extend(reply.build.as_ref().map(|b| build_row(lang, b)));
+        let notes = self.checked_notes(reply, sent, &mut unsaid);
+        out.extend(notes.into_iter().filter_map(|n| n.did));
         for (name, value) in &self.checked_vars(&reply.vars, &mut unsaid) {
             out.push(var_row(lang, name, value));
         }

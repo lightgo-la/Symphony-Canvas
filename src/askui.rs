@@ -8,6 +8,7 @@ use std::sync::mpsc;
 
 use eframe::egui;
 
+use crate::agent::ToolRule;
 use crate::gui::OwnUndo as _;
 use crate::i18n::t;
 use crate::mcp::{InputAnswer, InputAsk};
@@ -157,9 +158,43 @@ impl App {
     pub(crate) fn poll_asks(&mut self) {
         let lang = self.config.lang;
         while let Ok(ask) = self.asks.rx.try_recv() {
-            self.status = t(lang, "MCP '{server}'가 묻습니다 — 창에서 답하세요.")
-                .replace("{server}", &ask.server);
+            if is_tool(&ask) {
+                self.status = t(
+                    lang,
+                    "에이전트가 도구 '{tool}'을(를) 써도 되는지 묻습니다 — 창에서 답하세요.",
+                )
+                .replace("{tool}", ask.params["tool"].as_str().unwrap_or(""));
+                // The person may have the app out of sight, and the run waits.
+                self.tell(&self.status.clone());
+            } else {
+                self.status = t(lang, "MCP '{server}'가 묻습니다 — 창에서 답하세요.")
+                    .replace("{server}", &ask.server);
+            }
             self.asks.queue.push_back(ask);
+        }
+        // What was said of a tool meanwhile ("do not ask again") answers the calls that wait.
+        if self.asks.queue.iter().any(is_tool) {
+            for ask in std::mem::take(&mut self.asks.queue) {
+                let rule = self
+                    .mcp_tools
+                    .iter()
+                    .find(|m| {
+                        m.server == ask.server
+                            && Some(m.name.as_str()) == ask.params["tool"].as_str()
+                    })
+                    .filter(|_| is_tool(&ask))
+                    .map(|m| self.agent_rule(m));
+                let _ = match rule {
+                    Some(ToolRule::Free) => {
+                        ask.reply.send(InputAnswer::Accept(serde_json::Value::Null))
+                    }
+                    Some(ToolRule::Never) => ask.reply.send(InputAnswer::Decline),
+                    _ => {
+                        self.asks.queue.push_back(ask);
+                        Ok(())
+                    }
+                };
+            }
         }
         // A question outlived the call that asked it: answered, it went nowhere, and the
         // node had run out of time while the person was still reading it (12-22, N9).
@@ -228,18 +263,30 @@ impl App {
         };
         let server = ask.server.clone();
         let params = ask.params.clone();
+        let tool_mode = is_tool(ask);
         let url_mode = params["mode"] == "url";
+        let mut always = false;
         let mut answer = None;
         let mut problem = None;
         // Above the cards: hidden behind one, the server's tool call waited unseen.
         self.stage_modal_rect(ctx, "mcp-ask");
-        let asking = t(lang, "'{server}' 서버가 묻습니다").replace("{server}", &server);
+        let (title, asking) = if tool_mode {
+            (
+                t(lang, "에이전트가 도구를 쓰려고 합니다"),
+                params["card"].as_str().unwrap_or("").to_string(),
+            )
+        } else {
+            (
+                t(lang, "MCP 서버의 질문"),
+                t(lang, "'{server}' 서버가 묻습니다").replace("{server}", &server),
+            )
+        };
         // Waits for an answer: no close button (the form's own buttons answer).
         let mut open = true;
         crate::gui::Shell::new(
             "mcp-ask",
             crate::gui::Icon::Question,
-            t(lang, "MCP 서버의 질문"),
+            title,
             lang,
             self.config.theme,
         )
@@ -258,7 +305,35 @@ impl App {
                     ));
                 }
                 ui.separator();
-                if url_mode {
+                if tool_mode {
+                    let tool = params["tool"].as_str().unwrap_or("");
+                    ui.label(egui::RichText::new(format!("{server}/{tool}")).strong());
+                    ui.label(t(
+                        lang,
+                        "부르기 전에 묻도록 한 도구입니다. 넘기는 값을 확인하세요:",
+                    ));
+                    let args = &params["arguments"];
+                    let args = serde_json::to_string_pretty(args).unwrap_or_default();
+                    let (head, more) = crate::node::head(&args, ARGS_MOST);
+                    let shown = if more { format!("{head}…") } else { args };
+                    ui.add(egui::Label::new(egui::RichText::new(shown).monospace()).wrap());
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(t(lang, "이번만 허용")).clicked() {
+                            answer = Some(InputAnswer::Accept(serde_json::Value::Null));
+                        }
+                        if ui
+                            .button(t(lang, "이 도구는 앞으로 묻지 않기"))
+                            .on_hover_text(t(
+                                lang,
+                                "MCP 설정의 도구 목록에서 언제든 다시 묻게 할 수 있습니다",
+                            ))
+                            .clicked()
+                        {
+                            always = true;
+                            answer = Some(InputAnswer::Accept(serde_json::Value::Null));
+                        }
+                    });
+                } else if url_mode {
                     let url = params["url"].as_str().unwrap_or("");
                     ui.label(t(lang, "이 페이지에서 진행하라고 합니다:"));
                     ui.add(egui::Label::new(egui::RichText::new(url).monospace()).wrap());
@@ -345,7 +420,7 @@ impl App {
                     if ui.button(t(lang, "거절")).clicked() {
                         answer = Some(InputAnswer::Decline);
                     }
-                    if ui.button(t(lang, "취소")).clicked() {
+                    if !tool_mode && ui.button(t(lang, "취소")).clicked() {
                         answer = Some(InputAnswer::Cancel);
                     }
                 });
@@ -353,10 +428,23 @@ impl App {
         if let Some(e) = problem {
             self.status = crate::i18n::translated(lang, &e);
         }
+        if always && let Some(tool) = params["tool"].as_str() {
+            let key = crate::run::tool_key(&server, tool);
+            self.config.agent_tools.insert(key, ToolRule::Free);
+            self.mark_dirty();
+        }
         if let Some(a) = answer {
             self.answer_ask(a);
         }
     }
+}
+
+/// The most characters of a call's arguments shown to the person who is to allow it.
+const ARGS_MOST: usize = 20_000;
+
+/// Whether an agent asks for leave to call a tool, not a server something of its own.
+fn is_tool(ask: &InputAsk) -> bool {
+    ask.params["mode"] == "tool"
 }
 
 #[cfg(test)]

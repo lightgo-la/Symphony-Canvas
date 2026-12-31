@@ -1401,7 +1401,7 @@ fn a_cells_alignment_is_drawn_moved_and_saved() {
     let kept = t.clone();
     let text = app.snapshot().to_json().unwrap();
     let back = crate::store::StoredDoc::from_json(&text).unwrap();
-    assert_eq!(back.notes[0].table.as_ref(), Some(&kept));
+    assert_eq!(back.notes[0].table.as_deref(), Some(&kept));
     app.table_side(id, [0, 0, 3, 0], CellAlign::Left);
     let t = table(&app, id);
     assert_eq!(t.col_align(0), CellAlign::Left);
@@ -1437,6 +1437,14 @@ fn snapshot_the_cell_menu_and_small_cards() {
     shot(&mut app, "menu.png");
     egui::Popup::close_all(&ctx);
     app.table_sel = None;
+    // The bar over the table: about the cell typed in, whose lines are on their side.
+    table_mut(&mut app, id).rows[3][0] = "가\n나나나나".into();
+    grow_rows(&mut app, id, 12.0);
+    app.table_total(id, Some(TableTotal::Sum));
+    app.table_side(id, [3, 0, 3, 0], CellAlign::Center);
+    app.pick_cell(&ctx, id, [3, 0]);
+    shot(&mut app, "bar.png");
+    app.note_cell = None;
     app.notes.clear();
     for i in 0..4 {
         app.add_node(format!("카드 {i}"), "프롬프트".into(), true);
@@ -1500,4 +1508,203 @@ fn the_menu_scrolls_in_a_low_window() {
     assert!(screen_rect().contains(r), "{r:?}");
     click(&mut app, &mut frame, &ctx, r);
     assert!(app.notes.is_empty(), "the table is taken out");
+}
+
+/// Where a word painted this frame begins and ends.
+fn word_span(
+    app: &mut App,
+    frame: &mut eframe::Frame,
+    ctx: &egui::Context,
+    word: &str,
+) -> [f32; 2] {
+    let texts = painted_texts(app, frame, ctx);
+    let (p, g) = texts
+        .iter()
+        .find(|(_, g)| g.text() == word)
+        .unwrap_or_else(|| panic!("{word} is not painted"));
+    [p.x + g.rect.min.x, p.x + g.rect.max.x]
+}
+
+/// The word is on `side` of the cell, up to the cell's margin.
+#[track_caller]
+fn on_side([from, to]: [f32; 2], cell: egui::Rect, side: CellAlign) {
+    let edge = crate::node::TABLE_CELL_INSET + 2.0;
+    let ok = match side {
+        CellAlign::Right => cell.max.x - to < edge,
+        CellAlign::Center => ((from + to) / 2.0 - cell.center().x).abs() < 2.0,
+        _ => from - cell.min.x < edge,
+    };
+    assert!(ok, "{side:?}: {from}..{to} in {cell:?}");
+}
+
+const SIDES: [(&str, CellAlign); 3] = [
+    ("칸 맞춤: 가운데", CellAlign::Center),
+    ("칸 맞춤: 오른쪽", CellAlign::Right),
+    ("칸 맞춤: 왼쪽", CellAlign::Left),
+];
+
+/// The bar over a table being typed in sets the cell's side (it set the note's own, which a
+/// table does not use): seen at once, one undo step, and the typing goes on in the cell.
+#[test]
+fn the_bar_aligns_the_cell_typed_in() {
+    let ctx = egui::Context::default();
+    let (mut app, mut frame) = headless_app(&ctx);
+    let id = new_table(&mut app, &mut frame, &ctx, LETTERS);
+    let at = cell_px(&app, id, 1, 1);
+    click(&mut app, &mut frame, &ctx, at);
+    let cell = cell_rect(&app, id, 1, 1);
+    for (name, side) in SIDES {
+        let steps = app.undo.len();
+        click_named(&mut app, &mut frame, &ctx, name);
+        assert_eq!(table(&app, id).side_of(1, 1), side, "{name}");
+        assert_eq!(table(&app, id).side_of(2, 1), CellAlign::Auto, "one cell");
+        assert!(note(&app, id).style.is_default(), "not the note's own");
+        assert_eq!(app.undo.len(), steps + 1, "one undo step");
+        assert!(cell_focused(&ctx, id, 1, 1), "{name}: the keyboard is back");
+        assert_eq!(app.note_bar, Some(id));
+        let e = word_span(&mut app, &mut frame, &ctx, "e");
+        on_side(e, cell, side);
+    }
+    let steps = app.undo.len();
+    type_in(&mut app, &mut frame, &ctx, "x");
+    assert_eq!(table(&app, id).rows[1][1], "ex");
+    assert_eq!(
+        app.undo.len(),
+        steps + 1,
+        "the words typed are a step of their own"
+    );
+    app.undo();
+    app.undo();
+    assert_eq!(table(&app, id).rows[1][1], "e");
+    assert_eq!(table(&app, id).side_of(1, 1), CellAlign::Right);
+}
+
+/// Cells picked by a drag: the bar's buttons are about all of them, and they stay picked.
+#[test]
+fn the_bar_aligns_the_cells_picked() {
+    let ctx = egui::Context::default();
+    let (mut app, mut frame) = headless_app(&ctx);
+    let id = new_table(&mut app, &mut frame, &ctx, LETTERS);
+    let ends = [cell_px(&app, id, 1, 0), cell_px(&app, id, 2, 1)];
+    click(&mut app, &mut frame, &ctx, ends[0]);
+    drag_with(
+        &mut app,
+        &mut frame,
+        &ctx,
+        egui::PointerButton::Primary,
+        ends,
+    );
+    assert_eq!(picked(&app, id), Some([1, 0, 2, 1]), "setup");
+    for (name, side) in SIDES {
+        click_named(&mut app, &mut frame, &ctx, name);
+        let t = table(&app, id);
+        for r in 0..4 {
+            for c in 0..3 {
+                let want = if (1..=2).contains(&r) && c < 2 {
+                    side
+                } else {
+                    CellAlign::Auto
+                };
+                assert_eq!(t.side_of(r, c), want, "{name} {r},{c}");
+            }
+        }
+        assert_eq!(picked(&app, id), Some([1, 0, 2, 1]), "still picked");
+        for (word, r, c) in [("d", 1, 0), ("e", 1, 1), ("g", 2, 0), ("h", 2, 1)] {
+            let cell = cell_rect(&app, id, r, c);
+            let span = word_span(&mut app, &mut frame, &ctx, word);
+            on_side(span, cell, side);
+        }
+    }
+}
+
+/// The font size on the bar goes back to the cell too, and a press on the canvas ends it.
+#[test]
+fn the_bar_gives_the_keyboard_back_to_the_cell() {
+    let ctx = egui::Context::default();
+    let (mut app, mut frame) = headless_app(&ctx);
+    let id = new_table(&mut app, &mut frame, &ctx, LETTERS);
+    let at = cell_px(&app, id, 1, 1);
+    click(&mut app, &mut frame, &ctx, at);
+    // A press on the bar that uses nothing: the cell waits, a press elsewhere lets it go.
+    let bar = ctx
+        .memory(|m| m.area_rect(egui::Id::unique("note-bar")))
+        .expect("the bar");
+    click(&mut app, &mut frame, &ctx, bar.min + egui::vec2(2.0, 2.0));
+    assert_eq!(app.note_cell, Some((id, 1, 1)));
+    let away = egui::pos2(body_on_screen(&app, id).max.x + 60.0, at.y + 160.0);
+    click(&mut app, &mut frame, &ctx, away);
+    assert_eq!((app.note_cell, app.note_bar), (None, None));
+    // Esc does too.
+    click(&mut app, &mut frame, &ctx, at);
+    click(&mut app, &mut frame, &ctx, bar.min + egui::vec2(2.0, 2.0));
+    let none = egui::Modifiers::NONE;
+    tap(&mut app, &mut frame, &ctx, egui::Key::Escape, none);
+    assert_eq!((app.note_cell, app.note_bar), (None, None));
+}
+
+/// The menu on the table's header is about the cells picked, or the cell typed in, not the
+/// table's last cell.
+#[test]
+fn the_header_menu_aligns_the_cells_worked_in() {
+    let ctx = egui::Context::default();
+    let (mut app, mut frame) = headless_app(&ctx);
+    let id = new_table(&mut app, &mut frame, &ctx, LETTERS);
+    let ends = [cell_px(&app, id, 1, 0), cell_px(&app, id, 2, 1)];
+    let body = body_on_screen(&app, id);
+    let head = egui::pos2(body.center().x, body.min.y - NOTE_HEAD * 0.6);
+    click(&mut app, &mut frame, &ctx, ends[1]);
+    right_click(&mut app, &mut frame, &ctx, head);
+    click_named(&mut app, &mut frame, &ctx, "칸 맞춤: 가운데");
+    let t = table(&app, id);
+    assert_eq!(t.side_of(2, 1), CellAlign::Center, "the cell typed in");
+    assert_eq!(t.side_of(3, 2), CellAlign::Auto, "not the last one");
+    app.note_cell = None;
+    settle(&mut app, &mut frame, &ctx);
+    let right = egui::PointerButton::Secondary;
+    drag_with(&mut app, &mut frame, &ctx, right, ends);
+    egui::Popup::close_all(&ctx);
+    settle(&mut app, &mut frame, &ctx);
+    assert_eq!(picked(&app, id), Some([1, 0, 2, 1]), "setup");
+    right_click(&mut app, &mut frame, &ctx, head);
+    click_named(&mut app, &mut frame, &ctx, "칸 맞춤: 오른쪽");
+    let t = table(&app, id);
+    for (r, c) in [(1, 0), (1, 1), (2, 0), (2, 1)] {
+        assert_eq!(t.side_of(r, c), CellAlign::Right, "{r},{c}");
+    }
+    assert_eq!(t.side_of(3, 2), CellAlign::Auto, "not the last one");
+}
+
+/// Every line of a cell of several lines is on its side while it is typed in, as it is drawn
+/// after; the total under a column goes with the column's side.
+#[test]
+fn lines_typed_in_and_totals_are_on_their_side() {
+    let ctx = egui::Context::default();
+    let (mut app, mut frame) = headless_app(&ctx);
+    let cells: &[&[&str]] = &[&["이름", "값"], &["가\n나나나나나", "7"], &["다", "8"]];
+    let id = new_table(&mut app, &mut frame, &ctx, cells);
+    grow_rows(&mut app, id, 60.0);
+    app.table_total(id, Some(TableTotal::Sum));
+    for wrap in [false, true] {
+        table_mut(&mut app, id).wrap = wrap;
+        for side in [CellAlign::Center, CellAlign::Right] {
+            app.table_side(id, [0, 0, 2, 1], side);
+            app.note_cell = None;
+            settle(&mut app, &mut frame, &ctx);
+            let sum = word_span(&mut app, &mut frame, &ctx, "15");
+            on_side(sum, cell_rect(&app, id, 2, 1), side);
+            let at = cell_px(&app, id, 1, 0);
+            click(&mut app, &mut frame, &ctx, at);
+            assert!(cell_focused(&ctx, id, 1, 0), "setup");
+            let cell = cell_rect(&app, id, 1, 0);
+            let texts = painted_texts(&mut app, &mut frame, &ctx);
+            let (p, g) = (texts.iter())
+                .find(|(_, g)| g.text().starts_with("가\n"))
+                .expect("the cell typed in");
+            assert_eq!(g.rows.len(), 2);
+            for row in &g.rows {
+                let r = row.rect().translate(p.to_vec2());
+                on_side([r.min.x, r.max.x], cell, side);
+            }
+        }
+    }
 }

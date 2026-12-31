@@ -153,6 +153,26 @@ pub(crate) fn run_policy_fields(
     changed
 }
 
+/// The rows of a run to show: those that say `text`, all of them when it is the run that does
+/// (its day, its variables), and with `failed` those that failed.
+fn rows_that_fit(rec: &RunRecord, text: &str, failed: bool) -> Vec<usize> {
+    let mut rows: Vec<usize> = (0..rec.nodes.len()).collect();
+    if failed {
+        rows.retain(|i| rec.nodes[*i].failed());
+    }
+    if !text.is_empty() {
+        let says = |i: &usize| {
+            let n = &rec.nodes[*i];
+            n.title.to_lowercase().contains(text) || n.output.to_lowercase().contains(text)
+        };
+        let some: Vec<usize> = rows.iter().copied().filter(says).collect();
+        if !some.is_empty() {
+            rows = some;
+        }
+    }
+    rows
+}
+
 impl App {
     /// Settings → AI: how batches run (slots, reuse, budget, records).
     pub(crate) fn settings_run(&mut self, ui: &mut egui::Ui) {
@@ -378,6 +398,8 @@ impl App {
     pub(crate) fn run_alert_rows(&mut self, ui: &mut egui::Ui) {
         let lang = self.config.lang;
         if let Some(b) = &self.runctl.blocked {
+            let (pace, cheaper) = (b.pace, b.cheaper);
+            let mut start: Option<fn(&mut App)> = None;
             let why = b
                 .why
                 .as_deref()
@@ -392,12 +414,46 @@ impl App {
                     ))
                     .clicked()
                 {
-                    self.run_anyway();
+                    start = Some(App::run_anyway);
+                }
+                if let Some(secs) = pace.and_then(|p| p.faster) {
+                    let most = crate::store::MAX_CONCURRENT.to_string();
+                    let time = crate::speech::duration_text(lang, secs);
+                    let label = t(lang, "한 번에 {n}개로 올리고 실행 (약 {time})")
+                        .replace("{n}", &most)
+                        .replace("{time}", &time);
+                    if ui
+                        .button(label)
+                        .on_hover_text(
+                            t(
+                                lang,
+                                "설정 → AI의 동시 실행 상한과 AI 공급자별 수를 {n}개로 바꾸고 시작합니다. 요청 한도에 걸리면 앱이 한 번에 보내는 수를 저절로 줄입니다",
+                            )
+                            .replace("{n}", &most),
+                        )
+                        .clicked()
+                    {
+                        start = Some(App::run_faster);
+                    }
+                }
+                if cheaper
+                    && ui
+                        .button(t(lang, "할인 실행 (절반 요금, 최대 하루)"))
+                        .on_hover_text(t(
+                            lang,
+                            "켜진 노드를 실행하되 Claude 노드는 Message Batches로 반값에 보냅니다. 연결 단계마다 답이 오기까지 최대 24시간 걸리고, 앱을 닫았다 열어도 이어서 받습니다",
+                        ))
+                        .clicked()
+                {
+                    start = Some(App::run_cheaper);
                 }
                 if ui.button(t(lang, "취소")).clicked() {
                     self.runctl.blocked = None;
                 }
             });
+            if let Some(start) = start {
+                start(self);
+            }
         }
         if self.asks_trust() {
             ui.horizontal_wrapped(|ui| {
@@ -647,6 +703,10 @@ impl App {
                 )));
                 ui.label(subtle(t(
                     lang,
+                    "날짜는 변수를 만들지 않아도 됩니다: {{var.오늘}} 2026-12-31 · {{var.지금}} 날짜와 시각 · {{var.시각}} 14-05. 파일 이름에도 쓸 수 있습니다: 보고서 {{var.오늘}}.md",
+                )));
+                ui.label(subtle(t(
+                    lang,
                     "변수는 캔버스와 함께 저장됩니다. 이름에 key·token·secret이 들어가면 내보낼 때 값을 지웁니다.",
                 )));
                 ui.add_space(4.0);
@@ -726,6 +786,16 @@ impl App {
         // Borrowed for the frame, not copied: each record holds every node's output, and
         // this copied all of them every frame the window was open.
         let records = self.runctl.history.take().unwrap_or_default();
+        self.find_in_history(ctx, &records);
+        let hits = self.runctl.history_hits.as_ref();
+        let sought = hits.map(|h| h.text.clone()).unwrap_or_default();
+        let looking = hits.is_some_and(|h| h.rx.is_some());
+        let failed_only = self.runctl.history_failed;
+        let listed: Vec<&std::sync::Arc<RunRecord>> = (records.iter())
+            .filter(|r| hits.is_none_or(|h| h.ids.contains(&r.id)))
+            .filter(|r| !failed_only || r.nodes.iter().any(|n| n.failed()))
+            .collect();
+        let narrowed = failed_only || !sought.is_empty();
         let mut open = true;
         let mut pick = self.runctl.history_pick.clone();
         let mut restore: Option<RunRecord> = None;
@@ -733,7 +803,8 @@ impl App {
         let mut refresh = false;
         let going = self.runs_going(&records);
         let mut marked = std::mem::take(&mut self.runctl.history_marked);
-        marked.retain(|id| !going.contains(id) && records.iter().any(|r| r.id == *id));
+        // One that is not listed any more is not deleted with the others.
+        marked.retain(|id| !going.contains(id) && listed.iter().any(|r| r.id == *id));
         let armed = self
             .runctl
             .history_armed
@@ -760,7 +831,7 @@ impl App {
                     if ui.small_button(t(lang, "새로 고침")).clicked() {
                         refresh = true;
                     }
-                    let free = || records.iter().filter(|r| !going.contains(&r.id));
+                    let free = || listed.iter().filter(|r| !going.contains(&r.id));
                     let count = free().count();
                     if count == 0 {
                         return;
@@ -793,7 +864,33 @@ impl App {
                         label = format!("{label} ({})", marked.len());
                     }
                     press(false, label, !marked.is_empty());
-                    press(true, t(lang, "전체 삭제").to_string(), true);
+                    // "All" is said of those listed: with some left out it is not offered.
+                    if !narrowed {
+                        press(true, t(lang, "전체 삭제").to_string(), true);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let hint = t(lang, "찾기: 노드 이름·답·변수·날짜");
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut self.runctl.history_find)
+                            .hint_text(hint)
+                            .desired_width(240.0),
+                    );
+                    field.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::TextInput, true, hint)
+                    });
+                    ui.checkbox(&mut self.runctl.history_failed, t(lang, "실패만"))
+                        .on_hover_text(t(lang, "실패한 노드가 있는 실행과 그 노드만 보입니다"));
+                    if narrowed {
+                        ui.label(subtle(
+                            t(lang, "{n}개 중 {m}개")
+                                .replace("{n}", &records.len().to_string())
+                                .replace("{m}", &listed.len().to_string()),
+                        ));
+                    }
+                    if looking {
+                        ui.spinner();
+                    }
                 });
                 if reading {
                     ui.horizontal(|ui| {
@@ -815,7 +912,10 @@ impl App {
                     egui::ScrollArea::vertical()
                         .id_salt("history-list")
                         .show(&mut cols[0], |ui| {
-                            for rec in &records {
+                            if listed.is_empty() && !looking {
+                                ui.label(subtle(t(lang, "찾는 실행이 없습니다.")));
+                            }
+                            for rec in listed.iter().copied() {
                                 let failed = rec.nodes.iter().filter(|n| n.failed()).count();
                                 let title = format!(
                                     "{} · {}",
@@ -945,7 +1045,14 @@ impl App {
                             // only.
                             let view = ui.clip_rect().expand(100.0);
                             let mut folded_h: Option<f32> = None;
-                            for n in &rec.nodes {
+                            let of = (rec.id.clone(), sought.clone(), failed_only);
+                            let kept = &mut self.runctl.history_rows;
+                            if kept.as_ref().is_none_or(|(was, _)| *was != of) {
+                                let rows = rows_that_fit(rec, &sought, failed_only);
+                                *kept = Some((of, rows));
+                            }
+                            let rows = kept.as_ref().map_or(&[][..], |(_, rows)| rows);
+                            for n in rows.iter().filter_map(|i| rec.nodes.get(*i)) {
                                 let salt = ("history-node", &rec.id, n.id);
                                 let top = ui.cursor().min.y;
                                 let folded = !egui::collapsing_header::CollapsingState::load(
@@ -997,6 +1104,10 @@ impl App {
                         });
                 });
             });
+        drop(listed);
+        if refresh {
+            self.runctl.history_rows = None;
+        }
         self.runctl.history = (!refresh && !reading).then_some(records);
         self.runctl.history_whole = whole.filter(|_| !refresh);
         self.runctl.history_marked = marked;
@@ -1041,8 +1152,88 @@ impl App {
             self.runctl.history_whole = None;
             self.runctl.history_marked.clear();
             self.runctl.history_armed = None;
+            self.runctl.history_find.clear();
+            self.runctl.history_failed = false;
+            self.runctl.history_hits = None;
+            self.runctl.history_rows = None;
         }
         self.runctl.history_open = open;
+    }
+
+    /// Looks for the words typed over the history: in what is listed at once, in the answers
+    /// as their files are read.
+    fn find_in_history(&mut self, ctx: &egui::Context, records: &[std::sync::Arc<RunRecord>]) {
+        const TYPED: std::time::Duration = std::time::Duration::from_millis(300);
+        let text = self.runctl.history_find.trim().to_lowercase();
+        if text.is_empty() {
+            self.runctl.history_hits = None;
+            return;
+        }
+        let of = (records.len(), records.first().map(|r| r.id.clone()));
+        let kept = self.runctl.history_hits.take();
+        let mut hits = kept
+            .filter(|h| h.text == text && h.of == of)
+            .unwrap_or_else(|| {
+                let says = |r: &&std::sync::Arc<RunRecord>| {
+                    let has = |s: &str| s.to_lowercase().contains(&text);
+                    has(&when(r.started))
+                        || (r.vars.iter()).any(|v| has(&format!("{}={}", v.name, v.value)))
+                        || r.nodes.iter().any(|n| has(&n.title))
+                };
+                crate::runctl::HistoryHits {
+                    ids: records.iter().filter(says).map(|r| r.id.clone()).collect(),
+                    text: text.clone(),
+                    of,
+                    since: std::time::Instant::now(),
+                    rx: None,
+                    begun: false,
+                }
+            });
+        if !hits.begun && (cfg!(test) || hits.since.elapsed() >= TYPED) {
+            hits.begun = true;
+            let left = records.iter().filter(|r| !hits.ids.contains(&r.id));
+            let left: Vec<String> = left.map(|r| r.id.clone()).collect();
+            if let Some(dir) = crate::runctl::runs_dir() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (text, ctx) = (text.clone(), ctx.clone());
+                let work = move || {
+                    for id in left {
+                        let path = crate::runctl::record_path(&dir, &id);
+                        let found = crate::runctl::load_record(&path).is_some_and(|r| {
+                            let says = |s: &str| s.to_lowercase().contains(&text);
+                            r.nodes.iter().any(|n| says(&n.output))
+                        });
+                        // Other words are looked for by now.
+                        if tx.send(found.then_some(id)).is_err() {
+                            return;
+                        }
+                        ctx.request_repaint();
+                    }
+                };
+                if cfg!(test) {
+                    work();
+                } else {
+                    crate::aside::spawn("run-search", work);
+                }
+                hits.rx = Some(rx);
+            }
+        } else if !hits.begun {
+            ctx.request_repaint_after(TYPED);
+        }
+        if let Some(rx) = &hits.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(id) => hits.ids.extend(id),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        hits.rx = None;
+                        ctx.request_repaint();
+                        break;
+                    }
+                }
+            }
+        }
+        self.runctl.history_hits = Some(hits);
     }
 
     /// The runs of `records` still going, here or in a second copy of the app: they write

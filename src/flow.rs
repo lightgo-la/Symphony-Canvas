@@ -37,12 +37,58 @@ struct Tally {
     tokens: u64,
     /// Providers that answered "too many requests": no new call to one before this.
     rests: HashMap<Provider, Instant>,
+    /// The same ones, given fewer calls at once for a while after.
+    eased: HashMap<Provider, Eased>,
     /// The sub-canvases at work, by seat.
     parts: HashMap<u64, Part>,
     /// What those that ended had spent, by node, until the canvas has their bill: gone with
     /// the seat, it was nowhere for a moment and the others spent it again.
     ended: Vec<(usize, f64, u64)>,
     next: u64,
+}
+
+/// A provider that turned calls away gets half as many at once after its rest, and a little
+/// more each moment. All of them again at once, most were turned away once more: with a limit
+/// of 300 a minute two calls were refused for each one answered, and a node that met it four
+/// times in a row had failed (12-31).
+struct Eased {
+    /// The part of the setting's calls it begins with after the last refusal.
+    share: f64,
+    /// The end of its rest: the share grows from then on.
+    from: Instant,
+    /// Since when it has answered nothing else, and how often.
+    shut: Option<(Instant, u32)>,
+}
+
+/// From none of its calls at once to all of them.
+const BACK_IN: Duration = Duration::from_secs(60);
+/// The least part it is cut to.
+const LEAST: f64 = 1.0 / 8.0;
+/// So long and so often nothing but refusals: the calls that are left are not sent.
+const SHUT_AFTER: Duration = Duration::from_secs(5 * 60);
+const SHUT_FROM: u32 = 20;
+
+impl Eased {
+    fn share_at(&self, now: Instant) -> f64 {
+        let grown = now.saturating_duration_since(self.from).as_secs_f64() / BACK_IN.as_secs_f64();
+        (self.share + grown).min(1.0)
+    }
+
+    /// Of `most` calls at once, those it gets now.
+    fn of(&self, most: usize, now: Instant) -> usize {
+        ((most as f64 * self.share_at(now)).ceil() as usize).clamp(1, most.max(1))
+    }
+
+    /// It turned a call away at `now` and rests until `until`. `resting`: it did so already;
+    /// the refusals of one burst are one.
+    fn refused(&mut self, now: Instant, until: Instant, resting: bool) {
+        if !resting {
+            self.share = (self.share_at(now) / 2.0).max(LEAST);
+        }
+        self.from = self.from.max(until);
+        let (_, n) = self.shut.get_or_insert((now, 0));
+        *n += 1;
+    }
 }
 
 /// One sub-canvas at work, the ones inside it included.
@@ -93,6 +139,10 @@ impl Flow {
         let mut t = self.tally();
         (t.usd, t.tokens) = (0.0, 0);
         t.ended.clear();
+        // Started anew by someone who knows: it is asked again.
+        for e in t.eased.values_mut() {
+            e.shut = None;
+        }
         for part in t.parts.values_mut() {
             part.alone = true;
         }
@@ -135,7 +185,7 @@ impl Flow {
         let held: Vec<Kind> = t.parts.values().flat_map(Part::held).collect();
         let all = t.calls.len() + held.len();
         let same = t.calls.iter().chain(&held).filter(|k| **k == kind).count();
-        if all >= total_cap(cfg) || kind.is_some_and(|p| same >= provider_cap(cfg, p)) {
+        if all >= total_cap(cfg) || kind.is_some_and(|p| same >= t.cap_now(cfg, p)) {
             return false;
         }
         t.calls.extend(std::iter::repeat_n(kind, n));
@@ -162,8 +212,35 @@ impl Flow {
     /// Provider `p` rests until `until` after a rate limit (the later end counts).
     pub fn rest(&self, p: Provider, until: Instant) {
         let mut t = self.tally();
+        let (now, resting) = (Instant::now(), t.resting(p));
+        let eased = t.eased.entry(p).or_insert(Eased {
+            share: 1.0,
+            from: now,
+            shut: None,
+        });
+        eased.refused(now, until, resting);
         let at = t.rests.entry(p).or_insert(until);
         *at = (*at).max(until);
+    }
+
+    /// Provider `p` answered.
+    pub fn heard(&self, p: Provider) {
+        if let Some(e) = self.tally().eased.get_mut(&p) {
+            e.shut = None;
+        }
+    }
+
+    /// How long provider `p` has answered nothing but refusals, once that is long.
+    pub fn shut_out(&self, p: Provider) -> Option<Duration> {
+        let (since, n) = self.tally().eased.get(&p)?.shut?;
+        let time = since.elapsed();
+        (n >= SHUT_FROM && time >= SHUT_AFTER).then_some(time)
+    }
+
+    /// Calls provider `p` takes at once now: its limit (`provider_cap`), or less for a while
+    /// after it turned some away.
+    pub fn cap_now(&self, cfg: &AppConfig, p: Provider) -> usize {
+        self.tally().cap_now(cfg, p)
     }
 
     pub fn resting(&self, p: Provider) -> bool {
@@ -209,6 +286,12 @@ impl Flow {
 }
 
 impl Tally {
+    fn cap_now(&self, cfg: &AppConfig, p: Provider) -> usize {
+        let most = provider_cap(cfg, p);
+        let eased = self.eased.get(&p);
+        eased.map_or(most, |e| e.of(most, Instant::now()))
+    }
+
     fn resting(&self, p: Provider) -> bool {
         self.rests
             .get(&p)
@@ -280,7 +363,7 @@ impl Seat {
                 .chain(t.parts.values().flat_map(|p| &p.calls))
                 .filter(|k| **k == kind)
                 .count();
-            if (t.resting(p) && !again) || same >= provider_cap(cfg, p) {
+            if (t.resting(p) && !again) || same >= t.cap_now(cfg, p) {
                 return false;
             }
         }
@@ -371,6 +454,10 @@ impl Seat {
     pub fn rest(&self, p: Provider, until: Instant) {
         self.flow.rest(p, until);
     }
+
+    pub fn heard(&self, p: Provider) {
+        self.flow.heard(p);
+    }
 }
 
 /// The place of a node's calls in a sub-canvas, given back when the node's thread ends.
@@ -417,17 +504,29 @@ impl Place {
     }
 }
 
+/// More calls at once than the app allows (0: no more), to measure what they do.
+#[cfg(test)]
+pub(crate) static MOST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The most a setting may ask for.
+fn most() -> u32 {
+    #[cfg(test)]
+    return MOST
+        .load(Ordering::Relaxed)
+        .max(crate::store::MAX_CONCURRENT);
+    #[cfg(not(test))]
+    crate::store::MAX_CONCURRENT
+}
+
 /// Everything at once at most.
 pub fn total_cap(cfg: &AppConfig) -> usize {
-    cfg.max_concurrent.clamp(1, crate::store::MAX_CONCURRENT) as usize
+    cfg.max_concurrent.clamp(1, most()) as usize
 }
 
 /// Calls one provider takes at once: the setting, and at most `LOCAL_CONCURRENT` on this PC
 /// (one GPU answers one request after another anyway).
 pub fn provider_cap(cfg: &AppConfig, p: Provider) -> usize {
-    let per = cfg
-        .provider_concurrent
-        .clamp(1, crate::store::MAX_CONCURRENT) as usize;
+    let per = cfg.provider_concurrent.clamp(1, most()) as usize;
     match p {
         Provider::Local => per.min(crate::run::LOCAL_CONCURRENT),
         // Its plans allow one request at once per key.
@@ -514,6 +613,69 @@ mod tests {
 
     /// A sub-canvas that has yet to ask keeps its place from one that is at work, unless
     /// nothing in it goes out.
+    /// 12-31: after a refusal half the calls at once, then slowly more, whatever the burst.
+    #[test]
+    fn a_provider_that_turned_calls_away_gets_fewer_for_a_while() {
+        let (flow, cfg) = (Flow::default(), cfg(32, 32));
+        let p = Provider::Claude;
+        assert_eq!(flow.cap_now(&cfg, p), 32);
+        let now = Instant::now();
+        for _ in 0..20 {
+            flow.rest(p, now + Duration::from_millis(400));
+        }
+        assert_eq!(flow.cap_now(&cfg, p), 16, "one burst is one refusal");
+        assert_eq!(flow.cap_now(&cfg, Provider::Gemini), 32);
+        let s = flow.seat(1, false);
+        let got: Vec<_> = (0..20).filter_map(|_| s.claim(&cfg, None, 1)).collect();
+        assert_eq!(got.len(), 20, "work that asks no provider goes on");
+        drop(got);
+
+        let mut e = Eased {
+            share: 1.0,
+            from: now,
+            shut: None,
+        };
+        let at = |s: u64| now + Duration::from_secs(s);
+        e.refused(at(0), at(2), false);
+        assert_eq!([2, 17, 32, 90].map(|s| e.of(32, at(s))), [16, 24, 32, 32]);
+        e.refused(at(17), at(18), false);
+        assert_eq!(e.of(32, at(18)), 12);
+        for s in 0..9 {
+            e.refused(at(20 + s), at(20 + s), false);
+        }
+        assert_eq!(e.of(32, at(28)), 4, "never none");
+        assert_eq!(e.of(4, at(28)), 1);
+        assert_eq!(e.of(1, at(28)), 1);
+    }
+
+    /// 12-31: minutes of nothing but refusals are told; an answer or a new run ends that.
+    #[test]
+    fn a_provider_that_only_refuses_is_told() {
+        let flow = Flow::default();
+        let p = Provider::Claude;
+        let refuse = |times: u32| (0..times).for_each(|_| flow.rest(p, Instant::now()));
+        let age = || {
+            let long_ago = Instant::now().checked_sub(SHUT_AFTER).unwrap();
+            if let Some((since, _)) = &mut flow.tally().eased.get_mut(&p).unwrap().shut {
+                *since = long_ago;
+            }
+        };
+        refuse(SHUT_FROM);
+        assert_eq!(flow.shut_out(p), None, "not long yet");
+        age();
+        assert!(flow.shut_out(p).is_some_and(|t| t >= SHUT_AFTER));
+        assert_eq!(flow.shut_out(Provider::Gemini), None);
+        flow.heard(p);
+        assert_eq!(flow.shut_out(p), None);
+        refuse(SHUT_FROM - 1);
+        age();
+        assert_eq!(flow.shut_out(p), None, "not often yet");
+        refuse(1);
+        assert!(flow.shut_out(p).is_some());
+        flow.new_run();
+        assert_eq!(flow.shut_out(p), None);
+    }
+
     #[test]
     fn a_place_is_kept_for_the_one_that_has_yet_to_ask() {
         let (flow, cfg) = (Flow::default(), cfg(2, 2));

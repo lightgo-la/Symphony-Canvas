@@ -30,7 +30,7 @@ impl KeepError {
             Self::TooBig => t(lang, "파일이 너무 큽니다 (64MB까지)").to_string(),
             Self::NotPicture => t(lang, "그림 파일이 아닙니다 (PNG·JPG·GIF·WebP·BMP)").to_string(),
             Self::TooLarge => t(lang, "그림이 너무 큽니다 (한 변 16,384px까지)").to_string(),
-            Self::Io(e) => e.clone(),
+            Self::Io(e) => crate::i18n::translated(lang, e),
         };
         t(lang, "이미지를 넣지 못했습니다: {e}").replace("{e}", &why)
     }
@@ -54,6 +54,12 @@ pub(crate) fn images_dir() -> Option<PathBuf> {
 /// Copies a picture file in.
 pub(crate) fn keep_file(src: &Path) -> Result<Kept, KeepError> {
     let io = |e: std::io::Error| KeepError::Io(e.to_string());
+    if crate::photo::is_heif(src) {
+        let jpeg = crate::photo::shown(src).map_err(KeepError::Io)?;
+        let kept = std::fs::read(&jpeg).map_err(io);
+        let _ = std::fs::remove_file(&jpeg);
+        return keep_bytes(&kept?);
+    }
     let len = std::fs::metadata(src).map_err(io)?.len();
     if len > MAX_BYTES {
         return Err(KeepError::TooBig);

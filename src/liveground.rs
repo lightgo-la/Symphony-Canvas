@@ -18,7 +18,7 @@ pub(crate) const CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 const CACHE_MAX: usize = 300;
 /// Pages kept from one domain among the sources.
 pub(crate) const PER_DOMAIN: usize = 2;
-/// Claims a fact check checks.
+/// Claims a fact check of a text of usual length checks.
 pub(crate) const MAX_CLAIMS: usize = 8;
 
 /// Values kept for a while by key; only successes are kept.
@@ -105,11 +105,12 @@ pub(crate) fn domain(url: &str) -> String {
 }
 
 /// Domains written in the settings: separated by commas, spaces or lines; `*.` and `www.`
-/// are dropped.
+/// are dropped, and of an address copied from a browser (`https://ads.net/a`) the domain is
+/// taken: whole, it was no page's domain and blocked nothing.
 pub(crate) fn parse_domains(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for d in text.split([',', ' ', '\n', '\t', ';']) {
-        let d = d.trim().to_ascii_lowercase();
+    for d in text.split([',', ' ', '\n', '\r', '\t', ';']) {
+        let d = domain(d.trim());
         let d = d.strip_prefix("*.").unwrap_or(&d);
         let d = d.strip_prefix("www.").unwrap_or(d).trim_matches('.');
         if !d.is_empty() && !out.iter().any(|o| o == d) {
@@ -303,9 +304,11 @@ pub(crate) fn holds_outside_text(text: &str, nodes: &[PromptNode]) -> bool {
     let lines: HashSet<&str> = text
         .lines()
         .map(|l| {
+            // A changed line as `changes_text` tells it, without its mark.
             let l = l.trim();
-            l.strip_prefix("- ")
-                .or_else(|| l.strip_prefix("+ "))
+            ["- (removed) ", "+ (added) ", "- ", "+ "]
+                .iter()
+                .find_map(|mark| l.strip_prefix(mark))
                 .unwrap_or(l)
                 .trim()
         })
@@ -345,7 +348,11 @@ pub(crate) fn parse_claims(answer: &str) -> Vec<(String, String)> {
             .chars()
             .take(120)
             .collect();
-        if claim.is_empty() || out.iter().any(|(o, _)| *o == claim) {
+        if claim.is_empty()
+            || out
+                .iter()
+                .any(|(o, _)| crate::factcheck::same_claim(o, &claim))
+        {
             continue;
         }
         let query = if query.is_empty() {
@@ -433,6 +440,16 @@ pub(crate) fn changes_text(
     last: Option<&crate::runctl::LastBatch>,
 ) -> Option<String> {
     let last = last.filter(|_| only.is_none());
+    // Said in words: a line that went, "- Not for pregnant women", reads as a bullet of the
+    // text, and nine of twelve answers told it as added.
+    let told = |lines: Vec<String>| {
+        let line = |l: &String| match (l.strip_prefix("- "), l.strip_prefix("+ ")) {
+            (Some(l), _) => format!("- (removed) {l}"),
+            (_, Some(l)) => format!("+ (added) {l}"),
+            _ => l.clone(),
+        };
+        lines.iter().map(line).collect::<Vec<_>>().join("\n")
+    };
     let in_run = |n: &PromptNode| {
         last.is_none_or(|b| b.ids.contains(&n.id) || n.last_done.is_some_and(|d| d > b.ended))
     };
@@ -442,8 +459,7 @@ pub(crate) fn changes_text(
         .filter_map(|n| {
             if let Some(before) = previous(n) {
                 let lines = line_diff(before, &n.output, 60);
-                return (!lines.is_empty())
-                    .then(|| format!("## {}\n{}", n.title, lines.join("\n")));
+                return (!lines.is_empty()).then(|| format!("## {}\n{}", n.title, told(lines)));
             }
             // A card the batch before did not have, with its first result.
             let b = last?;
@@ -453,7 +469,7 @@ pub(crate) fn changes_text(
                 return None;
             }
             let lines: Vec<String> = line_diff("", &n.output, NEW_CARD_LINES);
-            Some(format!("## {} (new card)\n{}", n.title, lines.join("\n")))
+            Some(format!("## {} (new card)\n{}", n.title, told(lines)))
         })
         .collect();
     if let Some(b) = last
@@ -531,7 +547,7 @@ pub(crate) fn may_have_changes(node: &PromptNode) -> bool {
 /// Texts shorter than this are compared every time (cheaper than keeping the answer).
 const SAME_CHECK_KEPT: usize = 16 * 1024;
 
-type TextKey = (usize, usize, u64);
+pub(crate) type TextKey = (usize, usize, u64);
 /// Per node: the two texts last compared and whether they differ.
 type SameChecks = std::collections::HashMap<usize, ((TextKey, TextKey), bool)>;
 
@@ -544,7 +560,7 @@ thread_local! {
 /// A text known by where it lives, its length and a hash of 64 bytes spread over it
 /// (head, tail and evenly between): a new text at a freed one's place with its length
 /// still differs in the sample unless it is nearly the same text.
-fn text_key(text: &str) -> TextKey {
+pub(crate) fn text_key(text: &str) -> TextKey {
     use std::hash::{Hash, Hasher};
     let b = text.as_bytes();
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -723,12 +739,143 @@ pub(crate) fn diagnose(id: usize, nodes: &[PromptNode], model: &str, lang: Lang)
                 .replace("{title}", &up.title)
                 .replace("{error}", &up.output.chars().take(300).collect::<String>()),
             );
-            facts.extend(root_rules(up, nodes, lang));
+            facts.extend(known_or_not(up, nodes, lang));
         }
         return facts;
     }
-    facts.extend(root_rules(node, nodes, lang));
+    if starts_with_any(out, ERROR_MARKS) {
+        facts.extend(known_or_not(node, nodes, lang));
+    }
     facts
+}
+
+/// What the rules know of a failed node, or that they know nothing: with no word on it, a
+/// guess of the model's stood under "what the app found".
+fn known_or_not(node: &PromptNode, nodes: &[PromptNode], lang: Lang) -> Vec<String> {
+    let facts = root_rules(node, nodes, lang);
+    if !facts.is_empty() {
+        return facts;
+    }
+    let unknown = "앱의 규칙에 없는 오류입니다. 아래 설명은 오류 글만 보고 짐작한 것입니다.";
+    vec![t(lang, unknown).to_string()]
+}
+
+/// Errors told by the words in them, each with what to do. The English words are the
+/// providers' and the system's; the Korean ones the app's own, looked for in every language.
+const WORD_RULES: &[(&[&str], &[&str], &str)] = &[
+    (
+        &[
+            "image exceeds",
+            "image dimensions",
+            "Could not process image",
+            "image too large",
+            "Image too large",
+            "invalid_image",
+            "Unsupported image",
+            "unsupported image",
+            "Unable to process input image",
+        ],
+        &[],
+        "공급자가 그림을 받지 않았습니다: 크기나 용량을 줄이거나 PNG·JPEG로 바꾸세요.",
+    ),
+    (
+        &[
+            "Schema is too complex",
+            "schema is too complex",
+            "Invalid schema",
+            "invalid_json_schema",
+            "output_config.format",
+            "response_json_schema",
+            "too many states",
+        ],
+        &["JSON 스키마를 읽지 못했습니다: {e}"],
+        "요청한 답의 틀(항목 목록·JSON 스키마)을 공급자가 받지 않았습니다: 항목 수를 줄이거나 더 단순하게 쓰세요.",
+    ),
+    (
+        &["temperature"],
+        &[],
+        "이 모델이 받지 않는 온도 값입니다: 노드의 온도를 비우세요.",
+    ),
+    (
+        &[
+            "content_filter",
+            "content management policy",
+            "content_policy",
+            "(refusal)",
+            "SAFETY",
+            "PROHIBITED_CONTENT",
+            "BLOCKLIST",
+            "RECITATION",
+        ],
+        &[
+            "모델이 요청을 거절했습니다(refusal). 프롬프트를 바꿔 다시 시도하세요",
+            "내용 필터가 답을 중간에 멈췄습니다",
+        ],
+        "공급자의 안전 필터나 모델이 답을 거절했습니다: 프롬프트나 입력의 표현을 바꾸거나 다른 모델을 쓰세요.",
+    ),
+    (
+        &[],
+        &[
+            "답에 JSON 객체가 없습니다",
+            "답의 JSON을 읽지 못했습니다: {e}",
+            "평가 답에 JSON이 없습니다",
+            "평가 답에 후보 점수가 없습니다",
+        ],
+        "답이 요청한 모양(JSON)이 아닙니다: 다시 실행하거나, 틀을 지키는 모델(Claude·OpenAI·Gemini)을 고르세요.",
+    ),
+    (
+        &["regex parse error"],
+        &["정규식 오류: {e}", "'{name}' 정규식 오류: {e}"],
+        "정규식이 잘못됐습니다: 괄호의 짝과 역슬래시를 확인하세요.",
+    ),
+    (
+        &[
+            "os error 112",
+            "os error 39)",
+            "No space left",
+            "not enough space on the disk",
+        ],
+        &[],
+        "디스크에 빈 자리가 없습니다: 공간을 비운 뒤 다시 실행하세요.",
+    ),
+    (
+        &[
+            "os error 5)",
+            "os error 32)",
+            "os error 33)",
+            "Access is denied",
+            "Permission denied",
+        ],
+        &[],
+        "파일을 쓸 권한이 없거나 다른 프로그램이 열어 두었습니다: 그 파일을 닫거나 다른 폴더를 고르세요.",
+    ),
+    (
+        &[
+            "os error 2)",
+            "os error 3)",
+            "No such file",
+            "cannot find the file",
+            "파일을 찾을 수 없습니다",
+        ],
+        &[],
+        "파일이나 폴더가 그 자리에 없습니다: 경로를 확인하세요. 옮기거나 지웠을 수 있습니다.",
+    ),
+];
+
+/// A model the provider does not have, by its status and words.
+fn no_such_model(out: &str) -> bool {
+    let lower = out.to_lowercase();
+    let gone = [
+        "model_not_found",
+        "unknown model",
+        "is not supported for generatecontent",
+        "is not found for api version",
+    ];
+    gone.iter().any(|w| lower.contains(w))
+        || (lower.contains("model")
+            && (["does not exist", "not found", "not_found", "not exist"]
+                .iter()
+                .any(|w| lower.contains(w))))
 }
 
 /// The error says one of these (an error is stored in the language the app was in, so
@@ -838,7 +985,48 @@ fn root_rules(node: &PromptNode, nodes: &[PromptNode], lang: Lang) -> Vec<String
             );
         }
     }
-    if says(out, &["API 키", "API key"])
+    // Told apart from a wrong key before it: they come with the same statuses (403, 429),
+    // and "check your key" and "try again shortly" helped with neither.
+    let lower = out.to_lowercase();
+    let spent = crate::retry::spent_up(out)
+        || status_code(out, &["402"])
+        || lower.contains("credit balance is too low")
+        || lower.contains("insufficient balance");
+    let abroad = [
+        "unsupported_country",
+        "country, region, or territory",
+        "location is not supported",
+        "in your country",
+        "in your region",
+        "unsupported region",
+    ]
+    .iter()
+    .any(|w| lower.contains(w));
+    if spent {
+        facts.push(
+            t(
+                lang,
+                "잔액이나 사용 한도를 다 썼습니다. 키는 맞고, 기다려도 풀리지 않습니다: 공급자 사이트에서 충전하거나 한도를 올리거나, 다른 공급자를 고르세요.",
+            )
+            .to_string(),
+        );
+    } else if abroad {
+        facts.push(
+            t(
+                lang,
+                "공급자가 이 지역에서는 서비스하지 않습니다. 키를 바꿔도 같습니다: 다른 공급자를 고르세요.",
+            )
+            .to_string(),
+        );
+    } else if no_such_model(out) {
+        facts.push(
+            t(
+                lang,
+                "공급자에 그런 모델이 없습니다: 노드와 설정의 모델 이름을 확인하거나 목록에서 다시 고르세요.",
+            )
+            .to_string(),
+        );
+    } else if says(out, &["API 키", "API key"])
         || says_app(
             out,
             &[
@@ -858,7 +1046,7 @@ fn root_rules(node: &PromptNode, nodes: &[PromptNode], lang: Lang) -> Vec<String
             .to_string(),
         );
     }
-    if status_code(out, &["429"])
+    let often = status_code(out, &["429"])
         || says(
             out,
             &[
@@ -868,8 +1056,8 @@ fn root_rules(node: &PromptNode, nodes: &[PromptNode], lang: Lang) -> Vec<String
                 "rate_limit",
                 "Too Many Requests",
             ],
-        )
-    {
+        );
+    if often && !spent {
         facts.push(
             t(
                 lang,
@@ -877,6 +1065,16 @@ fn root_rules(node: &PromptNode, nodes: &[PromptNode], lang: Lang) -> Vec<String
             )
             .to_string(),
         );
+        // Gemini words its limit of a minute like a used-up plan: either may be meant.
+        if lower.contains("quota") || lower.contains("billing") {
+            facts.push(
+                t(
+                    lang,
+                    "되풀이되면 공급자 사이트에서 남은 한도와 결제 상태를 확인하세요.",
+                )
+                .to_string(),
+            );
+        }
     }
     if says(out, &["파일 노드가 쓸 폴더", "file node folder"])
         || says_app(out, &["설정에서 파일 노드가 쓸 폴더를 먼저 고르세요"])
@@ -971,6 +1169,37 @@ fn root_rules(node: &PromptNode, nodes: &[PromptNode], lang: Lang) -> Vec<String
             t(
                 lang,
                 "요청이 모델의 컨텍스트 길이를 넘었습니다: 앞 노드 결과·첨부·지식 묶음을 줄이거나, 더 긴 컨텍스트의 모델을 고르세요.",
+            )
+            .to_string(),
+        );
+    }
+    for (words, own, what) in WORD_RULES {
+        if says(out, words) || says_app(out, own) {
+            facts.push(t(lang, what).to_string());
+        }
+    }
+    if facts.is_empty()
+        && says_app(
+            out,
+            &[
+                "응답에 텍스트가 없습니다",
+                "모델이 빈 답을 냈습니다 (stop: {}). 최대 토큰을 늘리거나 다시 실행하세요",
+            ],
+        )
+    {
+        facts.push(
+            t(
+                lang,
+                "모델이 빈 답을 냈습니다: 다시 실행해 보고, 되풀이되면 프롬프트를 더 분명하게 쓰거나 다른 모델을 고르세요.",
+            )
+            .to_string(),
+        );
+    }
+    if crate::checked::was_stopped(node) {
+        facts.push(
+            t(
+                lang,
+                "고장이 아니라 평가 점수가 통과 점수보다 낮아 멈춘 것입니다: 평가 의견을 보고 앞 노드의 프롬프트를 고치거나, 통과 점수·재시도를 바꾸세요.",
             )
             .to_string(),
         );
@@ -1152,10 +1381,10 @@ mod tests {
             text.starts_with("(Each card's result before and after the run"),
             "{text}"
         );
-        assert!(text.contains("+ 가격 4,500원"), "{text}");
+        assert!(text.contains("+ (added) 가격 4,500원"), "{text}");
         assert!(!text.contains("예전 변화"), "n2 did not run: {text}");
         assert!(
-            text.contains("## n3 (new card)\n+ 새 카드의 첫 결과"),
+            text.contains("## n3 (new card)\n+ (added) 새 카드의 첫 결과"),
             "{text}"
         );
         assert!(text.contains("- 지운 카드"), "{text}");
@@ -1185,6 +1414,171 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].title.contains("price"));
         assert!(memory_sources(&items, &grams("the hen"), 3, Lang::En).is_empty());
+    }
+
+    /// The error texts of the 2026-12-29 analysis: three were sent the wrong way, and twelve
+    /// had not a word said on them.
+    #[test]
+    fn a_diagnosis_tells_the_causes_apart() {
+        let app = |ko: &'static str| t(Lang::En, ko).to_string();
+        let empty = "응답에 텍스트가 없습니다";
+        let cases = [
+            (
+                "API 오류(403): Your credit balance is too low to access the API",
+                "충전",
+            ),
+            ("API 오류(400): Your credit balance is too low", "충전"),
+            ("API 오류(402): Insufficient Balance", "충전"),
+            (
+                "API 오류(429): You exceeded your current quota (insufficient_quota)",
+                "충전",
+            ),
+            (
+                "API 오류(403): Country, region, or territory not supported (unsupported_country_region_territory)",
+                "이 지역",
+            ),
+            (
+                "API 오류(400): User location is not supported for the API use. FAILED_PRECONDITION",
+                "이 지역",
+            ),
+            (
+                "API 오류(403): Request not allowed in your region",
+                "이 지역",
+            ),
+            ("내용 필터가 답을 중간에 멈췄습니다", "안전 필터"),
+            (
+                "API 오류(404): model: claude-9 not_found_error",
+                "그런 모델이",
+            ),
+            (
+                "API 오류(404): The model `gpt-99` does not exist",
+                "그런 모델이",
+            ),
+            (
+                "API 오류(404): models/gemini-9 is not found for API version v1beta",
+                "그런 모델이",
+            ),
+            (
+                "API 오류(400): messages.0.content.1.image: image exceeds 5 MB maximum",
+                "그림을 받지",
+            ),
+            (
+                "API 오류(400): Schema is too complex for compilation",
+                "답의 틀",
+            ),
+            (
+                "API 오류(400): temperature: Input should be less than or equal to 1",
+                "온도",
+            ),
+            (
+                "API 오류(400): blocked by the content management policy",
+                "안전 필터",
+            ),
+            ("응답 해석 실패: 답에 JSON 객체가 없습니다", "모양(JSON)"),
+            (
+                "정규식 오류: regex parse error: unclosed group",
+                "괄호의 짝",
+            ),
+            (
+                "지정된 파일을 찾을 수 없습니다. (os error 2)",
+                "그 자리에 없습니다",
+            ),
+            (
+                "파일을 찾을 수 없습니다: C:/data/a.csv",
+                "그 자리에 없습니다",
+            ),
+            ("디스크 공간이 부족합니다. (os error 112)", "빈 자리가 없"),
+            ("액세스가 거부되었습니다. (os error 5)", "권한이 없거나"),
+            (empty, "빈 답"),
+            // As before.
+            ("API 오류(401): invalid x-api-key", "키 문제"),
+            ("API 오류(429): Too Many Requests", "요청 한도(429)"),
+            (
+                // Gemini's limit by the minute speaks of quota and billing too.
+                "API 오류(429): You exceeded your current quota, please check your plan and billing details. Please retry in 20s. RESOURCE_EXHAUSTED",
+                "요청 한도(429)",
+            ),
+            (
+                "API 오류(400): prompt is too long: 210000 tokens > 200000 maximum",
+                "컨텍스트",
+            ),
+        ];
+        for (error, want) in cases {
+            let out = format!("[오류] {error}");
+            let facts = diagnose(
+                1,
+                &[node(1, NodeMode::Normal, "q", &[], &out)],
+                "m",
+                Lang::Ko,
+            );
+            let said = facts.join("\n");
+            assert!(said.contains(want), "{error}\n{said}");
+            assert!(!said.contains("앱의 규칙에 없는"), "{error}\n{said}");
+            for other in ["키 문제", "요청 한도(429)", "충전"] {
+                assert!(
+                    want == other || !said.contains(other),
+                    "{error}: {other}\n{said}"
+                );
+            }
+        }
+        // A limit worded as a plan's may be one: the plan is worth a look when it stays.
+        for (error, plan) in [
+            ("API 오류(429): You exceeded your current quota", true),
+            ("API 오류(429): Too Many Requests", false),
+        ] {
+            let out = format!("[오류] {error}");
+            let nodes = [node(1, NodeMode::Normal, "q", &[], &out)];
+            let said = diagnose(1, &nodes, "m", Lang::Ko).join("\n");
+            assert_eq!(said.contains("남은 한도와 결제"), plan, "{said}");
+        }
+        // The app's own words in the screen's language.
+        let out = format!("[error] {}", app(empty));
+        let facts = diagnose(
+            1,
+            &[node(1, NodeMode::Normal, "q", &[], &out)],
+            "m",
+            Lang::En,
+        );
+        assert!(
+            !facts.is_empty() && !facts.join(" ").contains("app's rules"),
+            "{facts:?}"
+        );
+        // Nothing known is said to be so, for the node and for one before it.
+        let odd = "[오류] 알 수 없는 일이 일어났습니다";
+        let facts = diagnose(
+            1,
+            &[node(1, NodeMode::Normal, "q", &[], odd)],
+            "m",
+            Lang::Ko,
+        );
+        assert!(facts.join("\n").contains("앱의 규칙에 없는"), "{facts:?}");
+        let nodes = [
+            node(1, NodeMode::Normal, "q", &[], odd),
+            node(
+                2,
+                NodeMode::Normal,
+                "q",
+                &[1],
+                "[건너뜀] 앞 노드가 실패했습니다",
+            ),
+        ];
+        let facts = diagnose(2, &nodes, "m", Lang::Ko);
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|f| f.contains("앱의 규칙에 없는"))
+                .count(),
+            1,
+            "{facts:?}"
+        );
+        // An answer that is no error is not one the app does not know.
+        let facts = diagnose(
+            1,
+            &[node(1, NodeMode::Normal, "q", &[], "잘 됐다")],
+            "m",
+            Lang::Ko,
+        );
+        assert!(!facts.join("\n").contains("앱의 규칙에 없는"), "{facts:?}");
     }
 
     /// A3, A4 (2026-11-25): the rules read an error in the language it was written in,
@@ -1333,6 +1727,21 @@ mod tests {
         assert_eq!(search(vec![8]), Ok(vec![7]), "now kept");
     }
 
+    /// 12-31: an address copied from the browser blocks its site.
+    #[test]
+    fn an_address_blocks_its_site() {
+        let block = parse_domains(
+            "https://Ads.net/, http://www.b.test:8080/a?q=1\r\n*.c.test https://*.d.test/x\nwww.e.test/p, f.test.",
+        );
+        assert_eq!(
+            block,
+            ["ads.net", "b.test", "c.test", "d.test", "e.test", "f.test"]
+        );
+        assert!(blocked("https://www.ads.net/banner", &block));
+        assert!(blocked("https://x.b.test/", &block));
+        assert!(!blocked("https://loads.net/", &block));
+    }
+
     #[test]
     fn domains_are_blocked_and_capped() {
         assert_eq!(domain("https://www.News.co.kr:443/a?b"), "news.co.kr");
@@ -1411,7 +1820,7 @@ mod tests {
     #[test]
     fn claims_are_parsed_and_capped() {
         let many: Vec<String> = (0..12)
-            .map(|i| format!(r#"{{"claim":"주장 {i}","query":"q{i}"}}"#))
+            .map(|i| format!(r#"{{"claim":"주장 {i}번","query":"q{i}"}}"#))
             .collect();
         let got = parse_claims(&format!(r#"{{"claims":[{}]}}"#, many.join(",")));
         assert_eq!(got.len(), MAX_CLAIMS);
@@ -1433,7 +1842,7 @@ mod tests {
         let nodes = vec![a, b, c];
         assert_eq!(
             changes_text(&nodes, None, None).unwrap(),
-            "## n1\n- 가격 4,000원\n+ 가격 4,500원"
+            "## n1\n- (removed) 가격 4,000원\n+ (added) 가격 4,500원"
         );
         assert!(changes_text(&nodes, Some(3), None).is_none(), "unchanged");
         assert!(!has_changes(&nodes, Some(2)), "no previous result");
@@ -1558,6 +1967,9 @@ mod tests {
             holds_outside_text("## n1\n- 예전 검색 결과 줄", &nodes),
             "changes"
         );
+        let told = changes_text(&nodes, None, None).expect("the result changed");
+        assert!(told.contains("검색 결과 첫 줄입니다"), "{told}");
+        assert!(holds_outside_text(&told, &nodes), "changes as told: {told}");
         assert!(
             holds_outside_text("표시된 외부 글", &nodes),
             "a marked node"

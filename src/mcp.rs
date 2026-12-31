@@ -25,9 +25,52 @@ pub struct McpServerConfig {
     /// Bearer token for a remote server (empty: none).
     #[serde(default, with = "crate::secret::serde_secret")]
     pub auth: String,
+    /// The environment variables with keys in them that this server is given (`keys_in_env`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_env: Vec<String>,
+}
+
+/// The environment variables of this PC that hold a key or a login, by their name or by what
+/// is in them. A server started here is given one only when the person says so: each got them
+/// all, the keys of every AI service with them.
+pub fn keys_in_env() -> Vec<String> {
+    let mut names: Vec<String> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value)))
+        .filter(|(name, value)| env_is_key(name, &value.to_string_lossy()))
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    names
+}
+
+fn env_is_key(name: &str, value: &str) -> bool {
+    // Where the network is reached through: without it a server reaches nothing.
+    let proxy = name.to_ascii_lowercase().ends_with("_proxy");
+    crate::store::may_be_secret(name) || (!proxy && crate::store::CREDENTIAL.is_match(value))
 }
 
 impl McpServerConfig {
+    /// Whether this server gets the variable `name`: picked for it, or named in its own
+    /// arguments (`docker run -e GITHUB_TOKEN …`).
+    pub fn gets_env(&self, name: &str) -> bool {
+        let same = |other: &str| other.eq_ignore_ascii_case(name);
+        self.pass_env.iter().any(|n| same(n))
+            || self.args.iter().any(|a| {
+                a.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(same)
+            })
+    }
+
+    /// The keys of this PC it is not given (none for a remote one, which gets no variables).
+    pub fn withheld(&self) -> Vec<String> {
+        if self.is_http() {
+            return Vec::new();
+        }
+        let mut names = keys_in_env();
+        names.retain(|n| !self.gets_env(n));
+        names
+    }
+
     /// A remote Streamable HTTP server rather than a program to start.
     pub fn is_http(&self) -> bool {
         let c = self.command.trim().to_ascii_lowercase();
@@ -490,6 +533,37 @@ pub struct InputAsk {
     pub waiting: std::sync::Weak<()>,
 }
 
+/// Puts one question of `server` (or about one of its tools) in front of the person and waits
+/// for the answer, as long as `going` says that somebody wants it.
+pub(crate) fn ask_person(
+    tx: &std::sync::mpsc::Sender<InputAsk>,
+    server: &str,
+    params: &serde_json::Value,
+    going: &dyn Fn() -> bool,
+) -> Result<InputAnswer, McpError> {
+    let (reply, answer) = std::sync::mpsc::channel();
+    let waiting = std::sync::Arc::new(());
+    tx.send(InputAsk {
+        server: server.to_string(),
+        params: params.clone(),
+        reply,
+        waiting: std::sync::Arc::downgrade(&waiting),
+    })
+    .map_err(|_| McpError::Protocol("앱이 질문을 받지 못했습니다".to_string()))?;
+    let until = Instant::now() + ASK_WAIT;
+    loop {
+        let got = answer.recv_timeout(LOOK);
+        if !going() {
+            return Err(McpError::Protocol("취소됨".to_string()));
+        }
+        match got {
+            Ok(answer) => return Ok(answer),
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < until => {}
+            Err(_) => return Err(McpError::Timeout),
+        }
+    }
+}
+
 /// Times one request may be sent again with the person's answers.
 const INPUT_ROUNDS: usize = 8;
 /// How long a question waits for the person.
@@ -612,12 +686,16 @@ impl McpClient {
     }
 
     fn spawn_stdio(config: &McpServerConfig) -> Result<Transport, McpError> {
+        let withheld = config.withheld();
         let spawn = |program: &str| {
             let mut cmd = Command::new(program);
             cmd.args(&config.args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
+            for name in &withheld {
+                cmd.env_remove(name);
+            }
             // CREATE_NO_WINDOW: the release build has no console, so each server would
             // otherwise open its own console window (and closing it kills the server).
             #[cfg(windows)]
@@ -1051,27 +1129,7 @@ impl McpClient {
                         .to_string(),
                 )
             })?;
-        let (reply, answer) = std::sync::mpsc::channel();
-        let waiting = std::sync::Arc::new(());
-        tx.send(InputAsk {
-            server: self.server_name.clone(),
-            params: params.clone(),
-            reply,
-            waiting: std::sync::Arc::downgrade(&waiting),
-        })
-        .map_err(|_| McpError::Protocol("앱이 질문을 받지 못했습니다".to_string()))?;
-        let until = Instant::now() + ASK_WAIT;
-        loop {
-            let got = answer.recv_timeout(LOOK);
-            if !going() {
-                return Err(McpError::Protocol("취소됨".to_string()));
-            }
-            match got {
-                Ok(answer) => return Ok(answer),
-                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < until => {}
-                Err(_) => return Err(McpError::Timeout),
-            }
-        }
+        ask_person(&tx, &self.server_name, params, going)
     }
 
     /// Follows a task a tool call turned into: polls `tasks/get` at the server's pace,
@@ -1774,6 +1832,7 @@ mod tests {
             command: url,
             args: vec![],
             auth: "TOKEN-1".to_string(),
+            pass_env: Vec::new(),
         };
         assert!(cfg.is_http());
         let client = McpClient::connect(&cfg, Duration::from_secs(10)).unwrap();
@@ -1844,6 +1903,7 @@ mod tests {
             command: url,
             args: vec![],
             auth: String::new(),
+            pass_env: Vec::new(),
         };
         let err = McpClient::connect(&cfg, Duration::from_secs(10))
             .err()
@@ -1984,6 +2044,7 @@ mod tests {
             command: url,
             args: vec![],
             auth: String::new(),
+            pass_env: Vec::new(),
         }
     }
 
@@ -2331,6 +2392,7 @@ for line in sys.stdin:
             command: "python".to_string(),
             args: vec!["-u".to_string(), "-c".to_string(), code],
             auth: String::new(),
+            pass_env: Vec::new(),
         };
         match McpClient::connect(&cfg, Duration::from_secs(20)) {
             Ok(c) => Some(c),
@@ -2663,6 +2725,7 @@ for line in sys.stdin:
                 marker.display().to_string(),
             ],
             auth: String::new(),
+            pass_env: Vec::new(),
         };
         let client = match McpClient::connect(&cfg, Duration::from_secs(20)) {
             Ok(c) => c,
@@ -2718,6 +2781,7 @@ for line in sys.stdin:
             command: "python".to_string(),
             args: vec!["-u".to_string(), script.display().to_string()],
             auth: String::new(),
+            pass_env: Vec::new(),
         };
         let client = match McpClient::connect(&cfg, Duration::from_secs(20)) {
             Ok(c) => c,
@@ -2910,6 +2974,7 @@ for line in sys.stdin:
             command: "python".to_string(),
             args: vec!["-u".to_string(), script.display().to_string()],
             auth: String::new(),
+            pass_env: Vec::new(),
         };
         let client = match McpClient::connect(&cfg, Duration::from_secs(20)) {
             Ok(c) => Arc::new(c),

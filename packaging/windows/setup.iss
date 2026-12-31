@@ -25,9 +25,12 @@
 #ifdef Trial
   #define Name "Symphony Canvas (setup trial)"
   #define Id "{{3D2C1B70-5E0B-4B53-9A3E-6B0F0C9C7E11}"
+  ; Not where Windows looks: the check of the setup writes there and has it taken out.
+  #define Reg "Software\SymphonyCanvasSetupTrial"
 #else
   #define Name "Symphony Canvas"
   #define Id "{{0AB61A4B-7595-4AFD-8B78-C9EC00F3F70E}"
+  #define Reg "Software"
 #endif
 
 [Setup]
@@ -105,3 +108,32 @@ Name: "{autodesktop}\{#Name}"; Filename: "{app}\SymphonyCanvas.exe"; Tasks: desk
 
 [Run]
 Filename: "{app}\SymphonyCanvas.exe"; Description: "{cm:LaunchProgram,{#Name}}"; Flags: nowait postinstall skipifsilent
+
+; What the app wrote when it was asked to open .symphony files and to start with Windows
+; (src/shellreg.rs), while it names this copy of the app and not another one.
+[Code]
+function OfThisCopy(Key, Name: String): Boolean;
+var
+  Said: String;
+begin
+  Result := RegQueryStringValue(HKCU, Key, Name, Said) and
+    (Pos(Lowercase('"' + ExpandConstant('{app}\SymphonyCanvas.exe') + '"'), Lowercase(Said)) = 1);
+end;
+
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+var
+  Kind: String;
+begin
+  if Step <> usPostUninstall then
+    exit;
+  if OfThisCopy('{#Reg}\Microsoft\Windows\CurrentVersion\Run', 'Symphony Canvas') then
+    RegDeleteValue(HKCU, '{#Reg}\Microsoft\Windows\CurrentVersion\Run', 'Symphony Canvas');
+  if OfThisCopy('{#Reg}\Classes\SymphonyCanvas.Document\shell\open\command', '') then
+  begin
+    if RegQueryStringValue(HKCU, '{#Reg}\Classes\.symphony', '', Kind) and
+      (Kind = 'SymphonyCanvas.Document') then
+      RegDeleteKeyIncludingSubkeys(HKCU, '{#Reg}\Classes\.symphony');
+    RegDeleteValue(HKCU, '{#Reg}\Classes\.json\OpenWithProgids', 'SymphonyCanvas.Document');
+    RegDeleteKeyIncludingSubkeys(HKCU, '{#Reg}\Classes\SymphonyCanvas.Document');
+  end;
+end;

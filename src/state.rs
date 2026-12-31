@@ -44,7 +44,10 @@ use crate::winreg::{Kind as WinKind, Win};
 struct CanvasClip {
     #[serde(default)]
     symphony_canvas: u32,
+    #[serde(default)]
     nodes: Vec<PromptNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<crate::node::CanvasNote>,
 }
 
 pub(crate) use crate::node::AlignOp;
@@ -149,7 +152,7 @@ pub(crate) struct Seen {
     pub(crate) version_diff: Recent<Vec<String>>,
     pub(crate) suite_runs: Recent<Vec<Vec<crate::evals::SuiteRun>>>,
     /// Per knowledge base: (files, chunks, model) of its index, if it has one.
-    pub(crate) kb_counts: Recent<Vec<Option<(usize, usize, String)>>>,
+    pub(crate) kb_counts: Recent<Vec<crate::knowledge::Counts>>,
 }
 
 #[derive(Clone, Debug)]
@@ -768,6 +771,13 @@ pub struct App {
     /// Tables whose rows grow to their words the next frame they are drawn (a font made
     /// bigger, a line added, a paste): only drawing knows how wide the words are.
     pub(crate) table_fit: Vec<usize>,
+    /// Notes' words as they are shown as Markdown, by note.
+    pub(crate) note_md: std::collections::HashMap<usize, crate::mdtext::Shown>,
+    /// Where a click in words shown so puts the cursor once their box is up: the note, the
+    /// place in its text (letters) and where on the screen the click was.
+    pub(crate) note_caret: Option<(usize, usize, f32)>,
+    /// The same for one row (note, row): the one typed in.
+    pub(crate) table_fit_row: Vec<(usize, usize)>,
     /// Tables whose columns are made as wide as their words the next frame they are drawn
     /// (a table from a file or an AI answer).
     pub(crate) table_fit_cols: Vec<usize>,
@@ -934,6 +944,9 @@ pub struct App {
     pub(crate) mcp: McpManager,
     pub(crate) servers: Vec<McpServerConfig>,
     pub(crate) mcp_tools: Vec<McpTool>,
+    /// The environment variables of this PC with keys in them (`mcp::keys_in_env`), looked up
+    /// once: they do not change while the app runs.
+    pub(crate) env_keys: std::cell::OnceCell<Vec<String>>,
     pub(crate) mcp_status: String,
     /// Connects in flight, by server name. Spawning and the handshake can take up to the
     /// MCP timeout, so they run on a worker instead of freezing the window.
@@ -981,6 +994,7 @@ pub struct App {
     pub(crate) clip_untrusted: bool,
     /// The copied cards with the paths their text leaves out: a paste into this app has them.
     pub(crate) clip_nodes: Vec<PromptNode>,
+    pub(crate) clip_notes: Vec<crate::node::CanvasNote>,
     /// Canvas point where the canvas context menu was opened.
     pub(crate) menu_at: Option<[f32; 2]>,
     /// Group frames (saved with the document, part of undo).
@@ -1008,6 +1022,8 @@ pub struct App {
     pub(crate) suite_drive: Option<crate::suiteapp::SuiteDrive>,
     pub(crate) suites_open: bool,
     pub(crate) versions_open: bool,
+    /// Files and copies to go back to, and what was missed.
+    pub(crate) ways: crate::recent::Ways,
     pub(crate) version_pick: Option<String>,
     pub(crate) seen: Seen,
     /// Retries, reuse, run records, resume and file watching around the batch.
@@ -1017,6 +1033,8 @@ pub struct App {
     /// The note picked as a whole (its header, or a picture): what Delete pressed twice
     /// takes out. Never at the same time as picked cards (`settle_note_sel`).
     pub(crate) note_sel: Option<usize>,
+    /// Notes picked along with cards, or several of them.
+    pub(crate) picked: crate::picked::PickedNotes,
     /// Two-step delete of that note: (note id, first press).
     pub(crate) confirm_note_delete: Option<(usize, Instant)>,
     /// Notes deleted since the last frame: a later note may get their number, and must not
@@ -1028,6 +1046,9 @@ pub struct App {
     pub(crate) note_cell_focus: bool,
     /// It was so at the end of the last frame: this one gives it the keyboard, or none will.
     pub(crate) note_cell_due: bool,
+    /// The cell above is still the one worked in though its box lost the keyboard: to the
+    /// note's bar, or to the menu on its header.
+    pub(crate) note_cell_waits: bool,
     /// The note whose font and size bar is showing (it was being typed in).
     pub(crate) note_bar: Option<usize>,
     /// The memo the "text format" window edits, when it is open.
@@ -1206,6 +1227,9 @@ impl App {
             note_lens: None,
             table_sel: None,
             table_fit: Vec::new(),
+            note_md: Default::default(),
+            note_caret: None,
+            table_fit_row: Vec::new(),
             table_fit_cols: Vec::new(),
             table_typed: false,
             keys: crate::keyui::KeyUi::default(),
@@ -1294,6 +1318,7 @@ impl App {
             mcp: McpManager::default(),
             servers: Vec::new(),
             mcp_tools: Vec::new(),
+            env_keys: Default::default(),
             mcp_status: String::new(),
             mcp_connecting: HashMap::new(),
             tools_job: None,
@@ -1320,6 +1345,8 @@ impl App {
             clip: None,
             clip_untrusted: false,
             clip_nodes: Vec::new(),
+            clip_notes: Vec::new(),
+            picked: Default::default(),
             menu_at: None,
             groups: Vec::new(),
             group_edit: None,
@@ -1337,6 +1364,7 @@ impl App {
             suite_drive: None,
             suites_open: false,
             versions_open: false,
+            ways: Default::default(),
             version_pick: None,
             seen: Seen::default(),
             runctl: Default::default(),
@@ -1347,6 +1375,7 @@ impl App {
             note_cell: None,
             note_cell_focus: false,
             note_cell_due: false,
+            note_cell_waits: false,
             note_bar: None,
             memo_format: None,
             memo_fonts: Default::default(),
@@ -1413,10 +1442,12 @@ impl App {
         }
         // Samples (and their autosave) only where they replace nothing: with the save file
         // unreadable and not set aside, the empty canvas waits for the person.
+        let seen = store_path().and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
         if !app.restore() && app.autosave_blocked.is_none() {
             app.seed_sample_nodes();
             app.dirty = true;
         }
+        app.look_for_missed(seen);
         // Version and evaluation folders of documents long gone, past a total size.
         // Thirty-two languages, unpacked for the first card with an answer.
         crate::aside::spawn("fail-marks", || {
@@ -1466,7 +1497,7 @@ impl App {
     /// `snapshot` with its cards left out (see `autosave`).
     pub(crate) fn snapshot_without_nodes(&self) -> StoredDoc {
         StoredDoc {
-            version: 1,
+            version: crate::store::DOC_VERSION,
             nodes: Vec::new(),
             next_id: self.next_id,
             config: crate::store::AppConfig {
@@ -1580,11 +1611,16 @@ impl App {
         crate::node::clean_note_tables(&mut self.notes);
         self.note_cell = None;
         self.table_sel = None;
-        self.drop_note_sel();
+        self.drop_notes();
         self.vars = doc.vars.clone();
         self.untrusted = doc.untrusted;
         self.extras = doc.extras;
         let answers = std::mem::take(&mut self.extras.ai_answers);
+        // A start is a new one: only what was pinned comes back. The app's copy is written
+        // without the others soon after; the document does not count as changed by it.
+        let before = answers.len();
+        let answers = crate::liveai::LiveAi::kept_for_a_start(answers);
+        self.copy_behind |= answers.len() < before;
         // The app's own copy: the answers a file brought were made outside text when it
         // was opened. Made so again at every start, the canvas's own answers on a canvas
         // not yet trusted lost their fingerprint and question each time.
@@ -1593,6 +1629,7 @@ impl App {
             self.extras.doc_id = crate::versions::new_doc_id();
         }
         self.config = doc.config;
+        crate::pricing::set_own(&self.config.prices);
         crate::commands::adopt_old_page_keys(&mut self.config.keymap);
         self.doc_dirty = self.config.doc_dirty;
         let names: Vec<&str> = self
@@ -1784,6 +1821,13 @@ impl App {
     pub(crate) fn mark_view_moved(&mut self) {
         self.copy_behind = true;
         self.doc_dirty = true;
+    }
+
+    /// A setting of the app itself changed (where the widget stands, the list of recent
+    /// files): its own copy is behind, the document's file is not. Opening the widget said
+    /// "not saved to the document" of a document nobody had touched.
+    pub(crate) fn mark_app_changed(&mut self) {
+        (self.copy_behind, self.copy_owed) = (true, true);
     }
 
     pub(crate) fn mark_dirty(&mut self) {
@@ -2195,7 +2239,7 @@ impl App {
     /// "Save as": always asks.
     pub(crate) fn ask_save_as(&mut self) {
         let name = if self.config.doc_path.is_empty() {
-            "symphony-canvas.json".to_string()
+            self.new_doc_name()
         } else {
             doc_name(std::path::Path::new(&self.config.doc_path))
         };
@@ -2373,6 +2417,7 @@ impl App {
                 self.config.doc_stamp = Self::file_stamp(path);
                 self.doc_wrote = self.config.doc_stamp.map(|s| (path.to_path_buf(), s));
                 self.note_own_doc(path, own);
+                self.note_recent(path);
                 self.overwrite_confirm = None;
                 // Written aside, the canvas may have changed since it was taken.
                 self.doc_dirty = aside && (self.dirty || self.doc_dirty);
@@ -2516,9 +2561,20 @@ impl App {
             return false;
         }
         // A file this app wrote and nobody changed since: the person's own document.
-        let own = self.is_own_doc(path);
+        // So is a copy the app keeps of one; what the canvas is trusted with is in it.
+        let copy = crate::recent::is_copy(path);
+        let own = copy || self.is_own_doc(path);
         match read {
-            Ok(crate::store::Loaded { doc, main_failed }) => {
+            Ok(crate::store::Loaded {
+                doc,
+                main_failed,
+                bundled,
+            }) => {
+                // The files that came with it are this app's now; opening takes no others.
+                let files: Vec<_> = (doc.nodes.iter())
+                    .filter(|_| bundled)
+                    .map(|n| (n.id, n.attachments.clone(), n.form_file.clone()))
+                    .collect();
                 let held = crate::store::DocHeld::of(
                     &doc,
                     crate::media::is_own_media,
@@ -2528,6 +2584,12 @@ impl App {
                 self.keep_replaced_canvas();
                 let unread = unread_note(self.config.lang, &doc.unread);
                 self.apply_doc_as(doc, own);
+                for (id, attachments, form) in files {
+                    if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
+                        n.attachments = attachments;
+                        n.form_file = form;
+                    }
+                }
                 // The file itself could not be read and its `.bak`, an older save, was used:
                 // said, and not tied to the file, or Ctrl+S wrote the older canvas over it
                 // (12-22, L4). It is a canvas not saved yet.
@@ -2552,7 +2614,35 @@ impl App {
                     .replace("{e}", &why);
                     return true;
                 }
+                // A copy the app kept: a canvas with no file yet, and a history of its own.
+                if copy || bundled {
+                    let held = if bundled { Default::default() } else { held };
+                    let old =
+                        std::mem::replace(&mut self.extras.doc_id, crate::versions::new_doc_id());
+                    crate::versions::fork_history(&old, &self.extras.doc_id);
+                    self.set_doc_file(DocFile {
+                        path: String::new(),
+                        dirty: true,
+                        held,
+                        stamp: None,
+                    });
+                    self.save_now();
+                    let opened = t(
+                        self.config.lang,
+                        if bundled {
+                            "묶음을 새 문서로 열었습니다. 저장하면 이름을 묻습니다."
+                        } else {
+                            "사본을 새 문서로 열었습니다. 저장하면 이름을 묻습니다."
+                        },
+                    );
+                    self.status = match unread {
+                        Some(note) => format!("{opened} · {note}"),
+                        None => opened.to_string(),
+                    };
+                    return true;
+                }
                 crate::versions::note_file(&self.extras.doc_id, path);
+                self.note_recent(path);
                 // Ctrl+S now writes back to this file. The app's copy is saved right away so
                 // the change mark starts clean.
                 self.set_doc_file(DocFile {
@@ -2578,7 +2668,8 @@ impl App {
             }
             Err(e) => {
                 let lang = self.config.lang;
-                self.status = t(lang, "가져오기 실패: {e}").replace("{e}", &e);
+                self.status = t(lang, "가져오기 실패: {e}")
+                    .replace("{e}", &crate::i18n::translated(lang, &e));
                 false
             }
         }
@@ -2768,7 +2859,7 @@ impl App {
         self.notes.clear();
         self.note_cell = None;
         self.table_sel = None;
-        self.drop_note_sel();
+        self.drop_notes();
         self.vars.clear();
         self.untrusted = false;
         self.extras = crate::versions::DocExtras {
@@ -3023,7 +3114,8 @@ impl App {
     /// runs of 2,000 cards with long answers held 827 MB.
     fn undo_add(&mut self, mut snap: UndoSnap) {
         let before = self.undo.last().map(|s| &s.nodes);
-        snap.nodes.alone = snap.nodes.bytes_beside(before) + notes_bytes(&snap.notes);
+        let notes_before = self.undo.last().map(|s| s.notes.as_slice());
+        snap.nodes.alone = snap.nodes.bytes_beside(before) + notes_bytes(&snap.notes, notes_before);
         self.undo.push(snap);
         let over = self.undo.len().saturating_sub(UNDO_STEPS);
         self.undo.drain(..over);
@@ -3037,7 +3129,9 @@ impl App {
         let mut from = 0;
         while self.undo.len() - from > UNDO_KEPT {
             let first = &self.undo[from];
-            let whole = first.nodes.bytes_beside(None) + notes_bytes(&first.notes);
+            // Rows the canvas itself still has cost the list nothing.
+            let whole =
+                first.nodes.bytes_beside(None) + notes_bytes(&first.notes, Some(&self.notes));
             if whole + later <= limit {
                 break;
             }
@@ -3668,7 +3762,7 @@ impl App {
         crate::node::clean_note_tables(&mut self.notes);
         self.note_cell = None;
         self.table_sel = None;
-        self.drop_note_sel();
+        self.drop_notes();
         self.vars = doc.vars.clone();
         // The file's lineage: its versions and suites go on under the same id.
         self.extras = doc.extras.clone();
@@ -3804,12 +3898,7 @@ impl App {
         let mut failed: Vec<usize> = self
             .nodes
             .iter()
-            .filter(|n| {
-                matches!(
-                    crate::cards::outcome(lang, &n.output),
-                    crate::cards::Outcome::Error | crate::cards::Outcome::NotRun(_)
-                )
-            })
+            .filter(|n| crate::cards::went_wrong(lang, n))
             .map(|n| n.id)
             .collect();
         failed.sort_unstable();
@@ -4087,14 +4176,24 @@ impl App {
 
     pub(crate) fn select_all(&mut self) {
         let lang = self.config.lang;
+        self.drop_notes();
         self.selected = self.nodes.iter().map(|n| n.id).collect();
-        self.status = t(lang, "노드 {n}개를 모두 선택했습니다.")
-            .replace("{n}", &self.selected.len().to_string());
+        let notes: Vec<usize> = self.notes.iter().map(|n| n.id).collect();
+        let said = if notes.is_empty() {
+            "노드 {n}개를 모두 선택했습니다."
+        } else {
+            "노드 {n}개와 메모·표·그림 {m}개를 모두 선택했습니다."
+        };
+        self.status = t(lang, said)
+            .replace("{n}", &self.selected.len().to_string())
+            .replace("{m}", &notes.len().to_string());
+        self.pick_notes(notes);
     }
 
-    /// The selected nodes as clipboard text (JSON), links between them kept.
+    /// The selected nodes and notes as clipboard text (JSON), links between them kept.
     pub(crate) fn copy_selection(&mut self) -> Option<String> {
         let lang = self.config.lang;
+        let (own_notes, notes) = self.notes_to_copy();
         let picked: Vec<PromptNode> = self
             .nodes
             .iter()
@@ -4102,12 +4201,13 @@ impl App {
             .cloned()
             .map(|mut n| {
                 n.inputs.retain(|src| self.selected.contains(src));
+                n.note_inputs.retain(|id| notes.iter().any(|n| n.id == *id));
                 n.prune_branches();
                 n.last_rect = None;
                 n
             })
             .collect();
-        if picked.is_empty() {
+        if picked.is_empty() && notes.is_empty() {
             return None;
         }
         // No answers: a paste leaves them out anyway.
@@ -4118,12 +4218,14 @@ impl App {
             n.output.clear();
             n.prev_output = None;
             n.kept_edit = None;
+            n.said = None;
         }
         // The text goes wherever it is pasted, a chat too: no path of this PC's files, whose
         // folders name the person (12-22, N5; in tool results and prompts too, 12-24, A9).
         // The app's own pictures go by name. The cards as they are stay here, for a paste
         // into this app.
         self.clip_nodes.clone_from(&picked);
+        self.clip_notes = own_notes;
         let by_name = |path: &mut Option<String>| {
             *path = path
                 .take()
@@ -4143,12 +4245,19 @@ impl App {
         let clip = CanvasClip {
             symphony_canvas: 1,
             nodes: picked,
+            notes,
         };
         let text = serde_json::to_string(&clip).ok()?;
         self.clip = Some(text.clone());
         self.clip_untrusted = self.untrusted;
-        self.status =
-            t(lang, "노드 {n}개를 복사했습니다.").replace("{n}", &clip.nodes.len().to_string());
+        let said = if clip.notes.is_empty() {
+            "노드 {n}개를 복사했습니다."
+        } else {
+            "노드 {n}개와 메모·표·그림 {m}개를 복사했습니다."
+        };
+        self.status = t(lang, said)
+            .replace("{n}", &clip.nodes.len().to_string())
+            .replace("{m}", &clip.notes.len().to_string());
         Some(text)
     }
 
@@ -4160,23 +4269,28 @@ impl App {
     fn free_paste_step(&self, spot: [f32; 2]) -> u32 {
         // Each card stands in the way of one step at most. Not without an end: at 1e30 a
         // step changes nothing, and the search never ended (12-22, Z2).
-        (0..=self.nodes.len() as u32)
+        (0..=(self.nodes.len() + self.notes.len()) as u32)
             .find(|&k| {
                 let shift = PASTE_STEP * k as f32;
                 let at = [spot[0] + shift, spot[1] + shift];
-                !self.nodes.iter().any(|n| n.pos == at)
+                !self.nodes.iter().any(|n| n.pos == at) && !self.notes.iter().any(|n| n.pos == at)
             })
             .unwrap_or(0)
     }
 
     pub(crate) fn paste_text(&mut self, text: &str, at: Option<[f32; 2]>) -> bool {
         let lang = self.config.lang;
+        // Before it is trimmed: a range's first and last cells are often empty.
+        let whole = text;
         let text = text.trim();
         if text.is_empty() {
             return false;
         }
         let clip = serde_json::from_str::<CanvasClip>(text);
-        let tagged = clip.is_ok()
+        // Any other object is read as one with nothing in it.
+        let tagged = clip
+            .as_ref()
+            .is_ok_and(|c| c.symphony_canvas != 0 || !c.nodes.is_empty())
             || serde_json::from_str::<serde_json::Value>(text)
                 .is_ok_and(|v| v.get("symphony_canvas").is_some());
         if tagged {
@@ -4184,17 +4298,17 @@ impl App {
             // pasted as one huge prompt made of their JSON.
             let Some(mut clip) = clip
                 .ok()
-                .filter(|c| c.symphony_canvas != 0 && !c.nodes.is_empty())
+                .filter(|c| c.symphony_canvas != 0 && !(c.nodes.is_empty() && c.notes.is_empty()))
             else {
                 self.status = t(lang, "복사한 노드를 읽지 못했습니다.").to_string();
                 return false;
             };
-            if clip.nodes.len() > PASTE_MAX {
+            if clip.nodes.len().max(clip.notes.len()) > PASTE_MAX {
                 self.status = t(
                     lang,
                     "복사한 노드가 너무 많습니다: {n}개 (한 번에 {max}개까지)",
                 )
-                .replace("{n}", &clip.nodes.len().to_string())
+                .replace("{n}", &clip.nodes.len().max(clip.notes.len()).to_string())
                 .replace("{max}", &PASTE_MAX.to_string());
                 return false;
             }
@@ -4203,6 +4317,9 @@ impl App {
             for n in clip.nodes.iter_mut() {
                 crate::store::sanitize_node_floats(n);
             }
+            clip.notes
+                .iter_mut()
+                .for_each(crate::store::sanitize_note_floats);
             self.push_undo();
             // Cards this app copied come back as they were; anything else was written by
             // someone else.
@@ -4210,6 +4327,7 @@ impl App {
             let foreign = !own_text || self.clip_untrusted;
             if own_text {
                 clip.nodes.clone_from(&self.clip_nodes);
+                clip.notes.clone_from(&self.clip_notes);
             }
             // The app's own pictures and sounds are written by name (see `copy_selection`).
             for n in &mut clip.nodes {
@@ -4221,15 +4339,19 @@ impl App {
                     }
                 }
             }
-            let x0 = clip.nodes.iter().map(|n| n.pos[0]).fold(f32::MAX, f32::min);
-            let y0 = clip.nodes.iter().map(|n| n.pos[1]).fold(f32::MAX, f32::min);
+            let cards = clip.nodes.iter().map(|n| n.pos);
+            let spots: Vec<[f32; 2]> = cards.chain(clip.notes.iter().map(|n| n.pos)).collect();
+            let x0 = spots.iter().map(|p| p[0]).fold(f32::MAX, f32::min);
+            let y0 = spots.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
             // Pasting again on the same spot (twice, or Ctrl+V held: every repeat is a
             // paste) steps each copy down and right, not hidden under the one before.
             let base = at.unwrap_or([x0 + 40.0, y0 + 40.0]);
-            let first = clip.nodes[0].pos;
+            let first = spots[0];
             let step = self.free_paste_step([base[0] + first[0] - x0, base[1] + first[1] - y0]);
             let shift = PASTE_STEP * step as f32;
             let origin = [base[0] + shift, base[1] + shift];
+            let notes = std::mem::take(&mut clip.notes);
+            let made = self.paste_notes(notes, [origin[0] - x0, origin[1] - y0], foreign);
             // Every pasted card gets an id of its own, even when the clipboard (written by
             // hand or another program) lists one id twice: mapped by id alone, both got the
             // same new id. Links to a repeated id go to its first card.
@@ -4267,8 +4389,10 @@ impl App {
                 // Error-only links too: left out, they came back as normal links.
                 copy.error_inputs = n.error_inputs.iter().filter_map(remap).collect();
                 copy.prune_branches();
-                // As its links to cards not copied with it.
-                copy.note_inputs.clear();
+                // Not its links to notes that were not copied with it.
+                copy.note_inputs = (n.note_inputs.iter())
+                    .filter_map(|id| made.get(id).copied())
+                    .collect();
                 // Clipboard text is outside data, like an imported file.
                 copy.attachments.clear();
                 copy.form_file = None;
@@ -4302,9 +4426,18 @@ impl App {
                 added.push(copy.id);
                 self.nodes.push(copy);
             }
+            self.drop_notes();
             self.selected = added.iter().copied().collect();
-            self.status =
-                t(lang, "노드 {n}개를 붙여 넣었습니다.").replace("{n}", &added.len().to_string());
+            let said = if made.is_empty() {
+                "노드 {n}개를 붙여 넣었습니다."
+            } else {
+                "노드 {n}개와 메모·표·그림 {m}개를 붙여 넣었습니다."
+            };
+            self.status = t(lang, said)
+                .replace("{n}", &added.len().to_string())
+                .replace("{m}", &made.len().to_string());
+            self.refresh_note_feeds();
+            self.pick_notes(made.into_values());
             self.mark_dirty();
             return true;
         }
@@ -4315,6 +4448,9 @@ impl App {
                 [pos[0] + shift, pos[1] + shift]
             });
             self.add_video_node(text, at);
+            return true;
+        }
+        if self.paste_cells(whole, at) {
             return true;
         }
         // Plain text: a new node with it as the prompt, titled by its first line.
@@ -4337,11 +4473,13 @@ impl App {
     pub(crate) fn group_selected(&mut self) -> bool {
         let lang = self.config.lang;
         let zoom = self.zoom;
+        let notes = self.notes.iter().filter(|n| self.picked.has(n.id));
         let cards: Vec<([f32; 2], [f32; 2])> = self
             .nodes
             .iter()
             .filter(|n| self.selected.contains(&n.id))
             .map(|n| n.spot(zoom))
+            .chain(notes.map(|n| (n.pos, n.size)))
             .collect();
         let Some(rect) = crate::node::group_bounds(&cards) else {
             return false;
@@ -4376,9 +4514,10 @@ impl App {
         let lang = self.config.lang;
         self.push_undo();
         let id = self.new_note_id();
-        let pos = at.unwrap_or_else(|| self.to_canvas(self.zoom_center()));
+        let pos = at.unwrap_or_else(|| self.beside_notes(self.to_canvas(self.zoom_center())));
         let colors = crate::node::NOTE_COLORS;
         self.notes.push(crate::node::CanvasNote {
+            rest: Default::default(),
             id,
             text: String::new(),
             pos,
@@ -4388,6 +4527,7 @@ impl App {
             image: None,
             text_box: false,
             table: None,
+            markdown: None,
         });
         // Zoomed far out it is typed in in the lens (`note_on_screen`).
         self.note_focus = Some(id);
@@ -4403,8 +4543,9 @@ impl App {
         let lang = self.config.lang;
         self.push_undo();
         let id = self.new_note_id();
-        let pos = at.unwrap_or_else(|| self.to_canvas(self.zoom_center()));
+        let pos = at.unwrap_or_else(|| self.beside_notes(self.to_canvas(self.zoom_center())));
         self.notes.push(crate::node::CanvasNote {
+            rest: Default::default(),
             id,
             text: String::new(),
             pos,
@@ -4417,12 +4558,44 @@ impl App {
             image: None,
             text_box: true,
             table: None,
+            markdown: None,
         });
         self.note_focus = Some(id);
         self.note_focus_wait = 0;
         self.status = t(lang, "텍스트를 추가했습니다. 바로 입력하세요.").to_string();
         self.mark_dirty();
         id
+    }
+
+    /// `pos`, or a little further down and right while a note is there already: two added one
+    /// after the other lay one on the other, and looked like one.
+    fn beside_notes(&self, mut pos: [f32; 2]) -> [f32; 2] {
+        let taken = |p: [f32; 2]| {
+            let near = |a: f32, b: f32| (a - b).abs() < 12.0;
+            (self.notes.iter()).any(|n| near(n.pos[0], p[0]) && near(n.pos[1], p[1]))
+        };
+        for _ in 0..100 {
+            if !taken(pos) {
+                break;
+            }
+            pos = [pos[0] + 28.0, pos[1] + 28.0];
+        }
+        pos
+    }
+
+    /// Where a table of `size` goes with no place given: the middle of the view, and one
+    /// larger than the view with its top left in sight (its middle showed rows from nowhere).
+    pub(crate) fn place_in_view(&self, size: [f32; 2]) -> [f32; 2] {
+        let mid = self.to_canvas(self.zoom_center());
+        let half = self.central_rect.map(|r| {
+            let z = self.zoom.max(crate::zoom::MIN_ZOOM);
+            [(r[2] - r[0]) / z / 2.0, (r[3] - r[1]) / z / 2.0]
+        });
+        let along = |i: usize| {
+            let from = mid[i] - size[i] / 2.0;
+            half.map_or(from, |h| from.max(mid[i] - h[i] + 24.0))
+        };
+        [along(0), along(1)]
     }
 
     /// Adds an empty table, `cols` by `rows`, its top left at canvas point `at` (else
@@ -4443,11 +4616,9 @@ impl App {
             (cols as f32 * 96.0 + 2.0 * TABLE_PAD).max(NOTE_MIN[0]),
             (NOTE_HEAD + rows as f32 * TABLE_ROW_H + 1.5 * TABLE_PAD).max(NOTE_MIN[1]),
         ];
-        let pos = at.unwrap_or_else(|| {
-            let c = self.to_canvas(self.zoom_center());
-            [c[0] - size[0] / 2.0, c[1] - size[1] / 2.0]
-        });
+        let pos = at.unwrap_or_else(|| self.beside_notes(self.place_in_view(size)));
         self.notes.push(crate::node::CanvasNote {
+            rest: Default::default(),
             id,
             text: String::new(),
             pos,
@@ -4456,7 +4627,8 @@ impl App {
             style: Default::default(),
             image: None,
             text_box: false,
-            table: Some(table),
+            table: Some(table.into()),
+            markdown: None,
         });
         self.note_cell = Some((id, 0, 0));
         self.note_cell_focus = true;
@@ -4508,9 +4680,10 @@ impl App {
         let size = crate::node::image_note_size(kept.w, kept.h, None);
         let pos = at.unwrap_or_else(|| {
             let c = self.to_canvas(self.zoom_center());
-            [c[0] - size[0] / 2.0, c[1] - size[1] / 2.0]
+            self.beside_notes([c[0] - size[0] / 2.0, c[1] - size[1] / 2.0])
         });
         self.notes.push(crate::node::CanvasNote {
+            rest: Default::default(),
             id,
             text: String::new(),
             pos,
@@ -4520,6 +4693,7 @@ impl App {
             image: Some(kept.path.display().to_string()),
             text_box: false,
             table: None,
+            markdown: None,
         });
         // A deleted note's picture under the same id is not this one.
         self.note_textures.remove(&id);
@@ -4985,6 +5159,7 @@ impl App {
             self.confirm_note_delete = None;
         }
         self.note_sel = Some(id);
+        self.picked.clear();
         self.selected.clear();
         self.note_cell = None;
         self.table_sel = None;
@@ -4997,6 +5172,7 @@ impl App {
 
     /// Lets the picked note go once something else is picked or typed in, or it is gone.
     pub(crate) fn settle_note_sel(&mut self, ctx: &egui::Context) {
+        self.settle_picked_notes();
         let Some(id) = self.note_sel else {
             return;
         };
@@ -5026,21 +5202,29 @@ impl App {
             "메모지를 삭제했습니다."
         };
         self.push_undo();
-        self.notes.retain(|n| n.id != id);
-        // Its links go with it: the next note may get its number.
+        self.take_notes_off(&[id]);
+        self.status = t(self.config.lang, said).to_string();
+    }
+
+    /// Takes notes off the canvas, without an undo step of its own.
+    pub(crate) fn take_notes_off(&mut self, ids: &[usize]) {
+        let gone: HashSet<usize> = ids.iter().copied().collect();
+        self.notes.retain(|n| !gone.contains(&n.id));
+        // Their links go with them: the next note may get the number.
         self.refresh_note_feeds();
-        self.note_textures.remove(&id);
-        if self.note_cell.is_some_and(|c| c.0 == id) {
+        for id in &gone {
+            self.note_textures.remove(id);
+        }
+        if self.note_cell.is_some_and(|c| gone.contains(&c.0)) {
             self.note_cell = None;
         }
-        if self.table_sel.is_some_and(|s| s.id == id) {
+        if self.table_sel.is_some_and(|s| gone.contains(&s.id)) {
             self.table_sel = None;
         }
-        if self.note_sel == Some(id) {
+        if self.note_sel.is_some_and(|id| gone.contains(&id)) {
             self.drop_note_sel();
         }
-        self.note_forget.push(id);
-        self.status = t(self.config.lang, said).to_string();
+        self.note_forget.extend(gone);
         self.mark_dirty();
     }
 
@@ -5055,7 +5239,7 @@ impl App {
                 self.confirm_note_delete = Some((id, Instant::now()));
                 self.status = t(lang, "한 번 더 누르면 삭제됩니다.").to_string();
             }
-        } else if self.selected.len() == 1 {
+        } else if self.selected.len() == 1 && self.picked.is_empty() {
             let id = *self.selected.iter().next().unwrap();
             let armed = matches!(self.confirm_delete,
                 Some((cid, at)) if cid == id && at.elapsed() <= Duration::from_secs(4));
@@ -5066,20 +5250,24 @@ impl App {
                 self.confirm_delete = Some((id, Instant::now()));
                 self.status = t(lang, "한 번 더 누르면 삭제됩니다.").to_string();
             }
-        } else if !self.selected.is_empty() {
-            let mut ids: Vec<usize> = self.selected.iter().copied().collect();
-            ids.sort_unstable();
+        } else if !self.selected.is_empty() || !self.picked.is_empty() {
+            let mut cards: Vec<usize> = self.selected.iter().copied().collect();
+            cards.sort_unstable();
+            let notes = self.notes_picked();
+            let mut ids = cards.clone();
+            ids.extend(notes.iter().map(|id| crate::notelink::link_id(*id)));
             let armed = matches!(&self.confirm_multi_delete,
                 Some((v, at)) if *v == ids && at.elapsed() <= Duration::from_secs(4));
             if armed {
-                self.delete_nodes(&ids);
+                self.delete_picked(&cards, &notes);
                 self.confirm_multi_delete = None;
             } else {
+                let n = ids.len();
                 self.confirm_multi_delete = Some((ids, Instant::now()));
                 // The key it has now, which may not be Delete any more.
                 let key = self.key_name_of(crate::commands::Cmd::Delete);
                 self.status = t(lang, "선택 {n}개를 지우려면 Delete를 한 번 더 누르세요.")
-                    .replace("{n}", &self.selected.len().to_string())
+                    .replace("{n}", &n.to_string())
                     .replace("Delete", key.as_deref().unwrap_or("Delete"));
             }
         }
@@ -5180,7 +5368,11 @@ pub(crate) const MINIMAP_ROOM: [f32; 2] = [180.0, 150.0];
 /// Whether `path` is a canvas the app saved (a .json that reads as a document with cards,
 /// notes or groups), not a JSON data file: a dropped canvas opens, data is analysed.
 pub(crate) fn is_canvas_file(path: &str) -> bool {
-    path.to_lowercase().ends_with(".json")
+    let lower = path.to_lowercase();
+    if lower.ends_with(".zip") {
+        return crate::bundle::is_bundle(std::path::Path::new(path));
+    }
+    (lower.ends_with(".json") || lower.ends_with(".symphony"))
         && load_from(std::path::Path::new(path))
             .is_ok_and(|d| !d.nodes.is_empty() || !d.notes.is_empty() || !d.groups.is_empty())
 }
@@ -5215,15 +5407,46 @@ fn for_file(doc: StoredDoc, held: &crate::store::DocHeld) -> StoredDoc {
     doc
 }
 
-/// Bytes of text in the notes of an undo step (each step has its own copy of them).
-fn notes_bytes(notes: &[crate::node::CanvasNote]) -> usize {
-    let cells = |t: &crate::node::NoteTable| -> usize {
+/// Bytes of text in the notes of an undo step that `beside` does not hold too: a table's rows
+/// are shared between the steps until they are changed.
+fn notes_bytes(
+    notes: &[crate::node::CanvasNote],
+    beside: Option<&[crate::node::CanvasNote]>,
+) -> usize {
+    use crate::node::{SharedTable, TableRow};
+    let cells = |row: &TableRow| -> usize {
         let cell = std::mem::size_of::<String>();
-        t.rows.iter().flatten().map(|c| c.len() + cell).sum()
+        row.iter().map(|c| c.len() + cell).sum()
+    };
+    let table = |t: &SharedTable, id: usize| -> usize {
+        let other = beside.and_then(|b| b.iter().find(|n| n.id == id)?.table.as_ref());
+        let Some(other) = other else {
+            return t.rows.iter().map(cells).sum();
+        };
+        if t.is_same(other) {
+            return 0;
+        }
+        let same = |(a, b): &(&TableRow, &TableRow)| a.is_same(b);
+        let head = t.rows.iter().zip(&other.rows).take_while(same).count();
+        let (mine, theirs) = (&t.rows[head..], &other.rows[head..]);
+        let ends = mine.iter().rev().zip(theirs.iter().rev());
+        let tail = ends.take_while(same).count();
+        // Rows sorted or moved are the same ones in other places.
+        let held: std::collections::HashSet<usize> = theirs[..theirs.len() - tail]
+            .iter()
+            .map(TableRow::place)
+            .collect();
+        let new = mine[..mine.len() - tail]
+            .iter()
+            .filter(|r| !held.contains(&r.place()));
+        std::mem::size_of_val(t.rows.as_slice()) + new.map(cells).sum::<usize>()
     };
     notes
         .iter()
-        .map(|n| std::mem::size_of_val(n) + n.text.len() + n.table.as_ref().map_or(0, cells))
+        .map(|n| {
+            let cells = n.table.as_ref().map_or(0, |t| table(t, n.id));
+            std::mem::size_of_val(n) + n.text.len() + cells
+        })
         .sum()
 }
 
@@ -5274,13 +5497,6 @@ pub(crate) enum TableOp {
     ColRight,
     DelRow,
     DelCol,
-}
-
-/// What a table at its size limit says.
-pub(crate) fn t_max(lang: crate::i18n::Lang) -> String {
-    t(lang, "표는 {r}행 × {c}열까지입니다.")
-        .replace("{r}", &crate::node::TABLE_MAX_ROWS.to_string())
-        .replace("{c}", &crate::node::TABLE_MAX_COLS.to_string())
 }
 
 #[cfg(test)]
@@ -5528,7 +5744,8 @@ mod tests {
             asked: "질문".to_string(),
             fp: 42,
             subject_outside: false,
-            pinned: false,
+            // Only a pinned answer is there after a start.
+            pinned: true,
             follow: Some(crate::liveai::Follow {
                 earlier: "앞 답".to_string(),
                 question: "왜?".to_string(),
@@ -5536,7 +5753,10 @@ mod tests {
             }),
             here: false,
             by: None,
+            basis: None,
             before: None,
+            draft: None,
+            made: None,
             cites: Default::default(),
         };
         app.live_ai.load(vec![answer], false);

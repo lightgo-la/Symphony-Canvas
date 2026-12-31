@@ -466,15 +466,22 @@ pub struct DocumentInput {
     pub data: String,
 }
 
-/// Chat/completions providers have no way to send a document file.
-fn refuse_documents(req: &LlmRequest) -> Result<(), LlmError> {
+/// Chat/completions providers have no way to send a document file: its text goes in its place.
+fn with_document_text(req: &LlmRequest) -> Result<std::borrow::Cow<'_, LlmRequest>, LlmError> {
     if req.documents.is_empty() {
-        return Ok(());
+        return Ok(std::borrow::Cow::Borrowed(req));
     }
-    Err(LlmError::BadResponse(format!(
-        "{}은(는) PDF를 직접 읽지 못합니다 — 이 노드의 AI를 Claude나 Gemini로 바꾸세요",
-        req.model
-    )))
+    let mut req = req.clone();
+    for doc in std::mem::take(&mut req.documents) {
+        let words = crate::attach::pdf_words(&doc).map_err(|why| {
+            LlmError::BadResponse(format!(
+                "{}은(는) PDF를 직접 읽지 못하고, 글자만 뽑지도 못했습니다: {why} — 이 노드의 AI를 Claude나 Gemini로 바꾸세요",
+                req.model
+            ))
+        })?;
+        req.context.push(words);
+    }
+    Ok(std::borrow::Cow::Owned(req))
 }
 
 /// Most images one request carries, and the largest file taken.
@@ -482,11 +489,17 @@ pub const MAX_IMAGES: usize = 4;
 pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 
 impl ImageInput {
-    /// Reads an image file (png, jpeg, gif, webp up to 5 MB).
+    /// Reads an image file (png, jpeg, gif, webp). One over 5 MB, or of an iPhone, goes as a
+    /// picture the AIs take.
     pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
         let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if meta.len() > MAX_IMAGE_BYTES {
-            return Err(format!("{}: 이미지가 5MB보다 큽니다", path.display()));
+        if meta.len() > MAX_IMAGE_BYTES || crate::photo::is_heif(path) {
+            let (media_type, bytes) = crate::photo::within(path, MAX_IMAGE_BYTES)?;
+            return Ok(Self {
+                media_type: media_type.to_string(),
+                data: base64(&bytes),
+                label: String::new(),
+            });
         }
         Self::from_any_file(path)
     }
@@ -1143,7 +1156,12 @@ impl LlmClient for MockClient {
 /// A demo value shaped like `schema`, so schema nodes (extraction, judge) also run offline.
 pub fn mock_json(schema: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
-    match schema.get("type").and_then(Value::as_str) {
+    // The first of several: a field that may be null is there in a demo.
+    let kind = match schema.get("type") {
+        Some(Value::Array(many)) => many.first().and_then(Value::as_str),
+        one => one.and_then(Value::as_str),
+    };
+    match kind {
         Some("object") => {
             let mut out = serde_json::Map::new();
             if let Some(props) = schema.get("properties").and_then(Value::as_object) {
@@ -1195,8 +1213,8 @@ impl MetaClient {
     }
 
     /// DeepSeek V4 thinks by default and its reasoning shares `max_tokens` with the answer,
-    /// which can leave the answer empty; `reasoning_effort` and similar knobs are ignored,
-    /// only `thinking.type` switches it.
+    /// which can leave the answer empty: `thinking.type` switches it, and `reasoning_effort`
+    /// says how deep (`depth`).
     pub fn deepseek(
         endpoint: impl Into<String>,
         api_key: Option<String>,
@@ -1215,6 +1233,23 @@ impl MetaClient {
 
     fn resolved_key(&self) -> Result<String, LlmError> {
         resolve_key(self.api_key.as_deref(), self.key_env)
+    }
+
+    /// The thinking switch and depth `req` goes with. Low is no thinking at all (also how an
+    /// answer lost to thinking is asked for again), the others think, at the depths DeepSeek
+    /// has: medium and high are one. Without a depth of its own a request goes by the
+    /// settings. Nothing where there is no switch (Meta).
+    fn depth(&self, req: &LlmRequest) -> (Option<serde_json::Value>, Option<&'static str>) {
+        let Some(usual) = &self.thinking else {
+            return (None, None);
+        };
+        let on = || Some(serde_json::json!({"type": "enabled"}));
+        match req.effort.as_deref() {
+            Some("low") => (Some(serde_json::json!({"type": "disabled"})), None),
+            Some("medium" | "high") => (on(), Some("high")),
+            Some("max") => (on(), Some("max")),
+            _ => (Some(usual.clone()), None),
+        }
     }
 }
 
@@ -1240,6 +1275,8 @@ struct ChatRequest<'a> {
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1337,7 +1374,7 @@ impl MetaClient {
                     .to_string(),
             ));
         }
-        refuse_documents(req)?;
+        let req = &*with_document_text(req)?;
         if !req.images.is_empty() && !chat_model_sees_images(&req.model) {
             return Err(LlmError::BadResponse(format!(
                 "{}은(는) 이미지를 받지 않습니다 (deepseek-flash·Claude·Gemini는 받습니다)",
@@ -1369,19 +1406,14 @@ impl MetaClient {
             .map(|m| serde_json::json!({"role": m.role, "content": m.content}))
             .collect();
         attach_chat_images(&mut messages, &req.images);
+        let (thinking, reasoning_effort) = self.depth(req);
         let payload = ChatRequest {
             model: &req.model,
             messages,
             temperature: req.temperature,
             max_tokens: req.max_tokens,
-            // Asked again after thinking ate the limit: answer without thinking.
-            thinking: self.thinking.as_ref().map(|t| {
-                if req.effort.as_deref() == Some("low") {
-                    serde_json::json!({"type": "disabled"})
-                } else {
-                    t.clone()
-                }
-            }),
+            thinking,
+            reasoning_effort,
             response_format,
             stream: stream.then_some(true),
         };
@@ -1403,11 +1435,7 @@ impl LlmClient for MetaClient {
     /// Low effort changes this request only through the thinking switch: with no switch
     /// (Meta) or thinking already off, asking again sent the same request and paid twice.
     fn thinks_least(&self, req: &LlmRequest) -> bool {
-        req.effort.as_deref() == Some("low")
-            || self
-                .thinking
-                .as_ref()
-                .is_none_or(|t| t["type"] == "disabled")
+        self.depth(req).0.is_none_or(|t| t["type"] == "disabled")
     }
 
     /// DeepSeek documents function calling; Meta's endpoint support is unconfirmed, so it
@@ -1427,7 +1455,7 @@ impl LlmClient for MetaClient {
         }
         let key = self.resolved_key()?;
         let client = crate::http::api_client(self.timeout).map_err(LlmError::Transport)?;
-        refuse_documents(req)?;
+        let req = &*with_document_text(req)?;
         if !req.images.is_empty() && !chat_model_sees_images(&req.model) {
             return Err(LlmError::BadResponse(format!(
                 "{}은(는) 이미지를 받지 않습니다 (deepseek-flash·Claude·Gemini는 받습니다)",
@@ -1474,13 +1502,12 @@ impl LlmClient for MetaClient {
         if let Some(t) = req.temperature {
             body["temperature"] = serde_json::json!(t);
         }
-        if let Some(thinking) = &self.thinking {
-            // Asked again after thinking ate the limit: answer without thinking.
-            body["thinking"] = if req.effort.as_deref() == Some("low") {
-                serde_json::json!({"type": "disabled"})
-            } else {
-                thinking.clone()
-            };
+        let (thinking, reasoning_effort) = self.depth(req);
+        if let Some(thinking) = thinking {
+            body["thinking"] = thinking;
+        }
+        if let Some(depth) = reasoning_effort {
+            body["reasoning_effort"] = depth.into();
         }
         let resp = client
             .post(&self.endpoint)
@@ -1665,6 +1692,17 @@ pub fn ollama_num_ctx(req: &LlmRequest) -> u64 {
         .clamp(OLLAMA_CTX_MIN, OLLAMA_CTX_MAX)
 }
 
+/// How many tokens a request had and how many the model takes at once, from Ollama's word
+/// that it is too long.
+fn ollama_too_long(body: &str) -> Option<(u64, u64)> {
+    static SAID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\((\d+) tokens\) exceeds the available context size \((\d+) tokens\)")
+            .unwrap()
+    });
+    let said = SAID.captures(body)?;
+    Some((said[1].parse().ok()?, said[2].parse().ok()?))
+}
+
 impl OllamaClient {
     pub fn new(endpoint: impl Into<String>, timeout: Duration) -> Self {
         Self {
@@ -1687,7 +1725,7 @@ impl OllamaClient {
                     .to_string(),
             ));
         }
-        refuse_documents(req)?;
+        let req = &*with_document_text(req)?;
         let client = crate::http::api_client(self.timeout).map_err(LlmError::Transport)?;
         let mut messages: Vec<serde_json::Value> = req
             .messages()
@@ -1717,6 +1755,9 @@ impl OllamaClient {
             "messages": messages,
             "stream": stream,
             "options": options,
+            // Left to itself it drops the start of a text too long for its window and answers
+            // from the rest, without a word: it is to refuse instead.
+            "truncate": false,
         });
         // Ollama keeps the answer to the schema itself (`format`).
         if let Some(schema) = &req.json_schema {
@@ -1728,12 +1769,32 @@ impl OllamaClient {
         if req.effort.as_deref() == Some("low") {
             body["think"] = false.into();
         }
-        let resp = client
-            .post(&self.endpoint)
-            .json(&body)
-            .send()
-            .map_err(send_error)?;
-        check_status(resp)
+        let mut window = ollama_num_ctx(req);
+        loop {
+            let resp = client
+                .post(&self.endpoint)
+                .json(&body)
+                .send()
+                .map_err(send_error)?;
+            let refused = match check_status(resp) {
+                Err(LlmError::Api(400, why)) => why,
+                other => return other,
+            };
+            let Some((asked, most)) = ollama_too_long(&refused) else {
+                return Err(LlmError::Api(400, refused));
+            };
+            // The text was reckoned too small: once more with the window it takes, unless
+            // the model itself has no more than it gave.
+            let room = u64::from(req.max_tokens.unwrap_or(2048));
+            let fits = (asked + room + 512).next_power_of_two().min(OLLAMA_CTX_MAX);
+            if fits <= window || most < window {
+                return Err(LlmError::BadResponse(format!(
+                    "글이 이 모델이 한 번에 읽는 양보다 깁니다 ({asked}토큰, 최대 {most}토큰). 넣는 글을 줄이거나 더 긴 글을 읽는 모델을 고르세요"
+                )));
+            }
+            window = fits;
+            body["options"]["num_ctx"] = window.into();
+        }
     }
 }
 
@@ -1948,7 +2009,7 @@ impl OpenAiClient {
                     .to_string(),
             ));
         }
-        refuse_documents(req)?;
+        let req = &*with_document_text(req)?;
         let key = resolve_key(self.api_key.as_deref(), "OPENAI_API_KEY")?;
         let client = crate::http::api_client(self.timeout).map_err(LlmError::Transport)?;
         let resp = client
@@ -4414,8 +4475,18 @@ mod tests {
             false,
         );
         req.model = "deepseek-flash".to_string();
+        // No PDF at all: said, before anything is sent.
         let msg = format!("{:?}", chat.generate(&req).unwrap_err());
         assert!(msg.contains("PDF"), "{msg}");
+        // Of one that has words, those go in its place.
+        let mut read = req.clone();
+        let pdf = crate::pdftext::tests::tiny_pdf("Sales rose");
+        read.documents[0].data = base64(&pdf);
+        let sent = with_document_text(&read).unwrap();
+        assert!(sent.documents.is_empty());
+        let block = sent.context.last().unwrap();
+        assert_eq!(block.source, "file:보고서.pdf");
+        assert!(block.text.contains("Sales rose") && block.text.contains("글자만"));
         let mut seen = 0;
         let msg = format!(
             "{:?}",
@@ -5926,6 +5997,138 @@ mod tests {
         assert_eq!(body["model"], "deepseek-v4-pro");
     }
 
+    /// The depth of a node reaches DeepSeek: low is no thinking, the others think at the
+    /// depths it has. Only "low" did anything before.
+    #[test]
+    fn deepseek_thinks_as_deep_as_the_node_says() {
+        let answer = r#"{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}"#;
+        for (always, effort, kind, depth) in [
+            (false, None, "disabled", None),
+            (true, None, "enabled", None),
+            (true, Some("low"), "disabled", None),
+            (false, Some("medium"), "enabled", Some("high")),
+            (false, Some("high"), "enabled", Some("high")),
+            (true, Some("max"), "enabled", Some("max")),
+        ] {
+            let req = LlmRequest::new("hi".to_string(), vec![], "deepseek-v4-pro".to_string())
+                .with_effort(effort);
+            for tools in [false, true] {
+                let (url, rx) = local_server("200 OK", answer);
+                let t = Duration::from_secs(10);
+                let ds = MetaClient::deepseek(url, Some("k".into()), t, always);
+                if tools {
+                    ds.chat_tools(&req, &[], &echo_tool()).unwrap();
+                } else {
+                    ds.generate(&req).unwrap();
+                }
+                let sent = body_of(&rx.recv_timeout(Duration::from_secs(5)).unwrap());
+                assert_eq!(
+                    sent["thinking"]["type"], kind,
+                    "{always} {effort:?}: {sent}"
+                );
+                assert_eq!(
+                    sent["reasoning_effort"].as_str(),
+                    depth,
+                    "{effort:?}: {sent}"
+                );
+                assert_eq!(ds.thinks_least(&req), kind == "disabled");
+            }
+        }
+        // Meta has no such switch: nothing of it is sent.
+        let (url, rx) = local_server("200 OK", answer);
+        let meta = MetaClient::new(url, Some("k".into()), Duration::from_secs(10));
+        let req =
+            LlmRequest::new("hi".to_string(), vec![], "m".to_string()).with_effort(Some("max"));
+        meta.generate(&req).unwrap();
+        let sent = body_of(&rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(sent["thinking"].is_null() && sent["reasoning_effort"].is_null());
+    }
+
+    /// A text Ollama finds too long for the window asked for goes once more with a window it
+    /// fits; one too long for the model is said to be, never cut without a word.
+    #[test]
+    fn ollama_says_when_a_text_is_too_long() {
+        let refusal = |asked: u64, most: u64| {
+            format!(
+                r#"{{"error":"{{\"error\":{{\"code\":400,\"message\":\"request ({asked} tokens) exceeds the available context size ({most} tokens), try increasing it\",\"type\":\"exceed_context_size_error\"}}}}"}}"#
+            )
+        };
+        assert_eq!(ollama_too_long(&refusal(3555, 2048)), Some((3555, 2048)));
+        assert_eq!(ollama_too_long("model not found"), None);
+        let serve = |answers: Vec<(&'static str, String)>| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/api/chat", listener.local_addr().unwrap());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for (status, body) in answers {
+                    let (mut s, _) = listener.accept().unwrap();
+                    // Read to the end of the JSON: the headers and the body can come apart.
+                    let mut got = Vec::new();
+                    let sent = loop {
+                        let mut some = [0u8; 4096];
+                        let n = std::io::Read::read(&mut s, &mut some).unwrap();
+                        got.extend_from_slice(&some[..n]);
+                        let text = String::from_utf8_lossy(&got);
+                        let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                            break v;
+                        }
+                    };
+                    let _ = tx.send(sent);
+                    let _ = std::io::Write::write_all(
+                        &mut s,
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                }
+            });
+            (url, rx)
+        };
+        let req = LlmRequest::new("질문".to_string(), vec![], "m".to_string());
+        let good =
+            r#"{"message":{"role":"assistant","content":"네"},"done":true,"done_reason":"stop"}"#;
+        let (url, rx) = serve(vec![
+            ("400 Bad Request", refusal(9_000, 4_096)),
+            ("200 OK", good.to_string()),
+        ]);
+        let client = OllamaClient::new(url, Duration::from_secs(10));
+        assert_eq!(client.generate_full(&req).unwrap().text, "네");
+        assert_eq!(rx.recv().unwrap()["options"]["num_ctx"], 4_096);
+        assert_eq!(rx.recv().unwrap()["options"]["num_ctx"], 16_384);
+        // The model gives less than was asked for: it has no more.
+        let (url, rx) = serve(vec![("400 Bad Request", refusal(9_000, 2_048))]);
+        let client = OllamaClient::new(url, Duration::from_secs(10));
+        let e = client.generate_full(&req).unwrap_err().to_string();
+        assert!(e.contains("9000토큰, 최대 2048토큰"), "{e}");
+        assert_eq!(rx.iter().count(), 1, "asked once");
+    }
+
+    /// The Ollama of this PC, asked for more than it was given room for: the answer comes
+    /// from the whole text, or it says that the text is too long.
+    #[test]
+    #[ignore = "needs a local Ollama with llama3.2:3b"]
+    fn live_ollama_reads_a_long_text_whole() {
+        let digits: String = (0..4_000).map(|i| format!("{} ", i * 7 % 10)).collect();
+        // Reckoned at far fewer tokens than it has: the window asked for first is too small.
+        let prompt = format!("My cat is called Walnut. {digits}\nWhat is my cat called? One word.");
+        let req = LlmRequest::new(prompt, vec![], "llama3.2:3b".to_string()).with_options(
+            Some(0.0),
+            Some(12),
+            String::new(),
+        );
+        let first = ollama_num_ctx(&req);
+        eprintln!("LIVE window reckoned: {first}");
+        let url = "http://127.0.0.1:11434/api/chat";
+        let out = OllamaClient::new(url, Duration::from_secs(110)).generate_full(&req);
+        eprintln!("LIVE {out:?}");
+        let out = out.unwrap();
+        assert!(out.text.to_uppercase().contains("WALNUT"), "{}", out.text);
+        assert!(out.usage.unwrap().input > first, "it was asked again");
+    }
+
     /// Reasoning that used the whole limit says so instead of "choices empty".
     #[test]
     fn chat_length_stop_with_no_text_explains() {
@@ -6426,6 +6629,7 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_str(&sent[sent.find("\r\n\r\n").unwrap() + 4..]).unwrap();
         assert_eq!(body["stream"], false);
+        assert_eq!(body["truncate"], false, "never cut without a word");
         assert_eq!(body["options"]["num_ctx"], 4096);
         assert_eq!(body["options"]["num_predict"], 300);
         assert_eq!(body["format"], serde_json::json!({"type": "object"}));

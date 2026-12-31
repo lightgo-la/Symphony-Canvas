@@ -252,7 +252,7 @@ impl App {
                         if let Some(text) = self.copy_selection() {
                             ctx.copy_text(text);
                             let ids: Vec<usize> = self.selected.iter().copied().collect();
-                            self.delete_nodes(&ids);
+                            self.delete_picked(&ids, &self.notes_picked());
                             self.selected.clear();
                         }
                     }
@@ -379,12 +379,13 @@ impl App {
                 } else if !self.selected.is_empty()
                     || self.band_start.is_some()
                     || self.note_sel.is_some()
+                    || !self.picked.is_empty()
                 {
                     // Deselecting first even when armed: a click on a card between the two
                     // presses meant this Esc for the selection, not for the run.
                     self.esc_armed = None;
                     self.selected.clear();
-                    self.drop_note_sel();
+                    self.drop_notes();
                     self.band_start = None;
                 } else if running && self.esc_armed.is_some_and(|at| at.elapsed() < ESC_AGAIN) {
                     self.esc_armed = None;
@@ -557,21 +558,37 @@ impl App {
         // at the canvas center got the image): make a new card in a free spot instead.
         let drop_at = file_drop_pos;
         let mut made = 0.0_f32;
+        // Files nothing is made of: said, or the drop looked as if it had not been seen.
+        let mut refused: Vec<String> = Vec::new();
         for file in &dropped {
             if let Some(path) = file.path().to_str() {
                 let lower = path.to_lowercase();
-                let is_img = ["png", "jpg", "jpeg", "webp", "bmp", "gif"]
+                let is_img = ["png", "jpg", "jpeg", "webp", "bmp", "gif", "heic", "heif"]
                     .iter()
                     .any(|e| lower.ends_with(&format!(".{e}")));
                 // A text or document: the picker's kinds only (a program dropped by mistake
                 // is no text).
+                let taken = Some(path) == canvas_file.as_deref()
+                    || crate::dataprof::is_data_file(path)
+                    || crate::speech::is_audio(path);
                 let is_text = !is_img
-                    && Some(path) != canvas_file.as_deref()
-                    && !crate::dataprof::is_data_file(path)
+                    && !taken
                     && !lower.ends_with(".pdf")
                     && crate::attach::PICKER_EXTENSIONS
                         .iter()
                         .any(|e| lower.ends_with(&format!(".{e}")));
+                if !is_img && !is_text && !taken {
+                    if lower.ends_with(".pdf") {
+                        self.drop_pdf(path, drop_at, made);
+                        made += 1.0;
+                    } else {
+                        let name = crate::attach::file_name(path);
+                        refused.push(match crate::attach::unread(path) {
+                            Some(why) => format!("{name}: {}", t(lang, why)),
+                            None => name,
+                        });
+                    }
+                }
                 if !is_img && !is_text {
                     continue;
                 }
@@ -595,13 +612,7 @@ impl App {
                     self.drop_text_file(path, hit, at);
                     made += 1.0;
                 } else if let Some(target) = hit {
-                    self.push_undo();
-                    if let Some(node) = self.nodes.iter_mut().find(|n| n.id == target) {
-                        node.image_path = Some(path.to_string());
-                        node.symbol.clear();
-                    }
-                    self.status = t(lang, "대표 이미지를 설정했습니다.").to_string();
-                    self.mark_dirty();
+                    self.set_card_image(target, std::path::Path::new(path));
                 } else {
                     // A picture of its own, to be linked into any node (one undo step).
                     self.add_image_note(std::path::Path::new(path), at);
@@ -609,6 +620,50 @@ impl App {
                 }
             }
         }
+        if !refused.is_empty() {
+            let names: Vec<&str> = refused.iter().map(String::as_str).collect();
+            self.status = t(lang, "가져올 수 없는 파일입니다: {names}")
+                .replace("{names}", &crate::state::some_names(&names));
+        }
+    }
+
+    /// A PDF dropped on the window: attached to the node it lands on, or to a new one that
+    /// asks about it. The AIs read it as it is; there is no text of it to make a note of.
+    fn drop_pdf(&mut self, path: &str, drop_at: Option<egui::Pos2>, made: f32) {
+        let lang = self.config.lang;
+        let takes = |n: &crate::node::PromptNode| {
+            n.mode.takes_files() && n.mode != crate::node::NodeMode::Transcribe
+        };
+        let onto = drop_at.and_then(|pos| {
+            self.nodes.iter().rev().find(|n| {
+                n.last_rect
+                    .is_some_and(|r| point_in_rect([pos.x, pos.y], r))
+            })
+        });
+        if let Some(id) = onto.filter(|n| takes(n)).map(|n| n.id) {
+            self.push_undo();
+            self.attach_files(id, vec![path.to_string()]);
+            return;
+        }
+        let id = self.next_id;
+        // add_node takes the undo snapshot itself.
+        self.add_node(crate::attach::file_name(path), String::new(), true);
+        let place = drop_at.map(|pos| {
+            [
+                (pos.x - self.canvas[0]) / self.zoom + made * 36.0,
+                (pos.y - self.canvas[1]) / self.zoom + made * 36.0,
+            ]
+        });
+        if let (Some(place), Some(node)) = (place, self.nodes.iter_mut().find(|n| n.id == id)) {
+            node.pos = place;
+        }
+        self.attach_files(id, vec![path.to_string()]);
+        self.status = t(
+            lang,
+            "PDF를 첨부한 노드를 만들었습니다. 물어볼 말을 적고 실행하세요.",
+        )
+        .to_string();
+        self.mark_dirty();
     }
 
     /// The status bar. Gives back the waiting node its button asked to be shown.
@@ -682,6 +737,12 @@ impl App {
                             crate::run::usage_compact(&self.nodes, self.batch.done())
                         {
                             ui.label(subtle(cost));
+                        }
+                        if let Some(ahead) = self.run_outlook() {
+                            ui.label(subtle(ahead)).on_hover_text(t(
+                                lang,
+                                "끝난 노드들이 쓴 비용과 시간으로 어림한 값입니다",
+                            ));
                         }
                         ui.add(
                             egui::ProgressBar::new(done as f32 / total as f32)

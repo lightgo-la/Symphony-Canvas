@@ -991,11 +991,15 @@ pub fn save_all_form(
         ));
     }
     let mut written: Vec<String> = Vec::new();
+    let mut blank = None;
     for path in paths {
         let made = match (&media, form) {
             (Some(source), _) => copy_media(source, path),
             (None, Some(form)) if crate::formfill::fills(form, path) => {
-                crate::formfill::fill_file(form, text, design).and_then(|bytes| write(path, &bytes))
+                crate::formfill::fill_file(form, text, design).and_then(|filled| {
+                    blank = crate::formfill::blank_line(lang, &filled.blank);
+                    write(path, &filled.bytes)
+                })
             }
             // Laid out by the app: a model's HTML, SVG or XHTML kept as written ran its
             // scripts when opened, and what the model wrote may come from a web page.
@@ -1010,6 +1014,8 @@ pub fn save_all_form(
             Err(e) => return Err(format!("{e}\n{}", written.join("\n"))),
         }
     }
+    // After the files, whose lines are read by their mark.
+    written.extend(blank);
     Ok(written.join("\n"))
 }
 

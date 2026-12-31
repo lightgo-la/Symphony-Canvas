@@ -29,8 +29,8 @@ pub struct MemoryItem {
     pub updated: u64,
 }
 
-/// Puts `text` under `key` (`append`: after what is there). Keeps the newest items and
-/// cuts long texts at the end.
+/// Puts `text` under `key` (`append`: after what is there). Keeps the newest items and the
+/// end of a long text: what was added last. Says how many letters at its front were let go.
 pub fn write(
     items: &mut Vec<MemoryItem>,
     key: &str,
@@ -38,8 +38,10 @@ pub fn write(
     append: bool,
     outside: bool,
     by: &str,
-) {
+) -> usize {
+    let mut gone = 0;
     let key = key.trim().to_string();
+    let its = key.clone();
     let now = crate::state::unix_now();
     match items.iter_mut().find(|i| i.key == key) {
         Some(item) => {
@@ -66,12 +68,28 @@ pub fn write(
         if item.text.chars().count() > MAX_CHARS {
             let skip = item.text.chars().count() - MAX_CHARS;
             item.text = item.text.chars().skip(skip).collect();
+            if item.key == its {
+                gone = skip;
+            }
         }
     }
     if items.len() > MAX_ITEMS {
         items.sort_by_key(|i| std::cmp::Reverse(i.updated));
         items.truncate(MAX_ITEMS);
     }
+    gone
+}
+
+/// What to say when the front of a memory was let go.
+fn cut_words(lang: crate::i18n::Lang, gone: usize) -> Option<String> {
+    (gone > 0).then(|| {
+        t(
+            lang,
+            "[기억 하나에는 {most}자까지 들어갑니다. 앞의 {n}자는 버리고 뒤만 남겼습니다.]",
+        )
+        .replace("{most}", &crate::factcheck::thousands(MAX_CHARS))
+        .replace("{n}", &crate::factcheck::thousands(gone))
+    })
 }
 
 /// What a read asks for: `key`, `*` (everything) or `?words` (items holding them all).
@@ -229,6 +247,13 @@ impl crate::agent::ToolBackend for MemoryTools<'_> {
         if let Ok(mut w) = self.written.lock() {
             w.push((key.to_string(), text.to_string()));
         }
+        let over = text.chars().count().saturating_sub(MAX_CHARS);
+        if over > 0 {
+            return Ok(format!(
+                "remembered under '{key}', but only its last {MAX_CHARS} characters: a note holds \
+                 no more, and the first {over} were dropped. Keep a shorter note if they matter."
+            ));
+        }
         Ok(format!("remembered under '{key}'"))
     }
 }
@@ -265,12 +290,14 @@ impl App {
                 Err(t(lang, "기억할 입력이 비어 있습니다").to_string())
             } else {
                 let outside = crate::runctl::outside_source(&self.nodes, node_id).is_some();
-                write(self.run_memory(), &key, &text, append, outside, &node.title);
+                let gone = write(self.run_memory(), &key, &text, append, outside, &node.title);
                 self.mark_dirty();
+                let said = t(lang, "[기억함] {key} ({n}자)")
+                    .replace("{key}", &key)
+                    .replace("{n}", &text.chars().count().to_string());
+                let said = [Some(said), cut_words(lang, gone)];
                 Ok((
-                    t(lang, "[기억함] {key} ({n}자)")
-                        .replace("{key}", &key)
-                        .replace("{n}", &text.chars().count().to_string()),
+                    said.into_iter().flatten().collect::<Vec<_>>().join("\n"),
                     false,
                 ))
             }
@@ -543,5 +570,80 @@ mod tests {
         );
         let long = m.iter().find(|i| i.key == "long").unwrap();
         assert_eq!(long.text.chars().count(), MAX_CHARS);
+    }
+
+    /// 12-31: what a memory has no room for is said, on the card and to an agent.
+    #[test]
+    fn a_memory_says_what_it_let_go() {
+        let mut m = Vec::new();
+        assert_eq!(
+            write(
+                &mut m,
+                "일지",
+                &"가".repeat(MAX_CHARS - 2),
+                false,
+                false,
+                ""
+            ),
+            0
+        );
+        // "\n\n" and five letters more.
+        assert_eq!(write(&mut m, "일지", "새 소식", true, false, ""), 4);
+        assert!(m[0].text.ends_with("새 소식"));
+        assert_eq!(
+            write(&mut m, "다른", "짧게", false, false, ""),
+            0,
+            "said for another"
+        );
+
+        let ctx = eframe::egui::Context::default();
+        let (mut app, _frame) = crate::app::tests::headless_app(&ctx);
+        app.add_node("글".into(), "가".repeat(MAX_CHARS + 1_234), true);
+        app.add_node("기억".into(), "보고".into(), true);
+        app.nodes[0].output = "가".repeat(MAX_CHARS + 1_234);
+        app.nodes[1].mode = crate::node::NodeMode::MemoryWrite;
+        app.nodes[1].inputs = vec![1];
+        app.spawn_memory(2);
+        let said = match app.pending[&2].rx.recv().unwrap() {
+            crate::run::JobResult::Text(text) => text,
+            _ => panic!("not remembered"),
+        };
+        assert!(
+            said.starts_with("[기억함] 보고") && said.contains("1,234"),
+            "{said}"
+        );
+
+        struct Bare;
+        impl crate::agent::ToolBackend for Bare {
+            fn catalog(&self) -> Vec<crate::agent::AgentTool> {
+                Vec::new()
+            }
+            fn call_while(
+                &self,
+                _: &str,
+                _: &str,
+                _: serde_json::Value,
+                _: std::time::Duration,
+                _: &dyn Fn() -> bool,
+            ) -> Result<String, String> {
+                Err("no tool".into())
+            }
+        }
+        let tools = MemoryTools {
+            inner: &Bare,
+            items: Vec::new(),
+            written: Written::default(),
+            read_only: false,
+        };
+        let keep = |text: String| {
+            use crate::agent::ToolBackend as _;
+            let args = serde_json::json!({"key": "k", "text": text});
+            let time = std::time::Duration::from_secs(1);
+            tools
+                .call_while(MEMORY_SERVER, "remember", args, time, &|| true)
+                .unwrap()
+        };
+        assert_eq!(keep("짧게".into()), "remembered under 'k'");
+        assert!(keep("a".repeat(MAX_CHARS + 7)).contains("first 7"));
     }
 }

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::agent::ToolRule;
 use crate::gui::OwnUndo as _;
 use crate::i18n::{Lang, t};
 use crate::mcp::McpServerConfig;
@@ -308,8 +309,21 @@ impl App {
                         self.skill_export_title.trim().to_string()
                     };
                     self.skill_report = match self.export_canvas_skill(&title) {
-                        Ok(dir) => t(lang, "스킬로 저장했습니다: {dir}")
-                            .replace("{dir}", &dir.display().to_string()),
+                        Ok((dir, keys)) => {
+                            let done = t(lang, "스킬로 저장했습니다: {dir}")
+                                .replace("{dir}", &dir.display().to_string());
+                            if keys.is_empty() {
+                                done
+                            } else {
+                                let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+                                let note = t(
+                                    lang,
+                                    "키나 비밀번호처럼 보이는 글이 든 노드가 있으니 넘기기 전에 확인하세요: {names}",
+                                )
+                                .replace("{names}", &crate::state::some_names(&keys));
+                                format!("{done} {note}")
+                            }
+                        }
                         Err(e) => e,
                     };
                 }
@@ -507,6 +521,12 @@ impl App {
 
     /// Settings › View: language, theme, image size.
     pub(crate) fn settings_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.settings_looks(ui, ctx);
+        #[cfg(windows)]
+        self.windows_settings(ui);
+    }
+
+    fn settings_looks(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let lang = self.config.lang;
         ui.label(section_title(t(lang, "언어·테마")));
         ui.horizontal(|ui| {
@@ -1148,16 +1168,23 @@ impl App {
                         .hint_text(provider.default_model()),
                 )
                 .own_undo();
+                // On this PC, the models that are there; else the newest of the provider.
+                let label = if provider == Provider::Local {
+                    t(lang, "설치된 모델")
+                } else {
+                    t(lang, "최신 모델")
+                };
                 egui::ComboBox::from_id_salt("provider-models")
-                    .selected_text(t(lang, "최신 모델"))
+                    .selected_text(label)
                     .show_ui(ui, |ui| {
-                        for m in provider.models() {
-                            if ui.selectable_label(self.config.model == *m, *m).clicked() {
-                                self.config.model = m.to_string();
+                        for m in self.models_offered(&ui.ctx().clone()) {
+                            if ui.selectable_label(self.config.model == m, &m).clicked() {
+                                self.config.model = m;
                             }
                         }
                     });
             });
+            self.own_prices(ui);
             match provider {
                 Provider::Claude => {
                     ui.label(subtle(t(
@@ -1225,6 +1252,10 @@ impl App {
                     ui.label(subtle(t(
                         lang,
                         "추론은 출력 한도를 먼저 씁니다. 켜면 최대 토큰을 넉넉히 주세요.",
+                    )));
+                    ui.label(subtle(t(
+                        lang,
+                        "노드에 추론 깊이를 정하면 그것을 따릅니다: low는 추론 없이, medium과 high는 high로, max는 max로 보냅니다.",
                     )));
                 }
                 _ => {}
@@ -1795,9 +1826,16 @@ impl App {
                 &mut self.config.agent_destructive,
                 t(lang, "에이전트가 파괴적 도구도 쓰게 허용"),
             )
-            .on_hover_text(t(
-                lang,
-                "읽기 전용으로 표시되지 않은 도구(삭제·변경, 표시가 없는 도구 포함)입니다. 끄면 에이전트 목록에서 빠지고 호출도 거부됩니다",
+            .on_hover_text(format!(
+                "{}\n\n{}",
+                t(
+                    lang,
+                    "읽기 전용으로 표시되지 않은 도구(삭제·변경, 표시가 없는 도구 포함)입니다. 끄면 에이전트 목록에서 빠지고 호출도 거부됩니다",
+                ),
+                t(
+                    lang,
+                    "켜도 부르기 전에 하나씩 묻습니다. 묻지 않을 도구는 아래 도구 목록에서 고르세요",
+                ),
             ))
             .changed()
         {
@@ -1807,6 +1845,8 @@ impl App {
         let mut connect_req: Option<String> = None;
         let mut remove_req: Option<String> = None;
         let mut disconnected = false;
+        let env_keys = self.env_keys.get_or_init(crate::mcp::keys_in_env).clone();
+        let mut give_env: Option<(String, String, bool)> = None;
         for srv in &self.servers {
             let connected = self.mcp.is_connected(&srv.name);
             let connecting = self.mcp_connecting.contains_key(&srv.name);
@@ -1839,6 +1879,29 @@ impl App {
                 if ui.button(t(lang, "삭제")).clicked() {
                     remove_req = Some(srv.name.clone());
                 }
+                if !srv.is_http() && !env_keys.is_empty() {
+                    let given = env_keys.iter().filter(|n| srv.gets_env(n)).count();
+                    let label = t(lang, "환경 변수의 키 {n}/{all}")
+                        .replace("{n}", &given.to_string())
+                        .replace("{all}", &env_keys.len().to_string());
+                    ui.menu_button(label, |ui| {
+                        ui.label(subtle(t(
+                            lang,
+                            "이 서버에 넘길 키만 고르세요. 다음에 연결할 때부터 넘깁니다.",
+                        )));
+                        for name in &env_keys {
+                            let mut on = srv.gets_env(name);
+                            if ui.checkbox(&mut on, name).changed() {
+                                give_env = Some((srv.name.clone(), name.clone(), on));
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(t(
+                        lang,
+                        "이 PC의 환경 변수에 든 API 키는 고른 것만 서버에 넘깁니다",
+                    ));
+                }
             });
             // Per-server last error plus a troubleshooting hint
             if let Some(err) = self.mcp_errors.get(&srv.name) {
@@ -1851,7 +1914,30 @@ impl App {
                     lang,
                     "터미널에서 같은 명령을 직접 실행해 STDIO 응답을 확인하세요.",
                 )));
+                let kept = if srv.is_http() {
+                    0
+                } else {
+                    env_keys.iter().filter(|n| !srv.gets_env(n)).count()
+                };
+                if kept > 0 {
+                    ui.label(subtle(
+                        t(
+                            lang,
+                            "환경 변수의 키 {n}개는 이 서버에 넘기지 않았습니다. 서버에 필요한 키라면 위에서 고르고 다시 연결하세요.",
+                        )
+                        .replace("{n}", &kept.to_string()),
+                    ));
+                }
             }
+        }
+        if let Some((server, name, on)) = give_env
+            && let Some(srv) = self.servers.iter_mut().find(|s| s.name == server)
+        {
+            srv.pass_env.retain(|n| !n.eq_ignore_ascii_case(&name));
+            if on {
+                srv.pass_env.push(name);
+            }
+            self.mark_dirty();
         }
         if disconnected {
             // Its tools must leave the list (and the agent catalog) with it.
@@ -1914,6 +2000,7 @@ impl App {
                         command: cmd,
                         args: crate::mcp::split_args(&self.new_srv_args),
                         auth: std::mem::take(&mut self.new_srv_auth).trim().to_string(),
+                        pass_env: Vec::new(),
                     });
                     self.new_srv_name.clear();
                     self.new_srv_cmd.clear();
@@ -2035,14 +2122,45 @@ impl App {
                 ui.label(subtle(&self.mcp_status));
             }
         });
+        let mut said: Option<(String, ToolRule)> = None;
         egui::ScrollArea::vertical()
-            .max_height(160.0)
+            .max_height(220.0)
             .show(ui, |ui| {
                 if self.mcp_tools.is_empty() {
                     ui.label(subtle(t(lang, "연결된 서버의 도구가 여기에 표시됩니다.")));
+                } else {
+                    ui.label(subtle(t(
+                        lang,
+                        "에이전트가 도구를 어떻게 쓸지 하나씩 고를 수 있습니다.",
+                    )));
                 }
                 for tool in &self.mcp_tools {
+                    let key = crate::run::tool_key(&tool.server, &tool.name);
+                    let rule = self.agent_rule(tool);
+                    let closed = tool.destructive && !self.config.agent_destructive;
                     ui.horizontal_wrapped(|ui| {
+                        let name = |rule| match rule {
+                            ToolRule::Free => t(lang, "바로 씀"),
+                            ToolRule::Ask => t(lang, "물어보고 씀"),
+                            ToolRule::Never => t(lang, "쓰지 않음"),
+                        };
+                        ui.add_enabled_ui(!closed, |ui| {
+                            egui::ComboBox::from_id_salt(("agent-tool", key.as_str()))
+                                .selected_text(name(rule))
+                                .width(104.0)
+                                .show_ui(ui, |ui| {
+                                    for r in [ToolRule::Free, ToolRule::Ask, ToolRule::Never] {
+                                        if ui.selectable_label(r == rule, name(r)).clicked() {
+                                            said = Some((key.clone(), r));
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_disabled_hover_text(t(
+                                    lang,
+                                    "파괴적 도구를 쓰게 허용해야 고를 수 있습니다",
+                                ));
+                        });
                         ui.label(
                             egui::RichText::new(format!("{}/{}", tool.server, tool.name))
                                 .strong()
@@ -2062,6 +2180,10 @@ impl App {
                     });
                 }
             });
+        if let Some((key, rule)) = said {
+            self.config.agent_tools.insert(key, rule);
+            self.mark_dirty();
+        }
     }
 
     pub(crate) fn render_tool_window(&mut self, ctx: &egui::Context) {
